@@ -1,0 +1,31 @@
+{
+  "crate": "blaze-answer",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3890,
+  "fixed": [
+    {
+      "pr": 3890,
+      "lane": "H17",
+      "severity": "P0",
+      "summary": "Verify child digests and indexes before reuse, reject malformed/out-of-order segments and views, and enforce deterministic Effects::finish tie-breaking",
+      "mechanism": "Verified child digests and indexes in AnswerView::open and adopt before reuse; rejected exhausted serials, future/out-of-order/duplicate segments, and invalid RowsView/CellsView entries; added deterministic tie-breaking in Effects::finish.",
+      "files": [
+        "crates/blaze-answer/src/answer.rs",
+        "crates/blaze-answer/src/commit.rs",
+        "crates/blaze-answer/src/segment.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Minimal sans-IO stored-answer format core over blaze-own and blaze-id; clean after H17 (#3890) and ledger sync in H57 (#3911)."
+  },
+  "conclusions": [
+    "Reverse postings are derived inside Commit by construction (#3822).",
+    "AnswerView::open/adopt verifies child digests and indexes before reuse, rejects exhausted serials and out-of-order/duplicate segments, validates RowsView/CellsView bounds, and breaks ties deterministically in Effects::finish (#3890).",
+    "Zero open P0/P1 issues remain after Wave-2 audit (#3890, synced in #3911)."
+  ]
+}

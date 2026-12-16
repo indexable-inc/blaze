@@ -109,6 +109,7 @@ struct State<'s, 'a> {
     waiting: Rows<'a, usize>,
     deferred: Scratch<'a, (&'s str, usize)>,
     needs: Scratch<'a, LockId>,
+    patches: Scratch<'a, (LockId, &'s str, &'s str, LockId)>,
     work: Scratch<'a, Work<'s>>,
 }
 
@@ -152,7 +153,129 @@ enum CachedLock {
     Found(LockId),
     Missing,
     InvalidRequirement,
-    Multiple { start: u32, end: u32 },
+    Ambiguous,
+    /// Several path replacements. The manifests answering them can change between passes.
+    PatchedGit,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SourceKind {
+    Path,
+    Registry,
+    Git,
+}
+
+fn source_key<'s>(source: &'s LockSource<'_>) -> (SourceKind, &'s str) {
+    match source {
+        LockSource::Path => (SourceKind::Path, ""),
+        LockSource::Registry { .. } => (SourceKind::Registry, ""),
+        LockSource::Git { url, .. } => (SourceKind::Git, url.trim_end_matches(".git")),
+    }
+}
+
+/// Equal prefix of a sorted index. Neither boundary walks a run of duplicate keys.
+fn matching<T>(row: &[T], compare: impl Fn(&T) -> core::cmp::Ordering) -> &[T] {
+    let tail = &row[row.partition_point(|item| compare(item).is_lt())..];
+    &tail[..tail.partition_point(|item| compare(item).is_eq())]
+}
+
+fn unique(ids: &[LockId]) -> CachedLock {
+    match ids {
+        [] => CachedLock::Missing,
+        [id] => CachedLock::Found(*id),
+        [_, _, ..] => CachedLock::Ambiguous,
+    }
+}
+
+/// In release order, and separately within one prerelease core, each comparator
+/// accepts an interval. Seek past all lower bounds, then check at most two hits
+/// with the semver library (including upper bounds and build metadata rules).
+fn required<'a>(lock: &Lock<'a>, ids: &[LockId], req: &blaze_semver::VersionReq<Alloc<'a>>) -> CachedLock {
+    use blaze_semver::Op;
+
+    let version = |id: &LockId| &lock.package(*id).version;
+    let core = |id: &LockId| {
+        let v = version(id);
+        (v.major, v.minor, v.patch)
+    };
+    let interval = |row: &[LockId]| {
+        let start = row.partition_point(|id| {
+            let v = version(id);
+            req.comparators.iter().any(|c| match c.op {
+                Op::Less | Op::LessEq => false,
+                Op::Greater | Op::GreaterEq => !c.matches_ignoring_pre_rule(v),
+                Op::Exact | Op::Wildcard | Op::Tilde | Op::Caret => {
+                    let bound = (c.major, c.minor.unwrap_or(0), c.patch.unwrap_or(0));
+                    core(id) < bound || (core(id) == bound && c.patch.is_some() && v.pre < c.pre)
+                }
+            })
+        });
+        let mut hits = row[start..].iter().copied().take_while(|id| req.matches(version(id)));
+        (hits.next(), hits.next())
+    };
+    let split = ids.partition_point(|id| version(id).pre.is_empty());
+    let (mut found, second) = interval(&ids[..split]);
+    if second.is_some() {
+        return CachedLock::Ambiguous;
+    }
+    // Only a comparator naming a prerelease can admit that numeric core.
+    for c in req.comparators.iter() {
+        if !c.pre.is_empty() {
+            let bound = (c.major, c.minor.expect("prerelease minor"), c.patch.expect("prerelease patch"));
+            let group = matching(&ids[split..], |id| core(id).cmp(&bound));
+            let (first, second) = interval(group);
+            if let Some(id) = first {
+                // Several comparators can admit the same prerelease core.
+                if second.is_some() || found.is_some_and(|other| other != id) {
+                    return CachedLock::Ambiguous;
+                }
+                found = Some(id);
+            }
+        }
+    }
+    found.map_or(CachedLock::Missing, CachedLock::Found)
+}
+
+fn select_child<'a>(lock: &Lock<'a>, parent: LockId, ids: &[LockId], source: &DepSource<'a>, alloc: Alloc<'a>) -> CachedLock {
+    if ids.is_empty() {
+        return CachedLock::Missing;
+    }
+    let req = match source {
+        DepSource::Registry { req: Some(text) } => match blaze_semver::VersionReq::parse_in(text, blaze_semver::Limits::CARGO, alloc) {
+            Ok(req) => Some(req),
+            Err(_) => return CachedLock::InvalidRequirement,
+        },
+        DepSource::Registry { req: None } | DepSource::Git { .. } | DepSource::Path | DepSource::OutsideAnchor { .. } => None,
+    };
+    // A singleton can be a replacement from any source. Its requirement still applies.
+    if let [child] = ids {
+        return match req {
+            Some(req) if !req.matches(&lock.package(*child).version) => CachedLock::Missing,
+            Some(_) | None => CachedLock::Found(*child),
+        };
+    }
+    let choose = |row: &[LockId]| match &req {
+        Some(req) => required(lock, row, req),
+        None => unique(row),
+    };
+    let key = |id: &LockId| source_key(&lock.package(*id).source);
+    let kind = |want| matching(ids, |id| key(id).0.cmp(&want));
+    let direct = match source {
+        DepSource::Path | DepSource::OutsideAnchor { .. } => return unique(kind(source_key(&lock.package(parent).source).0)),
+        DepSource::Registry { .. } => choose(kind(SourceKind::Registry)),
+        DepSource::Git { url } => {
+            let wanted = (SourceKind::Git, url.trim_end_matches(".git"));
+            unique(matching(ids, |id| key(id).cmp(&wanted)))
+        }
+    };
+    if !matches!(direct, CachedLock::Missing) {
+        return direct;
+    }
+    let patched = choose(kind(SourceKind::Path));
+    if matches!(patched, CachedLock::Ambiguous) && matches!(source, DepSource::Git { .. }) {
+        return CachedLock::PatchedGit;
+    }
+    patched
 }
 
 /// The sans-IO request: the lock, the platforms and the ask; packages answered as asked.
@@ -171,11 +294,14 @@ pub struct Resolution<'l, 'a> {
     holds: Rows<'a, (bool, bool)>,
     /// Defer errors until a dependency entry is actually reached.
     cached_locked: Rows<'a, CachedLock>,
-    /// Only non-name-ordered locks need a separate candidate order.
-    reordered: Rows<'a, LockId>,
+    /// Manifest entries in (alias, original position) order.
+    aliases: Rows<'a, usize>,
+    /// Path candidates for git replacements needing the current manifest answers.
+    patch_paths: Rows<'a, LockId>,
     /// Root `[patch.*]` entries whose `path` left the layout's anchor: named via
     /// [`UnitError::PathOutsideAnchor`] if a `LockSource::Path` entry of that package is reached
     /// while still unanswered.
+    first_outside: blaze_own::BTreeMap<Text<'a>, usize, Alloc<'a>>,
     outside_patches: Scratch<'a, OutsidePatch<'a>>,
     plant: Plant,
 }
@@ -233,7 +359,9 @@ impl<'l, 'a> Resolution<'l, 'a> {
             answers,
             holds: rows(n),
             cached_locked: rows(n),
-            reordered: rows(n),
+            aliases: rows(n),
+            patch_paths: rows(n),
+            first_outside: blaze_own::BTreeMap::new_in(alloc),
             outside_patches: scratch(alloc),
             plant: Plant::None,
         }
@@ -242,6 +370,9 @@ impl<'l, 'a> Resolution<'l, 'a> {
     /// Records a root `[patch.*]` entry whose `path` left the layout's anchor so reaching its
     /// unanswered lock entry produces [`UnitError::PathOutsideAnchor`] instead of asking the store.
     pub fn outside_patch(&mut self, patch: OutsidePatch<'a>) {
+        if !self.first_outside.contains_key(patch.package.as_str()) {
+            self.first_outside.insert(patch.package.clone(), self.outside_patches.len());
+        }
         self.outside_patches.push(patch);
     }
 
@@ -306,40 +437,52 @@ impl<'l, 'a> Resolution<'l, 'a> {
         }
         let me = self.lock.package(id);
         let mut cached = LinearGuard::new(CompactVec::with_capacity(package.deps.len()), move |v: CompactVec<CachedLock>| v.drop_with(alloc));
-        // Cargo normally writes packages in name order, so the lock's own row suffices.
-        let key = |d: LockId| (self.lock.package(d).name.as_str(), d);
-        let mut reordered = LinearGuard::new(CompactVec::new(), move |v: CompactVec<LockId>| v.drop_with(alloc));
-        let by_name = if me.deps.windows(2).all(|pair| key(pair[0]) <= key(pair[1])) {
+        // A single parent-local order supports name, source kind, normalized git
+        // URL and semver interval queries. Keep the original lock row untouched.
+        let lock = self.lock;
+        let key = |id: &LockId| {
+            let p = lock.package(*id);
+            (p.name.as_str(), source_key(&p.source), !p.version.pre.is_empty(), &p.version, *id)
+        };
+        let mut sorted = scratch(self.alloc);
+        let row = if me.deps.windows(2).all(|pair| key(&pair[0]) <= key(&pair[1])) {
             me.deps.as_slice()
         } else {
-            reordered.extend_from_slice(me.deps.as_slice());
-            reordered.as_mut_slice().sort_unstable_by_key(|d| key(*d));
-            reordered.as_slice()
+            sorted.extend_from_slice(me.deps.as_slice());
+            sorted.as_mut_slice().sort_unstable_by_key(key);
+            sorted.as_slice()
         };
+        let mut needs_patches = false;
         for dep in package.deps.iter() {
-            let name = dep.package.as_str();
-            let start = by_name.partition_point(|d| key(*d).0 < name);
-            let count = by_name[start..].partition_point(|d| key(*d).0 == name);
-            let mut entry = match count {
-                0 => CachedLock::Missing,
-                1 => CachedLock::Found(by_name[start]),
-                2.. => CachedLock::Multiple { start: crate::low_u32(start), end: crate::low_u32(start + count) },
-            };
-            if let (CachedLock::Found(child), DepSource::Registry { req: Some(req) }) = (entry, &dep.source) {
-                entry = match blaze_semver::VersionReq::parse_in(req, blaze_semver::Limits::CARGO, self.alloc) {
-                    Ok(req) if req.matches(&self.lock.package(child).version) => entry,
-                    Ok(_) => CachedLock::Missing,
-                    Err(_) => CachedLock::InvalidRequirement,
-                };
-            }
+            let ids = matching(row, |d| lock.package(*d).name.as_str().cmp(dep.package.as_str()));
+            let entry = select_child(lock, id, ids, &dep.source, self.alloc);
+            needs_patches |= matches!(entry, CachedLock::PatchedGit);
             cached.push(entry);
         }
+        let mut paths = LinearGuard::new(CompactVec::new(), move |v: CompactVec<LockId>| v.drop_with(alloc));
+        if needs_patches {
+            for &child in row {
+                if matches!(lock.package(child).source, LockSource::Path) {
+                    paths.push(child);
+                }
+            }
+        }
+        let mut aliases = LinearGuard::new(CompactVec::with_capacity(package.deps.len()), move |v: CompactVec<usize>| v.drop_with(alloc));
+        for e in 0..package.deps.len() {
+            aliases.push(e);
+        }
+        aliases.as_mut_slice().sort_unstable_by_key(|&e| (package.deps[e].key.as_str(), e));
+        swap_linear(&mut self.aliases.0[id.index()], &mut *aliases);
+        swap_linear(&mut self.patch_paths.0[id.index()], &mut *paths);
         // Keep the old rows guarded too when a package is answered again.
-        swap_linear(&mut self.reordered.0[id.index()], &mut *reordered);
         swap_linear(&mut self.cached_locked.0[id.index()], &mut *cached);
         swap_linear(&mut self.holds.0[id.index()], &mut *holds);
         self.answers[id.index()] = Answer::Read(package);
         Ok(())
+    }
+
+    fn entries(&self, id: LockId, package: &Package<'a>, alias: &str) -> &[usize] {
+        matching(self.aliases.0[id.index()].as_slice(), |&e| package.deps[e].key.as_str().cmp(alias))
     }
 
     /// The graph, or the packages whose facts it lacks.
@@ -454,8 +597,8 @@ impl<'l, 'a> Resolution<'l, 'a> {
     ///   when the layout has already answered that entry.
     /// - An unanswered `LockSource::Path` entry named by a root `[patch.*]` outside the anchor
     ///   refuses with [`UnitError::PathOutsideAnchor`] instead of falling through to the store.
-    fn locked(&self, id: LockId, package: &Package<'a>, e: usize) -> Result<LockId, UnitError<'a>> {
-        let child = self.locked_entry(id, package, e)?;
+    fn locked(&self, st: &State<'_, 'a>, id: LockId, package: &Package<'a>, e: usize) -> Result<LockId, UnitError<'a>> {
+        let child = self.locked_entry(st, id, package, e)?;
         let child_pending = matches!(self.answers.get(child.index()), Some(Answer::Pending));
         let locked_child = self.lock.package(child);
         let dep = &package.deps[e];
@@ -471,7 +614,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
             }
         }
         if child_pending && matches!(locked_child.source, LockSource::Path) {
-            let Some(patch) = self.outside_patches.iter().find(|p| p.package.as_str() == locked_child.name.as_str()) else {
+            let Some(patch) = self.first_outside.get(locked_child.name.as_str()).map(|&at| &self.outside_patches[at]) else {
                 return Ok(child);
             };
             let mut patch_table = String::from_str_in("[patch.", self.alloc);
@@ -487,81 +630,26 @@ impl<'l, 'a> Resolution<'l, 'a> {
     }
 
     /// The lock entry dependency entry `e` of `id` names, by name, then by source and requirement.
-    fn locked_entry(&self, id: LockId, package: &Package<'a>, e: usize) -> Result<LockId, UnitError<'a>> {
+    fn locked_entry(&self, st: &State<'_, 'a>, id: LockId, package: &Package<'a>, e: usize) -> Result<LockId, UnitError<'a>> {
         let dep = &package.deps[e];
-        let me = self.lock.package(id);
-        let candidates = match self.cached_locked.0[id.index()][e] {
+        match self.cached_locked.0[id.index()][e] {
             CachedLock::Found(child) => return Ok(child),
             CachedLock::Missing => return Err(UnitError::NotLocked { package: package.name.clone(), dep: dep.key.clone() }),
             CachedLock::InvalidRequirement => {
                 let DepSource::Registry { req: Some(req) } = &dep.source else { unreachable!("only a registry requirement is parsed") };
                 return Err(UnitError::Requirement { package: package.name.clone(), dep: dep.key.clone(), req: req.clone() });
             }
-            CachedLock::Multiple { start, end } => {
-                let reordered = self.reordered.0[id.index()].as_slice();
-                let row = if reordered.is_empty() { me.deps.as_slice() } else { reordered };
-                &row[usize::try_from(start).expect("lock index fits usize")..usize::try_from(end).expect("lock index fits usize")]
-            }
-        };
-        let mut found: Option<LockId> = None;
-        let mut count = 0usize;
-        {
-            // Several of the name: by the kind of source, then by the requirement.
-            let kind_fits = |d: LockId, allow_patched_path: bool| match (&dep.source, &self.lock.package(d).source) {
-                (DepSource::Path | DepSource::OutsideAnchor { .. }, source) => core::mem::discriminant(source) == core::mem::discriminant(&me.source),
-                (DepSource::Registry { .. }, LockSource::Registry { .. }) => true,
-                (DepSource::Registry { .. } | DepSource::Git { .. }, LockSource::Path) => allow_patched_path,
-                (DepSource::Git { url }, LockSource::Git { url: locked, .. }) => url.trim_end_matches(".git") == locked.trim_end_matches(".git"),
-                (DepSource::Registry { .. }, LockSource::Git { .. }) | (DepSource::Git { .. }, LockSource::Registry { .. }) => false,
-            };
-            let req = match &dep.source {
-                DepSource::Registry { req: Some(req) } => match blaze_semver::VersionReq::parse_in(req, blaze_semver::Limits::CARGO, self.alloc) {
-                    Ok(req) => Some(req),
-                    Err(_) => return Err(UnitError::Requirement { package: package.name.clone(), dep: dep.key.clone(), req: req.clone() }),
-                },
-                DepSource::Registry { req: None } | DepSource::Path | DepSource::OutsideAnchor { .. } | DepSource::Git { .. } => None,
-            };
-            for &d in candidates {
-                if kind_fits(d, false) && req.as_ref().is_none_or(|req| req.matches(&self.lock.package(d).version)) {
-                    found = Some(d);
-                    count += 1;
-                }
-            }
-            if count == 0 {
-                // A `[patch.*]` entry can replace a registry or git dependency with a checkout
-                // path package (`LockSource::Path`).
-                for &d in candidates {
-                    if kind_fits(d, true) && req.as_ref().is_none_or(|req| req.matches(&self.lock.package(d).version)) {
-                        found = Some(d);
-                        count += 1;
-                    }
-                }
-                if let (true, DepSource::Git { url }) = (count > 1, &dep.source) {
-                    let want = url.trim_end_matches(".git");
-                    let mut narrowed = None;
-                    let mut narrowed_count = 0usize;
-                    for &d in candidates {
-                        if !kind_fits(d, true) {
-                            continue;
-                        }
-                        let Some(Answer::Read(candidate)) = self.answers.get(d.index()) else { continue };
-                        if candidate.patched_from.iter().any(|src| src.trim_end_matches(".git") == want) {
-                            narrowed = Some(d);
-                            narrowed_count += 1;
-                        }
-                    }
-                    if narrowed_count == 1 {
-                        found = narrowed;
-                        count = 1;
-                    }
+            CachedLock::Ambiguous => {}
+            CachedLock::PatchedGit => {
+                let DepSource::Git { url } = &dep.source else { unreachable!("only git replacements need narrowing") };
+                let key = (id, dep.package.as_str(), url.trim_end_matches(".git"));
+                let hits = matching(st.patches.as_slice(), |&(parent, name, source, _)| (parent, name, source).cmp(&key));
+                if let [(_, _, _, child)] = hits {
+                    return Ok(*child);
                 }
             }
         }
-        match (found, count) {
-            (Some(d), 1) => Ok(d),
-            (_, 0) => Err(UnitError::NotLocked { package: package.name.clone(), dep: dep.key.clone() }),
-            (None, 1) | (_, 2..) => Err(UnitError::AmbiguousLock { package: package.name.clone(), dep: dep.key.clone() }),
-        }
+        Err(UnitError::AmbiguousLock { package: package.name.clone(), dep: dep.key.clone() })
     }
 
     /// The side the package an entry names is on, from a node of `side`.
@@ -581,7 +669,24 @@ impl<'l, 'a> Resolution<'l, 'a> {
 
     fn fixpoint<'s>(&'s self, pick: &mut dyn FnMut(usize) -> usize) -> Result<State<'s, 'a>, UnitError<'a>> using alloc: Alloc<'a> {
         let nodes = self.lock.packages.len() * 2;
+        // Patch provenance lives in answers, which can arrive after the parent.
+        // Snapshot it once per pass, deduplicating equivalent URLs per child.
+        let mut patches = scratch(alloc);
+        for (index, paths) in self.patch_paths.0.iter().enumerate() {
+            let parent = LockId(crate::low_u32(index));
+            for &child in paths.as_slice() {
+                if let Answer::Read(answer) = &self.answers[child.index()] {
+                    let name = self.lock.package(child).name.as_str();
+                    for url in answer.patched_from.iter() {
+                        patches.push((parent, name, url.trim_end_matches(".git"), child));
+                    }
+                }
+            }
+        }
+        patches.as_mut_slice().sort_unstable();
+        patches.dedup();
         let mut st = State {
+            patches,
             feats: rows(nodes),
             visited: scratch_capacity(nodes, alloc),
             active: rows(nodes),
@@ -656,7 +761,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                     Some((p, f)) if p == package.name.as_str() => Some(V::Feature(f)),
                     Some((p, _)) => {
                         let dep = p.strip_suffix('?').unwrap_or(p);
-                        package.deps.iter().any(|d| d.key.as_str() == dep).then(|| V::parse(text))
+                        (!self.entries(root, package, dep).is_empty()).then(|| V::parse(text))
                     }
                     None => package.feature(text).map(|_| V::Feature(text)),
                 };
@@ -698,7 +803,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 if dep.artifact.is_some() {
                     return Ok(());
                 }
-                let child_id = self.locked(id, package, e)?;
+                let child_id = self.locked(st, id, package, e)?;
                 let Some(child) = self.facts(child_id, &mut st.needs) else { return Ok(()) };
                 let cn = node(child_id, self.fside(self.child_side(node_side(n), dep.kind, child)));
                 if dep.default_features && child.feature("default").is_some() {
@@ -717,7 +822,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 if dep.artifact.is_some() {
                     return Ok(());
                 }
-                let child_id = self.locked(id, package, e)?;
+                let child_id = self.locked(st, id, package, e)?;
                 let Some(child) = self.facts(child_id, &mut st.needs) else { return Ok(()) };
                 let cn = node(child_id, self.fside(self.child_side(node_side(n), dep.kind, child)));
                 st.work.push(Work::Value(cn, V::parse(feature), &package.name));
@@ -737,7 +842,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
             V::Feature(name) => {
                 let Some(f) = package.feature(name) else {
                     // The planted bug: `dep:x` hid the implicit feature `x`, and it is made anyway.
-                    if self.plant == Plant::DepMakesImplicit && package.deps.iter().any(|d| d.optional && d.key.as_str() == name) {
+                    if self.plant == Plant::DepMakesImplicit && self.entries(id, package, name).iter().any(|&e| package.deps[e].optional) {
                         st.work.push(Work::Value(n, V::Dep(name), by));
                         return Ok(());
                     }
@@ -750,11 +855,13 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 }
             }
             V::Dep(name) => {
-                if !package.deps.iter().any(|d| d.key.as_str() == name) {
+                let entries = self.entries(id, package, name);
+                if entries.is_empty() {
                     return Err(no_dep(name));
                 }
-                for (e, dep) in package.deps.iter().enumerate() {
-                    if dep.key.as_str() != name || !self.passes(id, package, side, e) {
+                for &e in entries {
+                    let dep = &package.deps[e];
+                    if !self.passes(id, package, side, e) {
                         continue;
                     }
                     // Visit owns unconditional edges. Only the first activation drains a list.
@@ -772,12 +879,14 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 }
             }
             V::DepFeature(name, feature, weak) => {
-                if !package.deps.iter().any(|d| d.key.as_str() == name) {
+                let entries = self.entries(id, package, name);
+                if entries.is_empty() {
                     return Err(no_dep(name));
                 }
                 let mut activate = false;
-                for (e, dep) in package.deps.iter().enumerate() {
-                    if dep.key.as_str() != name || !self.passes(id, package, side, e) {
+                for &e in entries {
+                    let dep = &package.deps[e];
+                    if !self.passes(id, package, side, e) {
                         continue;
                     }
                     if dep.optional {
@@ -839,9 +948,10 @@ impl<'l, 'a> Resolution<'l, 'a> {
             };
             let mut named = false;
             let mut on = false;
-            for (e, dep) in package.deps.iter().enumerate() {
+            for &e in self.entries(id, package, dep_key) {
+                let dep = &package.deps[e];
                 let kind_counts = dep.kind == DepKind::Normal || (with_dev && dep.kind == DepKind::Dev);
-                if dep.key.as_str() != dep_key || !kind_counts {
+                if !kind_counts {
                     continue;
                 }
                 named = true;
@@ -857,7 +967,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                         artifact: artifact.clone_in(self.alloc),
                     });
                 }
-                let child_id = self.locked(id, package, e)?;
+                let child_id = self.locked(st, id, package, e)?;
                 let Answer::Read(child) = &self.answers[child_id.index()] else { return Ok(scratch(alloc)) };
                 let Some(f) = child.feature(feature) else {
                     return Err(UnitError::NoSuchFeature { package: child.name.clone(), feature: own(feature, self.alloc), asked_by: asked_by() });
@@ -1037,7 +1147,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                         artifact: artifact.clone_in(alloc),
                     });
                 }
-                let child_id = self.locked(id, package, e)?;
+                let child_id = self.locked(st, id, package, e)?;
                 let child = match &self.answers[child_id.index()] {
                     Answer::Read(child) => child,
                     Answer::Unavailable => {

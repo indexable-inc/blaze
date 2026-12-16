@@ -4,7 +4,8 @@
 //! Reuses [`blaze_sql`] directly for lexing, parsing, and schema type-checking
 //! ([`blaze_sql::Checked`]), backed by a power-loss-safe Copy-on-Write (CoW) 4 KiB pager,
 //! BLAKE3-verified 4 KiB B+Trees, a persistent schema/index catalog, a cost-aware physical query
-//! planner, and a strict typed SQL executor.
+//! planner, and a strict typed SQL executor. Format v2 binds each page reference to its block
+//! address, transaction generation, and BLAKE3 tag. Tree pages are verified on traversal.
 //!
 //! Strictly `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, single-owner `&mut`
 //! actor-native (zero `Arc<Mutex>`), and zero `as` casts.
@@ -45,8 +46,8 @@ pub use crate::catalog::{Catalog, CatalogColumn, CatalogIndex, CatalogTable};
 pub use crate::error::DbError;
 pub use crate::exec::{NullsOrder, ParamBind, ParamValue, ResultSet, Row};
 pub use crate::pager::{
-    BlockIoDriver, DEFAULT_CACHE_SLOTS, DriverRef, MAX_BITMAP_BLOCKS, MIN_VOLUME_BLOCKS, Pager,
-    PagerCommitPhase, PagerPlant, PagerStats, PreparedPagerCommit, ReadOnlySnapshot,
+    BlockIoDriver, DEFAULT_CACHE_SLOTS, DriverRef, MAX_BITMAP_BLOCKS, MIN_VOLUME_BLOCKS, PageRef,
+    Pager, PagerCommitPhase, PagerPlant, PagerStats, PreparedPagerCommit, ReadOnlySnapshot,
     SUPERBLOCK_MAGIC, SUPERBLOCK_VERSION, SnapId, Superblock, TimeTravelVolume, TxState,
 };
 pub use crate::plan::{AccessKind, ExecStats, JoinStrategy, QueryPlan};

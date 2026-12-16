@@ -1,0 +1,50 @@
+{
+  "crate": "blaze-unit-graph",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3911,
+  "fixed": [
+    {
+      "pr": 3890,
+      "lane": "H17",
+      "severity": "P1",
+      "summary": "Harden dependency cycle rejection, Resolver 2/3 host dev-feature isolation, weak CLI features, singleton version-req checks, cfg_matrix SAT soundness, and deterministic git selection",
+      "mechanism": "Added iterative DFS cycle rejection for normal/build deps (preserving valid dev back-edges), isolated selected-member dev features from host builds in Resolver 2/3, fixed weak CLI features and deferred activation indexing, enforced version requirements on single-candidate lock lookups, fixed cfg_matrix SAT soundness and quadratic pruning, and eliminated lookup-order-dependent git selection and finite-enum wildcards.",
+      "files": [
+        "crates/blaze-unit-graph/src/cfg_matrix.rs",
+        "crates/blaze-unit-graph/src/implicit.rs",
+        "crates/blaze-unit-graph/src/input.rs",
+        "crates/blaze-unit-graph/src/lib.rs",
+        "crates/blaze-unit-graph/src/record.rs",
+        "crates/blaze-unit-graph/src/resolve.rs",
+        "crates/blaze-unit-graph/src/sources.rs",
+        "crates/blaze-unit-graph/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3911,
+      "lane": "H57",
+      "severity": "P1",
+      "summary": "Eliminate quadratic lock disambiguation over large same-name candidate groups while preserving deterministic tie-breaking and workspace default-features semantics",
+      "mechanism": "Added parent-local sorted source and semver range indexes, per-entry resolution decision caches, dependency alias indexing, git patch provenance indexing, and nested git package version indexing in resolve.rs and sources.rs, plus removed linear scans in record.rs; preserved exact deterministic ambiguity/tie-breaking, singleton semver checks, and workspace default-features fixture semantics with large-group and differential regressions.",
+      "files": [
+        "crates/blaze-unit-graph/src/record.rs",
+        "crates/blaze-unit-graph/src/resolve.rs",
+        "crates/blaze-unit-graph/src/sources.rs",
+        "crates/blaze-unit-graph/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Clean sans-IO Cargo feature/cfg/unit graph resolver over blaze-manifest and blaze-own; clean after H17 (#3890) and H57 (#3911)."
+  },
+  "conclusions": [
+    "Normal/build dependency cycles are rejected iteratively while preserving valid dev-dep cycles, and Resolver 2/3 isolates dev features from host/proc-macro units (#3890).",
+    "Lock disambiguation over large same-name candidate groups uses sorted (name, version)/(name, source) and parent-local semver/source indexes with cached decisions and preserved deterministic tie-breaking (#3911).",
+    "Workspace default-features fixture semantics and singleton version-requirement checks are preserved and covered by regression tests (#3801, #3890, #3911).",
+    "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3890, #3911)."
+  ]
+}

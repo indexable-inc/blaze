@@ -1,0 +1,70 @@
+{
+  "crate": "blaze-engine",
+  "status": "dirty",
+  "wave": 2,
+  "last_pr": 3890,
+  "fixed": [
+    {
+      "pr": 3890,
+      "lane": "H17",
+      "severity": "P0",
+      "summary": "Harden cycle detection, generation/read monotonicity, ChaseLevDeque/ActionScheduler unwind safety, CodePool waiter indexing, DeltaJournal integrity, overlay/last_mem/project scaling, and page-key/reader-ID bounds",
+      "mechanism": "Replaced incomplete cycle detection with full iterative waiting-edge traversal; prevented generation wraparound, stale overlapping reads, and partial-mutation publication; fixed ChaseLevDeque/ActionScheduler ordering and worker-unwind hangs; indexed CodePool waiters and fixed relay admission/accounting; enforced DeltaJournal generation ordering and reverse-edge integrity; fixed overlay/last_mem/project stale reuse and quadratic scans; bound fetched pages to requested keys and propagated compact-page restoration errors; asserted against packed 31-bit reader-ID and u32 cell-index aliasing.",
+      "files": [
+        "crates/blaze-engine/src/action_sched.rs",
+        "crates/blaze-engine/src/cell_table.rs",
+        "crates/blaze-engine/src/code_pool.rs",
+        "crates/blaze-engine/src/code_pool_relay.rs",
+        "crates/blaze-engine/src/delta_answer.rs",
+        "crates/blaze-engine/src/engine.rs",
+        "crates/blaze-engine/src/kinds.rs",
+        "crates/blaze-engine/src/last_mem.rs",
+        "crates/blaze-engine/src/overlay.rs",
+        "crates/blaze-engine/src/pages.rs",
+        "crates/blaze-engine/src/pages/bep7.rs",
+        "crates/blaze-engine/src/pages/changes.rs",
+        "crates/blaze-engine/src/pages/headers.rs",
+        "crates/blaze-engine/src/pages/view.rs",
+        "crates/blaze-engine/src/project.rs",
+        "crates/blaze-engine/src/readers.rs",
+        "crates/blaze-engine/src/ready.rs",
+        "crates/blaze-engine/src/task_table.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P1",
+      "summary": "Make pages::encode_par (and encode/encode_inner) return Result<_, PagesError> like encode_compact_par instead of panicking on encoding errors",
+      "files": [
+        "crates/blaze-engine/src/pages.rs"
+      ],
+      "blocked_by": "Cross-crate caller API update required in crates/blaze-cli/src/engine_answer.rs (and engine tests)."
+    },
+    {
+      "severity": "P1",
+      "summary": "Convert 31-bit reader-ID and u32 cell-index overflow assertions in readers.rs (Paired/ReaderIndex/merge_compact_edits) into fallible Result errors",
+      "files": [
+        "crates/blaze-engine/src/readers.rs"
+      ],
+      "blocked_by": "Cross-crate ReaderIndex trait and caller API update required across blaze-engine and blaze-cli callers."
+    },
+    {
+      "severity": "P2",
+      "summary": "Refresh legacy v1 kept tape in crates/blaze-engine/sim-kept.tapes (owed_rows_sim::owed_rows_hold_over_histories) after blaze-sim bumped replay format to v4 in #3885",
+      "files": [
+        "crates/blaze-engine/sim-kept.tapes"
+      ],
+      "blocked_by": "Requires running blaze-sim tests to regenerate the v4 replay tape under the #3885 primitives version."
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Core sans-IO incremental execution engine over blaze-own and blaze-id; intra-crate P0/P1 invariants hardened in #3890 (H17), leaving 2 cross-crate caller-API P1s (encode_par, readers.rs) and the v1 sim-kept.tapes refresh note from #3885."
+  },
+  "conclusions": [
+    "Bounded reader-index pages prevent seal OOM (#3837), and Wave-2 intra-crate engine/scheduler/code-pool/delta/overlay/page invariants are hardened (#3890).",
+    "Two cross-crate caller-API P1s remain open (fallible pages::encode_par and fallible readers.rs overflow errors across blaze-cli/engine callers), plus refreshing crates/blaze-engine/sim-kept.tapes from v1 to blaze-sim v4 (#3885)."
+  ]
+}

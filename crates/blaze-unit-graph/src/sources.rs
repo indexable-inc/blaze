@@ -88,6 +88,21 @@ struct Commit<'a> {
     nested: BTreeMap<Text<'a>, Member<'a>, Alloc<'a>>,
     /// Every `(package.name, directory)` of the commit, made when first needed.
     scan: Option<Scratch<'a, (Text<'a>, Text<'a>)>>,
+    /// Resolve inherited versions once per name, only after the root lookup misses.
+    by_name: BTreeMap<Text<'a>, NestedVersions<'a>, Alloc<'a>>,
+}
+
+struct NestedVersions<'a> {
+    /// Cursor into the immutable directory scan. An ambiguous lookup can stop early.
+    next: usize,
+    /// First two scan positions per resolved version, in lexical directory order.
+    positions: BTreeMap<Text<'a>, (usize, Option<usize>), Alloc<'a>>,
+}
+
+impl<'a> Commit<'a> {
+    fn new(commit: Oid, alloc: Alloc<'a>) -> Self {
+        Self { commit, root: None, nested: BTreeMap::new_in(alloc), scan: None, by_name: BTreeMap::new_in(alloc) }
+    }
 }
 
 /// The facts of locked packages, from their records in the store.
@@ -210,7 +225,7 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
         dirs.resize(lock.packages.len(), None);
         let mut commits: Scratch<'a, Commit<'a>> = scratch_capacity(git.len(), alloc);
         for &(commit, _) in git.iter() {
-            commits.push(Commit { commit, root: None, nested: BTreeMap::new_in(alloc), scan: None });
+            commits.push(Commit::new(commit, alloc));
         }
         Ok(StoreSources { lock, plan, place, records, open, views, dirs, commits, alloc, _bytes: core::marker::PhantomData })
     }
@@ -395,29 +410,44 @@ fn git_package<'a>(c: &mut Commit<'a>, view: &PackView<'_>, name: &str, version:
         c.scan = Some(entries);
     }
     let scanned = c.scan.as_ref().expect("commit manifest scan completed").as_slice();
-    let first = scanned.partition_point(|(n, _)| n.as_str() < name);
-    let mut dir: Option<&str> = None;
-    for (n, d) in &scanned[first..] {
+    let index = c.by_name.entry(own(name, alloc)).or_insert_with(|| NestedVersions {
+        next: scanned.partition_point(|(n, _)| n.as_str() < name),
+        positions: BTreeMap::new_in(alloc),
+    });
+    // Stop at the second match before attempting a later, possibly broken layout.
+    // A different version resumes at the next directory. Only an exhausted name
+    // range can establish that a match is unique or absent.
+    while !matches!(index.positions.get(version.as_str()), Some((_, Some(_)))) {
+        let Some((n, d)) = scanned.get(index.next) else { break };
         if n.as_str() != name {
             break;
         }
-        if root.is_some_and(|m| m.dir.as_str() == d.as_str()) {
-            continue;
-        }
-        if !c.nested.contains_key(d.as_str()) {
-            for member in lay_out(view, d, name, version, alloc)?.members {
-                c.nested.insert(member.dir.clone(), member);
+        if !root.is_some_and(|m| m.dir.as_str() == d.as_str()) {
+            if !c.nested.contains_key(d.as_str()) {
+                for member in lay_out(view, d, name, version, alloc)?.members {
+                    // Keep the facts that established an already indexed version.
+                    c.nested.entry(member.dir.clone()).or_insert(member);
+                }
+            }
+            if let Some(member) = c.nested.get(d.as_str()).filter(|m| m.name.as_str() == name) {
+                let slots = index.positions.entry(own(member_version(member), alloc)).or_insert((index.next, None));
+                if slots.0 != index.next && slots.1.is_none() {
+                    slots.1 = Some(index.next);
+                }
             }
         }
-        if !c.nested.get(d.as_str()).is_some_and(|m| m.name.as_str() == name && member_version(m) == version.as_str()) {
-            continue;
-        }
-        if let Some(first) = dir {
-            return Err(SourceError::TwoInCommit { package: own(name, alloc), version: version.clone(), first: own(first, alloc), second: d.clone() });
-        }
-        dir = Some(d.as_str());
+        index.next += 1;
     }
-    let member = dir.and_then(|d| c.nested.get(d)).ok_or_else(|| SourceError::NoManifest { package: own(name, alloc), version: version.clone() })?;
+    let first = match index.positions.get(version.as_str()) {
+        Some(&(first, Some(second))) => {
+            return Err(SourceError::TwoInCommit {
+                package: own(name, alloc), version: version.clone(), first: scanned[first].1.clone(), second: scanned[second].1.clone(),
+            });
+        }
+        Some(&(first, None)) => first,
+        None => return Err(SourceError::NoManifest { package: own(name, alloc), version: version.clone() }),
+    };
+    let member = c.nested.get(scanned[first].1.as_str()).expect("indexed directory has a laid-out member");
     Ok((Package::from_member(member, alloc), member.dir.clone()))
 }
 
@@ -551,4 +581,29 @@ fn shown<'a, T: blaze_text::Show + Clone>(value: &T, alloc: Alloc<'a>) -> Text<'
     let mut v = String::new_in(alloc);
     let _ = core::fmt::Write::write_fmt(&mut v, format_args!("{}", blaze_text::Shown(value.clone())));
     v
+}
+
+#[test]
+fn git_versions_resume_after_an_ambiguous_directory_pair() {
+    use blaze_pack::pack::{Builder, Kind, Limits};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let limits = Limits { most_files: 16, most_bytes: 1 << 16, most_path: 128 };
+    let mut pack = Builder::new(Kind::Git, [0; 32], limits, 0, alloc).expect("git pack");
+    for (prefix, major) in [("", 1), ("z/", 3), ("b/", 2), ("a/", 2), ("c/", 1)] {
+        let manifest = blaze_own::format_in!(alloc, "[package]\nname = \"shared\"\nversion = \"{major}.0.0\"\n");
+        pack.file(&blaze_own::format_in!(alloc, "{prefix}Cargo.toml"), Mode::File, manifest.as_bytes()).expect("manifest");
+        pack.file(&blaze_own::format_in!(alloc, "{prefix}src/lib.rs"), Mode::File, b"").expect("library");
+    }
+    let bytes = pack.finish().expect("record");
+    let view = PackView::open(&bytes).expect("verified record");
+    let mut commit = Commit::new(Oid([0; 20]), alloc);
+    for _ in 0..2 {
+        let duplicate = git_package(&mut commit, &view, "shared", &own("2.0.0", alloc), alloc);
+        assert!(matches!(duplicate, Err(SourceError::TwoInCommit { first, second, .. }) if first.as_str() == "a" && second.as_str() == "b"));
+        let (_, dir) = git_package(&mut commit, &view, "shared", &own("3.0.0", alloc), alloc).expect("unique nested package");
+        assert_eq!(dir.as_str(), "z");
+        let (_, root) = git_package(&mut commit, &view, "shared", &own("1.0.0", alloc), alloc).expect("root wins");
+        assert!(root.is_empty());
+    }
 }

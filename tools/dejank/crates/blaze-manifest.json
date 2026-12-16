@@ -1,0 +1,51 @@
+{
+  "crate": "blaze-manifest",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3911,
+  "fixed": [
+    {
+      "pr": 3890,
+      "lane": "H17",
+      "severity": "P1",
+      "summary": "Harden manifest/lock validation, eliminate exponential glob expansion and O(N^2) member/feature scans, unify rustflags cfg extraction, and enforce Stage-0 hygiene",
+      "mechanism": "Rejected conflicting workspace inheritance, invalid optional/git/edition deps, duplicate lockfile identities, malformed lock versions/checksums/sources, and absolute workspace globs; eliminated exponential glob expansion and repeated O(N^2) member/feature scans; unified rustflags cfg extraction; removed Stage-0 let-chains, #[allow(...)], and finite-enum wildcards.",
+      "files": [
+        "crates/blaze-manifest/src/layout/extra.rs",
+        "crates/blaze-manifest/src/layout/mod.rs",
+        "crates/blaze-manifest/src/layout/profile.rs",
+        "crates/blaze-manifest/src/layout/raw.rs",
+        "crates/blaze-manifest/src/layout/tests.rs",
+        "crates/blaze-manifest/src/lock.rs",
+        "crates/blaze-manifest/src/rustflags.rs"
+      ]
+    },
+    {
+      "pr": 3911,
+      "lane": "H57",
+      "severity": "P1",
+      "summary": "Index Cargo.lock selector disambiguation by (name, version, source) in O(log N) and eliminate remaining layout scaling scans",
+      "mechanism": "Added Lock::by_entry sorted by (name, exact version spelling, git-fragment-stripped source base, full source) so select_entry resolves name, name-version, and name-version-source selectors via partition_point in O(log N) with exact two-hit ambiguity detection; eliminated remaining linear layout/target/profile/native scans while preserving workspace default-features inheritance fixtures.",
+      "files": [
+        "crates/blaze-manifest/src/layout/extra.rs",
+        "crates/blaze-manifest/src/layout/mod.rs",
+        "crates/blaze-manifest/src/layout/profile.rs",
+        "crates/blaze-manifest/src/layout/raw.rs",
+        "crates/blaze-manifest/src/layout/tests.rs",
+        "crates/blaze-manifest/src/lock.rs",
+        "crates/blaze-manifest/src/native.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Clean sans-IO Cargo.toml/Cargo.lock/rustflags parser over blaze-own with opt-in `native` feature gate; clean after H17 (#3890) and H57 (#3911)."
+  },
+  "conclusions": [
+    "Unique Cargo.lock selector unification (#3830) and sorted Lock::by_entry prefix index (#3911) keep lock entry disambiguation O(log N) even across large same-name candidate groups.",
+    "Workspace inheritance, glob expansion, lockfile validation, and workspace default-features fixture semantics are hardened and regression-tested (#3890, #3911).",
+    "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3890, #3911)."
+  ]
+}

@@ -540,6 +540,11 @@ pub fn scan_units<'b, 'a>(bytes: &'b [u8], alloc: Alloc<'a>) -> Result<Scratch<'
                     feat_scratch.push(r.str_ref()?);
                 }
             }
+            // Resolution sorts features, but encode also accepts hand-built graphs.
+            // Order only the borrowed scratch column before searching it.
+            if !feat_scratch.as_slice().windows(2).all(|pair| pair[0] <= pair[1]) {
+                feat_scratch.as_mut_slice().sort_unstable();
+            }
             req_scratch.iter().all(|f| feat_scratch.binary_search(f).is_ok())
         };
         let kind = match (simple_kind, extra_info) {
@@ -978,6 +983,7 @@ mod scan_tests {
                 required_features: {
                     let mut r = scratch(alloc);
                     r.push(s("alpha"));
+                    r.push(s("beta"));
                     r
                 },
             }),
@@ -1013,7 +1019,7 @@ mod scan_tests {
         // Add a dependency edge on unit 1 -> unit 0 to exercise dep skipping.
         units[1].deps.push(UnitDep { name: s("bs"), unit: UnitId(0) });
 
-        let graph = UnitGraph { units, resolver: Resolver::V3, meta: scratch(alloc), left_out: scratch(alloc) };
+        let mut graph = UnitGraph { units, resolver: Resolver::V3, meta: scratch(alloc), left_out: scratch(alloc) };
         let encoded = encode(&graph, &target, &host, alloc).expect("encode unit graph");
         let full = decode(encoded.as_slice(), alloc).expect("full decode");
         let scanned = scan_units(encoded.as_slice(), alloc).expect("scan_units");
@@ -1041,6 +1047,12 @@ mod scan_tests {
             scanned[5].kind,
             ScannedKind::IntegrationTest { name: "it_missing", harness: false, test: true, required_features_met: false }
         );
+
+        // Reversing the written feature list changes neither cfg nor target selection.
+        graph.units[4].features.as_mut_slice().reverse();
+        let reversed = encode(&graph, &target, &host, alloc).expect("unsorted features");
+        let rescanned = scan_units(reversed.as_slice(), alloc).expect("scan unsorted features");
+        assert_eq!(rescanned[4].kind, scanned[4].kind);
 
         // Corrupt magic and truncated payload must be refused identically.
         let mut bad_magic = crate::scratch(alloc);

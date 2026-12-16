@@ -1,0 +1,30 @@
+{
+  "crate": "blaze-reclaim",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3890,
+  "fixed": [
+    {
+      "pr": 3890,
+      "lane": "H17",
+      "severity": "P0",
+      "summary": "Close forged-pointer/double-release park API soundness holes, TLS teardown UAF/reentrancy bugs, and wrapping epoch reuse",
+      "mechanism": "Marked park/unpark/end_parked unsafe (no external callers) to close forged-pointer and double-release soundness holes; retained Guard slot across TLS teardown; avoided holding TLS borrows across pinned callbacks; checked nesting depth and prevented wrapping epoch reuse.",
+      "files": [
+        "crates/blaze-reclaim/src/lib.rs",
+        "crates/blaze-reclaim/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Focused task-boundary epoch memory reclamation crate with optional blaze-check model checking; clean after H17 (#3890) and ledger sync in H57 (#3911)."
+  },
+  "conclusions": [
+    "O(N^2) limbo list scan was eliminated in #3838.",
+    "park/unpark/end_parked safety contract, Guard TLS-teardown retention, reentrancy-safe pinned callbacks, nesting-depth checks, and non-wrapping epoch reuse are enforced (#3890).",
+    "Zero open P0/P1 issues remain after Wave-2 audit (#3890, synced in #3911)."
+  ]
+}

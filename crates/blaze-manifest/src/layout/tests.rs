@@ -1362,3 +1362,37 @@ ws_keep_off = { workspace = true }
     assert!(flag("ws_keep_on"), "omitted member `default-features` inherits implicit workspace true");
     assert!(!flag("ws_keep_off"), "omitted member `default-features` inherits workspace `default-features = false`");
 }
+
+#[test]
+fn inherited_defaults_stay_with_the_alias_across_versions() {
+    let root = r#"
+[workspace]
+members = ["app"]
+
+[workspace.dependencies]
+old = { package = "shared", version = "=1.0.0", default-features = true }
+new = { package = "shared", version = "=2.0.0", default-features = true }
+"#;
+    let app = r#"
+[package]
+name = "app"
+edition = "2024"
+
+[dependencies]
+new = { workspace = true, default-features = false }
+old.workspace = true
+"#;
+    let tree = Tree {
+        files: &[("ws/Cargo.toml", root), ("ws/app/Cargo.toml", app), ("ws/app/src/lib.rs", "")],
+    };
+    let (units, _) = tree.read("ws").expect("workspace with two versions");
+    let deps = &units.members[0].dependencies;
+    assert_eq!(deps.len(), 2);
+    for (alias, version, defaults) in [("old", "=1.0.0", true), ("new", "=2.0.0", false)] {
+        let dep = deps.iter().find(|d| d.name.as_str() == alias).expect("inherited alias");
+        assert_eq!(dep.package.as_str(), "shared");
+        let Source::Registry { req: Some(req), .. } = &dep.source else { panic!("expected registry requirement") };
+        assert_eq!(req.as_str(), version);
+        assert_eq!(dep.default_features, defaults);
+    }
+}
