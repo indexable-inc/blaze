@@ -31,6 +31,7 @@ pub(crate) struct ExtentDirectory<A: Allocator + Clone> {
     /// A non-tail edit can leave stale slots before retirement catches up.
     complete_positions: bool,
     pub(super) bytes: usize,
+    pub(super) synced_head: Option<(u64, [u8; 32])>,
     pub(super) repair: bool,
 }
 
@@ -43,6 +44,7 @@ impl<A: Allocator + Clone> ExtentDirectory<A> {
             positions: Map::new(opts(alloc)),
             complete_positions: true,
             bytes: 0,
+            synced_head: None,
             repair: false,
         }
     }
@@ -133,13 +135,33 @@ impl<A: Allocator + Clone> ExtentDirectory<A> {
         }
     }
 
-    pub(super) fn restore(&mut self, manifest: &Manifest, bytes: &[u8]) {
-        self.bytes = bytes.len();
-        self.repair = !extent_frames::replay(bytes, manifest.generation, manifest.segment_set_checksum(), |key, loc| {
+    pub(super) fn restore_delta(&mut self, manifest: &Manifest, delta: &[u8]) -> bool {
+        let Some(prev) = self.synced_head else {
+            return false;
+        };
+        let checksum = manifest.segment_set_checksum();
+        let ok = extent_frames::replay_delta(delta, prev, manifest.generation, checksum, |key, loc| {
             if self.row(manifest, loc).is_some() {
                 self.insert(key, loc, false);
             }
         });
+        if ok {
+            self.synced_head = Some((manifest.generation, checksum));
+            self.repair = false;
+        }
+        ok
+    }
+
+    pub(super) fn restore(&mut self, manifest: &Manifest, bytes: &[u8]) {
+        self.bytes = bytes.len();
+        let checksum = manifest.segment_set_checksum();
+        let ok = extent_frames::replay(bytes, manifest.generation, checksum, |key, loc| {
+            if self.row(manifest, loc).is_some() {
+                self.insert(key, loc, false);
+            }
+        });
+        self.repair = !ok;
+        self.synced_head = if ok { Some((manifest.generation, checksum)) } else { None };
     }
 
     pub(super) fn checkpoint_due(&self) -> bool {

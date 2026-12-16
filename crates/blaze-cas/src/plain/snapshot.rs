@@ -38,11 +38,9 @@
 //!   and its runs' and blocks' watermarks at the take, so a later put is absent): evidence in
 //!   arena_tests.rs, its controls `SnapshotPlant::SeesLater` and `ShortWatermark`.
 //!
-//! A snapshot is taken from a WHOLE store ([`Lent::snapshot_in`] maps every segment first,
-//! [`Lent::map_all`]): a lazy store has rows not mapped yet, and a snapshot over it would answer
-//! "absent" for a committed key (control:
-//! [`tests::the_oracle_catches_every_snapshot_plant`], `SkipsMapAll`). It never maps, fetches or falls
-//! back to the `Lent` (rule 3): absent through a snapshot is absent from what it lists.
+//! [`Lent::snapshot_in`] maps every segment first. [`Lent::open_lazy_snapshot_in`] instead
+//! lists unmapped local rows and proves them on first use. An unpinned snapshot must open each
+//! such mapping within the store's unlink grace period. Once mapped, the bytes stay readable.
 //!
 //! THE ENGINE'S USE. The phase loop checkpoints its puts (`CommandStore::commit_puts_par`),
 //! takes a snapshot, hands `&Snapshot` to the stage's workers, and drops it at the stage's end.
@@ -73,7 +71,7 @@ use blaze_keyed::kind::{Namespace, ReservedTag, Tag};
 use blaze_keyed::store::{ENTRY, Generation, SegmentProof, StoreError};
 
 use super::arena::ArenaView;
-use super::core::Plain;
+use super::core::{GRACE_NS, Plain, Probe};
 use super::extent::{EXTENT_TAG, ExtentError, ExtentLend, ExtentLoc};
 use super::format::{self, Entry, Segment};
 use super::lent::{Lent, LentError, planted};
@@ -163,6 +161,105 @@ pub(crate) enum SnapshotPlant {
     ShortWatermark,
 }
 
+fn snapshot_ready<P: Allocator + Clone>(plain: &Plain<P>) -> Result<(), SnapshotError> {
+    let doing = "taking a snapshot";
+    let why = if let Some(why) = plain.broken() {
+        why.clone()
+    } else if !plain.ready() {
+        StoreError::Busy { phase: plain.what() }
+    } else {
+        return Ok(());
+    };
+    Err(SnapshotError::Lent { doing, why: LentError::Store { doing, why } })
+}
+
+fn late_map(segment: u64, generation: u64) -> SnapshotError {
+    SnapshotError::LazyMap {
+        segment,
+        generation,
+        why: StoreError::Lost { segment, generation, what: Probe::LATE_MAP },
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GraceDeadline {
+    mono: std::time::Instant,
+    wall_ns: u64,
+}
+
+impl GraceDeadline {
+    fn from_age(opened_ns: u64, age_ns: u64) -> Self {
+        Self {
+            mono: std::time::Instant::now() + core::time::Duration::from_nanos(GRACE_NS.saturating_sub(age_ns)),
+            wall_ns: opened_ns.saturating_add(GRACE_NS),
+        }
+    }
+
+    fn expired(self) -> bool {
+        if std::time::Instant::now() > self.mono {
+            return true;
+        }
+        match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            Ok(dur) => u64::try_from(dur.as_nanos()).unwrap_or(u64::MAX) > self.wall_ns,
+            Err(_) => false,
+        }
+    }
+}
+
+enum LazyOutcome {
+    Mapped { map: Mapping, proof: Proof },
+    /// A file from an earlier boot did not survive the crash whole.
+    Dropped,
+}
+
+impl LazyOutcome {
+    fn open(
+        path: &std::path::Path,
+        file: &FileName,
+        seg: &Segment,
+        boot: Boot,
+        generation: Generation,
+        grace_deadline: Option<GraceDeadline>,
+    ) -> Result<Self, StoreError> {
+        let kind = boot.proof(seg);
+        let map = match Mapping::map_file(path) {
+            Ok(map) => map,
+            Err(err) if kind != ProofKind::Recorded && err.kind() == std::io::ErrorKind::NotFound => {
+                if grace_deadline.is_some_and(GraceDeadline::expired) {
+                    return Err(StoreError::Lost {
+                        segment: seg.id,
+                        generation: generation.0,
+                        what: Probe::LATE_MAP,
+                    });
+                }
+                return Ok(Self::Dropped);
+            }
+            Err(err) => return Err(StoreError::Os {
+                call: "mmap",
+                what: "lazy snapshot segment",
+                errno: err.raw_os_error().unwrap_or(0),
+            }),
+        };
+        let verified = match Verified::from_row(Unverified::new(*seg, file.share(), map), boot) {
+            Ok(verified) => verified,
+            Err(it) => match kind {
+                ProofKind::Recorded => return Err(StoreError::Changed {
+                    segment: seg.id,
+                    generation: generation.0,
+                    len: it.len(),
+                    named: seg.file_len(),
+                }),
+                ProofKind::Sealed => return Ok(Self::Dropped),
+                ProofKind::Check => match Verified::check(it, boot, &mut Checks::default()) {
+                    Ok(verified) => verified,
+                    Err(_) => return Ok(Self::Dropped),
+                },
+            },
+        };
+        Ok(Self::Mapped { map: verified.mapping().share(), proof: verified.proof(generation) })
+    }
+}
+
 /// Backing mapping of one listed segment in a [`Snapshot`].
 enum ListedBacking {
     /// Already mapped and proved when the snapshot was taken.
@@ -174,7 +271,8 @@ enum ListedBacking {
         file: FileName,
         boot: Boot,
         generation: Generation,
-        state: std::sync::OnceLock<Result<(Mapping, Proof), SnapshotError>>,
+        grace_deadline: Option<GraceDeadline>,
+        state: std::sync::OnceLock<Result<LazyOutcome, SnapshotError>>,
     },
 }
 
@@ -182,42 +280,29 @@ impl ListedBacking {
     fn is_mapped(&self) -> bool {
         match self {
             Self::Mapped { .. } => true,
-            Self::Lazy { state, .. } => state.get().is_some(),
+            Self::Lazy { state, .. } => matches!(state.get(), Some(Ok(LazyOutcome::Mapped { .. }))),
         }
     }
 
-    fn get_or_map(&self, seg: &Segment) -> Result<(&Mapping, Proof), SnapshotError> {
+    fn get_or_map(&self, seg: &Segment) -> Result<Option<(&Mapping, Proof)>, SnapshotError> {
         match self {
-            Self::Mapped { map, proof } => Ok((map, *proof)),
-            Self::Lazy { path, file, boot, generation, state } => {
-                let res = state.get_or_init(|| {
-                    let map = Mapping::map_file(path).map_err(|err| SnapshotError::LazyMap {
-                        segment: seg.id,
-                        generation: generation.0,
-                        why: StoreError::Os {
-                            call: "mmap",
-                            what: "lazy snapshot segment",
-                            errno: err.raw_os_error().unwrap_or(0),
-                        },
-                    })?;
-                    let unverified = Unverified::new(*seg, file.share(), map);
-                    let kind = boot.proof(seg);
-                    let proved = match Verified::from_row(unverified, *boot) {
-                        Ok(verified) => Ok(verified),
-                        Err(it) if kind == ProofKind::Check => {
-                            Verified::check(it, *boot, &mut Checks::default()).map_err(|(_, _, why)| why)
-                        }
-                        Err(it) => Err(it.length_error(kind)),
-                    };
-                    let verified = proved.map_err(|why| SnapshotError::LazyMap {
-                        segment: seg.id,
-                        generation: generation.0,
-                        why,
-                    })?;
-                    Ok((verified.mapping().share(), verified.proof(*generation)))
-                });
+            Self::Mapped { map, proof } => Ok(Some((map, *proof))),
+            Self::Lazy { path, file, boot, generation, grace_deadline, state } => {
+                // Only the first open races unlink. A retained mapping outlives its path.
+                let res = if let Some(res) = state.get() {
+                    res
+                } else {
+                    if grace_deadline.is_some_and(GraceDeadline::expired) {
+                        return Err(late_map(seg.id, generation.0));
+                    }
+                    state.get_or_init(|| {
+                        LazyOutcome::open(path, file, seg, *boot, *generation, *grace_deadline)
+                            .map_err(|why| SnapshotError::LazyMap { segment: seg.id, generation: generation.0, why })
+                    })
+                };
                 match res {
-                    Ok((map, proof)) => Ok((map, *proof)),
+                    Ok(LazyOutcome::Mapped { map, proof }) => Ok(Some((map, *proof))),
+                    Ok(LazyOutcome::Dropped) => Ok(None),
                     Err(why) => Err(why.clone()),
                 }
             }
@@ -271,7 +356,7 @@ impl Listed {
         if accel.as_ref().is_some_and(|index| !index.may_contain(&key.0.0)) {
             return Ok(None);
         }
-        let (map, proof) = self.backing.get_or_map(&self.seg)?;
+        let Some((map, proof)) = self.backing.get_or_map(&self.seg)? else { return Ok(None) };
         let file = map.bytes();
         let run = self.seg.run(file);
         let row = match (plant, accel) {
@@ -305,9 +390,9 @@ impl Listed {
         Ok(Some(ExtentLoc::from_record(&self.seg, entry, proved.bytes)?))
     }
 
-    fn lend_extent(&self, loc: ExtentLoc) -> Result<ExtentLend<'_>, ExtentError> {
-        let (map, proof) = self.backing.get_or_map(&self.seg)?;
-        loc.lend(map.bytes(), proof)
+    fn lend_extent(&self, loc: ExtentLoc) -> Result<Option<ExtentLend<'_>>, ExtentError> {
+        let Some((map, proof)) = self.backing.get_or_map(&self.seg)? else { return Ok(None) };
+        loc.lend(map.bytes(), proof).map(Some)
     }
 }
 
@@ -334,7 +419,8 @@ pub struct Proved<'s> {
 ///
 /// # Guarantees
 ///
-/// - Every key visible at the take reads its exact bytes for as long as the snapshot lives.
+/// - A mapped segment remains readable for the snapshot's lifetime. Lazy snapshots can
+///   refuse a first map after the unlink grace period and skip incomplete earlier-boot files.
 ///   Evidence:
 ///   [`tests::a_snapshot_reads_what_was_committed_before_it_through_commits_compactions_and_crashes`].
 /// - Read from many threads at once, it answers as from one. Evidence:
@@ -401,6 +487,7 @@ impl<A: Allocator> Snapshot<A> {
     /// each namespace it reads, in probe order, each mapping cloned (no byte copied). `plain`
     /// must be whole ([`Plain::whole`]); the plant [`SnapshotPlant::SkipsMapAll`] takes it anyway.
     pub(crate) fn of<P: Allocator + Clone>(plain: &Plain<P>, alloc: A, plant: SnapshotPlant) -> Result<Snapshot<A>, SnapshotError> {
+        snapshot_ready(plain)?;
         let generation = plain.generation();
         if !plain.whole() && !planted!(plant, SnapshotPlant::SkipsMapAll) {
             return Err(SnapshotError::NotWhole { generation });
@@ -433,28 +520,35 @@ impl<A: Allocator> Snapshot<A> {
     /// Lazy on-demand snapshot of `plain`'s generation over host filesystem `root_dir`: does NOT
     /// require `plain.whole()` (`map_all_for_maintenance`). Already-mapped segments reuse their
     /// `Mapping`; unmapped local segments carry their already-mapped Ribbon sidecar and map
-    /// on-demand ONLY on first Ribbon hit (verifying at most once per boot via `OnceLock`).
+    /// on demand at the first possible hit (verifying at most once per snapshot via `OnceLock`).
     pub(crate) fn of_lazy<P: Allocator + Clone>(
         plain: &Plain<P>,
         root_dir: &std::path::Path,
+        now_ns: u64,
         alloc: A,
     ) -> Result<Snapshot<A>, SnapshotError> {
+        snapshot_ready(plain)?;
+        let opened_ns = plain.opened_ns();
+        let elapsed = (!plain.session_pinned()).then(|| now_ns.saturating_sub(opened_ns));
+        let grace_deadline = elapsed.map(|age| GraceDeadline::from_age(opened_ns, age));
         let generation = plain.generation();
         let reads = plain.reads();
-        let segments: usize = reads
-            .iter()
-            .map(|&space| {
-                plain.staged_rows_in(space).count()
-                    + plain
-                        .view
-                        .iter()
-                        .filter(|&&row| {
-                            plain.row_namespace(row) == Some(space)
-                                && plain.row_segment(row).is_some_and(|seg| !plain.is_row_dropped(seg.id))
-                        })
-                        .count()
+        let local_rows = move |space: Namespace| {
+            plain.view.iter().filter_map(move |&row| {
+                let seg = plain.row_segment(row)?;
+                (seg.namespace == space && seg.local && !plain.is_row_dropped(seg.id)).then_some((row, seg))
             })
-            .sum();
+        };
+        let mut segments: usize = 0;
+        for &space in reads {
+            segments += plain.staged_rows_in(space).count();
+            for (row, seg) in local_rows(space) {
+                if elapsed.is_some_and(|age| age > GRACE_NS) && plain.mapped_row(row).is_none() {
+                    return Err(late_map(seg.id, generation));
+                }
+                segments += 1;
+            }
+        }
         if segments > SNAPSHOT_SEGMENTS_MOST {
             return Err(SnapshotError::TooManySegments {
                 generation,
@@ -471,15 +565,10 @@ impl<A: Allocator> Snapshot<A> {
             for (manifest_row, at) in plain.staged_rows_in(space) {
                 listed.push(Listed::mapped(plain, manifest_row, at, branded));
             }
-            for &row in plain.view.iter() {
-                if plain.row_namespace(row) != Some(space) {
-                    continue;
-                }
+            for (row, seg) in local_rows(space) {
                 if let Some(at) = plain.mapped_row(row) {
                     listed.push(Listed::mapped(plain, row, at, branded));
-                } else if let Some(seg) = plain.row_segment(row)
-                    && !plain.is_row_dropped(seg.id)
-                {
+                } else {
                     let file = plain.segment_file(seg.id);
                     let path = root_dir.join(file.as_str());
                     let sidecar = plain.sidecar_ref_for(&seg);
@@ -491,6 +580,7 @@ impl<A: Allocator> Snapshot<A> {
                             file,
                             boot,
                             generation: branded,
+                            grace_deadline,
                             state: std::sync::OnceLock::new(),
                         },
                         sidecar,
@@ -526,8 +616,8 @@ impl<A: Allocator> Snapshot<A> {
 
     /// The bytes committed under `key` in the first listed segment that holds it, in place from
     /// its mapping, for the life of this borrow of the snapshot. `None`: absent from every
-    /// listed segment (a key committed after the take included). Reads need no lock,
-    /// allocation, or syscall.
+    /// surviving segment (a key committed after the take included). Reads of mapped
+    /// segments need no lock, allocation, or syscall.
     ///
     /// The bytes start where the segment's payload does, at a multiple of `ALIGN` (16) in a
     /// mapping that begins on a page (or, for a copied mapping, a sixteen-byte boundary): where
@@ -550,8 +640,10 @@ impl<A: Allocator> Snapshot<A> {
             if row.seg.id == hit.loc.segment && row.seg.digest == hit.loc.segment_digest
                 && (hit.checked || row.extent_location(&key, sidecars)? == Some(hit.loc))
             {
-                hit.checked = true;
-                return Ok(Some(row.lend_extent(hit.loc)?));
+                if let Some(found) = row.lend_extent(hit.loc)? {
+                    hit.checked = true;
+                    return Ok(Some(found));
+                }
             }
         }
         // A missing or stale directory carries no admission proof. Verify the
@@ -561,7 +653,7 @@ impl<A: Allocator> Snapshot<A> {
                 continue;
             }
             let Some(loc) = row.extent_location(&key, sidecars)? else { continue };
-            let found = row.lend_extent(loc)?;
+            let Some(found) = row.lend_extent(loc)? else { continue };
             if !found.verify_bytes() {
                 return Err(ExtentError::DigestMismatch);
             }
@@ -573,8 +665,7 @@ impl<A: Allocator> Snapshot<A> {
     }
 
     /// [`Snapshot::get`] with the store's proof beside the bytes: the [`Proof`] of the listed
-    /// segment that holds the key (made once, at the take, from its `Verified`; nothing checked
-    /// here). The same pure read: no lock, no allocation, no syscall.
+    /// segment that holds the key, made from its `Verified` at the take or first lazy map.
     #[blaze::max_complexity(O(N))]
     pub fn get_proved(&self, key: &Key) -> Result<Option<Proved<'_>>, SnapshotError> {
         match self.get_tagged(key)? {
@@ -588,9 +679,10 @@ impl<A: Allocator> Snapshot<A> {
             // Probe the arena's runs newest first. A repointed name can be present in several
             // runs, each of which keeps the bytes visible when it was sealed.
             let unbounded = planted!(self.plant, SnapshotPlant::SeesLater);
-            if let Some((slab, entry)) = view.find(&key.0.0, unbounded)
-                && namespace.is_none_or(|want| want == entry.namespace)
-            {
+            if let Some((slab, entry)) = view.find(&key.0.0, unbounded) {
+                if namespace.is_some_and(|want| want != entry.namespace) {
+                    return Ok(None);
+                }
                 let Some(bytes) = view.bytes(slab, &entry, unbounded) else { return Err(SnapshotError::Unpublished { key: *key }) };
                 // This process's own put, copied by this tool (blaze-cli plain_place.rs
                 // `Checked`, way 2): the proof of a record not yet in any segment.
@@ -621,10 +713,10 @@ impl<A: Allocator> Snapshot<A> {
             None => {
                 let mut newest = None;
                 for row in self.listed.iter().filter(|row| row.seg.namespace == Namespace::LOCAL && row.seg.count != 0) {
-                    if newest.as_ref().is_none_or(|(at, _)| row.manifest_row > *at)
-                        && let Some(record) = row.probe(name, self.sidecar_mapped.as_ref(), self.plant)?
-                    {
-                        newest = Some((row.manifest_row, record));
+                    if newest.as_ref().is_none_or(|(at, _)| row.manifest_row > *at) {
+                        if let Some(record) = row.probe(name, self.sidecar_mapped.as_ref(), self.plant)? {
+                            newest = Some((row.manifest_row, record));
+                        }
                     }
                 }
                 newest.map(|(_, record)| record)
@@ -705,18 +797,21 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
     /// and maps individual segments only on Ribbon sidecar hit. On virtual/simulated drivers
     /// (`Sim`), maps through the driver's `Effect::Map` so fault-injection tests remain exact.
     pub fn open_lazy_snapshot_in<B: Allocator>(&self, alloc: B) -> Result<Snapshot<B>, SnapshotError> {
-        let root_dir = self.store_with(|store| store.direct_mmap_root());
+        let root_dir = self.store_with(|store| snapshot_ready(store.core()).map(|()| store.direct_mmap_root()))?;
         let Some(root_dir) = root_dir else {
             return self.snapshot_in(alloc);
         };
+        let root_path = std::path::Path::new(root_dir.as_str());
+        let now_ns = self.wall_ns();
+        let snapshot = self.store_with(|store| Snapshot::of_lazy(store.core(), root_path, now_ns, alloc))?;
         let view = self
             .seal_run()
             .map_err(|why| SnapshotError::Lent { doing: "sealing the shared arena's run", why })?;
-        let root_path = std::path::Path::new(root_dir.as_str());
-        Ok(self.store_with(|store| Snapshot::of_lazy(store.core(), root_path, alloc))?.with_arena(view))
+        Ok(snapshot.with_arena(view))
     }
 
     pub(crate) fn snapshot_planted<B: Allocator>(&self, alloc: B, plant: SnapshotPlant) -> Result<Snapshot<B>, SnapshotError> {
+        self.store_with(|store| snapshot_ready(store.core()))?;
         if planted!(plant, SnapshotPlant::CommitsFirst) {
             self.commit().map_err(|why| SnapshotError::Lent { doing: "committing the arena before the snapshot (planted)", why })?;
         }
