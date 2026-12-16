@@ -23,9 +23,9 @@ use blaze_tier::RegSet;
 use super::{
     ALL_CALL_ARG_PHYS_MASK, BlockRaFlags, BoundCallClobbers, CopyLoc, LivenessPhase, MRaError,
     MRaOpts, MRaOut, MRaStats, NONE_U32, NO_REG, RET_VAL_PHYS_MASK, RegBank, RegPools, RegWrites,
-    SpillEmitter, SpillSlots, class_spill_size, explicit_phys_masks, is_call_op, preg_bit, preg_mask,
-    remap_op_regs, slice_at, slice_set, subslice, swap_remove_fast, to_idx, u32_of, visit_op_defs,
-    visit_op_uses,
+    SpillEmitter, SpillSlots, class_spill_size, explicit_phys_masks, is_call_op,
+    is_redundant_self_move, preg_bit, preg_mask, remap_op_regs, slice_at, slice_set, subslice,
+    swap_remove_fast, to_idx, u32_of, visit_op_defs, visit_op_uses,
 };
 use super::super::mfunc::{
     AddrMode, FpAluOp, MBlock, MFunc, MInst, MInstFlags, MOp, MReg, MemSize, NO_NOTE, NO_VFLAG,
@@ -55,6 +55,34 @@ struct RevInst {
     vdef: u32,
     vuse: u32,
     note: u32,
+}
+
+/// Instruction-wide physical definition and early-clobber masks, seeded from fixed physical
+/// definitions (`op_pd`) so live-through evacuations, sibling def temporaries, and early-clobber
+/// inputs never collide with a register written by the instruction.
+#[derive(Clone, Copy)]
+struct InstDefMasks {
+    def_used: u64,
+    early_clobber: u64,
+}
+
+impl InstDefMasks {
+    #[inline]
+    const fn from_fixed(op_pd: u64, early_clobber_dst: bool) -> Self {
+        Self {
+            def_used: op_pd,
+            early_clobber: if early_clobber_dst { op_pd } else { 0 },
+        }
+    }
+
+    #[inline]
+    fn record_def(&mut self, bit: u8, early_clobber_dst: bool) {
+        let bm = 1u64 << bit;
+        self.def_used |= bm;
+        if early_clobber_dst {
+            self.early_clobber |= bm;
+        }
+    }
 }
 
 #[inline]
@@ -575,24 +603,38 @@ impl<'s> FastBlockState<'s> {
 
     /// Picks a scratch/free physical register for an unallocated pure DEF (either dead or
     /// spilled-only), preferring a free allocatable scratch reg and falling back to reserved
-    /// `X16`/`X17` or `V30`/`V31` with ZERO evictions.
+    /// `X16`/`X17` or `V30`/`V31` only when neither physically live nor occupied/blocked.
     #[inline]
-    fn pick_def_temp(&self, is_fp: bool, blocked_mask: u64, second_slot: bool) -> PReg {
-        let avail = self.free_mask & self.pools.bank_scratch(is_fp) & !(self.phys_live | blocked_mask);
+    fn pick_def_temp(
+        &self,
+        is_fp: bool,
+        blocked_mask: u64,
+        second_slot: bool,
+        inst: MInst,
+    ) -> Result<PReg, MRaError> {
+        let busy = self.phys_live | self.occ_mask | blocked_mask;
+        let avail = self.free_mask & self.pools.bank_scratch(is_fp) & !busy;
         if let Some(bit) = self.pools.pick_free(is_fp, avail) {
-            return preg_from_bit(bit);
+            return Ok(preg_from_bit(bit));
         }
-        if is_fp {
-            if second_slot || (blocked_mask & (1u64 << 62)) != 0 {
-                PReg::V(31)
-            } else {
-                PReg::V(30)
-            }
-        } else if second_slot || (blocked_mask & (1u64 << 16)) != 0 {
-            PReg::X17
+        let (first_bit, first_reg, second_bit, second_reg) = if is_fp {
+            (62u8, PReg::V(30), 63u8, PReg::V(31))
         } else {
-            PReg::X16
+            (16u8, PReg::X16, 17u8, PReg::X17)
+        };
+        if !second_slot && (busy & (1u64 << first_bit)) == 0 {
+            return Ok(first_reg);
         }
+        if (busy & (1u64 << second_bit)) == 0 {
+            return Ok(second_reg);
+        }
+        if second_slot && (busy & (1u64 << first_bit)) == 0 {
+            return Ok(first_reg);
+        }
+        if is_fp && (busy & (1u64 << 61)) == 0 {
+            return Ok(PReg::V(29));
+        }
+        Err(MRaError::SpillScratchExhausted { inst })
     }
 }
 
@@ -1642,8 +1684,7 @@ fn allocate_fast<'a>(
             let mut pure_def_regs = [PReg::X16; 2];
             let mut def_post_stores: [(PReg, u32, MemSize); 3] = [(PReg::X16, 0, MemSize::X64); 3];
             let mut def_post_store_len = 0usize;
-            let mut early_clobber_mask = 0u64;
-            let mut def_used_mask = 0u64;
+            let mut def_masks = InstDefMasks::from_fixed(op_pd, early_clobber_dst);
             let mut copy_hint_bit: Option<u8> = None;
 
             // Check if this is a simple `Mov` whose physical destination can serve as a coalescing hint.
@@ -1675,14 +1716,15 @@ fn allocate_fast<'a>(
 
                 let dst_preg = if cur != NO_REG {
                     let cur_mask = 1u64 << cur;
-                    if early_clobber_dst && ((op_pu | def_used_mask) & cur_mask) != 0 {
+                    if early_clobber_dst && ((op_pu | def_masks.def_used) & cur_mask) != 0 {
                         // Rare: pure def sat in a physical register also read as an early-clobber
                         // input (e.g. `Stxr { status: V(v), src: P(x0) }` with `v` in `x0`).
                         let tmp_p = st.pick_def_temp(
                             is_fp,
-                            op_pu | def_used_mask | rmw_existing_mask | early_clobber_mask,
+                            op_pu | def_masks.def_used | rmw_existing_mask | def_masks.early_clobber,
                             idx_d > 0,
-                        );
+                            inst,
+                        )?;
                         post_evict.emit_reg_copy(preg_from_bit(cur), tmp_p);
                         if sp_off != NONE_U32 {
                             st.mark_spill_written(vd);
@@ -1703,11 +1745,11 @@ fn allocate_fast<'a>(
                     }
                 } else {
                     // Not live in a register after `I` (either global/spilled-only or dead def).
-                    let avoid = def_used_mask
+                    let avoid = def_masks.def_used
                         | rmw_existing_mask
-                        | early_clobber_mask
+                        | def_masks.early_clobber
                         | if early_clobber_dst { op_pu } else { 0 };
-                    let p = st.pick_def_temp(is_fp, avoid, idx_d > 0);
+                    let p = st.pick_def_temp(is_fp, avoid, idx_d > 0, inst)?;
                     if sp_off != NONE_U32 {
                         st.mark_spill_written(vd);
                         slice_set(&mut def_post_stores, def_post_store_len, (p, sp_off, sp_sz));
@@ -1718,11 +1760,7 @@ fn allocate_fast<'a>(
 
                 slice_set(&mut pure_def_regs, idx_d, dst_preg);
                 if let Some(b) = preg_bit(dst_preg) {
-                    let bm = 1u64 << b;
-                    def_used_mask |= bm;
-                    if early_clobber_dst {
-                        early_clobber_mask |= bm;
-                    }
+                    def_masks.record_def(b, early_clobber_dst);
                     if idx_d == 0
                         && matches!(
                             op,
@@ -1737,13 +1775,13 @@ fn allocate_fast<'a>(
             }
 
             // 3. Evacuate any live-through `VReg` sitting in an explicit physical USE `op_pu`
-            //    (forbidding `def_used_mask` so live-through values never move into a reg written
-            //    by `I`!), then mark `op_pu` live!
-            let mut use_pinned = op_pu | early_clobber_mask;
+            //    (forbidding `def_masks.def_used`, which includes `op_pd`, so live-through values
+            //    never move into a reg written by `I`), then mark `op_pu` live!
+            let mut use_pinned = op_pu | def_masks.early_clobber;
             if op_pu != 0 {
                 st.evacuate_mask(
                     op_pu,
-                    op_pu | def_used_mask | early_clobber_mask,
+                    op_pu | def_masks.def_used | def_masks.early_clobber,
                     false,
                     &mut post_evict,
                 )?;
@@ -1759,9 +1797,9 @@ fn allocate_fast<'a>(
                 let bit = st.alloc_use_reg(
                     rmw_vreg,
                     None,
-                    early_clobber_mask,
+                    def_masks.early_clobber,
                     use_pinned,
-                    def_used_mask,
+                    def_masks.def_used,
                     &mut post_evict,
                 )?;
                 rmw_preg = preg_from_bit(bit);
@@ -1794,7 +1832,7 @@ fn allocate_fast<'a>(
                         slice_set(&mut use_vregs, use_vreg_len, v.0);
                         use_vreg_len += 1;
                         let cur = slice_at(st.vreg_to_reg, to_idx(v.0), NO_REG);
-                        if cur != NO_REG && (early_clobber_mask & (1u64 << cur)) == 0 {
+                        if cur != NO_REG && (def_masks.early_clobber & (1u64 << cur)) == 0 {
                             use_pinned |= 1u64 << cur;
                         }
                     }
@@ -1809,9 +1847,9 @@ fn allocate_fast<'a>(
                 let bit = st.alloc_use_reg(
                     vu,
                     hint,
-                    early_clobber_mask,
+                    def_masks.early_clobber,
                     use_pinned,
-                    def_used_mask,
+                    def_masks.def_used,
                     &mut post_evict,
                 )?;
                 use_pinned |= 1u64 << bit;
@@ -1858,16 +1896,11 @@ fn allocate_fast<'a>(
                 },
             );
 
-            // Elide redundant 64-bit / FP / Vec self-moves (`mov xD, xD`) when unpinned & noteless.
+            // Elide redundant full-width self-moves (`mov xD, xD`, `mov vD.16b, vD.16b`)
+            // when unpinned & noteless; never elide narrow 32-bit `mov` or scalar `fmov`.
             let is_self_move = note == NO_NOTE
                 && !fl.contains(MInstFlags::PINNED)
-                && match rewritten {
-                    MOp::Mov { dst, src, wide: true }
-                    | MOp::MovSp { dst, src }
-                    | MOp::FpAlu { op: FpAluOp::Mov, dst, rn: src, .. }
-                    | MOp::VecAlu { op: VecAluOp::Mov, dst, rn: src, .. } => dst == src,
-                    _ => false,
-                };
+                && is_redundant_self_move(rewritten);
             if is_self_move {
                 stats.vregs_coalesced = stats.vregs_coalesced.saturating_add(1);
             } else {
@@ -2274,11 +2307,9 @@ impl ForwardBlock<'_, '_, '_> {
                 MReg::P(preg_from_bit(bit))
             }
         });
-        if row.note == NO_NOTE && !row.flags.contains(MInstFlags::PINNED)
-            && matches!(row.op, MOp::Mov { dst, src, wide: true }
-                | MOp::MovSp { dst, src }
-                | MOp::FpAlu { op: FpAluOp::Mov, dst, rn: src, .. }
-                | MOp::VecAlu { op: VecAluOp::Mov, dst, rn: src, .. } if dst == src)
+        if row.note == NO_NOTE
+            && !row.flags.contains(MInstFlags::PINNED)
+            && is_redundant_self_move(row.op)
         {
             stats.vregs_coalesced = stats.vregs_coalesced.saturating_add(1);
         } else {
@@ -3502,6 +3533,157 @@ mod tests {
         assert!(
             fast_us < opt_us,
             "single-pass mra_fast ({fast_us} us) must be strictly faster than full coalescing mra ({opt_us} us)"
+        );
+    }
+
+    fn eval_straight_line_gprs(ops: &[MOp], init: [u64; 31]) -> u64 {
+        let mut regs: [u64; 31] = init;
+        let read_gpr = |regs: &[u64; 31], r: MReg| -> u64 {
+            match r {
+                MReg::P(PReg::Gpr(n)) => regs[usize::from(n)],
+                MReg::P(PReg::Xzr) => 0,
+                MReg::P(PReg::Sp | PReg::V(_) | PReg::Nzcv) | MReg::V(_) => {
+                    panic!("unexpected register in GPR evaluator: {r:?}")
+                }
+            }
+        };
+        let write_gpr = |regs: &mut [u64; 31], r: MReg, val: u64| {
+            match r {
+                MReg::P(PReg::Gpr(n)) => regs[usize::from(n)] = val,
+                MReg::P(PReg::Xzr) => {}
+                MReg::P(PReg::Sp | PReg::V(_) | PReg::Nzcv) | MReg::V(_) => {
+                    panic!("unexpected destination register in GPR evaluator: {r:?}")
+                }
+            }
+        };
+        for &op in ops {
+            if let MOp::MovImm { dst, imm, wide } = op {
+                let val = if wide { imm } else { imm & 0xffff_ffff };
+                write_gpr(&mut regs, dst, val);
+            } else if let MOp::Mov { dst, src, wide } = op {
+                let raw = read_gpr(&regs, src);
+                let val = if wide { raw } else { raw & 0xffff_ffff };
+                write_gpr(&mut regs, dst, val);
+            } else if let MOp::AddImm { dst, rn, imm12, shift12, wide, sets_flags: false } = op {
+                let addend = u64::from(imm12) << if shift12 { 12 } else { 0 };
+                let sum = read_gpr(&regs, rn).wrapping_add(addend);
+                let val = if wide { sum } else { sum & 0xffff_ffff };
+                write_gpr(&mut regs, dst, val);
+            } else if let MOp::AddReg { dst, rn, rm, shift: None, wide, sets_flags: false } = op {
+                let sum = read_gpr(&regs, rn).wrapping_add(read_gpr(&regs, rm));
+                let val = if wide { sum } else { sum & 0xffff_ffff };
+                write_gpr(&mut regs, dst, val);
+            } else if op == MOp::Ret {
+                return regs[0];
+            } else if op == MOp::Nop {
+                continue;
+            } else {
+                panic!("unexpected instruction in GPR evaluator: {op:?}");
+            }
+        }
+        panic!("test block did not terminate with Ret");
+    }
+
+    #[test]
+    fn fast_ra_evacuation_never_clobbers_fixed_physical_def() {
+        let alloc = test_alloc();
+        let mut f = new_ssa(Os::MacOs);
+        let entry = f.new_block(false);
+        let v = f.alloc_vreg(VRegClass::Gpr64);
+        f.begin_block(entry);
+        f.push_inst(MOp::MovImm { dst: MReg::gpr(9), imm: 5, wide: true }, MInstFlags::NONE);
+        f.push_inst(MOp::MovImm { dst: MReg::V(v), imm: 42, wide: true }, MInstFlags::NONE);
+        f.push_inst(
+            MOp::AddImm {
+                dst: MReg::gpr(10),
+                rn: MReg::gpr(9),
+                imm12: 1,
+                shift12: false,
+                wide: true,
+                sets_flags: false,
+            },
+            MInstFlags::NONE,
+        );
+        f.push_inst(
+            MOp::AddReg {
+                dst: MReg::gpr(0),
+                rn: MReg::V(v),
+                rm: MReg::gpr(10),
+                shift: None,
+                wide: true,
+                sets_flags: false,
+            },
+            MInstFlags::NONE,
+        );
+        f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+        f.end_block(entry);
+        f.rebuild_cfg(alloc);
+
+        let opts = MRaOpts { fast_mode: true, verify_ir: true, ..MRaOpts::default() };
+        let out = allocate_mfunc_fast(&mut f, opts, alloc).expect("fast RA succeeds");
+        assert_eq!(out.stats.fast_ra_hits, 1);
+        assert_eq!(mverify(&f), Ok(()));
+        // Previously evacuation moved `%v` from X9 into X10 (the fixed def of `add x10, x9, #1`)
+        // and emitted `mov x9, x10` after the add, returning 6 + 6 = 12 instead of 42 + 6 = 48.
+        assert_eq!(eval_straight_line_gprs(f.ops.as_slice(), [0u64; 31]), 48);
+    }
+
+    #[test]
+    fn fast_ra_pick_def_temp_respects_live_x16_and_x17() {
+        use super::super::MRaError;
+
+        let alloc = test_alloc();
+        let build = |also_live_x17: bool| -> MFunc<'static> {
+            let mut f = new_ssa(Os::MacOs);
+            let entry = f.new_block(false);
+            let dead = f.alloc_vreg(VRegClass::Gpr64);
+            f.begin_block(entry);
+            f.push_inst(MOp::MovImm { dst: MReg::gpr(16), imm: 42, wide: true }, MInstFlags::NONE);
+            if also_live_x17 {
+                f.push_inst(
+                    MOp::MovImm { dst: MReg::gpr(17), imm: 100, wide: true },
+                    MInstFlags::NONE,
+                );
+            }
+            f.push_inst(MOp::MovImm { dst: MReg::V(dead), imm: 7, wide: true }, MInstFlags::NONE);
+            let last_reg: u8 = if also_live_x17 { 17 } else { 16 };
+            for r in 1u8..=last_reg {
+                f.push_inst(
+                    MOp::AddReg {
+                        dst: MReg::gpr(0),
+                        rn: MReg::gpr(0),
+                        rm: MReg::gpr(r),
+                        shift: None,
+                        wide: true,
+                        sets_flags: false,
+                    },
+                    MInstFlags::NONE,
+                );
+            }
+            f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+            f.end_block(entry);
+            f.rebuild_cfg(alloc);
+            f
+        };
+
+        let opts = MRaOpts { fast_mode: true, verify_ir: true, ..MRaOpts::default() };
+
+        // Case 1: X0..=X16 live across dead virtual def -> must pick X17 and preserve X16 = 42.
+        let mut f_ok = build(false);
+        allocate_mfunc_fast(&mut f_ok, opts, alloc).expect("X17 is free for dead def temp");
+        assert_eq!(mverify(&f_ok), Ok(()));
+        assert_eq!(eval_straight_line_gprs(f_ok.ops.as_slice(), [0u64; 31]), 42);
+        assert!(f_ok.ops.iter().any(|op| {
+            matches!(op, MOp::MovImm { dst, imm: 7, wide: true } if *dst == MReg::gpr(17))
+        }));
+
+        // Case 2: X0..=X17 all live across dead virtual def -> must return SpillScratchExhausted
+        // rather than silently clobbering X16 or X17.
+        let mut f_full = build(true);
+        let err = allocate_mfunc_fast(&mut f_full, opts, alloc).unwrap_err();
+        assert!(
+            matches!(err, MRaError::SpillScratchExhausted { .. }),
+            "expected SpillScratchExhausted when X0..=X17 are all live, got {err:?}",
         );
     }
 }

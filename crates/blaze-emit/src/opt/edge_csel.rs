@@ -18,7 +18,7 @@ pub struct EdgeCselStats {
 }
 
 const CALLEE_SAVED: u64 = a64_abi::CALLEE_SAVED_WITH_SP_MASK;
-const CALL_ARGS: u64 = a64_abi::CALL_ARG_PHYS_MASK;
+const CALL_ARGS: u64 = a64_abi::ALL_CALL_ARG_PHYS_MASK;
 const CALL_CLOBBERS: u64 = CallClobbers::C_ABI_ARM64.clobbered.0;
 
 fn preg_mask(reg: PReg) -> u64 {
@@ -889,6 +889,59 @@ mod tests {
             }
             Ok(())
         });
+    }
+
+    #[test]
+    fn edge_hoist_preserves_internal_fast_call_and_tailcall_args() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for (call_op, call_flags, is_tail) in [
+            (MOp::Bl, MInstFlags::CALL, false),
+            (MOp::BExt, MInstFlags::TERMINATOR, true),
+        ] {
+            let mut func = new_func(alloc);
+            let entry = func.new_block(false);
+            let taken = func.new_block(false);
+            let call_blk = func.new_block(false);
+            let join = func.new_block(false);
+            let exit = func.new_block(false);
+            func.begin_block(entry);
+            func.push_inst(MOp::Cbnz { rt: X0, target: taken, wide: true }, TERM);
+            func.push_inst(MOp::B { target: call_blk }, TERM);
+            func.end_block(entry);
+            func.begin_block(taken);
+            func.push_inst(mov(X9, X1), MInstFlags::NONE);
+            func.push_inst(MOp::B { target: join }, TERM);
+            func.end_block(taken);
+            func.begin_block(call_blk);
+            func.push_inst(call_op, call_flags);
+            if !is_tail {
+                func.push_inst(MOp::B { target: exit }, TERM);
+            }
+            func.end_block(call_blk);
+            func.begin_block(join);
+            func.push_inst(
+                MOp::AddImm {
+                    dst: X0,
+                    rn: X9,
+                    imm12: 1,
+                    shift12: false,
+                    wide: true,
+                    sets_flags: false,
+                },
+                MInstFlags::NONE,
+            );
+            func.push_inst(MOp::B { target: exit }, TERM);
+            func.end_block(join);
+            func.begin_block(exit);
+            func.push_inst(MOp::Ret, TERM);
+            func.end_block(exit);
+            func.rebuild_cfg(alloc);
+            assert_eq!(mverify(&func), Ok(()));
+            // X9 is an InternalFast argument register read implicitly by Bl/BExt on call_blk;
+            // hoisting `mov x9, x1` above `cbnz` would clobber the ninth call argument.
+            assert_eq!(optimize_edge_csel_post_ra(&mut func, alloc), EdgeCselStats::default());
+            assert_eq!(mverify(&func), Ok(()));
+        }
     }
 
     #[test]

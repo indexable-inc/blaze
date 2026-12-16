@@ -84,6 +84,11 @@ pub(super) mod a64_abi {
     /// Bitmask of AAPCS64 call argument / indirect-result physical regs (`X0..=X8`, `V0..=V7`).
     pub(crate) const CALL_ARG_PHYS_MASK: u64 = 0x0000_01ff | (0x0000_00ffu64 << 32);
 
+    /// Union of AAPCS64 (`X0..=X8`, `V0..=V7`) and `InternalFast` (`X9..=X15`, `V16..=V23`)
+    /// call argument physical registers.
+    pub(crate) const ALL_CALL_ARG_PHYS_MASK: u64 =
+        CALL_ARG_PHYS_MASK | 0x0000_fe00 | (0x00ff_0000u64 << 32);
+
     /// Bitmask of AAPCS64 return-value physical regs (`X0..=X7`, `V0..=V7`).
     pub(crate) const RET_VAL_PHYS_MASK: u64 = 0x0000_00ff | (0x0000_00ffu64 << 32);
 
