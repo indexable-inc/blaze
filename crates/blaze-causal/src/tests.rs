@@ -220,11 +220,63 @@ fn cycle_and_invalid_parent_resilience() {
         assert_eq!(path[path.len() - 1].task_idx, idx);
     }
 
-    // The 3-cycle + tail component (nodes 5,6,7,8) forms one connected 4-node tree of total dur 400.
+    // The first dense walk cuts only the closing edge of each cycle.
+    assert_eq!(graph.row(4).unwrap().parent_idx, -1);
+    assert_eq!(graph.impact_cone(4).as_slice(), &[3]);
     let tail_root = graph.row(5).unwrap().root_idx;
+    assert_eq!(tail_root, 8);
+    assert_eq!(graph.impact_cone(tail_root).as_slice(), &[7, 6, 5]);
     let tail_root_row = graph.row(tail_root).unwrap();
     assert_eq!(tail_root_row.fanout_total, 3);
     assert_eq!(tail_root_row.subtree_dur_ns, 400);
+}
+
+#[test]
+fn imported_cycles_and_invalid_indices_cannot_fabricate_paths() {
+    let alloc = heap();
+    let base = task(9, "task", "x", StageKind::Bodies, CauseKind::Owed, -1);
+    let graph = attribute_causal_forest(&[base; 8], alloc);
+    let mut rows = blaze_own::Vec::from_slice_in(graph.rows(), alloc);
+    for (a, b) in [(0usize, 1usize), (2, 3)] {
+        rows[a].parent_idx = b.narrow_or_stop::<i32>();
+        rows[b].parent_idx = a.narrow_or_stop::<i32>();
+        rows[b].root_idx = rows[a].task_idx;
+        rows[b].depth = 1;
+    }
+    rows[4].task_idx = 5;
+    rows[6].task_idx = u32::MAX;
+    rows[7].parent_idx = 5;
+    rows[7].depth = u32::MAX;
+    let imported = CausalGraph::from_rows(rows);
+    assert!(imported.row(4).is_none());
+    assert!(imported.row(6).is_none());
+    assert!(imported.shortest_path_to(0).is_empty());
+    assert!(imported.shortest_path_to(7).is_empty());
+    assert!(imported.impact_cone(0).is_empty());
+    assert!(imported.impact_cone(5).is_empty());
+    let roots = imported.top_roots(8);
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0].root_idx, 5);
+}
+
+#[test]
+fn cone_orders_forward_edges_by_depth_then_index_despite_repeated_task_ids() {
+    let mut inputs = [task(9, "t", "x", StageKind::Bodies, CauseKind::Owed, -1); 6];
+    inputs[0].parent_idx = 4;
+    inputs[1].parent_idx = 5;
+    inputs[2].parent_idx = 1;
+    inputs[3].parent_idx = 4;
+    inputs[4].parent_idx = 5;
+    inputs[4].dur_ns = u64::MAX;
+    inputs[4].identical = true;
+    inputs[0].identical = true;
+    let graph = attribute_causal_forest(&inputs, heap());
+    assert_eq!(graph.impact_cone(5).as_slice(), &[1, 4, 0, 2, 3]);
+    assert_eq!(graph.impact_cone(4).as_slice(), &[0, 3]);
+    let root = graph.row(5).unwrap();
+    assert_eq!((root.subtree_dur_ns, root.wasted_descendants), (u64::MAX, 2));
+    let stage = graph.stage_cutoffs()[StageKind::Bodies.index()];
+    assert_eq!((stage.total_dur_ns, stage.wasted_dur_ns), (u64::MAX, u64::MAX));
 }
 
 // Every generated label fits inline, including the longest decimal index.
@@ -394,6 +446,21 @@ fn blaze_tab_formatters_emit_compact_parseable_tables() {
 }
 
 #[test]
+fn tab_preserves_control_characters_and_literal_looking_text() {
+    let alloc = heap();
+    let label = "a\tb\nc\r\"\\\0\u{1f}λ";
+    let mut input = task(1, label, "true", StageKind::Bodies, CauseKind::Owed, -1);
+    input.dur_ns = u64::MAX;
+    let graph = attribute_causal_forest(&[input], alloc);
+    let tab = render_path_tab(&graph, 0, alloc).unwrap();
+    let value = blaze_tab::read(tab.as_bytes(), blaze_tab::Limits::SHIPPED, alloc).unwrap();
+    let hop = value.as_list().unwrap()[0].as_map().unwrap();
+    assert_eq!(hop.get("label").unwrap().as_str(), Some(label));
+    assert_eq!(hop.get("crate").unwrap().as_str(), Some("true"));
+    assert_eq!(hop.get("dur_ns").unwrap().as_u64(), Some(u64::MAX));
+}
+
+#[test]
 fn parquet_round_trip_preserves_all_25_columns_and_metadata() {
     with alloc = heap() { check_parquet_round_trip() }
 }
@@ -438,6 +505,50 @@ fn check_parquet_round_trip() using alloc: Alloc<'_> {
     let (read_meta, read_graph) = read_causal_parquet(bytes_a.as_slice(), alloc).unwrap();
     assert_eq!(read_meta, meta);
     assert_eq!(read_graph, graph);
+
+    let options = blaze_parquet::Options {
+        row_group_rows: 2,
+        page_rows: 1,
+        ..blaze_parquet::Options::DEFAULT
+    };
+    let grouped = crate::write_causal_parquet_with_options(&graph, &meta, options).unwrap();
+    let (group_meta, group_graph) = read_causal_parquet(grouped.as_slice(), alloc).unwrap();
+    assert_eq!(group_meta, meta);
+    assert_eq!(group_graph, graph);
+
+    assert!(read_causal_parquet(&bytes_a.as_slice()[..bytes_a.len() - 1], alloc).is_err());
+    let mut missing = bytes_a.clone();
+    let key = b"blaze.table";
+    let at = missing.as_slice().windows(key.len()).rposition(|s| s == key).unwrap();
+    missing[at] = b'x';
+    assert!(matches!(
+        read_causal_parquet(missing.as_slice(), alloc),
+        Err(CausalParquetError::MissingMeta { key: "blaze.table" })
+    ));
+    let inconsistent = CausalMeta::new(0, 0, 0, false);
+    let bytes = write_causal_parquet(&graph, &inconsistent, alloc).unwrap();
+    assert!(matches!(
+        read_causal_parquet(bytes.as_slice(), alloc),
+        Err(CausalParquetError::InvalidMeta { key: "blaze.causal.total_tasks" })
+    ));
+
+    // Each fixture is valid Parquet with one independently forged forest field.
+    for column in ["task_idx", "parent_idx", "root_idx", "fanout_total", "subtree_dur_ns"] {
+        let mut rows = blaze_own::Vec::from_slice_in(graph.rows(), alloc);
+        match column {
+            "task_idx" => rows[1].task_idx = 0,
+            "parent_idx" => rows[1].parent_idx = 1,
+            "root_idx" => rows[1].root_idx = 4,
+            "fanout_total" => rows[0].fanout_total = u32::MAX,
+            "subtree_dur_ns" => rows[0].subtree_dur_ns = 0,
+            _ => unreachable!(),
+        }
+        let bytes = write_causal_parquet(&CausalGraph::from_rows(rows), &meta, alloc).unwrap();
+        assert!(matches!(
+            read_causal_parquet(bytes.as_slice(), alloc),
+            Err(CausalParquetError::Parquet(blaze_parquet::ParquetError::Corrupt { .. }))
+        ), "{column}");
+    }
 
     // Empty 0-row graph round-trips cleanly.
     let empty_graph = attribute_causal_forest(&[], alloc);

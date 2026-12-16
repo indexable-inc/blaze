@@ -17,11 +17,12 @@ use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::{BrandedAlloc, DropWith, LinearGuard};
 use blaze_text::{Put, Show, Writes};
 
+use crate::cegar::{hash_assign, hash_constraint};
 use crate::error::{FormalError, ProofDigest};
-use crate::octagon::{Bound, OctAssign, OctConstraint, Octagon, VarId};
+use crate::octagon::{OctAssign, OctConstraint, Octagon, VarId};
 use crate::plant::FormalPlant;
 
-const DOMAIN_RG_PROOF: &str = "blaze-formal v1 rely-guarantee-proof";
+const DOMAIN_RG_PROOF: &str = "blaze-formal v2 rely-guarantee-proof";
 const MAX_STABILIZE_ITERS: u32 = 32;
 
 /// Binary transition-relation constraint over pre-state `s` (`0..n`) and post-state `s'` (`n..2n`).
@@ -43,6 +44,7 @@ pub enum RelationConstraint {
 
 /// One guarded atomic step in a thread's body.
 ///
+/// Updates execute in order, with no interference between them.
 /// Variables not mentioned as destination in `updates` remain unchanged (`v' == v`).
 #[derive(Clone, Copy, Debug)]
 pub struct RgStep<'a> {
@@ -182,45 +184,41 @@ pub fn verify_rely_guarantee_planted<'id, A: Allocator>(
     );
 
     // 1. Check mutual compatibility: forall i != j: guarantee_i <= rely_j.
-    if !plant.has(FormalPlant::SkipRelyGuaranteeInclusion) {
-        let mut i = 0usize;
-        while i < program.threads.len() {
-            let Some(ti) = program.threads.get(i) else {
-                break;
-            };
+    // Only test builds can mint a deliberately invalid negative control.
+    if !cfg!(test) || !plant.has(FormalPlant::SkipRelyGuaranteeInclusion) {
+        for (i, ti) in program.threads.iter().enumerate() {
             let gi = LinearGuard::new(
                 build_relation_oct(n, two_n, ti.guarantee, alloc).map_err(RgError::Domain)?,
                 move |o: Octagon<'id>| o.drop_with(alloc),
             );
-            let mut j = 0usize;
-            while j < program.threads.len() {
-                if i != j
-                    && let Some(tj) = program.threads.get(j)
-                {
-                    let rj = LinearGuard::new(
-                        build_relation_oct(n, two_n, tj.rely, alloc).map_err(RgError::Domain)?,
-                        move |o: Octagon<'id>| o.drop_with(alloc),
-                    );
-                    if !gi.leq(&rj).map_err(RgError::Domain)? {
-                        let from_thread = u16::try_from(i).unwrap_or(u16::MAX);
-                        let to_thread = u16::try_from(j).unwrap_or(u16::MAX);
-                        return Err(RgError::GuaranteeNotInRely { from_thread, to_thread });
+            // A closed guarantee entails a conjunction exactly when it entails
+            // every conjunct. Avoid re-closing each rely for every other thread.
+            for (j, tj) in program.threads.iter().enumerate() {
+                if i != j {
+                    for &rc in tj.rely {
+                        let atom = relation_atom(n, rc).map_err(RgError::Domain)?;
+                        let holds = match atom {
+                            RelationAtom::State(c) => gi.entails(c).map_err(RgError::Domain)?,
+                            RelationAtom::Difference { lhs, rhs, bound } => {
+                                gi.is_bottom() || gi.raw(rhs.pos_idx(), lhs.pos_idx()) <= bound
+                            }
+                        };
+                        if !holds {
+                            return Err(RgError::GuaranteeNotInRely {
+                                from_thread: diagnostic_id(i)?,
+                                to_thread: diagnostic_id(j)?,
+                            });
+                        }
                     }
                 }
-                j += 1;
             }
-            i += 1;
         }
     }
 
     // 2. Verify each thread locally under its own rely/guarantee pair.
     let mut total_steps = 0u32;
-    let mut t_idx = 0usize;
-    while t_idx < program.threads.len() {
-        let Some(thread) = program.threads.get(t_idx) else {
-            break;
-        };
-        let tid = u16::try_from(t_idx).unwrap_or(u16::MAX);
+    for (t_idx, thread) in program.threads.iter().enumerate() {
+        let tid = diagnostic_id(t_idx)?;
 
         let pre_oct = LinearGuard::new(
             build_state_oct(n, thread.pre, alloc).map_err(RgError::Domain)?,
@@ -245,10 +243,10 @@ pub fn verify_rely_guarantee_planted<'id, A: Allocator>(
         }
 
         // 2b. Stability of P_i and Q_i under R_i.
-        if !is_stable(&pre_oct, &rely_oct, n, two_n, alloc).map_err(RgError::Domain)? {
+        if !is_stable(&pre_oct, &rely_oct, n, alloc).map_err(RgError::Domain)? {
             return Err(RgError::PreconditionUnstable { thread: tid });
         }
-        if !is_stable(&post_oct, &rely_oct, n, two_n, alloc).map_err(RgError::Domain)? {
+        if !is_stable(&post_oct, &rely_oct, n, alloc).map_err(RgError::Domain)? {
             return Err(RgError::PostconditionUnstable { thread: tid });
         }
 
@@ -257,12 +255,8 @@ pub fn verify_rely_guarantee_planted<'id, A: Allocator>(
             pre_oct.clone_in(alloc).map_err(RgError::Domain)?,
             move |o: Octagon<'id>| o.drop_with(alloc),
         );
-        let mut s_idx = 0usize;
-        while s_idx < thread.steps.len() {
-            let Some(step) = thread.steps.get(s_idx) else {
-                break;
-            };
-            let step_id = u16::try_from(s_idx).unwrap_or(u16::MAX);
+        for (s_idx, step) in thread.steps.iter().enumerate() {
+            let step_id = diagnostic_id(s_idx)?;
             let step_rel = LinearGuard::new(
                 build_step_relation(&cur, step, n, two_n, alloc).map_err(RgError::Domain)?,
                 move |o: Octagon<'id>| o.drop_with(alloc),
@@ -277,24 +271,25 @@ pub fn verify_rely_guarantee_planted<'id, A: Allocator>(
                 move |o: Octagon<'id>| o.drop_with(alloc),
             );
             let stable_next =
-                stabilize_under_rely(&raw_next, &rely_oct, n, two_n, alloc).map_err(RgError::Domain)?;
+                stabilize_under_rely(&raw_next, &rely_oct, n, alloc).map_err(RgError::Domain)?;
             let old = blaze_own::replace_linear(&mut *cur, stable_next);
             old.drop_with(alloc);
 
-            total_steps = total_steps.saturating_add(1);
-            s_idx += 1;
+            total_steps = total_steps.checked_add(1).ok_or(RgError::Domain(FormalError::SizeOverflow))?;
         }
 
         // 2d. Final stabilized state must entail postcondition Q_i.
         if !cur.leq(&post_oct).map_err(RgError::Domain)? {
             return Err(RgError::PostconditionNotEntailed { thread: tid });
         }
-
-        t_idx += 1;
     }
 
-    let digest = seal_rg_proof(program, total_steps);
+    let digest = seal_rg_proof(program, total_steps).map_err(RgError::Domain)?;
     Ok(RelyGuaranteeProof { thread_count, steps_verified: total_steps, digest })
+}
+
+fn diagnostic_id(index: usize) -> Result<u16, RgError> {
+    u16::try_from(index).map_err(|_| RgError::Domain(FormalError::SizeOverflow))
 }
 
 fn build_state_oct<'id, A: Allocator>(
@@ -337,6 +332,9 @@ fn shift_constraint(c: OctConstraint, offset: u16) -> Result<OctConstraint, Form
 
 fn shift_assign(a: OctAssign, offset: u16) -> Result<OctAssign, FormalError> {
     let sh = |v: VarId| -> Result<VarId, FormalError> {
+        if v.0 >= offset {
+            return Err(FormalError::VarOutOfRange { var: v.0, count: offset });
+        }
         v.0.checked_add(offset).map(VarId).ok_or(FormalError::SizeOverflow)
     };
     Ok(match a {
@@ -361,57 +359,62 @@ fn build_relation_oct<'id, A: Allocator>(
         o.drop_with(alloc);
     });
     for &rc in rel {
-        match rc {
-            RelationConstraint::Unchanged(v) => {
-                if v.0 >= n {
-                    return Err(FormalError::VarOutOfRange { var: v.0, count: n });
-                }
-                let vp = VarId(v.0 + n);
-                oct.add_constraint(OctConstraint::EqOffset { lhs: vp, rhs: v, offset: 0 })?;
-            }
-            RelationConstraint::MonotonicInc { var, min_delta } => {
-                if var.0 >= n {
-                    return Err(FormalError::VarOutOfRange { var: var.0, count: n });
-                }
-                let vp = VarId(var.0 + n);
-                if let Some(neg_d) = min_delta.checked_neg() {
-                    oct.add_constraint(OctConstraint::Diff { lhs: var, rhs: vp, bound: neg_d })?;
-                }
-            }
-            RelationConstraint::MonotonicDec { var, min_delta } => {
-                if var.0 >= n {
-                    return Err(FormalError::VarOutOfRange { var: var.0, count: n });
-                }
-                let vp = VarId(var.0 + n);
-                if let Some(neg_d) = min_delta.checked_neg() {
-                    oct.add_constraint(OctConstraint::Diff { lhs: vp, rhs: var, bound: neg_d })?;
-                }
-            }
-            RelationConstraint::Pre(c) => {
-                check_constraint_range(c, n)?;
-                oct.add_constraint(c)?;
-            }
-            RelationConstraint::Post(c) => {
-                check_constraint_range(c, n)?;
-                oct.add_constraint(shift_constraint(c, n)?)?;
-            }
-            RelationConstraint::PostMinusPre { post_var, pre_var, bound } => {
-                if post_var.0 >= n {
-                    return Err(FormalError::VarOutOfRange { var: post_var.0, count: n });
-                }
-                if pre_var.0 >= n {
-                    return Err(FormalError::VarOutOfRange { var: pre_var.0, count: n });
-                }
-                oct.add_constraint(OctConstraint::Diff {
-                    lhs: VarId(post_var.0 + n),
-                    rhs: pre_var,
-                    bound,
-                })?;
-            }
+        match relation_atom(n, rc)? {
+            RelationAtom::State(c) => oct.add_constraint(c)?,
+            RelationAtom::Difference { lhs, rhs, bound } => oct.add_diff(lhs, rhs, bound)?,
         }
     }
     oct.close();
     Ok(LinearGuard::dismiss(oct))
+}
+
+/// Normalize once for both relation construction and implication. Negating
+/// the smallest allowed delta requires one extra signed bit.
+enum RelationAtom {
+    State(OctConstraint),
+    Difference { lhs: VarId, rhs: VarId, bound: i128 },
+}
+
+fn relation_atom(n: u16, rc: RelationConstraint) -> Result<RelationAtom, FormalError> {
+    let post = |v: VarId| -> Result<VarId, FormalError> {
+        if v.0 >= n {
+            return Err(FormalError::VarOutOfRange { var: v.0, count: n });
+        }
+        Ok(VarId(v.0 + n))
+    };
+    Ok(match rc {
+        RelationConstraint::Unchanged(v) => {
+            RelationAtom::State(OctConstraint::EqOffset { lhs: post(v)?, rhs: v, offset: 0 })
+        }
+        RelationConstraint::MonotonicInc { var, min_delta } => RelationAtom::Difference {
+            lhs: var,
+            rhs: post(var)?,
+            bound: -i128::from(min_delta),
+        },
+        RelationConstraint::MonotonicDec { var, min_delta } => RelationAtom::Difference {
+            lhs: post(var)?,
+            rhs: var,
+            bound: -i128::from(min_delta),
+        },
+        RelationConstraint::Pre(c) => {
+            check_constraint_range(c, n)?;
+            RelationAtom::State(c)
+        }
+        RelationConstraint::Post(c) => {
+            check_constraint_range(c, n)?;
+            RelationAtom::State(shift_constraint(c, n)?)
+        }
+        RelationConstraint::PostMinusPre { post_var, pre_var, bound } => {
+            if pre_var.0 >= n {
+                return Err(FormalError::VarOutOfRange { var: pre_var.0, count: n });
+            }
+            RelationAtom::Difference {
+                lhs: post(post_var)?,
+                rhs: pre_var,
+                bound: i128::from(bound),
+            }
+        }
+    })
 }
 
 fn check_constraint_range(c: OctConstraint, n: u16) -> Result<(), FormalError> {
@@ -436,101 +439,33 @@ fn check_constraint_range(c: OctConstraint, n: u16) -> Result<(), FormalError> {
     }
 }
 
-/// Embeds an `n`-var state octagon into either pre-state (`offset = 0`) or post-state (`offset = n`)
-/// of a `2n`-var relation octagon.
-fn embed_state<'id, A: Allocator>(
-    state: &Octagon<'_>,
-    n: u16,
-    two_n: u16,
-    offset: u16,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<Octagon<'id>, FormalError> {
-    if state.is_bottom() {
-        return Octagon::bottom(two_n, alloc);
-    }
-    let mut out = LinearGuard::new(Octagon::top(two_n, alloc)?, move |o: Octagon<'id>| {
-        o.drop_with(alloc);
-    });
-    let mut i = 0u16;
-    while i < n {
-        let vi = VarId(i);
-        let vi_s = VarId(i + offset);
-        let (lo, hi) = state.interval(vi)?;
-        if let Some(u) = hi {
-            out.add_constraint(OctConstraint::Upper { var: vi_s, bound: u })?;
-        }
-        if let Some(l) = lo {
-            out.add_constraint(OctConstraint::Lower { var: vi_s, bound: l })?;
-        }
-        let mut j = i + 1;
-        while j < n {
-            let vj = VarId(j);
-            let vj_s = VarId(j + offset);
-            if let Bound::Finite(d) = state.entry(vj.pos_idx(), vi.pos_idx()) {
-                out.add_constraint(OctConstraint::Diff { lhs: vi_s, rhs: vj_s, bound: d })?;
-            }
-            if let Bound::Finite(d) = state.entry(vi.pos_idx(), vj.pos_idx()) {
-                out.add_constraint(OctConstraint::Diff { lhs: vj_s, rhs: vi_s, bound: d })?;
-            }
-            if let Bound::Finite(d) = state.entry(vj.neg_idx(), vi.pos_idx()) {
-                out.add_constraint(OctConstraint::SumUpper { lhs: vi_s, rhs: vj_s, bound: d })?;
-            }
-            if let Bound::Finite(d) = state.entry(vj.pos_idx(), vi.neg_idx()) {
-                out.add_constraint(OctConstraint::SumLower { lhs: vi_s, rhs: vj_s, bound: d })?;
-            }
-            j += 1;
-        }
-        i += 1;
-    }
-    out.close();
-    Ok(LinearGuard::dismiss(out))
-}
-
 /// Projects the primed post-state variables `n..2n` of a closed `2n`-var octagon back to `0..n`.
 fn project_post<'id, A: Allocator>(
     rel: &Octagon<'_>,
     n: u16,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<Octagon<'id>, FormalError> {
-    if rel.is_bottom() {
-        return Octagon::bottom(n, alloc);
-    }
     let mut out = LinearGuard::new(Octagon::top(n, alloc)?, move |o: Octagon<'id>| {
         o.drop_with(alloc);
     });
-    let mut i = 0u16;
-    while i < n {
-        let vi = VarId(i);
-        let vi_p = VarId(i + n);
-        let (lo, hi) = rel.interval(vi_p)?;
-        if let Some(u) = hi {
-            out.add_constraint(OctConstraint::Upper { var: vi, bound: u })?;
-        }
-        if let Some(l) = lo {
-            out.add_constraint(OctConstraint::Lower { var: vi, bound: l })?;
-        }
-        let mut j = i + 1;
-        while j < n {
-            let vj = VarId(j);
-            let vj_p = VarId(j + n);
-            if let Bound::Finite(d) = rel.entry(vj_p.pos_idx(), vi_p.pos_idx()) {
-                out.add_constraint(OctConstraint::Diff { lhs: vi, rhs: vj, bound: d })?;
-            }
-            if let Bound::Finite(d) = rel.entry(vi_p.pos_idx(), vj_p.pos_idx()) {
-                out.add_constraint(OctConstraint::Diff { lhs: vj, rhs: vi, bound: d })?;
-            }
-            if let Bound::Finite(d) = rel.entry(vj_p.neg_idx(), vi_p.pos_idx()) {
-                out.add_constraint(OctConstraint::SumUpper { lhs: vi, rhs: vj, bound: d })?;
-            }
-            if let Bound::Finite(d) = rel.entry(vj_p.pos_idx(), vi_p.neg_idx()) {
-                out.add_constraint(OctConstraint::SumLower { lhs: vi, rhs: vj, bound: d })?;
-            }
-            j += 1;
-        }
-        i += 1;
-    }
+    out.intersect_block(0, rel, n, n)?;
     out.close();
     Ok(LinearGuard::dismiss(out))
+}
+
+/// Restrict the pre-state of the rely relation and take its post-image.
+fn interference_post<'id, A: Allocator>(
+    state: &Octagon<'id>,
+    rely: &Octagon<'id>,
+    n: u16,
+    alloc: &BrandedAlloc<'id, A>,
+) -> Result<Octagon<'id>, FormalError> {
+    let mut rel = LinearGuard::new(rely.clone_in(alloc)?, move |o: Octagon<'id>| {
+        o.drop_with(alloc);
+    });
+    rel.intersect_block(0, state, 0, n)?;
+    rel.close();
+    project_post(&rel, n, alloc)
 }
 
 /// Checks `Stable(assertion, rely)`: `assertion(s) /\ rely(s, s') => assertion(s')`.
@@ -538,26 +473,13 @@ fn is_stable<'id, A: Allocator>(
     assertion: &Octagon<'id>,
     rely: &Octagon<'id>,
     n: u16,
-    two_n: u16,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<bool, FormalError> {
-    if assertion.is_bottom() {
-        return Ok(true);
-    }
-    let pre = LinearGuard::new(embed_state(assertion, n, two_n, 0, alloc)?, move |o: Octagon<'id>| {
-        o.drop_with(alloc);
-    });
-    let comb = LinearGuard::new(pre.meet(rely, alloc)?, move |o: Octagon<'id>| {
-        o.drop_with(alloc);
-    });
-    if comb.is_bottom() {
-        return Ok(true);
-    }
     let post = LinearGuard::new(
-        embed_state(assertion, n, two_n, n, alloc)?,
+        interference_post(assertion, rely, n, alloc)?,
         move |o: Octagon<'id>| o.drop_with(alloc),
     );
-    comb.leq(&post)
+    post.leq(assertion)
 }
 
 /// Builds the exact 2-state relation `cur(s) /\ guard(s) /\ [[updates]](s, s')`.
@@ -568,21 +490,14 @@ fn build_step_relation<'id, A: Allocator>(
     two_n: u16,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<Octagon<'id>, FormalError> {
-    let mut guarded = LinearGuard::new(cur.clone_in(alloc)?, move |o: Octagon<'id>| {
+    let mut rel = LinearGuard::new(Octagon::top(two_n, alloc)?, move |o: Octagon<'id>| {
         o.drop_with(alloc);
     });
+    rel.intersect_block(0, cur, 0, n)?;
     for &g in step.guard {
-        guarded.add_constraint(g)?;
+        check_constraint_range(g, n)?;
+        rel.add_constraint(g)?;
     }
-    guarded.close();
-    if guarded.is_bottom() {
-        return Octagon::bottom(two_n, alloc);
-    }
-
-    let mut rel = LinearGuard::new(
-        embed_state(&guarded, n, two_n, 0, alloc)?,
-        move |o: Octagon<'id>| o.drop_with(alloc),
-    );
     let mut i = 0u16;
     while i < n {
         rel.add_constraint(OctConstraint::EqOffset {
@@ -601,13 +516,12 @@ fn build_step_relation<'id, A: Allocator>(
     Ok(LinearGuard::dismiss(rel))
 }
 
-/// Computes the least stable over-approximation of `state` under `rely` using widening so
+/// Computes a stable over-approximation of `state` under `rely` using widening so
 /// subsequent steps are proved under arbitrary environment interleavings.
 fn stabilize_under_rely<'id, A: Allocator>(
     state: &Octagon<'id>,
     rely: &Octagon<'id>,
     n: u16,
-    two_n: u16,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<Octagon<'id>, FormalError> {
     let mut cur = LinearGuard::new(state.clone_in(alloc)?, move |o: Octagon<'id>| {
@@ -615,47 +529,97 @@ fn stabilize_under_rely<'id, A: Allocator>(
     });
     let mut iter = 0u32;
     while iter < MAX_STABILIZE_ITERS {
-        let pre = LinearGuard::new(embed_state(&cur, n, two_n, 0, alloc)?, move |o: Octagon<'id>| {
-            o.drop_with(alloc);
-        });
-        let stepped = LinearGuard::new(pre.meet(rely, alloc)?, move |o: Octagon<'id>| {
-            o.drop_with(alloc);
-        });
-        let post = LinearGuard::new(project_post(&stepped, n, alloc)?, move |o: Octagon<'id>| {
-            o.drop_with(alloc);
-        });
+        let post = LinearGuard::new(
+            interference_post(&cur, rely, n, alloc)?,
+            move |o: Octagon<'id>| o.drop_with(alloc),
+        );
         if post.leq(&cur)? {
+            cur.close();
             return Ok(LinearGuard::dismiss(cur));
         }
-        let joined = LinearGuard::new(cur.join(&post, alloc)?, move |o: Octagon<'id>| {
-            o.drop_with(alloc);
-        });
-        let mut next = if iter >= 2 {
-            cur.widen(&joined, alloc)?
+        // Widening already contains both arguments. Keep its left operand
+        // raw so closure cannot restore a previously discarded bound.
+        let next = if iter >= 2 {
+            cur.widen(&post, alloc)?
         } else {
-            joined.clone_in(alloc)?
+            cur.join(&post, alloc)?
         };
-        next.close();
         let old = blaze_own::replace_linear(&mut *cur, next);
         old.drop_with(alloc);
         iter += 1;
     }
-    // Sound fallback at bound: top is always stable under any rely.
-    let top = Octagon::top(n, alloc)?;
-    Ok(top)
+    Err(FormalError::LimitExceeded { limit: MAX_STABILIZE_ITERS })
 }
 
-fn seal_rg_proof(program: &ConcurrentProgram<'_>, steps_verified: u32) -> ProofDigest {
+fn seal_rg_proof(
+    program: &ConcurrentProgram<'_>,
+    steps_verified: u32,
+) -> Result<ProofDigest, FormalError> {
+    fn length(h: &mut Hasher, count: usize) -> Result<(), FormalError> {
+        let len = u64::try_from(count).map_err(|_| FormalError::SizeOverflow)?;
+        h.update(&len.to_le_bytes());
+        Ok(())
+    }
+
+    fn state(h: &mut Hasher, constraints: &[OctConstraint]) -> Result<(), FormalError> {
+        length(h, constraints.len())?;
+        for &c in constraints {
+            hash_constraint(h, c);
+        }
+        Ok(())
+    }
+
     let mut h = Hasher::new_derive_key(DOMAIN_RG_PROOF);
     h.update(&program.var_count.to_le_bytes());
-    h.update(&(u32::try_from(program.threads.len()).unwrap_or(u32::MAX)).to_le_bytes());
     h.update(&steps_verified.to_le_bytes());
+    state(&mut h, program.init)?;
+    length(&mut h, program.threads.len())?;
     for t in program.threads {
-        h.update(&(u32::try_from(t.pre.len()).unwrap_or(u32::MAX)).to_le_bytes());
-        h.update(&(u32::try_from(t.post.len()).unwrap_or(u32::MAX)).to_le_bytes());
-        h.update(&(u32::try_from(t.rely.len()).unwrap_or(u32::MAX)).to_le_bytes());
-        h.update(&(u32::try_from(t.guarantee.len()).unwrap_or(u32::MAX)).to_le_bytes());
-        h.update(&(u32::try_from(t.steps.len()).unwrap_or(u32::MAX)).to_le_bytes());
+        state(&mut h, t.pre)?;
+        state(&mut h, t.post)?;
+        for relation in [t.rely, t.guarantee] {
+            length(&mut h, relation.len())?;
+            for &rc in relation {
+                match rc {
+                    RelationConstraint::Unchanged(var) => {
+                        h.update(&[0]);
+                        h.update(&var.0.to_le_bytes());
+                    }
+                    RelationConstraint::MonotonicInc { var, min_delta } => {
+                        h.update(&[1]);
+                        h.update(&var.0.to_le_bytes());
+                        h.update(&min_delta.to_le_bytes());
+                    }
+                    RelationConstraint::MonotonicDec { var, min_delta } => {
+                        h.update(&[2]);
+                        h.update(&var.0.to_le_bytes());
+                        h.update(&min_delta.to_le_bytes());
+                    }
+                    RelationConstraint::Pre(c) => {
+                        h.update(&[3]);
+                        hash_constraint(&mut h, c);
+                    }
+                    RelationConstraint::Post(c) => {
+                        h.update(&[4]);
+                        hash_constraint(&mut h, c);
+                    }
+                    RelationConstraint::PostMinusPre { post_var, pre_var, bound } => {
+                        h.update(&[5]);
+                        h.update(&post_var.0.to_le_bytes());
+                        h.update(&pre_var.0.to_le_bytes());
+                        h.update(&bound.to_le_bytes());
+                    }
+                }
+            }
+        }
+        length(&mut h, t.steps.len())?;
+        for step in t.steps {
+            state(&mut h, step.guard)?;
+            length(&mut h, step.updates.len())?;
+            for &a in step.updates {
+                hash_assign(&mut h, a);
+            }
+        }
     }
-    ProofDigest(h.finalize())
+    Ok(ProofDigest(h.finalize()))
 }

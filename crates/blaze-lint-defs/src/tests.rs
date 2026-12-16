@@ -709,14 +709,15 @@ mod by_scan {
 
     /// `Store::check` as it was, with a `String` for the complete name.
     pub(super) fn check(store: &Store<'_>, name: &str, tool: Option<&str>) -> Plain {
-        if let Some(tool) = tool
-            && tool != "rustc"
-            && tool != "rustdoc"
-            && tool != BLAZE_TOOL
-            && !PREDEFINED_TOOLS.contains(&tool)
-            && !store.registered_tools.iter().any(|it| *it == tool)
-        {
-            return Plain::NoTool;
+        if let Some(tool) = tool {
+            if tool != "rustc"
+                && tool != "rustdoc"
+                && tool != BLAZE_TOOL
+                && !PREDEFINED_TOOLS.contains(&tool)
+                && !store.registered_tools.iter().any(|it| *it == tool)
+            {
+                return Plain::NoTool;
+            }
         }
         let complete = match tool {
             Some(tool) => format!("{tool}::{name}"),
@@ -1001,6 +1002,16 @@ fn joined_names_are_the_bytes_of_the_format() {
     }
     let long = "x".repeat(index::LONGEST);
     assert_eq!(index::Joined::new("t", &long).bytes(), b"");
+    let tools = [long.as_str()];
+    let store = Store { internal: false, registered_tools: &tools };
+    assert_eq!(store.check(&long, Some(&long)), Checked::MissingTool);
+    assert_eq!(store.check(&long, Some(BLAZE_TOOL)), Checked::NoLint { suggest: true });
+    assert_eq!(
+        store.lints_named(Some(BLAZE_TOOL), "std_hashmap"),
+        LintId::named("blaze::default_hasher").alone()
+    );
+    assert!(store.lints_named(Some(BLAZE_TOOL), "needless_return").is_empty());
+    assert!(store.lints_named(Some("rustc"), "internal").is_empty());
 }
 
 #[test]
@@ -1023,6 +1034,16 @@ fn level_attrs_are_as_matched() {
     for name in &names {
         assert_eq!(Level::of_attr(name), by_match(name), "{name:?}");
     }
+}
+
+#[test]
+#[should_panic(expected = "bit outside the lint registry")]
+fn bit_index_cannot_forge_an_unregistered_lint_id() {
+    use blaze_ids::bits::BitIndex;
+
+    let last = LintId::from_bit(index::LINT_COUNT - 1);
+    assert_eq!(last.lint().id(), last);
+    let _ = LintId::from_bit(index::LINT_COUNT);
 }
 
 #[test]
@@ -1055,6 +1076,29 @@ fn lint_sets_are_as_sets() {
     edges.insert(last);
     assert_eq!(edges.iter().collect::<Vec<_>>(), [LintId(0), LintId(63), LintId(64), last]);
     assert!(LintSet::EMPTY.is_empty());
+}
+
+#[test]
+fn lint_options_keep_overlapping_flags_in_order_and_cap_separate() {
+    let args = ["-Wunused", "-Adead-code", "-Dunused", "-Fdead_code", "--force-warn=dead-code"];
+    for cap in ["allow", "warn", "deny", "forbid"] {
+        let mut line = args.map(str::to_owned).to_vec();
+        line.insert(0, format!("--cap-lints={cap}"));
+        let options = LintOptions::parse(&line).unwrap();
+        assert_eq!(options.cap, Level::of_cap(cap));
+        assert_eq!(
+            options.opts,
+            [
+                ("unused".to_owned(), Level::Warn),
+                ("dead_code".to_owned(), Level::Allow),
+                ("unused".to_owned(), Level::Deny),
+                ("dead_code".to_owned(), Level::Forbid),
+                ("dead_code".to_owned(), Level::ForceWarn),
+            ]
+        );
+        line.rotate_left(1);
+        assert_eq!(LintOptions::parse(&line).unwrap(), options);
+    }
 }
 
 #[test]

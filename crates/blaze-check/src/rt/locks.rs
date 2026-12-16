@@ -11,17 +11,21 @@ pub(crate) struct Mutex {
 }
 
 pub(crate) struct RwLock {
-    /// A bit per reading thread.
-    readers: u8,
+    /// Every live guard excludes writers, including nested reads by one thread.
+    readers: [usize; MAX_THREADS],
+    /// Readers acquire only the writer. The next writer acquires all readers too.
+    released_reads: Clock,
     writer: Option<u8>,
     sync: Clock,
 }
 
 pub(crate) struct Condvar {
-    /// Waiting threads, first come first notified: `waiters[..len]`. A thread waits at one
+    /// Waiting threads in stable insertion order: `waiters[..len]`. A thread waits at one
     /// condvar at a time and leaves when notified, so there are at most `MAX_THREADS`.
     waiters: [u8; MAX_THREADS],
     len: u8,
+    /// Explore one unsolicited wake per thread and condition variable.
+    spurious: [bool; MAX_THREADS],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,11 +58,24 @@ impl Runtime {
     }
 
     pub(crate) fn rwlock(&mut self, id: &core::sync::atomic::AtomicU64) -> u32 {
-        self.object(id, |_| Object::RwLock(RwLock { readers: 0, writer: None, sync: Clock::ZERO }))
+        self.object(id, |_| {
+            Object::RwLock(RwLock {
+                readers: [0; MAX_THREADS],
+                released_reads: Clock::ZERO,
+                writer: None,
+                sync: Clock::ZERO,
+            })
+        })
     }
 
     pub(crate) fn condvar(&mut self, id: &core::sync::atomic::AtomicU64) -> u32 {
-        self.object(id, |_| Object::Condvar(Condvar { waiters: [0; MAX_THREADS], len: 0 }))
+        self.object(id, |_| {
+            Object::Condvar(Condvar {
+                waiters: [0; MAX_THREADS],
+                len: 0,
+                spurious: [false; MAX_THREADS],
+            })
+        })
     }
 
     pub(crate) fn once(&mut self, id: &core::sync::atomic::AtomicU64, set: bool) -> u32 {
@@ -67,24 +84,24 @@ impl Runtime {
     }
 
     fn lock_mut(&mut self, obj: u32) -> &mut Mutex {
-        match &mut self.objects[obj as usize].obj {
-            Object::Mutex(it) => it,
-            _ => unreachable!("blaze-check: a lock operation on another object"),
-        }
+        let Object::Mutex(it) = &mut self.objects[obj as usize].obj else {
+            unreachable!("blaze-check: a lock operation on another object")
+        };
+        it
     }
 
     fn rw_mut(&mut self, obj: u32) -> &mut RwLock {
-        match &mut self.objects[obj as usize].obj {
-            Object::RwLock(it) => it,
-            _ => unreachable!("blaze-check: a lock operation on another object"),
-        }
+        let Object::RwLock(it) = &mut self.objects[obj as usize].obj else {
+            unreachable!("blaze-check: a lock operation on another object")
+        };
+        it
     }
 
     pub(crate) fn once_mut(&mut self, obj: u32) -> &mut Once {
-        match &mut self.objects[obj as usize].obj {
-            Object::Once(it) => it,
-            _ => unreachable!("blaze-check: a once operation on another object"),
-        }
+        let Object::Once(it) = &mut self.objects[obj as usize].obj else {
+            unreachable!("blaze-check: a once operation on another object")
+        };
+        it
     }
 
     fn block_me(&mut self, obj: u32) {
@@ -135,11 +152,11 @@ impl Runtime {
     pub(crate) fn rw_wait(&mut self, obj: u32, write: bool) -> Result<(), String> {
         let me = self.current();
         let lock = self.rw_mut(obj);
-        if lock.writer == Some(me as u8) || (write && lock.readers & (1 << me) != 0) {
+        if lock.writer == Some(me as u8) || (write && lock.readers[me] != 0) {
             // alloc: a finding's or an error's text, made once, when the model stops
             return Err(format!("{} takes a lock it holds: a deadlock", self.describe(me)));
         }
-        if lock.writer.is_some() || (write && lock.readers != 0) {
+        if lock.writer.is_some() || (write && lock.readers != [0; MAX_THREADS]) {
             self.block_me(obj);
         }
         Ok(())
@@ -148,12 +165,15 @@ impl Runtime {
     pub(crate) fn rw_take(&mut self, obj: u32, write: bool) -> bool {
         let me = self.current();
         let lock = self.rw_mut(obj);
-        if lock.writer.is_some() || (write && lock.readers != 0) {
+        if lock.writer.is_some() || (write && lock.readers != [0; MAX_THREADS]) {
             return false;
         }
         match write {
-            true => lock.writer = Some(me as u8),
-            false => lock.readers |= 1 << me,
+            true => {
+                lock.writer = Some(me as u8);
+                lock.sync.join(&lock.released_reads);
+            }
+            false => lock.readers[me] += 1,
         }
         let sync = lock.sync;
         self.threads[me].clock.join(&sync);
@@ -168,14 +188,52 @@ impl Runtime {
         let me = self.tick();
         let clock = self.threads[me].clock;
         let lock = self.rw_mut(obj);
-        lock.sync.join(&clock);
         match write {
-            true => lock.writer = None,
-            false => lock.readers &= !(1 << me),
+            true => {
+                lock.writer = None;
+                lock.sync = clock;
+            }
+            false => {
+                lock.readers[me] -= 1;
+                lock.released_reads.join(&clock);
+            }
         }
-        if lock.writer.is_none() && lock.readers == 0 {
+        if lock.writer.is_none() && lock.readers == [0; MAX_THREADS] {
             self.wake(Wait::Object(obj));
         }
+    }
+
+    pub(crate) fn condvar_spurious(&mut self, obj: u32) -> Result<bool, String> {
+        let me = self.current();
+        let Object::Condvar(condvar) = &mut self.objects[obj as usize].obj else {
+            unreachable!("blaze-check: a condvar operation on another object")
+        };
+        if !condvar.spurious[me] {
+            match self.path.branch_spurious() {
+                Ok(true) => {
+                    condvar.spurious[me] = true;
+                    return Ok(true);
+                }
+                Ok(false) => {}
+                Err(stuck) => return Err(self.stuck(stuck)),
+            }
+        }
+        Ok(false)
+    }
+
+    /// A notification that won the race has already removed this thread.
+    pub(crate) fn condvar_timeout(&mut self, obj: u32) -> bool {
+        let me = self.current() as u8;
+        let Object::Condvar(condvar) = &mut self.objects[obj as usize].obj else {
+            unreachable!("blaze-check: a condvar operation on another object")
+        };
+        let len = usize::from(condvar.len);
+        let Some(index) = condvar.waiters[..len].iter().position(|&who| who == me) else {
+            return false;
+        };
+        condvar.waiters.copy_within(index + 1..len, index);
+        condvar.len -= 1;
+        true
     }
 
     pub(crate) fn condvar_enqueue(&mut self, obj: u32) {
@@ -189,12 +247,19 @@ impl Runtime {
         condvar.len += 1;
     }
 
-    pub(crate) fn condvar_notify(&mut self, obj: u32, all: bool) {
+    pub(crate) fn condvar_notify(&mut self, obj: u32, all: bool) -> Result<(), String> {
         let Object::Condvar(condvar) = &mut self.objects[obj as usize].obj else {
             unreachable!("blaze-check: a condvar operation on another object")
         };
         let len = usize::from(condvar.len);
         let woken = if all { len } else { len.min(1) };
+        if !all && len > 1 {
+            let chosen = match self.path.branch_load(len) {
+                Ok(index) => index,
+                Err(stuck) => return Err(self.stuck(stuck)),
+            };
+            condvar.waiters[..=chosen].rotate_right(1);
+        }
         let waiters = condvar.waiters;
         condvar.waiters.copy_within(woken..len, 0);
         condvar.len = (len - woken) as u8;
@@ -204,6 +269,7 @@ impl Runtime {
                 th.state = super::State::Runnable;
             }
         }
+        Ok(())
     }
 
     /// Before an initialization of a once cell: blocks the thread while another initializes it.
@@ -219,7 +285,7 @@ impl Runtime {
                 self.block_me(obj);
                 Ok(())
             }
-            _ => Ok(()),
+            OnceState::Empty | OnceState::Done => Ok(()),
         }
     }
 
@@ -235,6 +301,8 @@ impl Runtime {
             }
             OnceState::Empty if init => {
                 once.state = OnceState::Running(me as u8);
+                let sync = once.sync;
+                self.threads[me].clock.join(&sync);
                 self.block_others(obj, |kind| kind == Kind::Write);
                 Found::Run
             }
@@ -242,12 +310,12 @@ impl Runtime {
         }
     }
 
-    /// The caller's initialization ended: the cell holds its value.
-    pub(crate) fn once_done(&mut self, obj: u32) {
+    /// Publish a value or allow another attempt after an initializer unwinds.
+    pub(crate) fn once_finish(&mut self, obj: u32, initialized: bool) {
         let me = self.tick();
         let clock = self.threads[me].clock;
         let once = self.once_mut(obj);
-        once.state = OnceState::Done;
+        once.state = if initialized { OnceState::Done } else { OnceState::Empty };
         once.sync = clock;
         self.wake(Wait::Object(obj));
     }

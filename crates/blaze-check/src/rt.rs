@@ -43,6 +43,8 @@ pub(crate) enum Kind {
     Rmw,
     /// Depends on every other operation of the object.
     Opaque,
+    /// Also touches a second object (SC order or a mutex released by a wait).
+    Also(u32),
     /// A read lock: blocked by a writer.
     Read,
     /// A lock or a write lock: blocked by any holder.
@@ -59,7 +61,8 @@ pub(crate) struct Op {
 /// clock then.
 #[derive(Clone, Copy, Debug)]
 struct Access {
-    pos: u32,
+    /// One past the last safe scheduling point, or zero before the first.
+    point: u32,
     dpor: Clock,
 }
 
@@ -72,6 +75,8 @@ pub(crate) enum Wait {
     Notify(u32),
     Join(u8),
     Park,
+    /// The timeout becomes runnable after the first handoff.
+    TimedPark,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -93,10 +98,6 @@ pub(crate) struct Thread {
     pub(crate) fence_acquire: Clock,
     /// Its clock at its last release fence (Miri's `fence_release`).
     pub(crate) fence_release: Clock,
-    /// The last SC store of each thread its SC fences saw (Miri's `write_seqcst`).
-    pub(crate) write_seqcst: Clock,
-    /// The last SC fences its SC loads saw (Miri's `read_seqcst`).
-    pub(crate) read_seqcst: Clock,
     /// DPOR's clock: its dependent accesses' order (loom's `dpor_vv`).
     dpor: Clock,
     /// Its own clock at its last yield.
@@ -109,6 +110,7 @@ pub(crate) struct Thread {
     behind: u32,
     /// An unpark not yet consumed by a park, and what the unparkers knew.
     token: bool,
+    park_spurious: bool,
     unparked: Clock,
     /// Its `thread_local!` values, by key. An `Rc`, so a value lent to `LocalKey::with` stays
     /// alive while the runtime is not borrowed.
@@ -129,13 +131,12 @@ impl Thread {
             clock: Clock::ZERO,
             fence_acquire: Clock::ZERO,
             fence_release: Clock::ZERO,
-            write_seqcst: Clock::ZERO,
-            read_seqcst: Clock::ZERO,
             dpor: Clock::ZERO,
             last_yield: None,
             yields: 0,
             behind: 0,
             token: false,
+            park_spurious: false,
             unparked: Clock::ZERO,
             // alloc: none until the thread's first `thread_local!` (`Vec::new` is free)
             locals: Vec::new(),
@@ -164,7 +165,7 @@ fn can_run(threads: &[Thread]) -> u32 {
 }
 
 pub(crate) enum Object {
-    /// Object 0: SC fences, an RMW on one global clock.
+    /// Object 0 orders SC operations for DPOR without synchronizing their clocks.
     Fence,
     /// Objects `1..=MAX_THREADS`: each thread's park token.
     Park,
@@ -179,16 +180,15 @@ pub(crate) enum Object {
 pub(crate) struct Entry {
     pub(crate) obj: Object,
     last: Option<Access>,
-    /// The last store or RMW, for an atomic: what a load depends on.
-    last_store: Option<Access>,
 }
 
-impl Entry {
-    fn dependent(&self, kind: Kind) -> Option<&Access> {
-        match (&self.obj, kind) {
-            (Object::Atomic(_), Kind::Load) => self.last_store.as_ref(),
-            _ => self.last.as_ref(),
-        }
+impl Op {
+    fn objects(self) -> impl Iterator<Item = u32> {
+        let second = match self.kind {
+            Kind::Also(obj) => Some(obj),
+            Kind::Load | Kind::Store | Kind::Rmw | Kind::Opaque | Kind::Read | Kind::Write => None,
+        };
+        core::iter::once(self.obj).chain(second)
     }
 }
 
@@ -206,8 +206,6 @@ pub(crate) struct Runtime {
     pub(crate) objects: Vec<Entry>,
     pub(crate) path: Path,
     epoch: u64,
-    pub(crate) last_sc_fence: Clock,
-    pub(crate) last_sc_write: Clock,
     /// Threads spawned since the explorer last looked, with their bodies.
     pub(crate) spawned: Vec<(Tid, coro::Job)>,
     pub(crate) finding: Option<String>,
@@ -216,8 +214,10 @@ pub(crate) struct Runtime {
     /// DPOR to backtrack to (0: none). Within an execution that call does the same thing each
     /// time it is repeated (a past branch's marks and runs don't change), so it is made once.
     backtracked: [u32; MAX_THREADS],
+    /// Loads and spurious choices may advance the path without allowing a switch.
+    safe_point: u32,
     /// A load's candidate stores, reused.
-    pub(crate) candidates: Vec<u16>,
+    pub(crate) candidates: Vec<usize>,
     /// Each atomic's stores in modification order, by object index. Kept across executions:
     /// the object at an index is most often the same atomic in the next execution (they differ
     /// only past the branch that changed), so its history's capacity is reused and a warm store
@@ -237,13 +237,12 @@ impl Runtime {
             objects: Vec::new(),
             path,
             epoch: 0,
-            last_sc_fence: Clock::ZERO,
-            last_sc_write: Clock::ZERO,
             // alloc: none until used; kept across executions
             spawned: Vec::new(),
             finding: None,
             max_threads: max_threads.clamp(1, MAX_THREADS),
             backtracked: [0; MAX_THREADS],
+            safe_point: 0,
             candidates: Vec::with_capacity(memory::HISTORY),
             // alloc: none until used; kept across executions
             histories: Vec::new(),
@@ -253,7 +252,8 @@ impl Runtime {
 
     /// Readies an execution: one thread, the reserved objects, nothing seen.
     pub(crate) fn begin(&mut self) {
-        self.epoch = EPOCHS.fetch_add(1, Relaxed) & ((1 << (64 - INDEX_BITS)) - 1);
+        self.epoch = EPOCHS.fetch_add(1, Relaxed);
+        assert!(self.epoch < 1 << (64 - INDEX_BITS), "blaze-check: execution ids exhausted");
         self.threads.clear();
         self.threads.push(Thread::new());
         self.active = Some(0);
@@ -261,13 +261,12 @@ impl Runtime {
         self.objects.clear();
         let reserved = core::iter::once(Object::Fence).chain((0..MAX_THREADS).map(|_| Object::Park));
         for obj in reserved {
-            self.objects.push(Entry { obj, last: None, last_store: None });
+            self.objects.push(Entry { obj, last: None });
         }
-        self.last_sc_fence = Clock::ZERO;
-        self.last_sc_write = Clock::ZERO;
         self.spawned.clear();
         self.finding = None;
         self.backtracked = [0; MAX_THREADS];
+        self.safe_point = 0;
         self.bytes.clear();
     }
 
@@ -298,7 +297,7 @@ impl Runtime {
             index + 1 < 1 << INDEX_BITS,
             "blaze-check: more than 2^24 objects in one execution"
         );
-        self.objects.push(Entry { obj, last: None, last_store: None });
+        self.objects.push(Entry { obj, last: None });
         id.store(self.epoch << INDEX_BITS | (index as u64 + 1), Relaxed);
         index as u32
     }
@@ -343,13 +342,28 @@ impl Runtime {
         let current = self.active;
         for (thread, th) in self.threads.iter().enumerate() {
             let Some(op) = th.op else { continue };
-            if let Some(access) = self.objects[op.obj as usize].dependent(op.kind)
-                && !access.dpor.le(&th.dpor)
-                && self.backtracked[thread] != access.pos + 1
-            {
-                self.backtracked[thread] = access.pos + 1;
-                self.path.backtrack(access.pos as usize, thread);
+            for obj in op.objects() {
+                let Some(access) = self.objects[obj as usize].last else { continue };
+                if access.point != 0 && self.backtracked[thread] != access.point
+                    && !access.dpor.le(&th.dpor)
+                {
+                    self.backtracked[thread] = access.point;
+                    self.path.backtrack((access.point - 1) as usize, thread);
+                }
             }
+        }
+        // The panic state belongs to the host thread. Destructors still conflict
+        // with pending operations, but form one run with the last safe choice.
+        if std::thread::panicking() {
+            let me = self.current();
+            if !self.threads[me].can_run() {
+                return Err(format!("{} cannot block during unwinding", self.describe(me)));
+            }
+            self.record_access(me);
+            return Ok(false);
+        }
+        if let Some(found) = self.finding.take() {
+            return Err(found);
         }
         let mut initial = current.filter(|&it| self.threads[it].runnable());
         if initial.is_none() {
@@ -357,7 +371,6 @@ impl Runtime {
                 .filter(|&it| self.threads[it].runnable())
                 .min_by_key(|&it| self.threads[it].yields);
         }
-        let pos = self.path.pos();
         let mut marks = [Mark::Disabled; MAX_THREADS];
         for (thread, th) in self.threads.iter().enumerate() {
             marks[thread] = if Some(thread) == initial {
@@ -379,27 +392,39 @@ impl Runtime {
             return Err(self.deadlock());
         };
         self.active = Some(next);
-        if let Some(op) = self.threads[next].op {
-            let entry = &mut self.objects[op.obj as usize];
-            let th = &mut self.threads[next];
-            if let Some(access) = entry.dependent(op.kind) {
-                th.dpor.join(&access.dpor);
-            }
-            th.dpor.tick(next);
-            let access = Access { pos: pos as u32, dpor: th.dpor };
-            entry.last = Some(access);
-            if op.kind != Kind::Load {
-                entry.last_store = Some(access);
+        self.safe_point = self.path.pos() as u32;
+        self.record_access(next);
+        if let Some(previous) = current {
+            if self.threads[previous].state == State::Blocked(Wait::TimedPark) {
+                self.threads[previous].state = State::Runnable;
             }
         }
         let live = can_run(&self.threads);
         for (thread, th) in self.threads.iter_mut().enumerate() {
             th.behind &= !(1 << next);
-            if th.state == State::Yield && thread != next && th.behind & live == 0 {
+            if th.state == State::Yield && (thread == next || th.behind & live == 0) {
                 th.state = State::Runnable;
             }
         }
         Ok(current != Some(next))
+    }
+
+    fn record_access(&mut self, next: Tid) {
+        if let Some(op) = self.threads[next].op {
+            // Serialize reads conservatively too. Otherwise the last load can
+            // hide another thread's concurrent load from a subsequent writer.
+            let th = &mut self.threads[next];
+            for obj in op.objects() {
+                if let Some(access) = self.objects[obj as usize].last {
+                    th.dpor.join(&access.dpor);
+                }
+            }
+            th.dpor.tick(next);
+            let access = Access { point: self.safe_point, dpor: th.dpor };
+            for obj in op.objects() {
+                self.objects[obj as usize].last = Some(access);
+            }
+        }
     }
 
     fn deadlock(&self) -> String {
@@ -411,7 +436,7 @@ impl Runtime {
                 State::Blocked(Wait::Object(_)) => "waits for a lock or a once cell",
                 State::Blocked(Wait::Notify(_)) => "waits on a condition variable",
                 State::Blocked(Wait::Join(_)) => "joins a thread",
-                State::Blocked(Wait::Park) => "is parked",
+                State::Blocked(Wait::Park | Wait::TimedPark) => "is parked",
                 State::Runnable | State::Yield => "can run",
             };
             // alloc: a finding's or an error's text, made once, when the model stops
@@ -447,11 +472,8 @@ impl Runtime {
     pub(crate) fn block_others(&mut self, obj: u32, blocks: impl Fn(Kind) -> bool) {
         let me = self.current();
         for (thread, th) in self.threads.iter_mut().enumerate() {
-            if thread != me
-                && th.runnable()
-                && let Some(op) = th.op
-                && op.obj == obj
-                && blocks(op.kind)
+            if thread != me && th.runnable()
+                && th.op.is_some_and(|op| op.obj == obj && blocks(op.kind))
             {
                 th.state = State::Blocked(Wait::Object(obj));
             }
@@ -467,7 +489,7 @@ pub(crate) fn with<R>(f: impl FnOnce(&mut Runtime) -> R) -> Option<R> {
     }
     RT.with_borrow_mut(|rt| match rt {
         Some(rt) if rt.running && rt.active.is_some() => Some(f(rt)),
-        _ => None,
+        Some(_) | None => None,
     })
 }
 
@@ -479,11 +501,14 @@ pub(crate) fn explorer<R>(f: impl FnOnce(&mut Option<Box<Runtime>>) -> R) -> R {
 /// Records a finding and leaves the running thread for good: the explorer stops the execution
 /// and never resumes it.
 pub(crate) fn stop(found: String) -> ! {
+    // A failed operation requiring a result (e.g. a contended lock in
+    // Drop) cannot fabricate a guard or suspend the host's unwinding stack.
+    assert!(!std::thread::panicking(), "blaze-check: {found}");
     RT.with_borrow_mut(|rt| {
-        if let Some(rt) = rt
-            && rt.finding.is_none()
-        {
-            rt.finding = Some(found);
+        if let Some(rt) = rt {
+            if rt.finding.is_none() {
+                rt.finding = Some(found);
+            }
         }
     });
     coro::suspend();
@@ -536,28 +561,48 @@ pub(crate) fn op<R>(
     }
 }
 
-/// A schedule point with no operation: the thread blocks on `wait`, or yields, or ends.
-fn reschedule(f: impl FnOnce(&mut Runtime)) {
+/// A wait or yield. Return false when a destructor tried to block. Report
+/// that finding once the host can leave this stack without a second panic.
+fn reschedule(f: impl FnOnce(&mut Runtime)) -> bool {
     let switch = with(|rt| {
-        f(rt);
         let thread = rt.current();
+        let state = rt.threads[thread].state;
+        f(rt);
         rt.threads[thread].op = None;
-        rt.schedule()
+        if std::thread::panicking() && matches!(rt.threads[thread].state, State::Blocked(_)) {
+            rt.threads[thread].state = state;
+            if rt.finding.is_none() {
+                rt.finding = Some(format!("{} cannot block during unwinding", rt.describe(thread)));
+            }
+            return None;
+        }
+        Some(rt.schedule())
     })
     .expect("blaze-check: a model thread outside its model");
+    let Some(switch) = switch else { return false };
     go_on(switch);
+    true
 }
 
-/// Blocks the running thread on `wait` until another makes it runnable.
-pub(crate) fn block(wait: Wait) {
+/// Returns false if the wait was rejected during unwinding.
+pub(crate) fn block(wait: Wait) -> bool {
     reschedule(|rt| {
         let thread = rt.current();
         rt.threads[thread].state = State::Blocked(wait);
-    });
+    })
+}
+
+/// A predicate loop must let the destructor return so the explorer can
+/// report a rejected wait, even if the predicate still holds.
+pub(crate) fn wait_rejected() -> bool {
+    with(|rt| rt.finding.is_some()).unwrap_or(false)
 }
 
 pub(crate) fn yield_now(at: At) -> Option<()> {
     with(|_| ())?;
+    if std::thread::panicking() {
+        return Some(());
+    }
     reschedule(|rt| {
         rt.note(at, "yield");
         let thread = rt.current();
@@ -629,14 +674,18 @@ pub(crate) fn thread_end() {
 }
 
 /// Waits for `thread` to end; its events happen before the caller's next.
+/// A rejected wait cannot acquire the unfinished thread's clock.
 pub(crate) fn join(at: At, thread: Tid) -> Option<()> {
     with(|rt| rt.note(at, "join"))?;
-    reschedule(|rt| {
+    let joined = reschedule(|rt| {
         if rt.threads[thread].state != State::Terminated {
             let me = rt.current();
             rt.threads[me].state = State::Blocked(Wait::Join(thread as u8));
         }
     });
+    if !joined {
+        return None;
+    }
     with(|rt| {
         let me = rt.tick();
         let (clock, dpor) = (rt.threads[thread].clock, rt.threads[thread].dpor);
@@ -646,8 +695,8 @@ pub(crate) fn join(at: At, thread: Tid) -> Option<()> {
     Some(())
 }
 
-/// `thread::park`: consumes an unpark, or blocks until one. With `timed`, it may also return
-/// without one (a branch).
+/// A timed park races with unpark directly. Untimed parks explore one
+/// spurious return per thread, then require an actual token.
 pub(crate) fn park(at: At, timed: bool) -> Option<()> {
     let me = with(|rt| rt.current())?;
     let parked = op(
@@ -663,19 +712,45 @@ pub(crate) fn park(at: At, timed: bool) -> Option<()> {
                 return Ok(false);
             }
             if timed {
-                return rt.path.branch_spurious().map(|out| !out).map_err(|stuck| rt.stuck(stuck));
+                // Expire now, or give another runnable thread a free turn
+                // before the timeout becomes eligible to consume a token.
+                if !rt.threads.iter().enumerate().any(|(id, other)| id != me && other.runnable()) {
+                    return Ok(false);
+                }
+                return rt.path.branch_spurious().map(|expire| !expire).map_err(|s| rt.stuck(s));
+            }
+            if !rt.threads[me].park_spurious {
+                let spur = rt.path.branch_spurious().map_err(|stuck| rt.stuck(stuck))?;
+                if spur {
+                    rt.threads[me].park_spurious = true;
+                    return Ok(false);
+                }
             }
             Ok(true)
         },
     )?;
     if parked {
-        block(Wait::Park);
-        with(|rt| {
-            let th = &mut rt.threads[me];
-            th.token = false;
-            let unparked = th.unparked;
-            th.clock.join(&unparked);
-        });
+        if !block(if timed { Wait::TimedPark } else { Wait::Park }) {
+            return Some(());
+        }
+        // A second unpark can coalesce with the first or arrive after
+        // consumption and supply a token to the next park.
+        op(
+            at,
+            "park (consume)",
+            |_| Ok(Op { obj: park_object(me), kind: Kind::Opaque }),
+            |rt| {
+                let th = &mut rt.threads[me];
+                if !th.token {
+                    assert!(timed, "blaze-check: resumed park without a token");
+                    return Ok(());
+                }
+                th.token = false;
+                th.clock.join(&th.unparked);
+                Ok(())
+            },
+        )
+        .expect("blaze-check: a parked thread left its model");
     }
     Some(())
 }
@@ -684,7 +759,7 @@ pub(crate) fn park(at: At, timed: bool) -> Option<()> {
 pub(crate) fn unpark(at: At, thread: Tid, epoch: u64) -> Option<()> {
     let current = with(|rt| rt.epoch == epoch && thread < rt.threads.len())?;
     if !current {
-        return Some(());
+        stop(String::from("unpark of a thread from another execution"));
     }
     op(
         at,
@@ -696,9 +771,12 @@ pub(crate) fn unpark(at: At, thread: Tid, epoch: u64) -> Option<()> {
             let th = &mut rt.threads[thread];
             th.unparked.join(&clock);
             match th.state {
-                State::Blocked(Wait::Park) => th.state = State::Runnable,
+                State::Blocked(Wait::Park | Wait::TimedPark) => {
+                    th.token = true;
+                    th.state = State::Runnable;
+                }
                 State::Terminated => {}
-                _ => th.token = true,
+                State::Runnable | State::Yield | State::Blocked(_) => th.token = true,
             }
             Ok(())
         },

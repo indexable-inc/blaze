@@ -86,13 +86,27 @@ impl<T> OnceLock<T> {
                 Some(Found::Done) => return self.done(),
                 Some(Found::Run) => {
                     let f = f.take().expect("an initializer runs once");
-                    if self.cell.set(f()).is_err() {
+                    let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(f));
+                    // A concurrent get can still see an empty cell after the last
+                    // operation of the initializer and before publication.
+                    rt::op(
+                        at,
+                        "OnceLock::finish",
+                        |rt| Ok(Op { obj: self.object(rt), kind: Kind::Opaque }),
+                        |rt| {
+                            let obj = self.object(rt);
+                            rt.once_finish(obj, result.is_ok());
+                            Ok(())
+                        },
+                    )
+                    .expect("blaze-check: an initializer left its model");
+                    let value = match result {
+                        Ok(value) => value,
+                        Err(payload) => std::panic::resume_unwind(payload),
+                    };
+                    if self.cell.set(value).is_err() {
                         panic!("blaze-check: a once cell was set while the model initialized it");
                     }
-                    rt::with(|rt| {
-                        let obj = self.object(rt);
-                        rt.once_done(obj);
-                    });
                     return self.done();
                 }
                 // Another thread initializes it: this one waited, and looks again.
@@ -125,20 +139,23 @@ impl<T> From<T> for OnceLock<T> {
 
 impl<T: Clone> Clone for OnceLock<T> {
     fn clone(&self) -> OnceLock<T> {
-        // clone: `OnceLock::clone` clones the value, as std's does
-        OnceLock { id: Id::new(0), cell: self.cell.clone() }
+        match self.get() {
+            Some(value) => OnceLock::from(value.clone()),
+            None => OnceLock::new(),
+        }
     }
 }
 
 impl<T: fmt::Debug> fmt::Debug for OnceLock<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let _ = self.get();
         fmt::Debug::fmt(&self.cell, f)
     }
 }
 
 impl<T: PartialEq> PartialEq for OnceLock<T> {
     fn eq(&self, other: &OnceLock<T>) -> bool {
-        self.cell == other.cell
+        self.get() == other.get()
     }
 }
 

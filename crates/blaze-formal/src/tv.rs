@@ -14,18 +14,23 @@
 #![blaze::sans_io]
 
 use blaze_blake3::Hasher;
+use blaze_own::cap::{BTreeMap, CompactVec};
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Alloc, DropWith, LinearGuard, cap::CompactVec};
+use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_text::{Put, Show, Writes};
 
 use crate::error::ProofDigest;
 use crate::plant::FormalPlant;
 
-const DOMAIN_TV_IR: &str = "blaze-formal v1 tv-ir";
-const DOMAIN_TV_PROOF: &str = "blaze-formal v1 tv-validated-transform";
+const DOMAIN_TV_IR: &str = "blaze-formal v2 tv-ir";
+const DOMAIN_TV_PROOF: &str = "blaze-formal v2 tv-validated-transform";
 
 /// Maximum symbolic branch depth explored in a CFG (rule 18 bounded-progress).
 pub const MAX_CFG_DEPTH: u16 = 32;
+
+// Depth alone permits billions of paths through a small DAG. Charge the shared
+// budget for block visits, instructions, normalization and implication work.
+const MAX_SYMBOLIC_WORK: usize = 1 << 20;
 
 /// SSA value index inside a [`FuncIr`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Debug)]
@@ -155,7 +160,7 @@ pub enum TvRejection {
     ArityMismatch { before: u16, after: u16 },
     /// Malformed block, terminator, or out-of-range SSA value reference.
     InvalidIr,
-    /// CFG path depth exceeded [`MAX_CFG_DEPTH`].
+    /// CFG path depth or aggregate symbolic work limit exceeded.
     DepthExceeded,
     /// Target can trigger UB/Poison on an input where source is defined.
     IntroducedUb,
@@ -175,7 +180,7 @@ impl Show for TvRejection {
                 out.str("malformed SSA/CFG IR");
             }
             TvRejection::DepthExceeded => {
-                out.str("CFG validation depth exceeded");
+                out.str("symbolic validation depth or work limit exceeded");
             }
             TvRejection::IntroducedUb => {
                 out.str("transformation introduced UB/Poison on defined inputs");
@@ -198,9 +203,9 @@ struct SymId(u32);
 enum SymNode {
     Param(u16),
     Const(i64),
-    /// Linear term `coeff * base` (used inside canonical `Add` / strength reduction).
+    /// Interned conjunction. Only guard links reference this variant.
+    Guard { parent: Option<SymId>, cond: SymId, nonzero: bool },
     Add(SymId, SymId),
-    Sub(SymId, SymId),
     Mul(SymId, SymId),
     SDiv(SymId, SymId),
     Shl(SymId, SymId),
@@ -233,11 +238,10 @@ enum UbPred {
 }
 
 /// Path-guarded UB obligation: active only when all `guard` literals hold.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 struct GuardedUb {
-    /// Active only if `cond` equals `expect_nonzero` (`None` = unguarded / unconditional).
-    guard: Option<(SymId, bool)>,
     pred: UbPred,
+    guard: Option<SymId>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -249,15 +253,54 @@ struct LinearTerm {
 #[blaze::linear]
 struct SymPool {
     nodes: CompactVec<SymNode>,
+    ids: BTreeMap<SymNode, SymId>,
+    remaining: usize,
 }
 
 impl SymPool {
     fn new() -> SymPool {
-        SymPool { nodes: CompactVec::new() }
+        SymPool { nodes: CompactVec::new(), ids: BTreeMap::new(), remaining: MAX_SYMBOLIC_WORK }
+    }
+
+    fn charge(&mut self, amount: usize) -> Result<(), TvRejection> {
+        self.remaining = self.remaining.checked_sub(amount).ok_or(TvRejection::DepthExceeded)?;
+        Ok(())
+    }
+
+    fn literal(&mut self, mut guard: Option<SymId>, key: SymId) -> Result<Option<bool>, TvRejection> {
+        while let Some(id) = guard {
+            self.charge(1)?;
+            let Some(SymNode::Guard { parent, cond, nonzero }) = self.get(id) else {
+                return Err(TvRejection::InvalidIr);
+            };
+            if cond == key {
+                return Ok(Some(nonzero));
+            }
+            guard = parent;
+        }
+        Ok(None)
+    }
+
+    /// A source obligation applies whenever the target path contains all its literals.
+    fn covers(&mut self, mut src: Option<SymId>, dst: Option<SymId>) -> Result<bool, TvRejection> {
+        while let Some(id) = src {
+            if src == dst {
+                return Ok(true);
+            }
+            self.charge(1)?;
+            let Some(SymNode::Guard { parent, cond, nonzero }) = self.get(id) else {
+                return Err(TvRejection::InvalidIr);
+            };
+            if self.literal(dst, cond)? != Some(nonzero) {
+                return Ok(false);
+            }
+            src = parent;
+        }
+        Ok(true)
     }
 
     fn get(&self, id: SymId) -> Option<SymNode> {
-        let idx = usize::try_from(id.0).ok()?;
+        let Ok(idx) = usize::try_from(id.0) else { return None };
         self.nodes.as_slice().get(idx).copied()
     }
 
@@ -265,18 +308,16 @@ impl SymPool {
         &mut self,
         node: SymNode,
     ) -> Result<SymId, TvRejection> using alloc: Alloc<'_> {
-        let slice = self.nodes.as_slice();
-        let mut i = 0usize;
-        while i < slice.len() {
-            if slice.get(i) == Some(&node) {
-                let id = u32::try_from(i).map_err(|_| TvRejection::AllocFailure)?;
-                return Ok(SymId(id));
-            }
-            i += 1;
+        self.charge(1)?;
+        if let Some(&id) = self.ids.get(&node) {
+            return Ok(id);
         }
-        let id = u32::try_from(self.nodes.len()).map_err(|_| TvRejection::AllocFailure)?;
+        let id = SymId(u32::try_from(self.nodes.len()).map_err(|_| TvRejection::DepthExceeded)?);
         self.nodes.try_push(node).map_err(|_| TvRejection::AllocFailure)?;
-        Ok(SymId(id))
+        if self.ids.try_insert(node, id).map_err(|_| TvRejection::AllocFailure)?.is_some() {
+            return Err(TvRejection::InvalidIr);
+        }
+        Ok(id)
     }
 
     fn mk_const(
@@ -291,18 +332,29 @@ impl SymPool {
         Some(v)
     }
 
+    fn shift(&self, id: SymId) -> Option<i64> {
+        let shift = self.as_const(id)?;
+        if !(0..64).contains(&shift) {
+            return None;
+        }
+        Some(shift)
+    }
+
     /// Collects `id` into an additive linear combination `const_part + sum(coeff_i * base_i)`.
     fn collect_linear(
-        &self,
+        &mut self,
         id: SymId,
         scale: i64,
         const_acc: &mut i64,
         terms: &mut CompactVec<LinearTerm>,
         depth: u8,
     ) -> Result<(), TvRejection> using alloc: Alloc<'_> {
+        self.charge(1 + terms.len())?;
         if scale == 0 {
             return Ok(());
         }
+        // Treat deeper subexpressions as opaque atoms, retaining their exact
+        // identity and coefficient. No instruction or UB obligation is skipped.
         if depth > 12 {
             return add_linear_term(terms, id, scale);
         }
@@ -315,10 +367,6 @@ impl SymPool {
                 self.collect_linear(a, scale, const_acc, terms, depth + 1)?;
                 self.collect_linear(b, scale, const_acc, terms, depth + 1)
             }
-            Some(SymNode::Sub(a, b)) => {
-                self.collect_linear(a, scale, const_acc, terms, depth + 1)?;
-                self.collect_linear(b, scale.wrapping_neg(), const_acc, terms, depth + 1)
-            }
             Some(SymNode::Mul(a, b)) => {
                 if let Some(c) = self.as_const(a) {
                     self.collect_linear(b, scale.wrapping_mul(c), const_acc, terms, depth + 1)
@@ -329,11 +377,8 @@ impl SymPool {
                 }
             }
             Some(SymNode::Shl(a, b)) => {
-                if let Some(sh) = self.as_const(b)
-                    && (0..64).contains(&sh)
-                    && let Ok(sh_u32) = u32::try_from(sh)
-                {
-                    let factor = 1i64.wrapping_shl(sh_u32);
+                if let Some(sh) = self.shift(b) {
+                    let factor = 1i64 << sh;
                     return self.collect_linear(
                         a,
                         scale.wrapping_mul(factor),
@@ -344,8 +389,8 @@ impl SymPool {
                 }
                 add_linear_term(terms, id, scale)
             }
-            None
-            | Some(
+            None | Some(SymNode::Guard { .. }) => Err(TvRejection::InvalidIr),
+            Some(
                 SymNode::Param(_)
                 | SymNode::SDiv(..)
                 | SymNode::AShr(..)
@@ -369,9 +414,7 @@ impl SymPool {
         let len = terms.len();
         let mut i = 0usize;
         while i < len {
-            let Some(t) = terms.as_slice().get(i).copied() else {
-                break;
-            };
+            let t = terms.as_slice().get(i).copied().ok_or(TvRejection::InvalidIr)?;
             if t.coeff != 0 {
                 let scaled = if t.coeff == 1 {
                     t.base
@@ -480,13 +523,10 @@ impl SymPool {
         a: SymId,
         b: SymId,
     ) -> Result<SymId, TvRejection> using alloc: Alloc<'_> {
-        if let Some(sh) = self.as_const(b)
-            && (0..64).contains(&sh)
-            && let Ok(sh_u32) = u32::try_from(sh)
-        {
+        if let Some(sh) = self.shift(b) {
             // Canonicalize `a << k` to `a * (1 << k)` so strength reduction `x * 8 <-> x << 3`
             // and `(x << 1) + x <-> x * 3` normalize to identical canonical forms!
-            let factor = 1i64.wrapping_shl(sh_u32);
+            let factor = 1i64 << sh;
             let f_id = self.mk_const(factor)?;
             return self.mk_mul(a, f_id);
         }
@@ -498,11 +538,8 @@ impl SymPool {
         a: SymId,
         b: SymId,
     ) -> Result<SymId, TvRejection> using alloc: Alloc<'_> {
-        if let (Some(x), Some(sh)) = (self.as_const(a), self.as_const(b))
-            && (0..64).contains(&sh)
-            && let Ok(sh_u32) = u32::try_from(sh)
-        {
-            return self.mk_const(x.wrapping_shr(sh_u32));
+        if let (Some(x), Some(sh)) = (self.as_const(a), self.shift(b)) {
+            return self.mk_const(x >> sh);
         }
         if self.as_const(b) == Some(0) {
             return Ok(a);
@@ -518,11 +555,10 @@ impl SymPool {
         if self.as_const(b) == Some(1) {
             return Ok(a);
         }
-        if let (Some(x), Some(y)) = (self.as_const(a), self.as_const(b))
-            && y != 0
-            && !(x == i64::MIN && y == -1)
-        {
-            return self.mk_const(x / y);
+        if let (Some(x), Some(y)) = (self.as_const(a), self.as_const(b)) {
+            if let Some(q) = x.checked_div(y) {
+                return self.mk_const(q);
+            }
         }
         self.intern(SymNode::SDiv(a, b))
     }
@@ -625,19 +661,63 @@ impl SymPool {
         self.intern(SymNode::CmpEq(lo, hi))
     }
 
+    fn simplify_under_guard(
+        &mut self,
+        guard: Option<SymId>,
+        id: SymId,
+        depth: u16,
+    ) -> Result<SymId, TvRejection> using alloc: Alloc<'_> {
+        if depth >= MAX_CFG_DEPTH {
+            return Ok(id);
+        }
+        self.charge(1)?;
+        let Some(SymNode::Select { cond, then_val, else_val }) = self.get(id) else {
+            return Ok(id);
+        };
+        if let Some(c) = self.as_const(cond) {
+            let branch = if c != 0 { then_val } else { else_val };
+            return self.simplify_under_guard(guard, branch, depth + 1);
+        }
+        if let Some(nonzero) = self.literal(guard, cond)? {
+            let branch = if nonzero { then_val } else { else_val };
+            return self.simplify_under_guard(guard, branch, depth + 1);
+        }
+        let yes = self.intern(SymNode::Guard { parent: guard, cond, nonzero: true })?;
+        let no = self.intern(SymNode::Guard { parent: guard, cond, nonzero: false })?;
+        let st = self.simplify_under_guard(Some(yes), then_val, depth + 1)?;
+        let se = self.simplify_under_guard(Some(no), else_val, depth + 1)?;
+        if st == se {
+            return Ok(st);
+        }
+        self.intern(SymNode::Select { cond, then_val: st, else_val: se })
+    }
+
     fn mk_select(
         &mut self,
+        guard: Option<SymId>,
         cond: SymId,
         then_val: SymId,
         else_val: SymId,
     ) -> Result<SymId, TvRejection> using alloc: Alloc<'_> {
         if then_val == else_val {
-            return Ok(then_val);
+            return self.simplify_under_guard(guard, then_val, 0);
         }
         if let Some(c) = self.as_const(cond) {
-            return Ok(if c != 0 { then_val } else { else_val });
+            let branch = if c != 0 { then_val } else { else_val };
+            return self.simplify_under_guard(guard, branch, 0);
         }
-        self.intern(SymNode::Select { cond, then_val, else_val })
+        if let Some(nonzero) = self.literal(guard, cond)? {
+            let branch = if nonzero { then_val } else { else_val };
+            return self.simplify_under_guard(guard, branch, 0);
+        }
+        let yes = self.intern(SymNode::Guard { parent: guard, cond, nonzero: true })?;
+        let no = self.intern(SymNode::Guard { parent: guard, cond, nonzero: false })?;
+        let st = self.simplify_under_guard(Some(yes), then_val, 0)?;
+        let se = self.simplify_under_guard(Some(no), else_val, 0)?;
+        if st == se {
+            return Ok(st);
+        }
+        self.intern(SymNode::Select { cond, then_val: st, else_val: se })
     }
 }
 
@@ -661,10 +741,7 @@ fn push_ub(
     ubs: &mut CompactVec<GuardedUb>,
     item: GuardedUb,
 ) -> Result<(), TvRejection> using alloc: Alloc<'_> {
-    if !ubs.as_slice().contains(&item) {
-        ubs.try_push(item).map_err(|_| TvRejection::AllocFailure)?;
-    }
-    Ok(())
+    ubs.try_push(item).map_err(|_| TvRejection::AllocFailure)
 }
 
 /// Symbolically evaluates a [`FuncIr`] into its canonical return [`SymId`] and set of
@@ -673,7 +750,7 @@ fn lower_cfg(
     ir: &FuncIr<'_>,
     block_id: BlockId,
     depth: u16,
-    active_guard: Option<(SymId, bool)>,
+    active_guard: Option<SymId>,
     env: &mut CompactVec<Option<SymId>>,
     pool: &mut SymPool,
     ubs: &mut CompactVec<GuardedUb>,
@@ -688,52 +765,53 @@ fn lower_cfg(
         return Err(TvRejection::InvalidIr);
     }
 
+    pool.charge(1)?;
+    pool.charge(usize::from(block.inst_len))?;
     let mut i = start;
     while i < end {
         let &op = ir.insts.get(i).ok_or(TvRejection::InvalidIr)?;
         let sym = eval_sym_op(op, ir.param_count, active_guard, env.as_slice(), pool, ubs)?;
-        if let Some(slot) = env.as_mut_slice().get_mut(i) {
-            *slot = Some(sym);
-        } else {
+        let slot = env.as_mut_slice().get_mut(i).ok_or(TvRejection::InvalidIr)?;
+        if slot.replace(sym).is_some() {
             return Err(TvRejection::InvalidIr);
         }
         i += 1;
     }
 
-    match block.term {
+    let result = match block.term {
         Terminator::Return(val_id) => lookup_val(env.as_slice(), val_id),
         Terminator::Jump(next_bb) => {
             lower_cfg(ir, next_bb, depth + 1, active_guard, env, pool, ubs)
         }
         Terminator::Branch { cond, then_bb, else_bb } => {
             let cond_sym = lookup_val(env.as_slice(), cond)?;
-            if let Some(c) = pool.as_const(cond_sym) {
-                let target = if c != 0 { then_bb } else { else_bb };
-                return lower_cfg(ir, target, depth + 1, active_guard, env, pool, ubs);
+            let decision = if then_bb == else_bb {
+                Some(true)
+            } else if let Some(c) = pool.as_const(cond_sym) {
+                Some(c != 0)
+            } else {
+                pool.literal(active_guard, cond_sym)?
+            };
+            if let Some(nonzero) = decision {
+                let target = if nonzero { then_bb } else { else_bb };
+                lower_cfg(ir, target, depth + 1, active_guard, env, pool, ubs)
+            } else {
+                let yes = pool.intern(SymNode::Guard {
+                    parent: active_guard, cond: cond_sym, nonzero: true,
+                })?;
+                let no = pool.intern(SymNode::Guard {
+                    parent: active_guard, cond: cond_sym, nonzero: false,
+                })?;
+                let then_ret = lower_cfg(ir, then_bb, depth + 1, Some(yes), env, pool, ubs)?;
+                let else_ret = lower_cfg(ir, else_bb, depth + 1, Some(no), env, pool, ubs)?;
+                pool.mk_select(active_guard, cond_sym, then_ret, else_ret)
             }
-            // Check if active guard already settles `cond_sym`.
-            if let Some((g_sym, g_nz)) = active_guard
-                && g_sym == cond_sym
-            {
-                let target = if g_nz { then_bb } else { else_bb };
-                return lower_cfg(ir, target, depth + 1, active_guard, env, pool, ubs);
-            }
-
-            // Snapshot env for the else branch so branch-local SSA defs don't collide.
-            let mut else_env = LinearGuard::new(
-                env.try_clone_in().map_err(|_| TvRejection::AllocFailure)?,
-                move |v: CompactVec<Option<SymId>>| v.drop_with(alloc),
-            );
-
-            let then_guard = Some((cond_sym, true));
-            let else_guard = Some((cond_sym, false));
-            let then_ret =
-                lower_cfg(ir, then_bb, depth + 1, then_guard, env, pool, ubs)?;
-            let else_ret =
-                lower_cfg(ir, else_bb, depth + 1, else_guard, &mut else_env, pool, ubs)?;
-            pool.mk_select(cond_sym, then_ret, else_ret)
         }
-    }
+    }?;
+    // Undo just this block's definitions before exploring its sibling. Errors
+    // abort the entire walk, so only successful exits need to restore slots.
+    env.as_mut_slice().get_mut(start..end).ok_or(TvRejection::InvalidIr)?.fill(None);
+    Ok(result)
 }
 
 fn lookup_val(env: &[Option<SymId>], id: ValId) -> Result<SymId, TvRejection> {
@@ -746,7 +824,7 @@ fn lookup_val(env: &[Option<SymId>], id: ValId) -> Result<SymId, TvRejection> {
 fn eval_sym_op(
     op: IrOp,
     param_count: u16,
-    active_guard: Option<(SymId, bool)>,
+    active_guard: Option<SymId>,
     env: &[Option<SymId>],
     pool: &mut SymPool,
     ubs: &mut CompactVec<GuardedUb>,
@@ -915,7 +993,7 @@ fn eval_sym_op(
             let sc = lookup_val(env, cond)?;
             let st = lookup_val(env, then_val)?;
             let se = lookup_val(env, else_val)?;
-            pool.mk_select(sc, st, se)
+            pool.mk_select(active_guard, sc, st, se)
         }
         IrOp::AssumeNonZero(v) => {
             let sv = lookup_val(env, v)?;
@@ -936,32 +1014,81 @@ fn eval_sym_op(
     }
 }
 
-/// Checks whether a target UB obligation `t_ub` is already implied by `src_ubs`.
-///
-/// An unguarded source obligation implies both unguarded and guarded target obligations with the
-/// same predicate; a guarded source obligation implies only a target obligation with the same
-/// guard; unconditional `AlwaysUb` in source implies any target obligation.
-fn ub_implied_by_source(t_ub: GuardedUb, src_ubs: &[GuardedUb]) -> bool {
-    for &s_ub in src_ubs {
-        let guard_covers = match (s_ub.guard, t_ub.guard) {
-            (None, _) => true,
-            (Some(sg), Some(tg)) => sg == tg,
-            (Some(_), None) => false,
-        };
-        if !guard_covers {
-            continue;
-        }
-        if s_ub.pred == UbPred::AlwaysUb || s_ub.pred == t_ub.pred {
-            return true;
-        }
-        // `DivSafe(_, d)` implies `NonZero(d)`.
-        if let (UbPred::DivSafe(_, d), UbPred::NonZero(nd)) = (s_ub.pred, t_ub.pred)
-            && d == nd
-        {
-            return true;
+/// Source obligations are sorted by predicate, then guard. Only matching
+/// predicates, unconditional UB and division-implied nonzero facts matter.
+fn ub_implied_by_source(
+    target: GuardedUb,
+    source: &[GuardedUb],
+    pool: &mut SymPool,
+) -> Result<bool, TvRejection> {
+    if let UbPred::NonZero(id) = target.pred {
+        if pool.literal(target.guard, id)? == Some(true) {
+            return Ok(true);
         }
     }
-    false
+    for pred in [target.pred, UbPred::AlwaysUb] {
+        if source.binary_search(&GuardedUb { guard: target.guard, pred }).is_ok() {
+            return Ok(true);
+        }
+        let start = source.partition_point(|item| item.pred < pred);
+        for item in source.iter().skip(start) {
+            if item.pred != pred {
+                break;
+            }
+            if pool.covers(item.guard, target.guard)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// All IDs are u16. Reject ambiguous or truncated lengths before allocating
+/// environments and validate even branch destinations pruned by folding.
+fn valid_structure(ir: &FuncIr<'_>) -> bool {
+    let valid_block = |id: BlockId| usize::from(id.0) < ir.blocks.len();
+    if !valid_block(ir.entry)
+        || ir.blocks.len().saturating_sub(1) > usize::from(u16::MAX)
+        || ir.insts.len().saturating_sub(1) > usize::from(u16::MAX)
+    {
+        return false;
+    }
+    let valid_value = |id: ValId| usize::from(id.0) < ir.insts.len();
+    for &op in ir.insts {
+        let valid_op = match op {
+            IrOp::Param(p) => p < ir.param_count,
+            IrOp::Const(_) => true,
+            IrOp::Add(a, b) | IrOp::AddNsw(a, b)
+            | IrOp::Sub(a, b) | IrOp::SubNsw(a, b)
+            | IrOp::Mul(a, b) | IrOp::MulNsw(a, b)
+            | IrOp::SDiv(a, b) | IrOp::Shl(a, b) | IrOp::AShr(a, b)
+            | IrOp::BitAnd(a, b) | IrOp::BitOr(a, b) | IrOp::BitXor(a, b)
+            | IrOp::CmpLt(a, b) | IrOp::CmpEq(a, b) => valid_value(a) && valid_value(b),
+            IrOp::Select { cond, then_val, else_val } => {
+                valid_value(cond) && valid_value(then_val) && valid_value(else_val)
+            }
+            IrOp::AssumeNonZero(v) => valid_value(v),
+        };
+        if !valid_op {
+            return false;
+        }
+    }
+    for block in ir.blocks {
+        let Some(end) = usize::from(block.inst_start).checked_add(usize::from(block.inst_len)) else {
+            return false;
+        };
+        let valid_term = match block.term {
+            Terminator::Return(v) => valid_value(v),
+            Terminator::Jump(b) => valid_block(b),
+            Terminator::Branch { cond, then_bb, else_bb } => {
+                valid_value(cond) && valid_block(then_bb) && valid_block(else_bb)
+            }
+        };
+        if end > ir.insts.len() || !valid_term {
+            return false;
+        }
+    }
+    true
 }
 
 /// Validates that `after` refines `before` and returns a BLAKE3-sealed Rule-74
@@ -987,7 +1114,13 @@ pub fn validate_transform_planted(
         });
     }
 
-    let mut pool = LinearGuard::new(SymPool::new(), move |p: SymPool| p.nodes.drop_with(alloc));
+    if !valid_structure(before) || !valid_structure(after) {
+        return Err(TvRejection::InvalidIr);
+    }
+    let mut pool = LinearGuard::new(SymPool::new(), move |p: SymPool| {
+        p.nodes.drop_with(alloc);
+        p.ids.drop_with(alloc);
+    });
 
     let mut src_env = LinearGuard::new(
         CompactVec::try_from_elem(None, before.insts.len()).map_err(|_| TvRejection::AllocFailure)?,
@@ -1033,9 +1166,17 @@ pub fn validate_transform_planted(
 
     if !source_always_ub {
         // 1. UB refinement: every UB obligation of `after` must be implied by `before`.
-        if !plant.has(FormalPlant::SkipTvUbRefinementCheck) {
+        if !cfg!(test) || !plant.has(FormalPlant::SkipTvUbRefinementCheck) {
+            // DivSafe(_, d) also proves NonZero(d) under exactly the same path.
+            for i in 0..src_ubs.len() {
+                let item = *src_ubs.as_slice().get(i).ok_or(TvRejection::InvalidIr)?;
+                if let UbPred::DivSafe(_, d) = item.pred {
+                    push_ub(&mut src_ubs, GuardedUb { guard: item.guard, pred: UbPred::NonZero(d) })?;
+                }
+            }
+            src_ubs.as_mut_slice().sort_unstable();
             for &t_ub in dst_ubs.as_slice() {
-                if !ub_implied_by_source(t_ub, src_ubs.as_slice()) {
+                if !ub_implied_by_source(t_ub, src_ubs.as_slice(), &mut pool)? {
                     return Err(TvRejection::IntroducedUb);
                 }
             }
@@ -1059,7 +1200,7 @@ pub fn eval_ir(
     ir: &FuncIr<'_>,
     args: &[i64],
 ) -> EvalOutcome using alloc: Alloc<'_> {
-    if args.len() != usize::from(ir.param_count) {
+    if args.len() != usize::from(ir.param_count) || !valid_structure(ir) {
         return EvalOutcome::Invalid;
     }
     let Ok(vec) = CompactVec::try_from_elem(None, ir.insts.len()) else {
@@ -1219,8 +1360,11 @@ pub fn eval_ir(
                     x
                 }
             };
-            if let Some(slot) = vals.as_mut_slice().get_mut(idx) {
-                *slot = Some(computed);
+            let Some(slot) = vals.as_mut_slice().get_mut(idx) else {
+                return EvalOutcome::Invalid;
+            };
+            if slot.replace(computed).is_some() {
+                return EvalOutcome::Invalid;
             }
             idx += 1;
         }
@@ -1257,11 +1401,11 @@ pub fn digest_ir(ir: &FuncIr<'_>) -> ProofDigest {
     let mut h = Hasher::new_derive_key(DOMAIN_TV_IR);
     h.update(&ir.param_count.to_le_bytes());
     h.update(&ir.entry.0.to_le_bytes());
-    h.update(&(u32::try_from(ir.insts.len()).unwrap_or(u32::MAX)).to_le_bytes());
+    h.update(&(u64::try_from(ir.insts.len()).unwrap_or(u64::MAX)).to_le_bytes());
     for &op in ir.insts {
         hash_op(&mut h, op);
     }
-    h.update(&(u32::try_from(ir.blocks.len()).unwrap_or(u32::MAX)).to_le_bytes());
+    h.update(&(u64::try_from(ir.blocks.len()).unwrap_or(u64::MAX)).to_le_bytes());
     for &b in ir.blocks {
         h.update(&b.inst_start.to_le_bytes());
         h.update(&b.inst_len.to_le_bytes());

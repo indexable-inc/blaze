@@ -82,6 +82,7 @@ impl Builder {
             !coro::inside() && rt::explorer(|rt| rt.is_none()),
             "blaze-check: `model` called inside a model"
         );
+        assert!(self.replay.is_some() || self.random != Some(0), "blaze-check: zero random runs");
         let _one = MODELS.lock();
         // dyn: the test's closure, once per model (`coro::Job::Main`).
         let main: Rc<dyn Fn()> = Rc::new(move || {
@@ -89,7 +90,7 @@ impl Builder {
             rt::thread_end();
         });
         let _host = coro::Host::new();
-        let mut threads: Vec<Coroutine> = Vec::with_capacity(self.max_threads);
+        let mut threads: Vec<Coroutine> = Vec::with_capacity(self.max_threads.min(MAX_THREADS));
         let (mode, mut seeds) = match (&self.replay, self.random) {
             (Some(_), _) => ("replay", None),
             (None, Some(_)) => ("random", Some(Rng::new(self.seed))),
@@ -117,6 +118,16 @@ impl Builder {
             }
             executions += 1;
             let found = execute(&mut threads, coro::Job::Main(Rc::clone(&main)), self.stack_size);
+            if self.replay.is_some() {
+                rt::explorer(|rt| {
+                    let path = &installed(rt).path;
+                    assert!(
+                        path.replay_complete(),
+                        "blaze-check: CHECK_REPLAY diverged at branch {} of {}: {:?}",
+                        path.pos(), path.len(), found
+                    );
+                });
+            }
             if let Some(found) = found {
                 let report =
                     rt::explorer(|rt| report(installed(rt), &found, executions, mode, run_seed));
@@ -216,7 +227,13 @@ fn execute(threads: &mut Vec<Coroutine>, main: coro::Job, stack: usize) -> Optio
         match threads[active].resume() {
             (_, Ran::Suspended | Ran::Finished(Ok(()))) => {}
             (last, Ran::Finished(Err(panic))) => {
-                let thread = rt::explorer(|rt| installed(rt).describe(last));
+                let (thread, deferred) = rt::explorer(|rt| {
+                    let rt = installed(rt);
+                    (rt.describe(last), rt.finding.take())
+                });
+                if let Some(found) = deferred {
+                    return Some(format!("{found} (original panic: {})", message(&*panic)));
+                }
                 // alloc: a finding's or an error's text, made once, when the model stops
                 return Some(format!("{thread} panicked: {}", message(&*panic)));
             }
@@ -245,7 +262,7 @@ fn report(rt: &Runtime, found: &str, execution: u64, mode: &str, seed: u64) -> S
     // alloc: a finding's or an error's text, made once, when the model stops
     out.push_str(&format!(
         "\n  seed {seed}, schedule {schedule}\n  replay it with CHECK_REPLAY={schedule} \
-         (a digit per thread switch, a letter per store a load reads, +/- per timed wait)"
+         (a digit per thread switch, a letter per read or waiter choice, +/- per spurious wake choice, ! at a branch limit)"
     ));
     out
 }

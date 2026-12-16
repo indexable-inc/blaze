@@ -95,7 +95,37 @@ impl<A: Allocator> CausalGraph<A> {
 
     /// Row for `task_idx`, or `None` if out of range.
     pub fn row(&self, task_idx: u32) -> Option<&CausalRow<A>> {
-        self.rows.get(task_idx.widen_to::<usize>())
+        self.rows.get(task_idx.widen_to::<usize>()).filter(|row| row.task_idx == task_idx)
+    }
+
+    // Imported rows can bypass attribution. A strict depth decrease proves termination,
+    // even when the supplied parent pointers contain cycles.
+    fn attributed_parent(&self, node: usize) -> Option<usize> {
+        let row = &self.rows[node];
+        let parent = valid_parent(row.parent_idx, node, self.len())?;
+        let ancestor = &self.rows[parent];
+        if row.task_idx.widen_to::<usize>() == node
+            && ancestor.task_idx.widen_to::<usize>() == parent
+            && row.root_idx == ancestor.root_idx
+            && row.depth.checked_sub(1) == Some(ancestor.depth)
+        {
+            Some(parent)
+        } else {
+            None
+        }
+    }
+
+    fn has_rooted_path(&self, task_idx: u32) -> bool {
+        let Some(start) = self.row(task_idx) else { return false };
+        if start.depth.widen_to::<usize>() >= self.len() {
+            return false;
+        }
+        let mut node = task_idx.widen_to::<usize>();
+        while let Some(parent) = self.attributed_parent(node) {
+            node = parent;
+        }
+        let root = &self.rows[node];
+        root.parent_idx < 0 && root.depth == 0 && root.root_idx == root.task_idx
     }
 
     /// Allocator backing this graph's buffers.
@@ -219,8 +249,10 @@ impl<A: Allocator + Copy> CausalGraph<A> {
         }
 
         let mut roots = Vec::new_in(alloc);
-        for row in self.rows.iter() {
-            if row.parent_idx < 0 {
+        for (i, row) in self.rows.iter().enumerate() {
+            if row.parent_idx < 0 && row.task_idx.widen_to::<usize>() == i
+                && self.has_rooted_path(row.task_idx)
+            {
                 roots.push(RootAttribution {
                     root_idx: row.task_idx,
                     task_id: row.task_id,
@@ -336,20 +368,17 @@ impl<A: Allocator + Copy> CausalGraph<A> {
 
     /// Returns the exact `[root, hop1, ..., task]` causal chain leading to `task_idx`.
     ///
-    /// Returns an empty vector if `task_idx` is out of range. Walk length is strictly bounded by
+    /// Returns an empty vector for missing tasks or malformed chains. Walk length is bounded by
     /// `self.len()`.
     pub fn shortest_path_to(&self, task_idx: u32) -> Vec<CausalHop<A>, A> {
         let alloc = *self.rows.allocator();
-        let n = self.rows.len();
-        let start = task_idx.widen_to::<usize>();
-        if start >= n {
+        if !self.has_rooted_path(task_idx) {
             return Vec::new_in(alloc);
         }
 
         let mut hops = Vec::new_in(alloc);
-        let mut cur = start;
-        let mut steps = 0usize;
-        while steps < n {
+        let mut cur = task_idx.widen_to::<usize>();
+        loop {
             let row = &self.rows[cur];
             hops.push(CausalHop {
                 task_idx: row.task_idx,
@@ -366,8 +395,7 @@ impl<A: Allocator + Copy> CausalGraph<A> {
                 dur_ns: row.dur_ns,
                 identical: row.identical,
             });
-            steps += 1;
-            match valid_parent(row.parent_idx, cur, n) {
+            match self.attributed_parent(cur) {
                 Some(parent) => cur = parent,
                 None => break,
             }
@@ -384,53 +412,35 @@ impl<A: Allocator + Copy> CausalGraph<A> {
         let alloc = *self.rows.allocator();
         let n = self.rows.len();
         let target = root_idx.widen_to::<usize>();
-        if target >= n {
+        if !self.has_rooted_path(root_idx) {
             return Vec::new_in(alloc);
         }
 
-        // 0 = unknown, 1 = target or descendant of target, 2 = outside target's cone.
-        let mut mark = Vec::from_elem_in(0u8, n, alloc);
-        mark[target] = 1;
-
-        let mut trail: Vec<usize, A> = Vec::new_in(alloc);
-        for i in 0..n {
-            if mark[i] != 0 {
-                continue;
-            }
-            trail.clear();
-            let mut cur = i;
-            let mut steps = 0usize;
-            let outcome = loop {
-                if mark[cur] != 0 {
-                    break mark[cur];
-                }
-                if steps >= n {
-                    break 2;
-                }
-                steps += 1;
-                trail.push(cur);
-                match valid_parent(self.rows[cur].parent_idx, cur, n) {
-                    Some(parent) => cur = parent,
-                    None => break 2,
-                }
-            };
-            for &node in trail.iter() {
-                mark[node] = outcome;
+        // Prepend in reverse index order so each depth bucket is already sorted.
+        // Processing shallower buckets first resolves every parent before its children.
+        let mut heads = Vec::from_elem_in(n, n, alloc);
+        let mut next = Vec::from_elem_in(n, n, alloc);
+        for i in (0..n).rev() {
+            let depth = self.rows[i].depth.widen_to::<usize>();
+            if depth < n && self.rows[i].depth > self.rows[target].depth {
+                next[i] = heads[depth];
+                heads[depth] = i;
             }
         }
 
-        let mut ranked: Vec<(u32, u32), A> = Vec::new_in(alloc);
-        for (i, &m) in mark.iter().enumerate() {
-            if m == 1 && i != target {
-                let row = &self.rows[i];
-                ranked.push((row.depth, row.task_idx));
+        let mut inside = Vec::from_elem_in(false, n, alloc);
+        inside[target] = true;
+        let mut cone = Vec::new_in(alloc);
+        for mut node in heads {
+            while node != n {
+                if let Some(parent) = self.attributed_parent(node) {
+                    if inside[parent] {
+                        inside[node] = true;
+                        cone.push(self.rows[node].task_idx);
+                    }
+                }
+                node = next[node];
             }
-        }
-
-        ranked.sort_unstable();
-        let mut cone = Vec::with_capacity_in(ranked.len(), alloc);
-        for (_, task_idx) in ranked {
-            cone.push(task_idx);
         }
         cone
     }
@@ -463,73 +473,58 @@ pub fn attribute_causal_forest_planted<A: Allocator + Copy>(
         parents.push(input.parent_idx);
     }
 
-    // 0 = unvisited, 1 = visiting (on active stack), 2 = resolved acyclic.
-    let mut state = Vec::from_elem_in(0u8, n, alloc);
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Visit {
+        Unseen,
+        Active,
+        Resolved,
+    }
+    let mut state = Vec::from_elem_in(Visit::Unseen, n, alloc);
+    let mut order = Vec::with_capacity_in(n, alloc);
     let mut root_idx = Vec::from_elem_in(0u32, n, alloc);
     let mut depth = Vec::from_elem_in(0u32, n, alloc);
     let mut path: Vec<usize, A> = Vec::new_in(alloc);
 
     for start in 0..n {
-        if state[start] != 0 {
+        if state[start] != Visit::Unseen {
             continue;
         }
-        path.clear();
         let mut cur = start;
         loop {
-            state[cur] = 1;
-            path.push(cur);
-            match valid_parent(parents[cur], cur, n) {
-                None => {
-                    // Root or invalid/self-loop parent normalized to -1.
-                    parents[cur] = -1;
-                    root_idx[cur] = cur.narrow_or_stop::<u32>();
-                    depth[cur] = 0;
-                    state[cur] = 2;
-                    path.pop();
-                    break;
-                }
-                Some(parent) => match state[parent] {
-                    0 => {
+            state[cur] = Visit::Active;
+            if let Some(parent) = valid_parent(parents[cur], cur, n) {
+                match state[parent] {
+                    Visit::Unseen => {
+                        path.push(cur);
                         cur = parent;
+                        continue;
                     }
-                    2 => {
-                        // Attached to an already-resolved acyclic ancestor.
+                    Visit::Resolved => {
+                        path.push(cur);
                         break;
                     }
-                    _ => {
-                        // Cycle detected: break edge `cur -> parent` so `cur` becomes the root.
-                        parents[cur] = -1;
-                        root_idx[cur] = cur.narrow_or_stop::<u32>();
-                        depth[cur] = 0;
-                        state[cur] = 2;
-                        let _ = path.pop();
-                        break;
-                    }
-                },
+                    Visit::Active => {}
+                }
             }
+            // A missing, invalid, self, or cycle-closing edge ends this path.
+            parents[cur] = -1;
+            root_idx[cur] = cur.narrow_or_stop::<u32>();
+            state[cur] = Visit::Resolved;
+            break;
         }
 
-        // Unwind active stack in reverse; each popped node's parent is already `state == 2`.
+        // Every non-root enters order once, after its parent has been resolved.
         while let Some(node) = path.pop() {
             let parent = parents[node].cast_unsigned().widen_to::<usize>();
             root_idx[node] = root_idx[parent];
             depth[node] = depth[parent].saturating_add(1);
-            state[node] = 2;
+            state[node] = Visit::Resolved;
+            order.push(node);
         }
     }
 
-    // Pass 2: O(E) bottom-up leaf-peeling accumulation for fanout, wasted descendants,
-    // and subtree duration.
+    // Pass 2: reversing the resolution order visits every child before its parent.
     let mut fanout_direct = Vec::from_elem_in(0u32, n, alloc);
-    for (i, &p_raw) in parents.iter().enumerate() {
-        if let Some(parent) = valid_parent(p_raw, i, n) {
-            fanout_direct[parent] = fanout_direct[parent].saturating_add(1);
-        }
-    }
-
-    let mut remaining = Vec::with_capacity_in(n, alloc);
-    remaining.extend_from_slice(fanout_direct.as_slice());
-
     let mut fanout_total = Vec::from_elem_in(0u32, n, alloc);
     let mut wasted_descendants = Vec::from_elem_in(0u32, n, alloc);
     let mut subtree_dur_ns = Vec::with_capacity_in(n, alloc);
@@ -537,37 +532,20 @@ pub fn attribute_causal_forest_planted<A: Allocator + Copy>(
         subtree_dur_ns.push(input.dur_ns);
     }
 
-    let mut ready: Vec<usize, A> = Vec::with_capacity_in(n, alloc);
-    for (i, &deg) in remaining.iter().enumerate() {
-        if deg == 0 {
-            ready.push(i);
-        }
-    }
-
     let skip_parent = plant.has(CausalPlant::SkipParentAccumulation);
     let ignore_identical = plant.has(CausalPlant::IgnoreIdentical);
 
-    let mut popped = 0usize;
-    while let Some(node) = ready.pop() {
-        if popped >= n {
-            break;
+    while let Some(node) = order.pop() {
+        let parent = parents[node].cast_unsigned().widen_to::<usize>();
+        fanout_direct[parent] = fanout_direct[parent].saturating_add(1);
+        if !skip_parent {
+            fanout_total[parent] = fanout_total[parent]
+                .saturating_add(1u32.saturating_add(fanout_total[node]));
+            subtree_dur_ns[parent] = subtree_dur_ns[parent].saturating_add(subtree_dur_ns[node]);
         }
-        popped += 1;
-        if let Some(parent) = valid_parent(parents[node], node, n) {
-            if !skip_parent {
-                fanout_total[parent] = fanout_total[parent]
-                    .saturating_add(1u32.saturating_add(fanout_total[node]));
-                subtree_dur_ns[parent] = subtree_dur_ns[parent].saturating_add(subtree_dur_ns[node]);
-            }
-            let self_wasted = if ignore_identical { 0u32 } else { u32::from(inputs[node].identical) };
-            let wasted_add = wasted_descendants[node].saturating_add(self_wasted);
-            wasted_descendants[parent] = wasted_descendants[parent].saturating_add(wasted_add);
-
-            remaining[parent] = remaining[parent].saturating_sub(1);
-            if remaining[parent] == 0 {
-                ready.push(parent);
-            }
-        }
+        let self_wasted = if ignore_identical { 0u32 } else { u32::from(inputs[node].identical) };
+        let wasted_add = wasted_descendants[node].saturating_add(self_wasted);
+        wasted_descendants[parent] = wasted_descendants[parent].saturating_add(wasted_add);
     }
 
     // Pass 3: materialize denormalized `CausalRow`s.

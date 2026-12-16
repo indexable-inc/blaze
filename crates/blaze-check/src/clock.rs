@@ -20,6 +20,8 @@ impl Clock {
 
     #[inline]
     pub(crate) fn tick(&mut self, thread: Tid) -> u32 {
+        // Atomic histories reserve MAX for an event that has never occurred.
+        assert!(self.0[thread] < u32::MAX - 1, "blaze-check: clock exhausted for thread {thread}");
         self.0[thread] += 1;
         self.0[thread]
     }

@@ -315,7 +315,11 @@ mod arch {
             }
             .unwrap_or_else(|error| panic!("blaze-check: reading page size: {error}"))
             .page_size();
-            let len = size.max(64 << 10).next_multiple_of(page) + page;
+            let len = size.max(64 << 10)
+                .checked_next_multiple_of(page)
+                .and_then(|usable| usable.checked_add(page))
+                .filter(|len| *len <= isize::MAX as usize)
+                .expect("blaze-check: coroutine stack size overflow");
             // SAFETY: this asks for a fresh private anonymous mapping at a kernel-chosen
             // address, and no references into the range exist before this call.
             let base = unsafe {

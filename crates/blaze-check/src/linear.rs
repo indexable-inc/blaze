@@ -16,7 +16,6 @@ use core::{
     fmt::{self, Debug},
     hash::{Hash, Hasher},
     panic::Location,
-    sync::atomic::{AtomicU32, Ordering::Relaxed},
 };
 use std::collections::{BTreeMap, btree_map::Entry};
 
@@ -50,15 +49,38 @@ impl<S: Spec> Event<S> {
     fn precedes(&self, later: &Event<S>) -> bool {
         match (self.clocks, later.clocks) {
             (Some((_, returned)), Some((seen, _))) => seen.get(self.thread as usize) >= returned,
-            _ => self.done < later.call,
+            (None, None) => self.done < later.call,
+            (Some(_), None) | (None, Some(_)) => unreachable!("one execution per history"),
         }
     }
 }
 
 /// The operations of one execution, each with its thread, result, call and return.
 pub struct History<S: Spec> {
-    events: crate::held::Mutex<Vec<Event<S>>>,
-    clock: AtomicU32,
+    log: crate::held::Mutex<Log<S>>,
+}
+
+struct Log<S: Spec> {
+    events: Vec<Event<S>>,
+    epoch: Option<u64>,
+    clock: u32,
+}
+
+impl<S: Spec> Log<S> {
+    fn tick(&mut self) -> u32 {
+        let at = self.clock;
+        self.clock = at.checked_add(1).expect("blaze-check: history clock exhausted");
+        at
+    }
+
+    fn complete(&self) {
+        // Each published operation contributes two ticks. A pending call contributes
+        // one, or two if its result is still being cloned for publication.
+        assert_eq!(
+            self.clock as usize, self.events.len() * 2,
+            "blaze-check: history has unfinished operations"
+        );
+    }
 }
 
 impl<S: Spec> Default for History<S> {
@@ -69,7 +91,13 @@ impl<S: Spec> Default for History<S> {
 
 impl<S: Spec> History<S> {
     pub fn new() -> History<S> {
-        History { events: crate::held::Mutex::new(Vec::with_capacity(MAX_OPS)), clock: AtomicU32::new(0) }
+        History {
+            log: crate::held::Mutex::new(Log {
+                events: Vec::with_capacity(MAX_OPS),
+                epoch: None,
+                clock: 0,
+            }),
+        }
     }
 
     /// Runs `run` as the operation `op` of the calling thread, and records it with its result.
@@ -78,9 +106,17 @@ impl<S: Spec> History<S> {
         S::Ret: Clone,
     {
         let seen = rt::with(|rt| (rt.current(), rt.threads[rt.current()].clock));
-        let call = self.clock.fetch_add(1, Relaxed);
+        let epoch = rt::current().map(|(_, epoch)| epoch);
+        let call = {
+            let mut log = self.log.lock();
+            if log.clock == 0 {
+                log.epoch = epoch;
+            }
+            assert_eq!(log.epoch, epoch, "blaze-check: clear history between executions");
+            log.tick()
+        };
         let ret = run(&op);
-        let done = self.clock.fetch_add(1, Relaxed);
+        let done = self.log.lock().tick();
         // A tick, so what the thread releases from here on carries the return and nothing it
         // released before does.
         let returned = rt::with(|rt| {
@@ -89,19 +125,23 @@ impl<S: Spec> History<S> {
         });
         let (thread, clocks) = match (seen, returned) {
             (Some((thread, seen)), Some(returned)) => (thread as u8, Some((seen, returned))),
-            _ => (0, None),
+            (None, None) => (0, None),
+            (Some(_), None) | (None, Some(_)) => unreachable!("operation changed execution"),
         };
         // clone: an operation's return value, once per recorded operation
         let event = Event { thread, op, ret: ret.clone(), call, done, clocks };
-        self.events.lock().push(event);
+        self.log.lock().events.push(event);
         ret
     }
 
     /// Panics, listing the history, if no linearization of it gives its results on `init`.
+    /// Requires all recorded operations to have finished.
     /// Called inside a model, the panic is a finding with the schedule that made the history.
     #[track_caller]
     pub fn check(&self, init: S) {
-        let mut events = self.events.lock();
+        let mut log = self.log.lock();
+        log.complete();
+        let events = &mut log.events;
         assert!(
             events.len() <= MAX_OPS,
             "blaze-check: a history of {} operations; `linear` checks up to {MAX_OPS}",
@@ -122,21 +162,24 @@ impl<S: Spec> History<S> {
         // alloc: the memo, once per check
         let mut memo = Memo { seen: Vec::new(), first: BTreeMap::new() };
         let root = memo.insert(0, init).expect("an empty memo holds nothing");
-        if !linearizable(&events, &before, 0, root, &mut memo) {
+        if !linearizable(events, &before, 0, root, &mut memo) {
             panic!(
                 "blaze-check: not linearizable: no order of these operations, each placed after \
                  every one whose return happens before its call, gives these results on the \
                  sequential model (at {}):\n{}",
                 Location::caller(),
-                Listing(&events)
+                Listing(events)
             );
         }
     }
 
     /// Forgets the recorded operations, for a history reused across calls.
+    /// Requires all recorded operations to have finished.
     pub fn clear(&self) {
-        self.events.lock().clear();
-        self.clock.store(0, Relaxed);
+        let mut log = self.log.lock();
+        log.complete();
+        log.events.clear();
+        log.clock = 0;
     }
 }
 
@@ -236,10 +279,10 @@ fn linearizable<S: Spec>(
             continue;
         }
         let done = done | (1 << at);
-        if let Some(next) = memo.insert(done, next)
-            && linearizable(events, before, done, next, memo)
-        {
-            return true;
+        if let Some(next) = memo.insert(done, next) {
+            if linearizable(events, before, done, next, memo) {
+                return true;
+            }
         }
     }
     false

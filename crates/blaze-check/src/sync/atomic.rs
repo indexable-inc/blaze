@@ -1,5 +1,5 @@
 //! `std::sync::atomic`'s types. In a model each operation is a schedule point and a load reads
-//! any store the C11 rules leave it (`rt/memory.rs`); outside one each is `std`'s. A shim holds
+//! any store the model permits (`rt/memory.rs`); outside one each is `std`'s. A shim holds
 //! `std`'s atomic (the value outside a model, and the newest store inside one), the value it
 //! was made with (every execution starts from it), and its object id. Memory zeroed by an
 //! allocator is a valid shim holding 0, as it is a valid `std` atomic.
@@ -57,12 +57,14 @@ impl<P: Plain> Loc<'_, P> {
 
     fn load(&self, at: At, order: Ordering) -> Option<u64> {
         check_load(order);
-        self.run(at, "load", Kind::Load, |rt, obj, real| rt.load(obj, order, at, real))
+        let kind = if order == Ordering::SeqCst { Kind::Also(FENCE) } else { Kind::Load };
+        self.run(at, "load", kind, |rt, obj, real| rt.load(obj, order, at, real))
     }
 
     fn store(&self, at: At, value: u64, order: Ordering) -> Option<()> {
         check_store(order);
-        self.run(at, "store", Kind::Store, |rt, obj, real| {
+        let kind = if order == Ordering::SeqCst { Kind::Also(FENCE) } else { Kind::Store };
+        self.run(at, "store", kind, |rt, obj, real| {
             rt.store(obj, value, order, at, real)?;
             self.real.put(value);
             Ok(())
@@ -79,7 +81,12 @@ impl<P: Plain> Loc<'_, P> {
         failure: Ordering,
         f: impl FnOnce(u64) -> Option<u64>,
     ) -> Option<Result<u64, u64>> {
-        self.run(at, what, Kind::Rmw, |rt, obj, real| {
+        let kind = if success == Ordering::SeqCst || failure == Ordering::SeqCst {
+            Kind::Also(FENCE)
+        } else {
+            Kind::Rmw
+        };
+        self.run(at, what, kind, |rt, obj, real| {
             let new = Cell::new(None);
             let out = rt.rmw(obj, success, failure, at, real, |old| {
                 new.set(f(old));
@@ -103,9 +110,22 @@ impl<P: Plain> Loc<'_, P> {
         new: u64,
         success: Ordering,
         failure: Ordering,
+        weak: bool,
     ) -> Option<Result<u64, u64>> {
         check_failure(failure);
-        self.rmw(at, "compare_exchange", success, failure, |old| (old == current).then_some(new))
+        let what = if weak { "compare_exchange_weak" } else { "compare_exchange" };
+        let kind = if success == Ordering::SeqCst || failure == Ordering::SeqCst {
+            Kind::Also(FENCE)
+        } else {
+            Kind::Rmw
+        };
+        self.run(at, what, kind, |rt, obj, real| {
+            let out = rt.cas(obj, success, failure, at, real, current, new, weak)?;
+            if out.is_ok() {
+                self.real.put(new);
+            }
+            Ok(out)
+        })
     }
 
     fn fetch(
@@ -123,7 +143,7 @@ impl<P: Plain> Loc<'_, P> {
     fn plain_write(&self, at: At) {
         let value = rt::with(|rt| {
             let obj = self.object(rt);
-            rt.plain_write(obj, at)
+            rt.plain_write(obj, at, self.real.get())
         });
         match value {
             Some(Ok(value)) => self.real.put(value),
@@ -152,30 +172,27 @@ fn unwrap_either(out: Result<u64, u64>) -> u64 {
 }
 
 fn check_load(order: Ordering) {
-    match order {
-        Ordering::Release => panic!("there is no such thing as a release load"),
-        Ordering::AcqRel => panic!("there is no such thing as an acquire-release load"),
-        _ => {}
-    }
+    assert!(
+        matches!(order, Relaxed | Ordering::Acquire | Ordering::SeqCst),
+        "invalid load ordering: {order:?}"
+    );
 }
 
 fn check_store(order: Ordering) {
-    match order {
-        Ordering::Acquire => panic!("there is no such thing as an acquire store"),
-        Ordering::AcqRel => panic!("there is no such thing as an acquire-release store"),
-        _ => {}
-    }
+    assert!(
+        matches!(order, Relaxed | Ordering::Release | Ordering::SeqCst),
+        "invalid store ordering: {order:?}"
+    );
 }
 
 fn check_failure(order: Ordering) {
-    match order {
-        Ordering::Release => panic!("there is no such thing as a release failure ordering"),
-        Ordering::AcqRel => panic!("there is no such thing as an acquire-release failure ordering"),
-        _ => {}
-    }
+    assert!(
+        matches!(order, Relaxed | Ordering::Acquire | Ordering::SeqCst),
+        "invalid failure ordering: {order:?}"
+    );
 }
 
-/// `std::sync::atomic::fence`. An SC fence is a schedule point (an RMW of one global clock);
+/// `std::sync::atomic::fence`. An SC fence is a schedule point (ordered with every SC access);
 /// the others act on the thread's own clocks alone, so where they run among other threads'
 /// operations changes nothing and they are not.
 #[track_caller]
@@ -267,13 +284,15 @@ macro_rules! atomic_int {
                 failure: Ordering,
             ) -> Result<$int, $int> {
                 let at = Location::caller();
-                match self.loc().compare_exchange(at, current as u64, new as u64, success, failure) {
+                match self.loc().compare_exchange(
+                    at, current as u64, new as u64, success, failure, false,
+                ) {
                     Some(out) => out.map(|it| it as $int).map_err(|it| it as $int),
                     None => self.real.compare_exchange(current, new, success, failure),
                 }
             }
 
-            /// As [`Self::compare_exchange`]: like loom, the model explores no spurious failure.
+            /// Like [`Self::compare_exchange`], but may also fail on a matching value.
             #[track_caller]
             pub fn compare_exchange_weak(
                 &self,
@@ -283,7 +302,9 @@ macro_rules! atomic_int {
                 failure: Ordering,
             ) -> Result<$int, $int> {
                 let at = Location::caller();
-                match self.loc().compare_exchange(at, current as u64, new as u64, success, failure) {
+                match self.loc().compare_exchange(
+                    at, current as u64, new as u64, success, failure, true,
+                ) {
                     Some(out) => out.map(|it| it as $int).map_err(|it| it as $int),
                     None => self.real.compare_exchange_weak(current, new, success, failure),
                 }
@@ -412,7 +433,7 @@ macro_rules! atomic_int {
 
         impl fmt::Debug for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                fmt::Debug::fmt(&self.real, f)
+                fmt::Debug::fmt(&self.load(Relaxed), f)
             }
         }
     )*};
@@ -502,13 +523,13 @@ impl AtomicBool {
     ) -> Result<bool, bool> {
         let at = Location::caller();
         let (current64, new64) = (u64::from(current), u64::from(new));
-        match self.loc().compare_exchange(at, current64, new64, success, failure) {
+        match self.loc().compare_exchange(at, current64, new64, success, failure, false) {
             Some(out) => out.map(|it| it != 0).map_err(|it| it != 0),
             None => self.real.compare_exchange(current, new, success, failure),
         }
     }
 
-    /// As [`Self::compare_exchange`]: like loom, the model explores no spurious failure.
+    /// Like [`Self::compare_exchange`], but may also fail on a matching value.
     #[track_caller]
     pub fn compare_exchange_weak(
         &self,
@@ -519,7 +540,7 @@ impl AtomicBool {
     ) -> Result<bool, bool> {
         let at = Location::caller();
         let (current64, new64) = (u64::from(current), u64::from(new));
-        match self.loc().compare_exchange(at, current64, new64, success, failure) {
+        match self.loc().compare_exchange(at, current64, new64, success, failure, true) {
             Some(out) => out.map(|it| it != 0).map_err(|it| it != 0),
             None => self.real.compare_exchange_weak(current, new, success, failure),
         }
@@ -616,7 +637,7 @@ impl From<bool> for AtomicBool {
 
 impl fmt::Debug for AtomicBool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.real, f)
+        fmt::Debug::fmt(&self.load(Relaxed), f)
     }
 }
 
@@ -690,13 +711,15 @@ impl<T> AtomicPtr<T> {
         failure: Ordering,
     ) -> Result<*mut T, *mut T> {
         let at = Location::caller();
-        match self.loc().compare_exchange(at, from_ptr(current), from_ptr(new), success, failure) {
+        match self.loc().compare_exchange(
+            at, from_ptr(current), from_ptr(new), success, failure, false,
+        ) {
             Some(out) => out.map(to_ptr).map_err(to_ptr),
             None => self.real.compare_exchange(current, new, success, failure),
         }
     }
 
-    /// As [`Self::compare_exchange`]: like loom, the model explores no spurious failure.
+    /// Like [`Self::compare_exchange`], but may also fail on a matching value.
     #[track_caller]
     pub fn compare_exchange_weak(
         &self,
@@ -706,7 +729,9 @@ impl<T> AtomicPtr<T> {
         failure: Ordering,
     ) -> Result<*mut T, *mut T> {
         let at = Location::caller();
-        match self.loc().compare_exchange(at, from_ptr(current), from_ptr(new), success, failure) {
+        match self.loc().compare_exchange(
+            at, from_ptr(current), from_ptr(new), success, failure, true,
+        ) {
             Some(out) => out.map(to_ptr).map_err(to_ptr),
             None => self.real.compare_exchange_weak(current, new, success, failure),
         }
@@ -762,6 +787,6 @@ impl<T> From<*mut T> for AtomicPtr<T> {
 
 impl<T> fmt::Debug for AtomicPtr<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.real, f)
+        fmt::Debug::fmt(&self.load(Relaxed), f)
     }
 }

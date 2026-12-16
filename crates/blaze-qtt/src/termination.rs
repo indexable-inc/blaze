@@ -10,8 +10,8 @@
 //! 3. Every direct or mutually recursive SCC of total functions declares a compatible well-founded
 //!    `decreases(m1, m2, ...)` measure tuple over [`MeasureDomain::Nat`] (guarded non-negative) or
 //!    [`MeasureDomain::StructuralSubterm`].
-//! 4. Every non-empty cycle in the SCC strictly decreases lexicographically (computed via exact
-//!    Kleene-star closure over the `{Strict, Weak, Bad}` lexicographic relation semiring),
+//! 4. Every recursive path eventually decreases lexicographically. At each tuple position,
+//!    remove strictly decreasing edges and reconsider only the remaining cycles, thereby
 //!    accepting multi-argument lexicographic recursion like Ackermann `(m, n)` and well-founded
 //!    mutual recursion while rejecting any non-decreasing cycle with
 //!    [`TerminationError::NonDecreasingCycle`].
@@ -19,7 +19,7 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use crate::refine::{DischargeResult, LinExpr, PredArena, PredId, VarNames, discharge};
+use crate::refine::{LinExpr, MAX_ASSUMPTIONS, PredArena, PredId, RefPred, VarNames};
 
 /// Maximum number of functions checked in one termination call graph (fits in a `u64` bitset).
 pub const MAX_TERM_FUNCS: usize = 64;
@@ -304,6 +304,9 @@ pub struct TerminationReport {
 }
 
 /// Fixed-capacity call graph for opt-in termination verification.
+///
+/// The producer must include every call site (including nested calls) and every possible
+/// indirect target. Relations and guards are proof inputs supplied by the producer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TermGraph {
     funcs: [FuncTermDecl; MAX_TERM_FUNCS],
@@ -365,76 +368,17 @@ impl Default for TermGraph {
     }
 }
 
-/// Exact 3-element lexicographic relation semiring over a fixed measure tuple:
-/// - `Strict`: `callee <_{lex} caller`
-/// - `Weak`: `callee <=_{lex} caller` (not strictly decreasing)
-/// - `Bad`: unknown or potentially increasing
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LexEdge {
-    Strict,
-    Weak,
-    Bad,
-}
-
-impl LexEdge {
-    /// Path composition (`a ; b`): transitivity of `<_{lex}` and `<=_{lex}`.
-    #[inline]
-    const fn compose(self, next: Self) -> Self {
-        match (self, next) {
-            (Self::Bad, Self::Strict | Self::Weak | Self::Bad)
-            | (Self::Strict | Self::Weak, Self::Bad) => Self::Bad,
-            (Self::Strict, Self::Strict | Self::Weak) | (Self::Weak, Self::Strict) => Self::Strict,
-            (Self::Weak, Self::Weak) => Self::Weak,
-        }
-    }
-
-    /// Worst-case path union (`a ⊔ b`) across alternative paths between the same pair of nodes.
-    #[inline]
-    const fn union(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Bad, Self::Strict | Self::Weak | Self::Bad)
-            | (Self::Strict | Self::Weak, Self::Bad) => Self::Bad,
-            (Self::Weak, Self::Strict | Self::Weak) | (Self::Strict, Self::Weak) => Self::Weak,
-            (Self::Strict, Self::Strict) => Self::Strict,
-        }
-    }
-}
-
-fn classify_call_edge(
-    caller_decl: &FuncTermDecl,
-    edge: &CallEdgeSpec,
-) -> Result<LexEdge, TerminationError> {
-    let arity = caller_decl.decreases.arity();
-    if edge.arity() != arity {
-        return Err(TerminationError::IncompatibleMutualMeasure {
-            func_a: edge.caller,
-            func_b: edge.callee,
-        });
-    }
-    let mut idx = 0usize;
-    while idx < arity {
-        match edge.rels[idx] {
-            MeasureRel::StrictLt => {
-                if caller_decl.decreases.domains[idx] == MeasureDomain::Nat && !edge.guarded[idx] {
-                    let comp = u8::try_from(idx).unwrap_or(0);
-                    return Err(TerminationError::UnguardedNatMeasure {
-                        caller: edge.caller,
-                        callee: edge.callee,
-                        component: comp,
-                    });
-                }
-                // Strict decrease at index `idx` dominates all subsequent components `> idx`.
-                return Ok(LexEdge::Strict);
-            }
-            MeasureRel::Leq => {
-                idx += 1;
-            }
-            MeasureRel::Unknown => {
-                return Ok(LexEdge::Bad);
+// Non-reflexive closure: a diagonal bit witnesses a nonempty cycle.
+fn transitive_closure(mut reach: [u64; MAX_TERM_FUNCS], n: usize) -> [u64; MAX_TERM_FUNCS] {
+    for k in 0..n {
+        let via = reach[k];
+        for row in &mut reach[..n] {
+            if *row & (1u64 << k) != 0 {
+                *row |= via;
             }
         }
     }
-    Ok(LexEdge::Weak)
+    reach
 }
 
 /// Checks termination across `graph`.
@@ -466,6 +410,7 @@ pub fn check_termination(graph: &TermGraph) -> Result<TerminationReport, Termina
 
     // 2. Validate call edges and build total-subgraph adjacency bitsets.
     let mut adj = [0u64; MAX_TERM_FUNCS];
+    let mut endpoints = [None; MAX_TERM_CALLS];
     let mut e_idx = 0usize;
     while e_idx < graph.call_count {
         let edge = graph.calls[e_idx];
@@ -488,29 +433,16 @@ pub fn check_termination(graph: &TermGraph) -> Result<TerminationReport, Termina
             });
         }
         if caller_total && callee_total {
+            endpoints[e_idx] = Some((u, v));
             adj[u] |= 1u64 << v;
         }
         e_idx += 1;
     }
 
     // 3. Warshall transitive closure over the total-function call graph.
-    let mut reach = adj;
-    let mut k = 0usize;
-    while k < n {
-        let k_bit = 1u64 << k;
-        let rk = reach[k];
-        let mut u = 0usize;
-        while u < n {
-            if (reach[u] & k_bit) != 0 {
-                reach[u] |= rk;
-            }
-            u += 1;
-        }
-        k += 1;
-    }
+    let mut reach = transitive_closure(adj, n);
 
     // 4. Identify cyclic total functions and verify SCC measure compatibility.
-    let mut cyclic = [false; MAX_TERM_FUNCS];
     let mut cyclic_total_fns_proved = 0usize;
     let mut u = 0usize;
     while u < n {
@@ -520,106 +452,79 @@ pub fn check_termination(graph: &TermGraph) -> Result<TerminationReport, Termina
                     func_id: graph.funcs[u].id,
                 });
             }
-            cyclic[u] = true;
             cyclic_total_fns_proved += 1;
         }
         u += 1;
     }
 
-    let mut a = 0usize;
-    while a < n {
-        if cyclic[a] {
-            let mut b = a + 1;
-            while b < n {
-                if cyclic[b]
-                    && (reach[a] & (1u64 << b)) != 0
-                    && (reach[b] & (1u64 << a)) != 0
-                    && graph.funcs[a].decreases != graph.funcs[b].decreases
-                {
+    // 5. Retain individual call sites. Parallel calls can have different proofs.
+    let mut recursive_edges_verified = 0usize;
+    for idx in 0..graph.call_count {
+        let edge = graph.calls[idx];
+        if let Some((src, dst)) = endpoints[idx] {
+            if reach[dst] & (1u64 << src) == 0 {
+                endpoints[idx] = None;
+            } else {
+                // Equality along all internal edges implies equality across the SCC.
+                let measure = graph.funcs[src].decreases;
+                if measure != graph.funcs[dst].decreases || edge.arity() != measure.arity() {
                     return Err(TerminationError::IncompatibleMutualMeasure {
-                        func_a: graph.funcs[a].id,
-                        func_b: graph.funcs[b].id,
+                        func_a: edge.caller,
+                        func_b: edge.callee,
                     });
                 }
-                b += 1;
+                recursive_edges_verified += 1;
             }
         }
-        a += 1;
     }
 
-    // 5. Populate intra-SCC lexicographic relation matrix.
-    let mut mat: [[Option<LexEdge>; MAX_TERM_FUNCS]; MAX_TERM_FUNCS] = [[None; MAX_TERM_FUNCS]; MAX_TERM_FUNCS];
-    let mut recursive_edges_verified = 0usize;
-    let mut c_idx = 0usize;
-    while c_idx < graph.call_count {
-        let edge = graph.calls[c_idx];
-        let Some(u_idx) = graph.find_func_idx(edge.caller) else {
-            return Err(TerminationError::UnknownFunc {
-                func_id: edge.caller,
-            });
-        };
-        let Some(v_idx) = graph.find_func_idx(edge.callee) else {
-            return Err(TerminationError::UnknownFunc {
-                func_id: edge.callee,
-            });
-        };
-        if cyclic[u_idx]
-            && cyclic[v_idx]
-            && (reach[u_idx] & (1u64 << v_idx)) != 0
-            && (reach[v_idx] & (1u64 << u_idx)) != 0
-        {
-            let lex = classify_call_edge(&graph.funcs[u_idx], &edge)?;
-            mat[u_idx][v_idx] = match mat[u_idx][v_idx] {
-                Some(existing) => Some(existing.union(lex)),
-                None => Some(lex),
-            };
-            recursive_edges_verified += 1;
+    // 6. An infinite path eventually stays inside an SCC. Within that SCC this
+    // component never increases, so guarded strict steps occur only finitely often.
+    // Any infinite suffix must therefore cycle using only the weak edges. Recompute
+    // SCCs before examining the next component: even an unknown suffix is harmless
+    // on a path that must cross a strict edge to repeat.
+    for component in 0..MAX_MEASURE_ARITY {
+        if !reach[..n].iter().enumerate().any(|(idx, &row)| row & (1u64 << idx) != 0) {
+            break;
         }
-        c_idx += 1;
-    }
-
-    // 6. Kleene-star closure over each SCC in `{Strict, Weak, Bad}`.
-    let mut mid = 0usize;
-    while mid < n {
-        if cyclic[mid] {
-            let mut src = 0usize;
-            while src < n {
-                if cyclic[src]
-                    && let Some(sm) = mat[src][mid]
-                {
-                    let mut dst = 0usize;
-                    while dst < n {
-                        if cyclic[dst]
-                            && let Some(md) = mat[mid][dst]
-                        {
-                            let direct = sm.compose(md);
-                            let via = match mat[mid][mid] {
-                                Some(mm) => direct.union(sm.compose(mm).compose(md)),
-                                None => direct,
-                            };
-                            mat[src][dst] = match mat[src][dst] {
-                                Some(cur) => Some(cur.union(via)),
-                                None => Some(via),
-                            };
+        let mut weak = [0u64; MAX_TERM_FUNCS];
+        for idx in 0..graph.call_count {
+            if let Some((src, dst)) = endpoints[idx] {
+                if reach[dst] & (1u64 << src) == 0 {
+                    endpoints[idx] = None;
+                } else {
+                    let edge = graph.calls[idx];
+                    if component >= edge.arity() {
+                        return Err(TerminationError::NonDecreasingCycle { func_id: edge.caller });
+                    }
+                    match edge.rels[component] {
+                        MeasureRel::StrictLt => {
+                            if graph.funcs[src].decreases.domains[component] == MeasureDomain::Nat
+                                && !edge.guarded[component]
+                            {
+                                return Err(TerminationError::UnguardedNatMeasure {
+                                    caller: edge.caller,
+                                    callee: edge.callee,
+                                    component: u8::try_from(component)
+                                        .map_err(|_| TerminationError::CapacityExceeded)?,
+                                });
+                            }
+                            endpoints[idx] = None;
                         }
-                        dst += 1;
+                        MeasureRel::Leq => weak[src] |= 1u64 << dst,
+                        MeasureRel::Unknown => {
+                            return Err(TerminationError::NonDecreasingCycle { func_id: edge.caller });
+                        }
                     }
                 }
-                src += 1;
             }
         }
-        mid += 1;
+        reach = transitive_closure(weak, n);
     }
-
-    // 7. Every cyclic total function must have strictly decreasing self-closure.
-    let mut chk = 0usize;
-    while chk < n {
-        if cyclic[chk] && mat[chk][chk] != Some(LexEdge::Strict) {
-            return Err(TerminationError::NonDecreasingCycle {
-                func_id: graph.funcs[chk].id,
-            });
+    for idx in 0..n {
+        if reach[idx] & (1u64 << idx) != 0 {
+            return Err(TerminationError::NonDecreasingCycle { func_id: graph.funcs[idx].id });
         }
-        chk += 1;
     }
 
     Ok(TerminationReport {
@@ -634,6 +539,7 @@ pub fn check_termination(graph: &TermGraph) -> Result<TerminationReport, Termina
 /// automatically proves whether `callee_expr < caller_expr` (`StrictLt`) or
 /// `callee_expr <= caller_expr` (`Leq`), and whether both measures are provably non-negative
 /// (`well_founded_guarded == true`) under `assumptions`.
+/// Reuses one free predicate slot and leaves the arena unchanged.
 #[must_use = "derived measure relation must be inspected"]
 pub fn derive_nat_measure_rel(
     arena: &mut PredArena,
@@ -641,40 +547,28 @@ pub fn derive_nat_measure_rel(
     caller_expr: &LinExpr,
     callee_expr: &LinExpr,
 ) -> (MeasureRel, bool) {
+    if assumptions.len() > MAX_ASSUMPTIONS {
+        return (MeasureRel::Unknown, false);
+    }
+
     let names = VarNames::new();
+    let mut prove = |pred: RefPred| arena.prove_temporary(assumptions, &pred, &names);
+
     let zero = LinExpr::zero();
-
-    let caller_nonneg = arena
-        .ge(*caller_expr, zero)
-        .ok()
-        .and_then(|g| discharge(arena, assumptions, g, &names).ok())
-        .is_some_and(|r| matches!(r, DischargeResult::Proved(_)));
-
-    let callee_nonneg = arena
-        .ge(*callee_expr, zero)
-        .ok()
-        .and_then(|g| discharge(arena, assumptions, g, &names).ok())
-        .is_some_and(|r| matches!(r, DischargeResult::Proved(_)));
-
-    let guarded = caller_nonneg && callee_nonneg;
-
-    let strict_lt = arena
-        .lt(*callee_expr, *caller_expr)
-        .ok()
-        .and_then(|g| discharge(arena, assumptions, g, &names).ok())
-        .is_some_and(|r| matches!(r, DischargeResult::Proved(_)));
-    if strict_lt {
-        return (MeasureRel::StrictLt, guarded);
+    let Ok(caller_guard) = prove(RefPred::Ge(*caller_expr, zero)) else {
+        return (MeasureRel::Unknown, false);
+    };
+    let Ok(callee_guard) = prove(RefPred::Ge(*callee_expr, zero)) else {
+        return (MeasureRel::Unknown, false);
+    };
+    let guarded = caller_guard && callee_guard;
+    match prove(RefPred::Lt(*callee_expr, *caller_expr)) {
+        Err(_) => (MeasureRel::Unknown, false),
+        Ok(true) => (MeasureRel::StrictLt, guarded),
+        Ok(false) => match prove(RefPred::Le(*callee_expr, *caller_expr)) {
+            Err(_) => (MeasureRel::Unknown, false),
+            Ok(true) => (MeasureRel::Leq, guarded),
+            Ok(false) => (MeasureRel::Unknown, guarded),
+        },
     }
-
-    let weak_le = arena
-        .le(*callee_expr, *caller_expr)
-        .ok()
-        .and_then(|g| discharge(arena, assumptions, g, &names).ok())
-        .is_some_and(|r| matches!(r, DischargeResult::Proved(_)));
-    if weak_le {
-        return (MeasureRel::Leq, guarded);
-    }
-
-    (MeasureRel::Unknown, guarded)
 }

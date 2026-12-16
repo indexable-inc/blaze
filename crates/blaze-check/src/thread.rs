@@ -78,7 +78,7 @@ impl Builder {
         let (tid, epoch) = rt::spawn(Location::caller(), name.clone(), body)
             .expect("blaze-check: a model thread spawns outside its model");
         let thread = Thread { inner: Inner::Model { tid, epoch, name } };
-        Ok(JoinHandle { inner: Handle::Model { tid, result, thread } })
+        Ok(JoinHandle { inner: Handle::Model { result, thread } })
     }
 }
 
@@ -99,7 +99,7 @@ pub struct JoinHandle<T> {
 
 enum Handle<T> {
     Std(std::thread::JoinHandle<T>, Thread),
-    Model { tid: Tid, result: Arc<crate::held::Mutex<Option<T>>>, thread: Thread },
+    Model { result: Arc<crate::held::Mutex<Option<T>>>, thread: Thread },
 }
 
 impl<T> JoinHandle<T> {
@@ -109,9 +109,19 @@ impl<T> JoinHandle<T> {
     pub fn join(self) -> Result<T> {
         match self.inner {
             Handle::Std(handle, _) => handle.join(),
-            Handle::Model { tid, result, .. } => {
-                rt::join(Location::caller(), tid)
-                    .expect("blaze-check: a model thread joined outside its model");
+            Handle::Model { result, thread } => {
+                let (tid, epoch) = match thread.inner {
+                    Inner::Model { tid, epoch, .. } => (tid, epoch),
+                    Inner::Std(_) => unreachable!("model handle has a model thread"),
+                };
+                assert_eq!(
+                    rt::current().map(|(_, current)| current),
+                    Some(epoch),
+                    "blaze-check: joined a thread from another execution"
+                );
+                if rt::join(Location::caller(), tid).is_none() {
+                    return Err(Box::new("blaze-check: cannot join during unwinding"));
+                }
                 let out = result.lock().take();
                 Ok(out.expect("blaze-check: a joined model thread left its result"))
             }
@@ -217,8 +227,7 @@ pub fn park() {
     }
 }
 
-/// `std::thread::park_timeout`: in a model it may also return at once with no unpark (a
-/// branch), which stands for every time the timeout could fire.
+/// The modeled timeout competes with unpark for the thread’s token.
 #[track_caller]
 pub fn park_timeout(dur: Duration) {
     if rt::park(Location::caller(), true).is_none() {
@@ -267,7 +276,7 @@ impl<T: 'static> LocalKey<T> {
     }
 
     /// The running model thread's value, made on its first use.
-    fn local(&'static self) -> Local<T> {
+    fn local(&'static self, init: impl FnOnce() -> T) -> Local<T> {
         let key = core::ptr::from_ref(self).addr();
         let found = rt::with(|rt| {
             let th = &rt.threads[rt.current()];
@@ -286,7 +295,7 @@ impl<T: 'static> LocalKey<T> {
             ),
             Some(Some(None)) => {
                 // alloc: a thread's `thread_local!` value, once per thread and key, as std's
-                let value = Rc::new((self.init)());
+                let value = Rc::new(init());
                 // dyn: see `rt::Thread::locals`.
                 let shared: Rc<dyn Any> = Rc::clone(&value) as Rc<dyn Any>;
                 rt::with(|rt| {
@@ -295,6 +304,27 @@ impl<T: 'static> LocalKey<T> {
                 });
                 Local::Value(value)
             }
+        }
+    }
+
+    // A first set supplies the initial cell itself. Running the declared initializer
+    // here could introduce synchronization (or a panic) absent from std.
+    fn set_cell<V>(
+        &'static self,
+        value: V,
+        outside: impl FnOnce(&'static std::thread::LocalKey<T>, V),
+        new: impl FnOnce(V) -> T,
+        update: impl FnOnce(&T, V),
+    ) {
+        let mut pending = Some(value);
+        match self.local(|| new(pending.take().expect("initial value"))) {
+            Local::Value(cell) => {
+                if let Some(value) = pending {
+                    update(&*cell, value);
+                }
+            }
+            Local::Gone => panic!("cannot set a destroyed thread local"),
+            Local::Outside => outside(self.std, pending.expect("unused initial value")),
         }
     }
 
@@ -315,7 +345,7 @@ impl<T: 'static> LocalKey<T> {
     where
         F: FnOnce(&T) -> R,
     {
-        match self.local() {
+        match self.local(self.init) {
             Local::Outside => self.std.try_with(f).map_err(|_| AccessError),
             Local::Value(value) => Ok(f(&*value)),
             Local::Gone => Err(AccessError),
@@ -325,7 +355,7 @@ impl<T: 'static> LocalKey<T> {
 
 impl<T: 'static> LocalKey<Cell<T>> {
     pub fn set(&'static self, value: T) {
-        self.with(|cell| cell.set(value));
+        self.set_cell(value, |key, value| key.set(value), Cell::new, Cell::set);
     }
 
     pub fn get(&'static self) -> T
@@ -363,7 +393,9 @@ impl<T: 'static> LocalKey<RefCell<T>> {
     }
 
     pub fn set(&'static self, value: T) {
-        self.with(|cell| *cell.borrow_mut() = value);
+        self.set_cell(value, |key, value| key.set(value), RefCell::new, |cell, value| {
+            *cell.borrow_mut() = value;
+        });
     }
 
     pub fn take(&'static self) -> T

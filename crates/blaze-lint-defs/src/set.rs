@@ -15,6 +15,9 @@ impl BitIndex for LintId {
 
     #[inline]
     fn from_bit(bit: usize) -> LintId {
+        // This public trait can also be called on arbitrary bits outside LintSet.
+        // Even padding in the last word must never become a table index.
+        assert!(bit < LINT_COUNT, "bit outside the lint registry");
         LintId(u16::from_bit(bit))
     }
 }
