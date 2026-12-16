@@ -1,6 +1,6 @@
 //! The body skipper: given text that starts at `{`, the offset of the `}` that closes it, equal
 //! on every input to tokenizing the text (`FrontmatterAllowed::No`) and counting `OpenBrace`
-//! and `CloseBrace` tokens, with pre-2024 guarded-prefix splitting and Blaze f-strings.
+//! and `CloseBrace` tokens, with pre-2024 guarded-prefix splitting and the selected literal forms.
 //!
 //! Clean 16-byte chunks advance the depth with an ordered brace summary. At a hazard or short
 //! tail, a structural scan uses a 64-byte mask of `{ } " ' / #` and jumps between set bits by
@@ -12,11 +12,11 @@
 //! - `/` starts a token (no token that starts on a boring byte holds a `/`): a line comment runs
 //!   to the next `\n` by byte search, a block comment to its matching `*/` by searching `/` and
 //!   `*` with nesting, and a lone `/` is a `Slash`.
-//! - `"` starts a double-quoted string unless an `r`, `br` or `cr` that starts a token is right
+//! - `"` starts a double-quoted string unless `r`, `br`, `cr`, `re` or `f` starts a token right
 //!   before it. What is before it is read back: the run of ASCII identifier bytes before `q`,
 //!   and the byte before that run. When that byte is whitespace or punctuation that is always a
 //!   token of its own (`( ) [ ] { } , ; = : ! & | * < > @ ~ ? $ % ^`), or the run starts where
-//!   the scan last stood on a token boundary, the run starts a token: if the run is not a raw
+//!   the scan last stood on a token boundary, the run starts a token: if the run is not a special
 //!   prefix, the string's end is found by searching `"` and `\` (a `\` takes the `\` or `"`
 //!   after it, rustc_lexer's rule), and its suffix by the exact lexer's `eat_identifier`.
 //! - Anything else, and a `"` the masks cannot place, goes to the exact lexer.
@@ -39,6 +39,7 @@ use crate::{Cpu, TokenKind};
 use crate::classify::{Structure, select_at};
 use crate::lexer::{Cursor, Plant, block_comment_end, find_byte, quoted_end, scan_ascii_ident_continue};
 use crate::monoid::advance_brace_chunks;
+use crate::opaque;
 
 /// Why there is no closing brace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,12 +61,32 @@ impl core::fmt::Display for SkipError {
 
 impl core::error::Error for SkipError {}
 
-/// The offset in `text` of the `}` that closes the `{` at its start.
-pub fn skip_body(cpu: Cpu, text: &str) -> Result<usize, SkipError> {
-    skip_body_in(cpu, text, Plant::Clean)
+/// Literal forms that hide braces from the body scanner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SkipOptions {
+    pub c_strings: bool,
+    pub f_strings: bool,
+    pub regex_literals: bool,
 }
 
-pub(crate) fn skip_body_in(cpu: Cpu, text: &str, plant: Plant) -> Result<usize, SkipError> {
+impl SkipOptions {
+    /// Ordinary Rust strings (also used for 2018).
+    pub const RUST_2015: Self = Self { c_strings: false, f_strings: false, regex_literals: false };
+    pub const RUST_2021: Self = Self { c_strings: true, f_strings: true, regex_literals: false };
+    pub const CURRENT: Self = Self { c_strings: true, f_strings: true, regex_literals: true };
+}
+
+/// The offset in `text` of the `}` that closes the `{` at its start.
+pub fn skip_body(cpu: Cpu, text: &str) -> Result<usize, SkipError> {
+    skip_body_with(cpu, text, SkipOptions::CURRENT)
+}
+
+/// Like [`skip_body`], using the source edition's literal forms.
+pub fn skip_body_with(cpu: Cpu, text: &str, options: SkipOptions) -> Result<usize, SkipError> {
+    skip_body_in(cpu, text, options, Plant::Clean)
+}
+
+pub(crate) fn skip_body_in(cpu: Cpu, text: &str, options: SkipOptions, plant: Plant) -> Result<usize, SkipError> {
     let bytes = text.as_bytes();
     if bytes.first() != Some(&b'{') {
         return Err(SkipError::NotAtBrace);
@@ -105,38 +126,27 @@ pub(crate) fn skip_body_in(cpu: Cpu, text: &str, plant: Plant) -> Result<usize, 
                     (end, true) => end,
                     (_, false) => return Err(SkipError::Unclosed),
                 },
-                _ => q + 1,
+                Some(_) | None => q + 1,
             },
-            b'"' => {
-                if q > pos
-                    && bytes[q - 1] == b'f'
-                    && token_start(bytes, pos, q) == Some(q - 1)
+            b'"' | b'#' => {
+                let quote = bytes[q] == b'"';
+                let before = &bytes[pos..q];
+                // Keep k#ident whole so its tail (e.g. k#r) cannot become a raw prefix.
+                let forced = !quote && before.ends_with(b"k")
+                    && matches!(bytes.get(q + 1), Some(&b) if b.is_ascii_alphabetic() || b == b'_' || b >= 0x80);
+                if forced
+                    || before.ends_with(b"r")
+                    || (options.regex_literals && before.ends_with(b"re"))
+                    || (options.f_strings && quote && before.ends_with(b"f"))
                 {
-                    f_string_end(cpu, text, q + 1, plant).ok_or(SkipError::Unclosed)?
-                } else if q == pos || bytes[q - 1] != b'r' {
+                    // A sign may belong to an exponent. If the prefix boundary is
+                    // ambiguous, let the lexer distinguish x+f from 1e+f.
+                    let start = token_start(bytes, pos, q).unwrap_or_else(|| resync(bytes, pos, q));
+                    exact(cpu, text, start, q, options, plant)
+                } else if quote {
                     ordinary_string_end(cpu, text, q + 1, plant)?
                 } else {
-                    match token_start(bytes, pos, q) {
-                        Some(start) if !matches!(&bytes[start..q], b"r" | b"br" | b"cr") => {
-                            ordinary_string_end(cpu, text, q + 1, plant)?
-                        }
-                        Some(start) => exact(cpu, text, start, q, plant),
-                        None => exact(cpu, text, resync(bytes, pos, q), q, plant),
-                    }
-                }
-            }
-            b'#' => {
-                // Keep k#ident whole so its tail (e.g. k#r) cannot become a raw prefix.
-                let forced = q > pos && bytes[q - 1] == b'k'
-                    && matches!(bytes.get(q + 1), Some(&b) if b.is_ascii_alphabetic() || b == b'_' || b >= 0x80);
-                if q == pos || (bytes[q - 1] != b'r' && !forced) {
                     q + 1
-                } else {
-                    match token_start(bytes, pos, q) {
-                        Some(start) if !matches!(&bytes[start..q], b"r" | b"br" | b"cr" | b"k") => q + 1,
-                        Some(start) => exact(cpu, text, start, q, plant),
-                        None => exact(cpu, text, resync(bytes, pos, q), q, plant),
-                    }
                 }
             }
             b'\'' => match (bytes.get(q + 1).copied(), bytes.get(q + 2).copied()) {
@@ -165,19 +175,19 @@ pub(crate) fn skip_body_in(cpu: Cpu, text: &str, plant: Plant) -> Result<usize, 
                     match bytes.get(end) {
                         Some(&b) if b == b'\'' || b == b'#' || b >= 0x80 => {
                             let start = token_start(bytes, pos, q).unwrap_or_else(|| resync(bytes, pos, q));
-                            exact(cpu, text, start, q, plant)
+                            exact(cpu, text, start, q, options, plant)
                         }
-                        _ => end,
+                        Some(_) | None => end,
                     }
                 }
-                _ => {
+                (Some(_) | None, _) => {
                     let start = token_start(bytes, pos, q).unwrap_or_else(|| resync(bytes, pos, q));
-                    exact(cpu, text, start, q, plant)
+                    exact(cpu, text, start, q, options, plant)
                 }
             },
             _ => {
                 let start = token_start(bytes, pos, q).unwrap_or_else(|| resync(bytes, pos, q));
-                exact(cpu, text, start, q, plant)
+                exact(cpu, text, start, q, options, plant)
             }
         };
     }
@@ -275,59 +285,6 @@ pub(crate) fn resync(bytes: &[u8], boundary: usize, q: usize) -> usize {
     boundary
 }
 
-/// Byte offset right after the closing `"` of an `f"..."` interpolated string literal whose
-/// contents begin at `start`, tracking nested `{ ... }` expressions (including nested quotes,
-/// char literals, and `\u{...}` escapes) so inner `}` tokens never close an enclosing item body.
-fn f_string_end(cpu: Cpu, text: &str, start: usize, plant: Plant) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let mut scan = start;
-    let mut brace_depth = 0usize;
-    while scan < bytes.len() {
-        let b = bytes[scan];
-        if brace_depth == 0 {
-            match b {
-                b'\\' => {
-                    if bytes.get(scan + 1..scan + 3) == Some(b"u{") {
-                        scan += 3;
-                        while scan < bytes.len() && bytes[scan] != b'}' && bytes[scan] != b'"' {
-                            scan += 1;
-                        }
-                        if bytes.get(scan) == Some(&b'}') {
-                            scan += 1;
-                        }
-                    } else {
-                        scan += if scan + 1 < bytes.len() { 2 } else { 1 };
-                    }
-                }
-                b'"' => return Some(scan + 1),
-                b'{' if bytes.get(scan + 1) == Some(&b'{') => scan += 2,
-                b'}' if bytes.get(scan + 1) == Some(&b'}') => scan += 2,
-                b'{' => {
-                    brace_depth = 1;
-                    scan += 1;
-                }
-                _ => scan += 1,
-            }
-        } else {
-            // Between interpolation braces, move by whole Rust tokens. This keeps
-            // nested comments and raw strings opaque, even when they contain quotes.
-            if b == b'{' {
-                brace_depth += 1;
-                scan += 1;
-            } else if b == b'}' {
-                brace_depth -= 1;
-                scan += 1;
-            } else if b == b'#' {
-                // Leave a following quote to start a string, as before Edition 2024.
-                scan += 1;
-            } else {
-                scan = Cursor::new(text, scan, false, cpu, plant).next_end();
-            }
-        }
-    }
-    None
-}
-
 /// Skip a non-raw string and any identifier suffix.
 #[inline]
 fn ordinary_string_end(cpu: Cpu, text: &str, start: usize, plant: Plant) -> Result<usize, SkipError> {
@@ -335,7 +292,7 @@ fn ordinary_string_end(cpu: Cpu, text: &str, start: usize, plant: Plant) -> Resu
     let end = quoted_end(cpu, bytes, start, plant).ok_or(SkipError::Unclosed)?;
     Ok(match bytes.get(end) {
         Some(&b) if b.is_ascii_alphabetic() || b == b'_' || b >= 0x80 => string_suffix(cpu, text, end, plant),
-        _ => end,
+        Some(_) | None => end,
     })
 }
 
@@ -351,9 +308,27 @@ fn string_suffix(cpu: Cpu, text: &str, end: usize, plant: Plant) -> usize {
 /// The end of the token that holds `q`, lexing whole tokens from the boundary `start`.
 #[cold]
 #[inline(never)]
-fn exact(cpu: Cpu, text: &str, start: usize, q: usize, plant: Plant) -> usize {
+fn exact(cpu: Cpu, text: &str, start: usize, q: usize, options: SkipOptions, plant: Plant) -> usize {
     let mut cursor = Cursor::new(text, start, false, cpu, plant);
     loop {
+        // q is the first structural byte since start, so a recognized
+        // extension necessarily contains it. Fatal errors consume to EOF,
+        // leaving the body unclosed rather than exposing an inner brace.
+        let at = cursor.pos();
+        if !options.c_strings && matches!(&text.as_bytes()[at..], [b'c', b'"', ..] | [b'c', b'r', b'"' | b'#', ..]) {
+            // Before 2021 the identifier ends before the hash or ordinary string.
+            cursor.eat_identifier();
+            continue;
+        }
+        if (options.f_strings && text.as_bytes()[at] == b'f')
+            || (options.regex_literals && text.as_bytes()[at] == b'r')
+        {
+            if let Some(literal) = opaque::scan(&text[at..], options.regex_literals, |rest| {
+                Cursor::new(rest, 0, false, cpu, plant).next_end()
+            }) {
+                return at + literal.len;
+            }
+        }
         let token = cursor.advance_token();
         let end = cursor.pos();
         if end > q {
@@ -362,6 +337,44 @@ fn exact(cpu: Cpu, text: &str, start: usize, q: usize, plant: Plant) -> usize {
                 return q + 1;
             }
             return end;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cpu, skip_body};
+
+    #[test]
+    fn signs_separate_prefixes_except_in_exponents() {
+        for body in [
+            r#"{x+f"{"}"}"}"#,
+            r#"{x-f"{"}"}"}"#,
+            r#"{1e+1+f"{"}"}"}"#,
+            // Even with a missing exponent, f is a numeric suffix. The
+            // ordinary string containing a lone opening brace must close.
+            r#"{1e+f"{"}"#,
+            r#"{1E-f"{"}"#,
+            r#"{namef"{"}"#,
+        ] {
+            for cpu in Cpu::BASELINE.and_narrower() {
+                assert_eq!(skip_body(cpu, body), Ok(body.len() - 1), "{body}");
+            }
+        }
+    }
+
+    #[test]
+    fn regex_and_nested_interpolations_hide_braces_and_quotes() {
+        for body in [
+            r##"{let p=re#"["}]"#;}"##,
+            r##"{x+re#"["}]"#}"##,
+            r#"{re"\"}"#,
+            r##"{f"{re#"["}]"#}"}"##,
+            r#"{f"{f"{ "{" }"}"}"#,
+        ] {
+            for cpu in Cpu::BASELINE.and_narrower() {
+                assert_eq!(skip_body(cpu, body), Ok(body.len() - 1), "{body}");
+            }
         }
     }
 }

@@ -12,6 +12,15 @@ use blaze_sim::{Broke, Config, Tape};
 use super::*;
 
 #[test]
+fn unicode_escape_stays_overlong_and_validates_remaining_digits() {
+    use EscapeError::*;
+    let zeros = "0".repeat(256);
+    assert_eq!(unescape_char(&format!(r"\u{{{zeros}}}")), Err(OverlongUnicodeEscape));
+    assert_eq!(unescape_char(&format!(r"\u{{{zeros}x}}")), Err(InvalidCharInUnicodeEscape));
+    assert_eq!(unescape_char(&format!(r"\u{{{zeros}")), Err(UnclosedUnicodeEscape));
+}
+
+#[test]
 fn char_and_byte_errors_are_rustcs() {
     use EscapeError::*;
     let both = [

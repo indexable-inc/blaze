@@ -176,24 +176,6 @@ fn union_members<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) {
     }
 }
 
-/// The rest of an error union whose first member, `first`, a caller parsed itself (a generic
-/// argument that starts with a name is parsed there, to tell `Item = T` and `Item: Bound` from
-/// a type): `first | B | C` as one `UNION_TYPE`, or `first` where no union may be or none follows.
-pub(super) fn union_after<S: Sink>(p: &mut Parser<'_, S>, first: CompletedMarker) -> CompletedMarker {
-    if !p.unions() {
-        return first;
-    }
-    if at_union_bar(p) {
-        let m = first.precede(p);
-        while at_union_bar(p) {
-            p.bump(T![|]);
-            union_member(p, true);
-        }
-        return m.complete(p, UNION_TYPE);
-    }
-    first
-}
-
 /// Whether the parser is at the `|` between two members of an error union: a lone `|`, not
 /// the first of `||` or `|=`, that a crate with the extension wrote.
 fn at_union_bar<S: Sink>(p: &Parser<'_, S>) -> bool {
@@ -284,7 +266,7 @@ fn type_with_bounds_cond_here<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool
             true
         }
         T!['{'] if p.records_gate() => {
-            record_type(p);
+            p.with_generic_closer(false, record_type);
             true
         }
         T!['{'] => !p.err_recover("expected type, found `{`", TYPE_RECOVERY_SET),
@@ -732,11 +714,19 @@ fn path_or_macro_type<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) {
     };
 
     let path = r.complete(p, kind);
+    finish_path_type(p, path, allow_bounds);
+}
 
+/// Finish a path or macro type, including one parsed while looking for an associated binding.
+pub(super) fn finish_path_type<S: Sink>(
+    p: &mut Parser<'_, S>,
+    path: CompletedMarker,
+    allow_bounds: bool,
+) -> CompletedMarker {
     // test bare_pattern_type
     // type A = E is E::A(..) | E::B;
     // type B = SemVer is in VERSIONS;
-    if kind == PATH_TYPE && p.bare_pattern_types() && p.at_contextual_kw(T![is]) {
+    let first = if path.kind() == PATH_TYPE && p.bare_pattern_types() && p.at_contextual_kw(T![is]) {
         // `#![blaze::pattern_types]`'s `T is PAT`, `T is in CONST_EXPR`, and `T is where EXPR`:
         // the feature gate refuses it in a crate without the gate, and before the gate `T is` was
         // never a valid type.
@@ -745,16 +735,24 @@ fn path_or_macro_type<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) {
         if p.eat(T![in]) {
             const_set_arg(p);
         } else if p.eat(T![where]) {
-            p.in_full(expressions::expr_no_struct);
+            p.in_full(expressions::refinement_expr);
         } else {
             pat_top(p);
         }
-        m.complete(p, PATTERN_TYPE);
-        return;
-    }
+        m.complete(p, PATTERN_TYPE)
+    } else if allow_bounds {
+        opt_type_bounds_as_dyn_trait_type(p, path)
+    } else {
+        path
+    };
 
-    if allow_bounds {
-        opt_type_bounds_as_dyn_trait_type(p, path);
+    // Ordinary types already have an enclosing union parser, which disables unions here.
+    if p.unions() && at_union_bar(p) {
+        let m = first.precede(p);
+        union_members(p, allow_bounds);
+        m.complete(p, UNION_TYPE)
+    } else {
+        first
     }
 }
 
@@ -779,7 +777,7 @@ pub(super) fn path_type_bounds<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: boo
 
 /// This turns a parsed PATH_TYPE or FOR_TYPE optionally into a DYN_TRAIT_TYPE
 /// with a TYPE_BOUND_LIST
-pub(super) fn opt_type_bounds_as_dyn_trait_type<S: Sink>(
+fn opt_type_bounds_as_dyn_trait_type<S: Sink>(
     p: &mut Parser<'_, S>,
     type_marker: CompletedMarker,
 ) -> CompletedMarker {
@@ -855,18 +853,24 @@ fn pattern_type<S: Sink>(p: &mut Parser<'_, S>) {
 /// VERSIONS = y;`), `{` (in `fn f() -> T is in VERSIONS { .. }`), `>`, or `|`.
 fn const_set_arg<S: Sink>(p: &mut Parser<'_, S>) {
     let c = p.start();
-    const_set_expr(p);
+    if p.at(T![&]) {
+        crate::scratch::with_u32s(|refs| {
+            while p.at(T![&]) {
+                refs.push(p.start().into_raw());
+                p.bump(T![&]);
+            }
+            const_set_expr(p);
+            while let Some(raw) = refs.pop() {
+                Marker::from_raw(raw).complete(p, REF_EXPR);
+            }
+        });
+    } else {
+        const_set_expr(p);
+    }
     c.complete(p, CONST_ARG);
 }
 
 fn const_set_expr<S: Sink>(p: &mut Parser<'_, S>) {
-    if p.at(T![&]) {
-        let m = p.start();
-        p.bump(T![&]);
-        const_set_expr(p);
-        m.complete(p, REF_EXPR);
-        return;
-    }
     match p.current() {
         T!['['] => {
             let m = p.start();

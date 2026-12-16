@@ -134,29 +134,31 @@ impl<'s> ScriptSource<'s> {
             source.info = Some(info_start..info_end);
         }
 
-        // Ends with a line that starts with a matching number of `-` only followed by whitespace
-        // alloc: setup, once a script that has frontmatter.
-        let nl_fence_pattern = format!("\n{fence_pattern}");
-        let Some(frontmatter_nl) = input.find_slice(nl_fence_pattern.as_str()) else {
-            for prefix_len in (2..=(nl_fence_pattern.len() - 1)).rev() {
-                let Some(frontmatter_nl) = input.find_slice(&nl_fence_pattern[0..prefix_len])
-                else {
-                    continue;
-                };
-                let nl_len = "\n".len();
-                let close_len = prefix_len - nl_len;
-
-                let _ = input.next_slice(frontmatter_nl.start + nl_len);
-                let close_start = input.current_token_start();
-                let _ = input.next_slice(close_len);
-                let close_end = input.current_token_start();
-                let fewer_dashes = fence_length - close_len;
+        // blaze: scan each line once, keeping the first longest short fence for recovery.
+        let _ = input.next_slice(1); // newline after the info string
+        let frontmatter_start = input.current_token_start();
+        let mut shorter: Span = 0..0;
+        let close_start = loop {
+            let start = input.current_token_start();
+            let dashes = input.as_ref().bytes().take_while(|&b| b == b'-').count();
+            if dashes >= fence_length {
+                break start;
+            }
+            if dashes >= 3 && dashes > shorter.len() {
+                shorter = start..start + dashes;
+            }
+            if let Some(nl) = input.find_slice("\n") {
+                let _ = input.next_slice(nl.end);
+                continue;
+            }
+            if !shorter.is_empty() {
+                let fewer_dashes = fence_length - shorter.len();
                 return Err(FrontmatterError::new(
                     // alloc: the error path.
                     format!(
                         "closing code fence has {fewer_dashes} less `-` than the opening fence"
                     ),
-                    close_start..close_end,
+                    shorter,
                 )
                 .push_visible_span(open_start..open_end));
             }
@@ -167,11 +169,7 @@ impl<'s> ScriptSource<'s> {
             )
             .push_visible_span(open_start..open_end));
         };
-        let frontmatter_start = input.current_token_start() + 1; // skip nl from infostring
-        let _ = input.next_slice(frontmatter_nl.start + 1);
-        let frontmatter_end = input.current_token_start();
-        source.frontmatter = Some(frontmatter_start..frontmatter_end);
-        let close_start = input.current_token_start();
+        source.frontmatter = Some(frontmatter_start..close_start);
         let _ = input.next_slice(fence_length);
         let close_end = input.current_token_start();
         source.close = Some(close_start..close_end);
@@ -349,6 +347,27 @@ impl core::error::Error for FrontmatterError {}
 
 #[cfg(test)]
 mod tests {
+    use super::ScriptSource;
+
+    #[test]
+    fn closing_fence_prefers_first_match_then_earliest_longest_short_fence() {
+        let script = ScriptSource::parse("----\r\n---\r\n----\r\nfn f() {}").expect("matching fence");
+        assert_eq!(script.frontmatter(), Some("---\r\n"));
+        assert_eq!(script.content(), "fn f() {}");
+        let extra = ScriptSource::parse("----\n-----\n----").expect_err("extra dash");
+        assert_eq!(extra.primary_span(), 9..10);
+        let short = ScriptSource::parse("-----\n---\n----\n----").expect_err("short fences");
+        assert_eq!(short.primary_span(), 10..14);
+    }
+
+    #[test]
+    fn unterminated_long_fence_ignores_non_fence_dashes() {
+        let text = format!("{}\n{}---\n--\n-", "-".repeat(8192), "x".repeat(8192));
+        let error = ScriptSource::parse(&text).expect_err("missing fence");
+        assert_eq!(error.primary_span(), text.len()..text.len());
+        assert!(error.message().starts_with("unclosed frontmatter"));
+    }
+
     /// cargo's `strip_shebang`, which this file had: a `[` right after the `#!` and whitespace.
     fn cargo_strip_shebang(input: &str) -> Option<usize> {
         let rest = input.strip_prefix("#!")?;

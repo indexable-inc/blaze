@@ -8,11 +8,8 @@ pub(super) fn is_path_start<S: Sink>(p: &Parser<'_, S>) -> bool {
 }
 
 pub(super) fn is_use_path_start<S: Sink>(p: &Parser<'_, S>) -> bool {
-    match p.current() {
-        IDENT | T![self] | T![super] | T![crate] => true,
-        T![:] if p.at(T![::]) => true,
-        _ => false,
-    }
+    let kind = p.current();
+    matches!(kind, IDENT | T![self] | T![super] | T![crate]) || (kind == T![:] && p.at(T![::]))
 }
 
 pub(super) fn use_path<S: Sink>(p: &mut Parser<'_, S>) {

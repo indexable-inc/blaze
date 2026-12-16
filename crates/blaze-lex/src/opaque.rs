@@ -1,0 +1,171 @@
+//! Shared by the body skipper and parser. Each supplies its own exact Rust
+//! cursor for expression tokens, so neither lexer needs to depend on the other.
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Kind {
+    Interpolated,
+    Regex,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Error {
+    Unterminated,
+    TooManyHashes,
+    DepthLimit,
+    NoProgress,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Literal {
+    pub(crate) kind: Kind,
+    pub(crate) len: usize,
+    pub(crate) error: Option<Error>,
+}
+
+fn regex_literal(bytes: &[u8]) -> Option<Literal> {
+    if !bytes.starts_with(b"re") {
+        return None;
+    }
+    let mut quote = 2;
+    while bytes.get(quote) == Some(&b'#') {
+        quote += 1;
+    }
+    if bytes.get(quote) != Some(&b'"') {
+        return None;
+    }
+    let hashes = &bytes[2..quote];
+    let error = (hashes.len() > 255).then_some(Error::TooManyHashes);
+    let mut at = quote + 1;
+    // A failed comparison examines only hashes up to the next non-hash,
+    // so even a long delimiter with many partial matches costs linear time.
+    while let Some(offset) = bytes[at..].iter().position(|&b| b == b'"') {
+        at += offset + 1;
+        if bytes[at..].starts_with(hashes) {
+            return Some(Literal { kind: Kind::Regex, len: at + hashes.len(), error });
+        }
+    }
+    Some(Literal { kind: Kind::Regex, len: bytes.len(), error: error.or(Some(Error::Unterminated)) })
+}
+
+// One frame per f-string. Ordinary brace nesting only increments a counter
+// bounded by the number of bytes consumed in that frame.
+#[derive(Clone, Copy)]
+enum Frame {
+    Text,
+    Expression(usize),
+}
+
+const MAX_STRINGS: usize = 128;
+
+/// At a token boundary in 2021 or later, recognize f-strings and (from
+/// 2024) raw regexes. The cursor must report the full byte length of one
+/// Rust token. On an incomplete scan, keep the unresolved suffix opaque.
+pub(crate) fn scan(text: &str, regex: bool, mut token_len: impl FnMut(&str) -> usize) -> Option<Literal> {
+    let bytes = text.as_bytes();
+    if !bytes.starts_with(b"f\"") {
+        return if regex { regex_literal(bytes) } else { None };
+    }
+    let incomplete = |error| Some(Literal {
+        kind: Kind::Interpolated,
+        len: bytes.len(),
+        error: Some(error),
+    });
+    let mut frames = [Frame::Text; MAX_STRINGS];
+    let mut top = 0;
+    let mut at = 2;
+    let mut error = None;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        match frames[top] {
+            Frame::Text => match byte {
+                b'\\' if bytes[at + 1..].starts_with(b"u{") => {
+                    at += 3;
+                    while at < bytes.len() && !matches!(bytes[at], b'}' | b'"') {
+                        at += 1;
+                    }
+                    if bytes.get(at) == Some(&b'}') {
+                        at += 1;
+                    }
+                }
+                b'\\' => at = (at + 2).min(bytes.len()),
+                b'"' => {
+                    at += 1;
+                    if top == 0 {
+                        return Some(Literal { kind: Kind::Interpolated, len: at, error });
+                    }
+                    top -= 1;
+                }
+                b'{' | b'}' if bytes.get(at + 1) == Some(&byte) => at += 2,
+                b'{' => {
+                    frames[top] = Frame::Expression(1);
+                    at += 1;
+                }
+                _ => at += 1,
+            },
+            Frame::Expression(depth) => match byte {
+                b'{' => {
+                    frames[top] = Frame::Expression(depth + 1);
+                    at += 1;
+                }
+                b'}' => {
+                    frames[top] = if depth == 1 { Frame::Text } else { Frame::Expression(depth - 1) };
+                    at += 1;
+                }
+                // Leave the following quote to start its own string.
+                b'#' => at += 1,
+                b'f' if bytes.get(at + 1) == Some(&b'"') => {
+                    if top + 1 == MAX_STRINGS {
+                        return incomplete(Error::DepthLimit);
+                    }
+                    top += 1;
+                    frames[top] = Frame::Text;
+                    at += 2;
+                }
+                _ => {
+                    if regex && byte == b'r' {
+                        if let Some(literal) = regex_literal(&bytes[at..]) {
+                            error = error.or(literal.error);
+                            at += literal.len;
+                            continue;
+                        }
+                    }
+                    let rest = &text[at..];
+                    let len = token_len(rest);
+                    if len == 0 || !rest.is_char_boundary(len) {
+                        return incomplete(Error::NoProgress);
+                    }
+                    at += len;
+                }
+            },
+        }
+    }
+    incomplete(Error::Unterminated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interpolation_rejects_invalid_cursor_progress() {
+        let text = "f\"{é}\"";
+        for len in [0, 1, usize::MAX] {
+            let literal = scan(text, true, |_| len).unwrap();
+            assert_eq!(literal.error, Some(Error::NoProgress));
+            assert_eq!(literal.len, text.len());
+        }
+    }
+
+    #[test]
+    fn nested_strings_stop_at_the_frame_limit() {
+        let mut bytes = [0; MAX_STRINGS * 3 + 2];
+        for frame in bytes.chunks_exact_mut(3) {
+            frame.copy_from_slice(b"f\"{");
+        }
+        bytes[MAX_STRINGS * 3..].copy_from_slice(b"f\"");
+        let text = core::str::from_utf8(&bytes).unwrap();
+        let literal = scan(text, true, |_| unreachable!()).unwrap();
+        assert_eq!(literal.error, Some(Error::DepthLimit));
+        assert_eq!(literal.len, text.len());
+    }
+}

@@ -1,4 +1,5 @@
 use crate::grammar::attributes::OUTER_ATTR_FIRST;
+use crate::parser::TraitParamScan;
 
 use super::*;
 
@@ -68,6 +69,8 @@ fn list_in<S: Sink>(p: &mut Parser<'_, S>, flavor: Flavor) {
         }
     }
 
+    // Missing commas can leave many parameter starts before the same delimiter.
+    let mut scan = TraitParamScan::default();
     while !p.at(EOF) && !p.at(ket) {
         // test param_outer_arg
         // fn f(#[attr1] pat: Type) {}
@@ -88,7 +91,7 @@ fn list_in<S: Sink>(p: &mut Parser<'_, S>, flavor: Flavor) {
             }
             break;
         }
-        param(p, m, flavor);
+        param(p, m, flavor, &mut scan);
         if !p.eat(T![,]) {
             if at_param_first(p) {
                 p.error("expected `,`");
@@ -115,7 +118,7 @@ fn at_param_first<S: Sink>(p: &Parser<'_, S>) -> bool {
     p.at_ts(PARAM_FIRST.union(OUTER_ATTR_FIRST)) || patterns::at_record_pat(p)
 }
 
-fn param<S: Sink>(p: &mut Parser<'_, S>, m: Marker, flavor: Flavor) {
+fn param<S: Sink>(p: &mut Parser<'_, S>, m: Marker, flavor: Flavor, scan: &mut TraitParamScan) {
     match flavor {
         // test param_list_vararg
         // extern "C" { fn printf(format: *const i8, ..., _: u8) -> i32; }
@@ -126,7 +129,7 @@ fn param<S: Sink>(p: &mut Parser<'_, S>, m: Marker, flavor: Flavor) {
         Flavor::TraitFn2015
             if !is_named_param(p)
                 && !is_ref_mut_named_param(p)
-                && !p.trait2015_param_is_pattern() =>
+                && !p.trait2015_param_is_pattern(scan) =>
         {
             types::type_(p)
         }

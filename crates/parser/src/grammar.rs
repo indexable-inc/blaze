@@ -208,10 +208,9 @@ pub(crate) fn top_level_item<S: Sink>(p: &mut Parser<'_, S>) {
     items::item_or_macro(p, false, true, false);
 }
 
-/// One associated item of a `trait` block, as `items::trait_item_list` parses one (allowing
-/// Rust 2015 anonymous method parameters).
+/// One trait item in isolation, with no enclosing brace to preserve during recovery.
 pub(crate) fn trait_item<S: Sink>(p: &mut Parser<'_, S>) {
-    items::item_or_macro(p, false, false, true);
+    items::trait_item(p, false);
 }
 
 /// A `{ .. }` block alone, every body in it parsed: what [`reparser`] gives for a
@@ -226,6 +225,8 @@ pub(crate) fn reparser<S: Sink>(
     parent: Option<SyntaxKind>,
 ) -> Option<fn(&mut Parser<'_, S>)> {
     let res = match node {
+        // An edit can turn a cleanup block into a constructor of the same name.
+        BLOCK_EXPR if parent == Some(DEFER_EXPR) || parent == Some(ERRDEFER_EXPR) => return None,
         BLOCK_EXPR => expressions::block_expr,
         // A record type's list (`#![blaze::records]`) is read from outside it where it is a
         // generic argument (`types::at_record_type_arg`), so it is never parsed alone.
@@ -239,11 +240,8 @@ pub(crate) fn reparser<S: Sink>(
         USE_TREE_LIST => items::use_tree_list,
         EXTERN_ITEM_LIST => items::extern_item_list,
         TOKEN_TREE if first_child? == T!['{'] => items::token_tree,
-        ASSOC_ITEM_LIST => match parent? {
-            IMPL => items::assoc_item_list,
-            TRAIT => items::trait_item_list,
-            _ => return None,
-        },
+        // Only the impl header tells us if proof items are legal.
+        ASSOC_ITEM_LIST if parent == Some(TRAIT) => items::trait_item_list,
         ITEM_LIST => items::item_list,
         _ => return None,
     };

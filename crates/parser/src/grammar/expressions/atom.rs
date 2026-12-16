@@ -90,7 +90,12 @@ pub(super) fn atom_expr<S: Sink>(
     if p.at_contextual_kw(T![inline]) && p.nth_at(1, T![for]) {
         return Some((inline_for_expr(p, None), BlockLike::Block));
     }
-    if !r.forbid_structs && p.at_contextual_kw(T![defer]) && p.nth(1) == T!['{'] {
+    if !r.forbid_structs
+        && p.at_contextual_kw(T![defer])
+        && p.current_edition().at_least_2024()
+        && p.nth(1) == T!['{']
+        && !starts_record_literal(p)
+    {
         return Some((defer_expr(p), BlockLike::Block));
     }
     if at_errdefer_expr(p, r) {
@@ -538,9 +543,7 @@ pub(crate) fn parse_asm_expr<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> Optio
             dir_spec.abandon(p);
             op.abandon(p);
             // The attributes of a template are the template expression's.
-            let r =
-                Restrictions { forbid_structs: false, prefer_stmt: false, macro_ends_stmt: true };
-            if expr_bp(p, Some(op_n), r, 1).is_none() && !p.at(T!['}']) {
+            if expr_bp(p, Some(op_n), Restrictions::EXPR, 1).is_none() && !p.at(T!['}']) {
                 p.err_and_bump("expected asm template");
             }
             continue;
@@ -864,6 +867,19 @@ fn inline_for_expr<S: Sink>(p: &mut Parser<'_, S>, m: Option<Marker>) -> Complet
     for_expr(p, Some(m))
 }
 
+/// Use only the four raw tokens starting at the brace that incremental reparsing
+/// compares. Prefer a field list for an outer attribute regardless of what follows it.
+fn starts_record_literal<S: Sink>(p: &Parser<'_, S>) -> bool {
+    if p.nth_at(2, T![..]) {
+        // The two dots occupy offsets 2 and 3. Neither `..=` nor `..;` is an update.
+        return !p.nth_at(2, T![..=]) && !p.nth_at(4, T![;]);
+    }
+    p.nth(2) == T!['}']
+        || (p.nth(2) == T![#] && p.nth(3) == T!['['])
+        || (matches!(p.nth(2), IDENT | INT_NUMBER)
+            && (p.nth(3) == T![,] || (p.nth(3) == T![:] && !p.nth_at(3, T![::]))))
+}
+
 fn defer_expr<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
     assert!(p.at_contextual_kw(T![defer]) && p.nth(1) == T!['{']);
     let m = p.start();
@@ -878,12 +894,12 @@ fn defer_expr<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
 /// Leaves ordinary identifiers (`let errdefer = 1;`, `errdefer(x)`, `errdefer.foo`, `errdefer + 1`)
 /// 100% untouched.
 fn at_errdefer_expr<S: Sink>(p: &Parser<'_, S>, r: Restrictions) -> bool {
-    if !p.at_contextual_kw(T![errdefer]) {
+    if !p.at_contextual_kw(T![errdefer]) || !p.current_edition().at_least_2024() {
         return false;
     }
     let next = p.nth(1);
     if next == T!['{'] {
-        return !r.forbid_structs;
+        return !r.forbid_structs && !starts_record_literal(p);
     }
     EXPR_FIRST.contains(next)
         && !matches!(
@@ -942,7 +958,7 @@ fn with_numeric_expr<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
     m.complete(p, WITH_EXPR)
 }
 
-fn at_with_expr<S: Sink>(p: &Parser<'_, S>) -> bool {
+fn at_with_expr<S: Sink>(p: &mut Parser<'_, S>) -> bool {
     if !p.at_contextual_kw(T![with]) {
         return false;
     }
@@ -960,7 +976,7 @@ fn at_with_expr<S: Sink>(p: &Parser<'_, S>) -> bool {
         && p.nth_at(3, IDENT)
         && p.nth_at(4, T![=])
         && !p.nth_at(4, T![==]);
-    bare_plain || bare_mut || paren_plain || paren_mut
+    bare_plain || bare_mut || ((paren_plain || paren_mut) && p.after_paren(1) == T!['{'])
 }
 
 /// Scoped capability binding block:

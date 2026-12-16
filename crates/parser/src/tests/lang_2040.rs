@@ -127,6 +127,37 @@ fn f1_pure_fn_and_effect_rows() {
 }
 
 #[test]
+fn const_set_reference_chain_preserves_each_prefix() {
+    let depth = 16_384;
+    let tree = blaze_lines(&format!("type A = u8 is in {}[1];", "&".repeat(depth)));
+    assert_eq!(tree.iter().filter(|it| *it == "REF_EXPR").count(), depth);
+    assert!(has_run(&tree, &["CONST_ARG", "REF_EXPR", "AMP \"&\"", "REF_EXPR"]));
+    assert!(has_run(&tree, &["REF_EXPR", "AMP \"&\"", "ARRAY_EXPR"]));
+}
+
+#[test]
+fn generic_path_arguments_keep_bare_refinements() {
+    let tree = blaze_lines("type A = Option<u8 is 0..10>; type B = Result<ns::T is in SET, A | B>;");
+    assert_eq!(tree.iter().filter(|it| *it == "PATTERN_TYPE").count(), 2);
+    assert!(has_run(&tree, &["TYPE_ARG", "PATTERN_TYPE", "PATH_TYPE"]));
+    assert!(has_run(&tree, &["TYPE_ARG", "UNION_TYPE", "PATH_TYPE"]));
+}
+
+#[test]
+fn generic_refinement_predicates_leave_angle_closers() {
+    for src in [
+        "type A = Option<u8 is where self != 0>;",
+        "type A = Option<Option<u8 is where (self > 0)>>;",
+        "type A = Foo<Item = &u8 is where self != 0>;",
+        "type A = u8 is where self > 0;",
+    ] {
+        let tree = blaze_lines(src);
+        assert_eq!(tree.iter().filter(|it| *it == "PATTERN_TYPE").count(), 1, "{src}");
+        assert_eq!(tree.iter().filter(|it| *it == "BIN_EXPR").count(), 1, "{src}");
+    }
+}
+
+#[test]
 fn f2_inline_refinement_types() {
     let param_ref = clean!("fn get(i: usize where i < len, len: usize) -> u8 { 0 }");
     assert_eq!(param_ref.iter().filter(|it| *it == "SPEC_CLAUSE").count(), 1, "{param_ref:#?}");

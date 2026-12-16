@@ -59,6 +59,7 @@ pub mod classify;
 mod cpu;
 pub mod lexer;
 pub mod monoid;
+mod opaque;
 pub mod skip;
 pub mod utf8;
 mod vector;
@@ -70,6 +71,9 @@ pub use blaze_memchr::simd::{count_newlines, for_each_newline, simd_backend_name
 pub use classify::{Masks, classify};
 pub use cpu::Cpu;
 pub use lexer::{Base, DocStyle, FrontmatterAllowed, LiteralKind, Token, TokenKind, Tokens, tokenize};
-pub use monoid::{BracketKind, BracketScanResult, MultiStackMonoid, StackMonoid, scan_brackets};
-pub use skip::{SkipError, skip_body};
+pub use monoid::{
+    BracketKind, BracketScanError, BracketScanResult, CheckedBracketScan, MultiStackMonoid, StackMonoid,
+    scan_brackets, scan_brackets_checked,
+};
+pub use skip::{SkipError, SkipOptions, skip_body, skip_body_with};
 pub use utf8::{Invalid, Utf8, validate};

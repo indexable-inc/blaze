@@ -255,9 +255,10 @@ pub fn check_for_errors(src: &str, mode: Mode, mut error: impl FnMut(Range<usize
     match mode {
         Mode::Char | Mode::Byte => {
             let mut chars = src.chars();
-            let value = match mode {
-                Mode::Char => single::<char>(&mut chars).map(drop),
-                _ => single::<u8>(&mut chars).map(drop),
+            let value = if mode == Mode::Char {
+                single::<char>(&mut chars).map(drop)
+            } else {
+                single::<u8>(&mut chars).map(drop)
             };
             if let Err(e) = value {
                 error(0..src.len() - chars.as_str().len(), e);
@@ -286,8 +287,8 @@ fn raw<T>(
                 chars.next();
                 (unit('\n'), 2)
             }
-            _ if is_bare_cr(rest) => (Err(EscapeError::BareCarriageReturnInRawString), 1),
-            _ => (unit(c), c.len_utf8()),
+            None if is_bare_cr(rest) => (Err(EscapeError::BareCarriageReturnInRawString), 1),
+            None | Some(_) => (unit(c), c.len_utf8()),
         };
         callback(at..at + len, value);
     }
@@ -358,7 +359,7 @@ fn unicode_escape(chars: &mut Chars<'_>) -> Result<u32, EscapeError> {
         '}' => return Err(EscapeError::EmptyUnicodeEscape),
         c => c.to_digit(16).ok_or(EscapeError::InvalidCharInUnicodeEscape)?,
     };
-    let mut digits = 1;
+    let mut digits = 1u8;
     loop {
         match chars.next().ok_or(EscapeError::UnclosedUnicodeEscape)? {
             '_' => {}
@@ -366,7 +367,8 @@ fn unicode_escape(chars: &mut Chars<'_>) -> Result<u32, EscapeError> {
             '}' => return Ok(value),
             c => {
                 let digit = c.to_digit(16).ok_or(EscapeError::InvalidCharInUnicodeEscape)?;
-                digits += 1;
+                // Seven is the permanent overlong state, even for gigabytes of zeros.
+                digits = (digits + 1).min(7);
                 if digits <= 6 {
                     value = value * 16 + digit;
                 }
@@ -426,9 +428,7 @@ fn skip_whitespace<T>(
         callback(start..end, Err(EscapeError::MultipleSkippedLinesWarning));
     }
     *chars = rest.chars();
-    if let Some(c) = rest.chars().next()
-        && c.is_whitespace()
-    {
+    if let Some(c) = rest.chars().next().filter(|c| c.is_whitespace()) {
         callback(start..end + c.len_utf8(), Err(EscapeError::UnskippedWhitespaceWarning));
     }
 }

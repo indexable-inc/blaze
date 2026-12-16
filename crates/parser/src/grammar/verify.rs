@@ -14,9 +14,42 @@
 
 use super::*;
 
-/// Whether the parser is at a clause's keyword, or at the end of a clause list.
-fn at_clause_boundary<S: Sink>(p: &Parser<'_, S>) -> bool {
-    matches!(p.current(), EOF | T!['{'] | T![;] | T!['}']) || at_clause_kw(p, 0)
+fn at_clause_end<S: Sink>(p: &Parser<'_, S>) -> bool {
+    matches!(p.current(), EOF | T!['{'] | T![;] | T!['}'])
+}
+
+/// After a comma, predicate starters take precedence over calls, indexing,
+/// macro invocations and ambiguous infix operators on a clause name.
+fn starts_next_clause<S: Sink>(p: &Parser<'_, S>) -> bool {
+    if !at_clause_kw(p, 0) {
+        return false;
+    }
+    // A qualified path starts a predicate, but `ensures < 5` continues one.
+    if p.nth(1) == T![<] {
+        let mut depth = 1usize;
+        let mut offset = 2usize;
+        loop {
+            let kind = p.peek_kind(offset);
+            if matches!(kind, EOF | T!['{'] | T!['}'] | T![;]) || (depth == 1 && kind == T![,]) {
+                return false;
+            }
+            if kind == T![<] {
+                depth += 1;
+            } else if kind == T![>] && !p.nth_at(offset - 1, T![->]) {
+                depth -= 1;
+                if depth == 0 {
+                    return p.nth_at(offset + 1, T![::]);
+                }
+            }
+            offset += 1;
+        }
+    }
+    // Raw leading tokens also cover ==, >=, >> and ||.
+    !matches!(
+        p.nth(1),
+        EOF | T!['{'] | T![;] | T!['}'] | T![,] | T![.] | T![+] | T![/] | T![%]
+            | T![^] | T![|] | T![?] | T![as] | T![=] | T![>]
+    ) && !p.nth_at(1, T![!=]) && !p.nth_at(1, T![&&])
 }
 
 /// The clause keyword the parser is at.
@@ -40,9 +73,11 @@ pub(super) fn clause_after_predicate<S: Sink>(p: &Parser<'_, S>, comma: bool) ->
     if !at_clause_kw(p, 0) {
         return false;
     }
-    if !comma {
-        return true;
-    }
+    !comma || follows_clause_keyword(p)
+}
+
+/// A contextual clause keyword may itself name a type in a where predicate.
+pub(super) fn follows_clause_keyword<S: Sink>(p: &Parser<'_, S>) -> bool {
     if matches!(p.nth(1), T![:] | T![<]) {
         return false;
     }
@@ -70,9 +105,13 @@ pub(super) fn clause_after_predicate<S: Sink>(p: &Parser<'_, S>, comma: bool) ->
 
 /// The comma-separated expressions of a clause, up to the next clause or the body.
 fn expr_list<S: Sink>(p: &mut Parser<'_, S>) {
-    while !at_clause_boundary(p) {
+    if at_clause_end(p) {
+        p.error("expected a contract expression");
+        return;
+    }
+    loop {
         expressions::expr_no_struct(p);
-        if !p.eat(T![,]) {
+        if !p.eat(T![,]) || at_clause_end(p) || starts_next_clause(p) {
             break;
         }
     }

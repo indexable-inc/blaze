@@ -55,10 +55,53 @@ fn defer_block_parses_as_defer_expr() {
 }
 
 #[test]
+fn cleanup_ranges_are_statements() {
+    let tree = clean!("fn f() { defer { ..=end; cleanup(); } errdefer { ..; cleanup(); } }");
+    assert!(tree.iter().any(|it| it == "DEFER_EXPR"), "{tree:#?}");
+    assert!(tree.iter().any(|it| it == "ERRDEFER_EXPR"), "{tree:#?}");
+    assert_eq!(tree.iter().filter(|it| *it == "RANGE_EXPR").count(), 2, "{tree:#?}");
+}
+
+#[test]
+fn cleanup_blocks_require_the_enclosing_expression_to_reparse() {
+    use crate::Reparser;
+    use crate::SyntaxKind::{BLOCK_EXPR, DEFER_EXPR, ERRDEFER_EXPR, FN};
+
+    for parent in [DEFER_EXPR, ERRDEFER_EXPR] {
+        assert!(Reparser::for_node(BLOCK_EXPR, None, Some(parent)).is_none());
+    }
+    assert!(Reparser::for_node(BLOCK_EXPR, None, Some(FN)).is_some());
+}
+
+#[test]
 fn defer_remains_ordinary_ident_outside_defer_block() {
     let tree = clean!("fn defer() { let defer = 1; defer(2); x.defer; if defer { work(); } }");
     assert!(!tree.iter().any(|it| it == "DEFER_EXPR"), "{tree:#?}");
     assert!(!tree.iter().any(|it| it.starts_with("DEFER_KW")), "{tree:#?}");
     assert_eq!(tree.iter().filter(|it| *it == "CALL_EXPR").count(), 2, "{tree:#?}");
     assert_eq!(tree.iter().filter(|it| *it == "FIELD_EXPR").count(), 1, "{tree:#?}");
+}
+
+#[test]
+fn cleanup_names_preserve_rust_constructors() {
+    for edition in Edition::iter() {
+        for name in ["defer", "errdefer"] {
+            let text = format!(
+                "fn f() {{ {name} {{}}; {name} {{ a: 1 }}; {name} {{ a, }}; \
+                 {name} {{ ..base }}; {name} {{ #[cfg(test)] a: 1 }}; \
+                 {name} {{ #[cfg(test)] a, }}; {name} {{ #[cfg(test)] a }}; }}"
+            );
+            let (tree, errors) = parse_lines(&text, edition);
+            assert!(errors.is_empty(), "{edition:?} {text}: {errors:?}");
+            assert_eq!(tree.iter().filter(|it| *it == "RECORD_EXPR").count(), 7, "{tree:?}");
+
+            let ambiguous = format!("fn f() {{ {name} {{ value }}; }}");
+            let (tree, errors) = parse_lines(&ambiguous, edition);
+            assert!(errors.is_empty(), "{edition:?} {ambiguous}: {errors:?}");
+            assert_eq!(tree.iter().any(|it| it == "RECORD_EXPR"), !edition.at_least_2024());
+        }
+    }
+    let tree = clean!("fn f() { defer { io::close(); } errdefer { io::close(); } }");
+    assert!(tree.iter().any(|it| it == "DEFER_EXPR"));
+    assert!(tree.iter().any(|it| it == "ERRDEFER_EXPR"));
 }

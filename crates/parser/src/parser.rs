@@ -32,6 +32,8 @@ pub(crate) struct Parser<'t, S: Sink = EventSink> {
     /// nothing still starts a node or makes an error each turn (or asks to bump at `EOF`), so
     /// counting those, and not every kind test, catches it.
     steps: u32,
+    /// Missing delimiters at the same token share a diagnostic during iterative recovery.
+    last_unwind_error_pos: Option<usize>,
     /// Current syntactic recursion depth, bounded by [`PARSER_DEPTH_LIMIT`] via
     /// [`Parser::with_depth`] and [`Parser::with_depth_or`].
     depth: u32,
@@ -39,6 +41,9 @@ pub(crate) struct Parser<'t, S: Sink = EventSink> {
     outline: bool,
     /// Compact bitset of `{` tokens closed by a `}` ([`Parser::curly_closes`]), shared by chunk workers.
     closed_curlies: Option<Cow<'t, [u64]>>,
+    /// The last group scanned for `with(...)`. Its end is `paren_base + paren_closes.len()`.
+    paren_base: usize,
+    paren_closes: Vec<usize>,
     /// Whether a path type followed by the contextual `is` is a bare pattern type `T is PAT`
     /// (`#![blaze::pattern_types]`, docs/plan/design/edition.md, section 8). True for a
         /// whole file or expansion, where `T is` was never valid; false for a macro fragment
@@ -64,10 +69,20 @@ pub(crate) struct Parser<'t, S: Sink = EventSink> {
     /// right after `->`, outside any delimiter: there `! {Alloc}` / `! E` belongs to the
     /// enclosing function's effect row, not a `MACRO_TYPE` (`Parser::with_ret_type`).
     ret_type: bool,
+    /// A bare refinement can end at the enclosing generic argument's `>`.
+    pub(crate) generic_closer: bool,
     /// Nesting depth inside `comptime for <ident> in <expr> { ... }` blocks in an `impl`,
     /// enabling checked identifier interpolation (`{f.name}`, `set_{f.name}`) strictly inside
     /// `comptime for` associated items.
     comptime_for_depth: u32,
+}
+
+/// Lookahead shared by successive Rust 2015 trait parameters in a single list.
+#[derive(Default)]
+pub(crate) struct TraitParamScan {
+    boundary: usize,
+    #[cfg(test)]
+    scans: usize,
 }
 
 /// A reverse scan needs only the number of unpaired closes to the right.
@@ -154,14 +169,18 @@ impl<'t, S: Sink> Parser<'t, S> {
             modifier_end: 0,
             sink,
             steps: 0,
+            last_unwind_error_pos: None,
             depth: 0,
             outline,
             closed_curlies: None,
+            paren_base: 0,
+            paren_closes: Vec::new(),
             bare_pattern_types: true,
             unions: inp.any_extensions().error_unions(),
             pattern_base: false,
             typed_pats: false,
             ret_type: false,
+            generic_closer: false,
             comptime_for_depth: 0,
         }
     }
@@ -302,12 +321,25 @@ impl<'t, S: Sink> Parser<'t, S> {
         let pattern_base_before = core::mem::replace(&mut self.pattern_base, pattern_base);
         let ret_type = self.ret_type && !allowed;
         let ret_type_before = core::mem::replace(&mut self.ret_type, ret_type);
+        let generic_closer = self.generic_closer && !allowed;
+        let closer_before = core::mem::replace(&mut self.generic_closer, generic_closer);
         let allowed = allowed && self.inp.any_extensions().error_unions();
         let before = core::mem::replace(&mut self.unions, allowed);
         parse(self);
         self.unions = before;
         self.ret_type = ret_type_before;
+        self.generic_closer = closer_before;
         self.pattern_base = pattern_base_before;
+    }
+
+    pub(crate) fn with_generic_closer(
+        &mut self,
+        enabled: bool,
+        parse: impl FnOnce(&mut Parser<'t, S>),
+    ) {
+        let before = core::mem::replace(&mut self.generic_closer, enabled);
+        parse(self);
+        self.generic_closer = before;
     }
 
     /// Runs `parse` on the outer return type of a `fn` or `fn(...)` pointer right after `->`:
@@ -432,15 +464,22 @@ impl<'t, S: Sink> Parser<'t, S> {
     /// current parameter is a `PAT: TYPE` (such as `ref x: T`, `(a, b): (T, U)`, `[a, b]:
     /// [T; 2]`, or `S { a }: S`) rather than an anonymous bare `TYPE`.
     ///
-    /// Scans at most to the current parameter's delimiter (`,` or `)` at depth 0, or `EOF`),
-    /// so total work across a `PARAM_LIST` is linear in its token count with no fixed cutoff.
+    /// Cache the first top-level colon or delimiter for this list. Recovery at a missing
+    /// comma can then classify each remaining suffix without looking past it again.
     /// A bare type in a parameter list never has a single `:` (not `::`) at delimiter depth 0
     /// before `,` or `)`. Angle depth is tracked only outside `()`, `[]`, `{}` so `<` in an
     /// array length expression cannot mask a following `:`; `->` and `=>` are skipped together
     /// so their `>` does not close an angle pair.
-    pub(crate) fn trait2015_param_is_pattern(&self) -> bool {
+    pub(crate) fn trait2015_param_is_pattern(&self, scan: &mut TraitParamScan) -> bool {
         if self.inp.kind(self.pos) == T![ref] {
             return true;
+        }
+        if self.pos < scan.boundary {
+            return self.inp.kind(scan.boundary) == T![:];
+        }
+        #[cfg(test)]
+        {
+            scan.scans += 1;
         }
         let limit = self.inp.len();
         let mut pos = self.pos;
@@ -454,10 +493,10 @@ impl<'t, S: Sink> Parser<'t, S> {
                         pos += 2;
                         continue;
                     }
-                    return true;
+                    break;
                 }
                 if matches!(kind, T![,] | T![')'] | T![;] | T!['}'] | EOF) {
-                    return false;
+                    break;
                 }
             }
             match kind {
@@ -477,7 +516,8 @@ impl<'t, S: Sink> Parser<'t, S> {
             }
             pos += 1;
         }
-        false
+        scan.boundary = pos;
+        self.inp.kind(pos) == T![:]
     }
 
     pub(crate) fn contextual_fn_modifier(&self, n: usize) -> Option<SyntaxKind> {
@@ -577,6 +617,42 @@ impl<'t, S: Sink> Parser<'t, S> {
             return false;
         }
         !(pos + 2 < limit && self.inp.is_joint(pos + 1) && self.inp.kind(pos + 2) == T![:])
+    }
+
+    /// Look past a parenthesized group without rescanning nested `with` calls.
+    pub(crate) fn after_paren(&mut self, offset: usize) -> SyntaxKind {
+        let open = self.pos + offset;
+        if open < self.paren_base || self.inp.kind(open) != T!['('] {
+            return EOF;
+        }
+        if open - self.paren_base >= self.paren_closes.len() {
+            // Queries move forward. Each scan ends at the outer close or EOF, so
+            // all nested answers are final and a disjoint group can reuse the buffer.
+            self.paren_base = open;
+            self.paren_closes.clear();
+            // Pending openers link backwards through their slots. Only a matched
+            // opener points forward, even when the group runs into EOF.
+            self.paren_closes.push(open);
+            let mut top = open;
+            for i in open + 1..self.inp.len() {
+                let kind = self.inp.kind(i);
+                if kind == EOF {
+                    break;
+                }
+                self.paren_closes.push(top);
+                if kind == T!['('] {
+                    top = i;
+                } else if kind == T![')'] {
+                    let previous = core::mem::replace(&mut self.paren_closes[top - open], i);
+                    if top == open {
+                        break;
+                    }
+                    top = previous;
+                }
+            }
+        }
+        let close = self.paren_closes[open - self.paren_base];
+        if close > open { self.inp.kind(close + 1) } else { EOF }
     }
 
     /// The index of the current token, for [`Parser::curly_closes`].
@@ -850,6 +926,27 @@ impl<'t, S: Sink> Parser<'t, S> {
         self.sink.error(message.into(), at);
     }
 
+    /// A token tree missing only its root closer at EOF has its own diagnostic,
+    /// independent of an enclosing attribute's bracket. Keep flat and nested
+    /// trees alike when their inner delimiters were all balanced.
+    pub(crate) fn close_token_tree_root(&mut self, kind: SyntaxKind) {
+        if self.at(EOF) && self.last_unwind_error_pos != Some(self.pos) {
+            self.expect(kind);
+        } else {
+            self.unwind_closer(kind);
+        }
+    }
+
+    /// Each call retires a marker. Only the innermost missing closer at a
+    /// given token counts as an error, even when an outer delimiter matches.
+    pub(crate) fn unwind_closer(&mut self, kind: SyntaxKind) {
+        if self.eat(kind) || self.last_unwind_error_pos == Some(self.pos) {
+            return;
+        }
+        self.last_unwind_error_pos = Some(self.pos);
+        self.error(format!("expected {kind:?}"));
+    }
+
     /// Consume the next token if it is `kind` or emit an error
     /// otherwise.
     pub(crate) fn expect(&mut self, kind: SyntaxKind) -> bool {
@@ -1050,6 +1147,66 @@ mod tests {
             input.push(kind, Edition::CURRENT);
         }
         input
+    }
+
+    #[test]
+    fn paren_lookahead_indexes_only_the_requested_group() {
+        let tokens = input(&[
+            T![,], SyntaxKind::IDENT, T!['('], T!['('], T![')'], T![')'], T![,],
+            SyntaxKind::IDENT, T!['('], T![')'], T!['{'],
+        ]);
+        let mut p = Parser::chunk((&tokens).into(), false, 1, EventSink::for_tokens(10), None);
+        assert_eq!(p.paren_closes.capacity(), 0);
+        assert_eq!(p.after_paren(1), T![,]);
+        assert_eq!(p.paren_base, 2);
+        assert_eq!(p.paren_closes.len(), 4);
+        assert_eq!(p.after_paren(2), T![')']);
+        assert_eq!(p.paren_base, 2);
+        assert_eq!(p.after_paren(7), T!['{']);
+        assert_eq!(p.paren_base, 8);
+        assert_eq!(p.paren_closes.len(), 2);
+    }
+
+    #[test]
+    fn unfinished_parens_keep_completed_inner_matches() {
+        let tokens = input(&[T!['('], T!['('], T!['('], T![')'], T![,]]);
+        let mut p = Parser::new(&tokens);
+        assert_eq!(p.after_paren(0), EOF);
+        assert_eq!(p.after_paren(1), EOF);
+        assert_eq!(p.after_paren(2), T![,]);
+    }
+
+    #[test]
+    fn missing_closers_share_one_step_per_position() {
+        let tokens = input(&[T![']'], T!['}']]);
+        let mut p = Parser::new(&tokens);
+        for closer in [T![']'], T!['}']] {
+            p.unwind_closer(T![')']);
+            p.unwind_closer(T![')']);
+            assert_eq!(p.steps, 1);
+            p.unwind_closer(closer);
+            assert_eq!(p.steps, 0);
+        }
+        assert!(p.at(EOF));
+        assert_eq!(p.finish().1.len(), 2);
+    }
+
+    #[test]
+    fn missing_commas_share_one_scan_per_trait_parameter_range() {
+        let tokens = input(&[
+            SyntaxKind::IDENT, SyntaxKind::IDENT, T![,],
+            SyntaxKind::IDENT, SyntaxKind::IDENT, T![:],
+        ]);
+        let mut parser = Parser::new(&tokens);
+        let mut scan = TraitParamScan::default();
+        for pattern in [false, true] {
+            for _ in 0..2 {
+                assert_eq!(parser.trait2015_param_is_pattern(&mut scan), pattern);
+                parser.bump_any();
+            }
+            parser.bump_any();
+        }
+        assert_eq!(scan.scans, 2);
     }
 
     #[test]

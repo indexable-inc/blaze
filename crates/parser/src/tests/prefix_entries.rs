@@ -73,6 +73,22 @@ fn item() {
 }
 
 #[test]
+fn trait_2015_missing_commas_recover_until_next_pattern() {
+    let edition = Edition::Edition2015;
+    let src = format!("trait T {{ fn f({}, (a, b): (A, B)); }}", "A ".repeat(4096));
+    let lexed = LexedStr::new(edition, &src);
+    let input = lexed.to_input(edition);
+    let output = PrefixEntryPoint::Item.parse(&input);
+    let errors = output.iter().filter(|s| matches!(s, Step::Error { .. })).count();
+    assert_eq!(errors, 4095);
+    let params = output
+        .iter()
+        .filter(|s| matches!(s, Step::Enter { kind: crate::SyntaxKind::PARAM }))
+        .count();
+    assert_eq!(params, 4097);
+}
+
+#[test]
 fn meta_item() {
     check(PrefixEntryPoint::MetaItem, "attr, ", "attr");
     check(PrefixEntryPoint::MetaItem, "attr(some token {stream});", "attr(some token {stream})");
