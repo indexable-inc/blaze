@@ -2,7 +2,7 @@
   "crate": "blaze-lint-defs",
   "status": "clean",
   "wave": 2,
-  "last_pr": 3932,
+  "last_pr": 3985,
   "fixed": [
     {
       "pr": 3910,
@@ -28,6 +28,18 @@
         "crates/blaze-lint-defs/src/names.rs",
         "crates/blaze-lint-defs/src/tests.rs"
       ]
+    },
+    {
+      "pr": 3985,
+      "lane": "H101",
+      "severity": "P0",
+      "summary": "Register 3 deny-by-default Horde P0 prevention lints (unchecked_align_round, branded_alloc_new, unchecked_slice_copy_cast) in blaze::general",
+      "mechanism": "Added blaze::unchecked_align_round, blaze::branded_alloc_new, and blaze::unchecked_slice_copy_cast to lints.rs and names.rs (347 Blaze definitions, 123 blaze::general members, 1460 total definitions within 23 bitset words / 1472 cap and 4096 PHF slots), leaving all pinned rustc and clippy counts/hashes unchanged.",
+      "files": [
+        "crates/blaze-lint-defs/src/lints.rs",
+        "crates/blaze-lint-defs/src/names.rs",
+        "crates/blaze-lint-defs/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -39,6 +51,7 @@
   "conclusions": [
     "LintId::from_bit bounds, PHF length arithmetic, and exhaustive finite-enum matching are enforced (#3910).",
     "All 109 registered blaze-lint item slugs (121 dense item-rule IDs, 344 Blaze definitions across 9 groups, 153 syntax-wave IDs) match blaze-lint-defs with zero orphan or unregistered tool lints (#3932).",
-    "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3910, #3932)."
+    "H101 registered 3 new deny-by-default Horde P0 prevention lints (112 item tool slugs, 124 dense item-rule IDs, 347 Blaze definitions, 123 blaze::general members, 1460 total lints within 23 bitset words and 4096 PHF slots) (#3985).",
+    "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3910, #3932, #3985)."
   ]
 }
