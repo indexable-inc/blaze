@@ -575,6 +575,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-coff"
+version = "0.0.0"
+dependencies = [
+ "blaze-own",
+]
+
+[[package]]
 name = "blaze-columns"
 version = "0.0.0"
 dependencies = [
@@ -1472,6 +1479,7 @@ name = "blaze-native"
 version = "0.0.0"
 dependencies = [
  "blaze-code",
+ "blaze-coff",
  "blaze-hash",
  "blaze-leb128",
  "blaze-own",

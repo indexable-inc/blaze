@@ -69,7 +69,7 @@ pub enum ArError {
     Alloc,
 }
 
-pub(crate) const GLOBAL_HEADER: &[u8; 8] = b"!<arch>\n";
+use blaze_coff::AR_GLOBAL_HEADER as GLOBAL_HEADER;
 const THIN_HEADER: &[u8] = b"!<thin>\n";
 const HEADER_LEN: usize = 60;
 const FMAG: &[u8] = b"`\n";
