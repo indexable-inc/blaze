@@ -24,12 +24,12 @@ use blaze_ty::region_lattice::{
     ActorScopeId, ModuleScopeId, ParentRegion, RegionEscapeDiagnostic, RegionLattice, RegionName,
     RegionTier,
 };
-use blaze_ty::region_ty::{LexicalRegionId, RegionScope, RegionTyId};
+use blaze_ty::region_ty::{LexicalRegionId, RegionAnalysisError, RegionScope, RegionTyId};
 
 use crate::body::{Expr, Pat, Stmt, StructBase};
 use crate::columns::{AdjustKind, UsingPassMode};
 use crate::diag::{About, At, DiagCode};
-use crate::error::Stop;
+use crate::error::{CheckError, Limit, Stop};
 use crate::ids::{ExprId, ItemKey, LangItem, Mutbl, Name, PatId, StmtId};
 use crate::machine::{Lower, Machine};
 use crate::portable::PNode;
@@ -634,6 +634,21 @@ struct CallTarget {
     recv_is_primitive: bool,
 }
 
+/// Only a completed analysis can rule out an escape.
+fn checked_escape(result: Result<bool, RegionAnalysisError>) -> Result<bool, Stop> {
+    match result {
+        Ok(escapes) => Ok(escapes),
+        Err(
+            RegionAnalysisError::DepthLimit(_)
+            | RegionAnalysisError::StepLimit(_)
+            | RegionAnalysisError::UnknownRegion(_)
+            | RegionAnalysisError::DuplicateRegion(_)
+            | RegionAnalysisError::InvalidType(_)
+            | RegionAnalysisError::ScopeCycle { .. },
+        ) => Err(CheckError::Limit(Limit::Steps).into()),
+    }
+}
+
 /// Scope depth of a lexical region: `0` for caller/function-root scope (outermost),
 /// `1 + pos` for a local `region` at index `pos` in `local_region_stack`.
 fn region_depth(
@@ -775,7 +790,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if let Some((name, _)) = bind_info(&self.body, p) {
                 let rid = LexicalRegionId::new(next_region_id);
                 next_region_id = next_region_id.saturating_add(1);
-                let _ = region_env.analysis.push_scope(RegionScope::new(rid, None, None));
+                region_env.analysis.push_scope(RegionScope::new(rid, None, None))
+                    .map_err(|_| CheckError::Limit(Limit::Steps))?;
                 active_regions.push(ActiveRegion { name, id: rid, pat: p, is_caller: true });
             }
         }
@@ -839,7 +855,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         while let Some(action) = work.pop() {
             steps += 1;
             if steps > MAX_STEPS {
-                break;
+                return Err(CheckError::Limit(Limit::Steps).into());
             }
             match action {
                 Action::EnterExpr(e) => {
@@ -970,7 +986,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 .copied()
                                 .map_or(ParentRegion::Actor(current_actor), ParentRegion::Lexical);
                             let _ = lattice.register_lexical(rid, lattice_parent).is_ok();
-                            let _ = region_env.push_region(rid, None);
+                            region_env.push_region(rid, None)
+                                .map_err(|_| CheckError::Limit(Limit::Steps))?;
                             local_region_stack.push(rid);
                             active_regions.push(ActiveRegion {
                                 name,
@@ -1013,7 +1030,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 // a local `region tmp`, so outlives/escape checks see `tmp`'s true
                                 // lifetime depth instead of treating it as a caller-lived region.
                                 let local_backing = init
-                                    .and_then(|ini| self.peel_local_expr(ini).ok().flatten())
+                                    .map(|ini| self.peel_local_expr(ini))
+                                    .transpose()?
+                                    .flatten()
                                     .and_then(|p| active_regions.local(p))
                                     .or_else(|| init_owner.and_then(|p| active_regions.local(p)));
                                 if let Some(backed) = local_backing {
@@ -1027,7 +1046,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                     // Allow `T in name` to refer to a caller-lived `with name = expr` capability.
                                     let rid = LexicalRegionId::new(next_region_id);
                                     next_region_id = next_region_id.saturating_add(1);
-                                    let _ = region_env.analysis.push_scope(RegionScope::new(rid, None, None));
+                                    region_env.analysis.push_scope(RegionScope::new(rid, None, None))
+                                        .map_err(|_| CheckError::Limit(Limit::Steps))?;
                                     active_regions.push(ActiveRegion {
                                         name,
                                         id: rid,
@@ -1165,7 +1185,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     if let Some(t) = tail_expr {
                         let mut emitted_local_escape = false;
                         for &rid in &local_region_stack[local_regions_start..] {
-                            if region_env.analysis.escapes_scope(tail_rty, rid) == Ok(true) {
+                            if checked_escape(region_env.analysis.escapes_scope(tail_rty, rid))? {
                                 let verdict = self.region_escape_verdict(self.expr_ty[t.ix()])?;
                                 if verdict.is_rejected() {
                                     self.diag(
@@ -1192,27 +1212,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 }
                                 None => None,
                             };
-                            if let Some(dst_tier) = target_tier
-                                && let Err(escape_diag) =
-                                    tail_tier.check_outlives(&lattice, dst_tier)
-                                && self.region_escape_verdict(self.expr_ty[t.ix()])?.is_rejected()
-                            {
-                                self.diag(
-                                    DiagCode::RegionEscape,
-                                    At::Expr(t),
-                                    About::Rule {
-                                        rule: "region-lattice",
-                                        says: escape_diag.message(),
-                                    },
-                                );
-                            }
+                            self.check_tier_escape(
+                                &lattice, tail_tier, target_tier, t, t,
+                            )?;
                         }
                     }
 
                     // Pop local regions declared in this block in LIFO order.
                     while local_region_stack.len() > local_regions_start {
                         if let Some(rid) = local_region_stack.pop() {
-                            let _ = region_env.pop_region(rid);
+                            region_env.pop_region(rid).map_err(|_| CheckError::Limit(Limit::Steps))?;
                         }
                     }
                     active_regions.truncate(reg_mark);
@@ -1229,9 +1238,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         // every outer binding (and outer local `region`) it captures, so returning
                         // or storing the closure past a captured region's scope is rejected as
                         // `RegionEscape`.
-                        if let Some(caps) = closure_captures.pop()
-                            && !caps.is_empty()
-                        {
+                        if let Some(caps) = closure_captures.pop().filter(|caps| !caps.is_empty()) {
                             let mut kids: Vec<RegionTyId, Alloc<'a>> =
                                 Vec::with_capacity_in(caps.len(), alloc);
                             let mut first_owner: Option<PatId> = None;
@@ -1295,10 +1302,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 }
                                 if !loc_rcap.is_empty() {
                                     for (k, rc_frame) in closure_rcaps.iter_mut().enumerate() {
-                                        if k + 1 > p_depth
-                                            && let Ok(merged) = rc_frame.union(&loc_rcap)
-                                        {
-                                            *rc_frame = merged;
+                                        if k + 1 > p_depth {
+                                            if let Ok(merged) = rc_frame.union(&loc_rcap) {
+                                                *rc_frame = merged;
+                                            }
                                         }
                                     }
                                 }
@@ -1549,7 +1556,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             } else {
                                 let (ret_rty, ret_own) = self.propagate_call_return_region(
                                     e,
-                                    args,
+                                    None,
+                                    arg_list,
+                                    &expr_region_ty,
+                                    &expr_owner_region,
                                     &active_regions,
                                     &mut region_env,
                                     scalar_rty,
@@ -1610,9 +1620,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                     let arg_rty = expr_region_ty[arg_e.ix()];
                                     // Every active lexical region descends from the first. A single
                                     // transitive escape walk at that boundary covers all of them.
-                                    let local_escape = local_region_stack.first().is_some_and(|&rid| {
-                                        region_env.analysis.escapes_scope(arg_rty, rid) == Ok(true)
-                                    });
+                                    let local_escape = match local_region_stack.first() {
+                                        Some(&rid) => checked_escape(
+                                            region_env.analysis.escapes_scope(arg_rty, rid),
+                                        )?,
+                                        None => false,
+                                    };
                                     let modal_bad = local_escape && {
                                         let kind =
                                             self.classify_modal_kind(self.expr_ty[arg_e.ix()])?;
@@ -1628,26 +1641,28 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                     } else if expr_region_tier[arg_e.ix()]
                                         != TierProvenance::Unconstrained
                                         && !self.can_mode_cross_locality(self.expr_ty[arg_e.ix()])?
-                                        && let Err(escape_diag) = expr_region_tier[arg_e.ix()]
-                                            .check_outlives(
-                                                &lattice,
-                                                RegionTier::Actor(spawned_actor),
-                                            )
                                     {
-                                        self.diag(
-                                            DiagCode::RegionEscape,
-                                            At::Expr(arg_e),
-                                            About::Rule {
-                                                rule: "region-lattice",
-                                                says: escape_diag.message(),
-                                            },
-                                        );
+                                        if let Err(escape) = expr_region_tier[arg_e.ix()]
+                                            .check_outlives(&lattice, RegionTier::Actor(spawned_actor))
+                                        {
+                                            self.diag(
+                                                DiagCode::RegionEscape,
+                                                At::Expr(arg_e),
+                                                About::Rule {
+                                                    rule: "region-lattice",
+                                                    says: escape.message(),
+                                                },
+                                            );
+                                        }
                                     }
                                 }
                             }
                             let (ret_rty, ret_own) = self.propagate_call_return_region(
                                 e,
-                                args,
+                                Some(receiver),
+                                arg_list,
+                                &expr_region_ty,
+                                &expr_owner_region,
                                 &active_regions,
                                 &mut region_env,
                                 scalar_rty,
@@ -1670,7 +1685,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             };
                             let mut emitted_escape = false;
                             for &rid in &local_region_stack[base..] {
-                                if region_env.analysis.escapes_scope(val_rty, rid) == Ok(true) {
+                                if checked_escape(region_env.analysis.escapes_scope(val_rty, rid))? {
                                     let verdict =
                                         self.region_escape_verdict(self.expr_ty[val.ix()])?;
                                     if verdict.is_rejected() {
@@ -1693,22 +1708,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                     }
                                     None => None,
                                 };
-                                if let Some(dst_tier) = target_tier
-                                    && let Err(escape_diag) =
-                                        val_tier.check_outlives(&lattice, dst_tier)
-                                    && self
-                                        .region_escape_verdict(self.expr_ty[val.ix()])?
-                                        .is_rejected()
-                                {
-                                    self.diag(
-                                        DiagCode::RegionEscape,
-                                        At::Expr(val),
-                                        About::Rule {
-                                            rule: "region-lattice",
-                                            says: escape_diag.message(),
-                                        },
-                                    );
-                                }
+                                self.check_tier_escape(
+                                    &lattice, val_tier, target_tier, val, val,
+                                )?;
                             }
                             (scalar_rty, None, RcapSet::EMPTY, TierProvenance::Unconstrained)
                         }
@@ -1718,11 +1720,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 self.assign_target_scope(lhs, &pat_decl_region)?;
                             let mut emitted_escape = false;
                             for &rid in local_region_stack.iter() {
-                                if region_env
-                                    .analysis
-                                    .escapes_to_target(rhs_rty, rid, target_scope)
-                                    == Ok(true)
-                                {
+                                if checked_escape(
+                                    region_env.analysis.escapes_to_target(rhs_rty, rid, target_scope),
+                                )? {
                                     let verdict =
                                         self.region_escape_verdict(self.expr_ty[rhs.ix()])?;
                                     if verdict.is_rejected() {
@@ -1745,27 +1745,36 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                         rhs_tier,
                                         current_actor,
                                     )?;
-                                    if let Some(dst_tier) = target_tier
-                                        && let Err(escape_diag) =
-                                            rhs_tier.check_outlives(&lattice, dst_tier)
-                                        && self
-                                            .region_escape_verdict(self.expr_ty[rhs.ix()])?
-                                            .is_rejected()
-                                    {
-                                        self.diag(
-                                            DiagCode::RegionEscape,
-                                            At::Expr(e),
-                                            About::Rule {
-                                                rule: "region-lattice",
-                                                says: escape_diag.message(),
-                                            },
-                                        );
-                                    }
+                                    self.check_tier_escape(
+                                        &lattice, rhs_tier, target_tier, rhs, e,
+                                    )?;
                                 }
                             }
                             (scalar_rty, None, RcapSet::EMPTY, TierProvenance::Unconstrained)
                         }
-                        _ => (scalar_rty, None, RcapSet::EMPTY, TierProvenance::Unconstrained),
+                        Expr::Missing
+                        | Expr::Lit(_)
+                        | Expr::Path(_)
+                        | Expr::Block { .. }
+                        | Expr::ConstBlock { .. }
+                        | Expr::Closure { .. }
+                        | Expr::AsyncBlock { .. }
+                        | Expr::Let { .. }
+                        | Expr::Loop { .. }
+                        | Expr::Break { value: None, .. }
+                        | Expr::Continue { .. }
+                        | Expr::Return { value: None }
+                        | Expr::Become { .. }
+                        | Expr::Binary { .. }
+                        | Expr::AssignOp { .. }
+                        | Expr::FormatArgs { .. }
+                        | Expr::Await(_)
+                        | Expr::Do(_)
+                        | Expr::Defer(_)
+                        | Expr::Underscore
+                        | Expr::OffsetOf { .. }
+                        | Expr::OutRef { .. }
+                        | Expr::Asm { .. } => (scalar_rty, None, RcapSet::EMPTY, TierProvenance::Unconstrained),
                     };
 
                     // Apply any explicit `T in r` annotations on this expression (e.g. casts).
@@ -2020,6 +2029,27 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
         }
         Ok(acc)
+    }
+
+    fn check_tier_escape(
+        &mut self,
+        lattice: &RegionLattice<'_>,
+        source: TierProvenance,
+        target: Option<RegionTier>,
+        value: ExprId,
+        at: ExprId,
+    ) -> Result<(), Stop> {
+        let Some(dst) = target else { return Ok(()) };
+        if let Err(escape) = source.check_outlives(lattice, dst) {
+            if self.region_escape_verdict(self.expr_ty[value.ix()])?.is_rejected() {
+                self.diag(
+                    DiagCode::RegionEscape,
+                    At::Expr(at),
+                    About::Rule { rule: "region-lattice", says: escape.message() },
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Evaluates OxCaml modal mode crossing for returning/escaping a local value of type `ty` out
@@ -2896,9 +2926,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             let arg_rty = expr_region_ty[arg_e.ix()];
             // The first scope below the receiver encloses all shorter-lived scopes.
-            if local_region_stack.get(recv_depth).is_some_and(|&rid| {
-                region_env.analysis.escapes_to_target(arg_rty, rid, target.recv_scope_rid) == Ok(true)
-            }) {
+            let escapes = match local_region_stack.get(recv_depth) {
+                Some(&rid) => checked_escape(
+                    region_env.analysis.escapes_to_target(arg_rty, rid, target.recv_scope_rid),
+                )?,
+                None => false,
+            };
+            if escapes {
                 self.diag(
                     DiagCode::RegionEscape,
                     At::Expr(arg_e),
@@ -3129,7 +3163,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     fn propagate_call_return_region(
         &mut self,
         call: ExprId,
-        args: crate::ids::List,
+        receiver: Option<ExprId>,
+        arg_list: &[ExprId],
+        expr_region_ty: &[RegionTyId],
+        expr_owner_region: &[Option<PatId>],
         active_regions: &ActiveRegions<'a>,
         region_env: &mut RegionEnv<'a>,
         scalar_rty: RegionTyId,
@@ -3144,10 +3181,22 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok((scalar_rty, None));
         };
 
-        // Case 1: `ret_r` matches one of the callee's `using` params -> look up the caller
-        // binding we just resolved for that `using` param!
+        // A using binding and explicit arguments can name the same result region.
+        // Keep all dependencies and record the shortest-lived owner.
+        let returned = |name: Name| name == ret_r || sig.return_regions.contains(&name);
+        let mut matched = false;
+        let mut sources: Vec<RegionTyId, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut owner: Option<ActiveRegion> = None;
+        let mut record_owner = |region: ActiveRegion| {
+            // Local ids increase in lexical nesting order. Caller regions
+            // always outlive locals, regardless of when aliases were added.
+            if owner.is_none_or(|old| (!region.is_caller, region.id) > (!old.is_caller, old.id)) {
+                owner = Some(region);
+            }
+        };
         for (ord, u) in sig.using_params.iter().enumerate() {
-            if u.name == ret_r {
+            if returned(u.name) {
+                matched = true;
                 let ord_u32 = u32::try_from(ord).unwrap_or(u32::MAX);
                 if let Some(&(_, _, binding_pat, _, _)) = self
                     .call_using_args
@@ -3156,21 +3205,45 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     .find(|&&(c, o, _, _, _)| c == call && o == ord_u32)
                 {
                     if let Some(ar) = active_regions.by_pat(binding_pat) {
-                        let rty = region_env.analysis.region_ref(ar.id, scalar_rty, None);
-                        return Ok((rty, Some(ar.pat)));
+                        sources.push(region_env.analysis.region_ref(ar.id, scalar_rty, None));
+                        record_owner(ar);
                     }
                 }
             }
         }
 
-        // Case 2: `ret_r` matches an explicit argument passed as a local or `&local` naming an
-        // active region in the caller.
-        let arg_list = self.body.expr_list(args)?;
-        for &arg_e in arg_list {
-            if let Some(ar) = self.peel_local_expr(arg_e)?.and_then(|p| active_regions.by_pat(p)) {
-                let rty = region_env.analysis.region_ref(ar.id, scalar_rty, None);
-                return Ok((rty, Some(ar.pat)));
+        // A method can also declare `-> T in self` without annotating the receiver.
+        let receiver_index = (sig.self_param && returned(Name::of("self"))).then_some(0u32);
+        let inputs = sig.param_regions.iter().filter_map(|&(idx, name)| returned(name).then_some(idx));
+        for idx in inputs.chain(receiver_index) {
+            matched = true;
+            let arg = match receiver {
+                Some(recv) if sig.self_param && idx == 0 => Some(recv),
+                Some(_) if sig.self_param => arg_list.get((idx - 1) as usize).copied(),
+                Some(_) | None => arg_list.get(idx as usize).copied(),
+            };
+            // Arity errors are diagnosed during call checking.
+            let Some(arg) = arg else { continue };
+            let rty = expr_region_ty[arg.ix()];
+            if rty != scalar_rty {
+                sources.push(rty);
             }
+            let explicit = expr_owner_region[arg.ix()].and_then(|p| active_regions.by_pat(p));
+            let direct = self.peel_local_expr(arg)?.and_then(|p| active_regions.by_pat(p));
+            for region in [explicit, direct].into_iter().flatten() {
+                if rty == scalar_rty || explicit.is_none_or(|r| r.id != region.id) {
+                    sources.push(region_env.analysis.region_ref(region.id, scalar_rty, None));
+                }
+                record_owner(region);
+            }
+        }
+        if matched {
+            let result = match sources.as_slice() {
+                [] => scalar_rty,
+                [one] => *one,
+                many => region_env.analysis.struct_ty(None, many),
+            };
+            return Ok((result, owner.map(|region| region.pat)));
         }
 
         // Case 3: direct match by region name in active regions (e.g. caller region with same name).
@@ -3183,14 +3256,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 
     fn peel_local_expr(&self, mut e: ExprId) -> Result<Option<PatId>, Stop> {
-        for _ in 0..16 {
-            match self.body.expr(e)? {
-                Expr::Local(p) => return Ok(Some(p)),
-                Expr::Paren(inner) | Expr::Ref { operand: inner, .. } => e = inner,
-                _ => return Ok(None),
+        for _ in 0..self.body.exprs.len().min(MAX_STEPS) {
+            let expr = self.body.expr(e)?;
+            if let Expr::Local(p) = expr {
+                return Ok(Some(p));
+            }
+            if let Expr::Paren(inner) | Expr::Ref { operand: inner, .. } = expr {
+                e = inner;
+            } else {
+                return Ok(None);
             }
         }
-        Ok(None)
+        Err(CheckError::Limit(Limit::Steps).into())
     }
 
     /// Resolves a callee's built-in lattice `return_region` (`'program`, `'module`, `'actor`,
@@ -3455,13 +3532,21 @@ mod tests {
     use crate::body::IntSuffix;
     use crate::diag::DiagCode;
     use crate::fixture::{Bb, Fx};
-    use crate::ids::{FloatTy, LangItem, Mutbl, Name, UintTy};
+    use crate::ids::{FloatTy, ItemKey, LangItem, Mutbl, Name, PathIdx, ScopeId, UintTy};
     use crate::infer::InferCtx;
-    use crate::portable::PNode;
-    use crate::world::{Needs, TypeAttrs, UsingParam};
+    use crate::portable::{PNode, PTy, PTys};
+    use crate::world::{
+        Adt, AssocItem, AssocParent, ClosureFacts, ConstHolds, ConstParams, Def, Fetch, FnSig,
+        Hidden, ImplHeader, Needs, Predicates, Seal, Shape, TraitDef, TypeAttrs, UsingParam,
+    };
     use crate::{Outcome, check};
 
-    fn run_check(fx: &Fx, bb: &Bb, owner: crate::ids::ItemKey, root: crate::ids::ExprId) -> crate::Checked<'static> {
+    fn run_check(
+        fx: &impl crate::world::World,
+        bb: &Bb,
+        owner: ItemKey,
+        root: crate::ids::ExprId,
+    ) -> crate::Checked<'static> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut cx = InferCtx::new_in(alloc);
         match check(&bb.view(owner, root), fx, &mut cx, &Needs::new_in(alloc), alloc) {
@@ -4046,5 +4131,219 @@ mod tests {
             "`using log: &dyn Logger` must match callee's `using log: &dyn Logger`: {:?}",
             checked.diags
         );
+    }
+
+    #[test]
+    fn too_deep_to_prove_a_region_escape_fails_closed() {
+        use crate::error::{CheckError, Limit};
+
+        let mut fx = Fx::new();
+        let sized = fx.tr("Sized", 1, [].into(), &[]);
+        fx.lang(LangItem::Sized, sized);
+        let u32_ty = fx.u32();
+        let mut bb = Bb::new();
+        let tmp = bb.bind("tmp");
+        let init = bb.int(Some(IntSuffix::Uint(UintTy::U32)));
+        let region = bb.let_(tmp, None, init);
+        bb.mark_region(region);
+        let x = bb.bind("x");
+        bb.pat_in_region(x, "tmp");
+        let value = bb.int(Some(IntSuffix::Uint(UintTy::U32)));
+        let binding = bb.let_(x, None, value);
+        let mut tail = bb.local(x);
+        let mut output = u32_ty;
+        for _ in 0..=blaze_ty::region_ty::MAX_WALK_DEPTH {
+            tail = bb.tuple(&[tail]);
+            output = fx.tuple(&[output]);
+        }
+        let owner = fx.func("deep", 0, &[], output, [].into());
+        fx.finish();
+        let root = bb.block(&[region, binding], Some(tail));
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut cx = InferCtx::new_in(alloc);
+        assert!(matches!(
+            check(&bb.view(owner, root), &fx, &mut cx, &Needs::new_in(alloc), alloc),
+            Err(CheckError::Limit(Limit::Steps))
+        ));
+    }
+
+    // Fx has no parameter-region setter. Override only the signature of pick.
+    struct PickWorld<'a> {
+        inner: &'a Fx,
+        pick: ItemKey,
+        regions: [(u32, Name); 2],
+    }
+
+    impl crate::world::World for PickWorld<'_> {
+        fn fn_sig(&self, seal: Seal, item: ItemKey) -> Fetch<Option<FnSig<'_>>> {
+            let mut sig = crate::world::World::fn_sig(self.inner, seal, item)?;
+            if item == self.pick {
+                if let Some(row) = &mut sig {
+                    row.param_regions = &self.regions;
+                }
+            }
+            Ok(sig)
+        }
+
+        fn predicates(&self, seal: Seal, item: ItemKey) -> Fetch<Predicates<'_>> {
+            crate::world::World::predicates(self.inner, seal, item)
+        }
+
+        fn adt(&self, seal: Seal, item: ItemKey) -> Fetch<Option<Adt<'_>>> {
+            crate::world::World::adt(self.inner, seal, item)
+        }
+
+        fn impls_of(&self, seal: Seal, trait_: ItemKey, shape: Shape) -> Fetch<&[ItemKey]> {
+            crate::world::World::impls_of(self.inner, seal, trait_, shape)
+        }
+
+        fn impl_header(&self, seal: Seal, item: ItemKey) -> Fetch<Option<ImplHeader<'_>>> {
+            crate::world::World::impl_header(self.inner, seal, item)
+        }
+
+        fn inherent(&self, seal: Seal, shape: Shape, name: Name) -> Fetch<&[AssocItem]> {
+            crate::world::World::inherent(self.inner, seal, shape, name)
+        }
+
+        fn assoc_item(&self, seal: Seal, container: ItemKey, name: Name) -> Fetch<Option<AssocItem>> {
+            crate::world::World::assoc_item(self.inner, seal, container, name)
+        }
+
+        fn traits_in_scope(&self, seal: Seal, scope: ScopeId) -> Fetch<&[ItemKey]> {
+            crate::world::World::traits_in_scope(self.inner, seal, scope)
+        }
+
+        fn resolve_path(
+            &self,
+            seal: Seal,
+            scope: ScopeId,
+            path: PathIdx,
+            segments: &[Name],
+        ) -> Fetch<crate::path_miss::PathAnswer> {
+            crate::world::World::resolve_path(self.inner, seal, scope, path, segments)
+        }
+
+        fn lang_item(&self, seal: Seal, item: LangItem) -> Fetch<Option<ItemKey>> {
+            crate::world::World::lang_item(self.inner, seal, item)
+        }
+
+        fn lang_path(&self, seal: Seal, item: LangItem) -> Fetch<Option<Def>> {
+            crate::world::World::lang_path(self.inner, seal, item)
+        }
+
+        fn const_value(&self, seal: Seal, item: ItemKey) -> Fetch<Option<u64>> {
+            crate::world::World::const_value(self.inner, seal, item)
+        }
+
+        fn opaque_hidden(&self, seal: Seal, item: ItemKey) -> Fetch<Option<Hidden<'_>>> {
+            crate::world::World::opaque_hidden(self.inner, seal, item)
+        }
+
+        fn closure(&self, seal: Seal, owner: ItemKey, ordinal: u32) -> Fetch<Option<ClosureFacts<'_>>> {
+            crate::world::World::closure(self.inner, seal, owner, ordinal)
+        }
+
+        fn attrs(&self, seal: Seal, item: ItemKey) -> Fetch<TypeAttrs> {
+            crate::world::World::attrs(self.inner, seal, item)
+        }
+
+        fn trait_def(&self, seal: Seal, trait_: ItemKey) -> Fetch<Option<TraitDef<'_>>> {
+            crate::world::World::trait_def(self.inner, seal, trait_)
+        }
+
+        fn assoc_parent(&self, seal: Seal, item: ItemKey) -> Fetch<Option<AssocParent>> {
+            crate::world::World::assoc_parent(self.inner, seal, item)
+        }
+
+        fn const_holds(&self, seal: Seal, cond: ItemKey, args: &[PTy], types: PTys<'_>) -> Fetch<ConstHolds> {
+            crate::world::World::const_holds(self.inner, seal, cond, args, types)
+        }
+
+        fn const_params(&self, seal: Seal, item: ItemKey) -> Fetch<ConstParams<'_>> {
+            crate::world::World::const_params(self.inner, seal, item)
+        }
+    }
+
+    #[test]
+    fn call_result_borrows_only_from_inputs_named_by_the_return_region() {
+        let mut fx = Fx::new();
+        let sized = fx.tr("Sized", 1, [].into(), &[]);
+        fx.lang(LangItem::Sized, sized);
+        let raw = fx.u32();
+        let handle = fx.strukt("Handle", 0, &[("raw", raw)]);
+        fx.set_attrs(handle, TypeAttrs(TypeAttrs::HANDLE));
+        let ty = fx.adt(handle, &[]);
+        let unit = fx.unit();
+        let _mk = fx.func("mk_handle", 0, &[], ty, [].into());
+        let pick = fx.func("pick", 0, &[ty, ty], ty, [].into());
+        fx.set_return_region(pick, "r2");
+        let imp = fx.imp("impl Handle", 0, ty, None, &[], [].into());
+        let method = fx.impl_fn(imp, "choose", true, &[ty, ty], ty);
+        fx.set_return_region(method, "r2");
+        let owner = fx.func("caller", 0, &[], unit, [].into());
+        fx.finish();
+
+        for (callee, first_region, second_region, inner_first, escapes) in [
+            (pick, "r1", "r2", false, true),
+            (pick, "r1", "r2", true, false),
+            (pick, "r2", "r2", true, true),
+            (pick, "r2", "r2", false, true),
+            (method, "r1", "r2", false, true),
+            (method, "r1", "r2", true, false),
+            (method, "r2", "r1", true, true),
+            (method, "r2", "r1", false, false),
+        ] {
+            let world = PickWorld {
+                inner: &fx,
+                pick: callee,
+                regions: [(0, Name::of(first_region)), (1, Name::of(second_region))],
+            };
+            let mut bb = Bb::new();
+            let outer = bb.bind("outer");
+            let init = bb.int(Some(IntSuffix::Uint(UintTy::U32)));
+            let outer_region = bb.let_(outer, None, init);
+            bb.mark_region(outer_region);
+            let outer_h = bb.bind("outer_h");
+            bb.pat_in_region(outer_h, "outer");
+            let mk = bb.path(&["mk_handle"]);
+            let h = bb.call(mk, &[]);
+            let outer_binding = bb.let_(outer_h, None, h);
+            let inner = bb.bind("inner");
+            let init = bb.int(Some(IntSuffix::Uint(UintTy::U32)));
+            let inner_region = bb.let_(inner, None, init);
+            bb.mark_region(inner_region);
+            let inner_h = bb.bind("inner_h");
+            bb.pat_in_region(inner_h, "inner");
+            let mk = bb.path(&["mk_handle"]);
+            let h = bb.call(mk, &[]);
+            let inner_binding = bb.let_(inner_h, None, h);
+            let a = bb.local(outer_h);
+            let b = bb.local(inner_h);
+            let [first, second] = if inner_first { [b, a] } else { [a, b] };
+            let call = if callee == method {
+                bb.method(first, "choose", &[second])
+            } else {
+                let path = bb.path(&["pick"]);
+                bb.call(path, &[first, second])
+            };
+            let result = bb.bind("result");
+            let binding = bb.let_(result, None, call);
+            let tail = bb.local(result);
+            let block = bb.block(&[inner_region, inner_binding, binding], Some(tail));
+            let discard = bb.semi(block);
+            let root = bb.block(&[outer_region, outer_binding, discard], None);
+            let checked = run_check(&world, &bb, owner, root);
+            let expected_owner = if escapes { inner } else { outer };
+            assert_eq!(checked.local_region_owner_of(result), Some(expected_owner));
+            if escapes {
+                assert!(
+                    checked.diags.iter().any(|d| d.code == DiagCode::RegionEscape),
+                    "{:?}",
+                    checked.diags
+                );
+            } else {
+                assert!(checked.diags.is_empty(), "{:?}", checked.diags);
+            }
+        }
     }
 }

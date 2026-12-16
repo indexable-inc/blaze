@@ -26,7 +26,7 @@ use blaze_ty::syscall_ty::{
 
 use crate::body::Pat;
 use crate::diag::At;
-use crate::error::{CheckError, Stop};
+use crate::error::{CheckError, Limit, Stop};
 use crate::ids::{ExprId, ItemKey, Name};
 use crate::machine::Machine;
 use crate::portable::{PNode, PTy, PTys};
@@ -156,6 +156,19 @@ pub(crate) fn check_adt_capabilities_in<'a, W: World>(
     Ok(out)
 }
 
+/// Standalone checks cannot return a resumable need. Reject both an immediate
+/// stop and a completed walk that read a stand-in for a missing answer.
+fn complete_capability_check<T, W: World>(
+    result: Result<T, Stop>,
+    reads: &Reads<'_, '_, W>,
+) -> Result<T, CheckError> {
+    match result {
+        Ok(value) if reads.first_hole().is_none() => Ok(value),
+        Ok(_) | Err(Stop::Need(_)) => Err(CheckError::Malformed(crate::Malformed::HoleInAnswer)),
+        Err(Stop::Error(error)) => Err(error),
+    }
+}
+
 /// Strict standalone capability check for `adt`: catches both concrete `#[blaze::capability]`
 /// ADTs and uninstantiated generic type parameters whose bit is set in `capability_param_mask`
 /// (e.g. `A: Allocator` or `A: Capability`), whether stored directly (`alloc: A`) or transitively
@@ -167,11 +180,8 @@ pub fn check_adt_capabilities_strict<'a, W: World>(
     alloc: Alloc<'a>,
 ) -> Result<Vec<StrictCapabilityFinding<'a>, Alloc<'a>>, CheckError> {
     let mut reads = Reads::new_in(world, alloc);
-    match check_adt_capabilities_strict_in(&mut reads, adt, capability_param_mask, alloc) {
-        Ok(findings) => Ok(findings),
-        Err(Stop::Error(e)) => Err(e),
-        Err(Stop::Need(_)) => Ok(Vec::new_in(alloc)),
-    }
+    let result = check_adt_capabilities_strict_in(&mut reads, adt, capability_param_mask, alloc);
+    complete_capability_check(result, &reads)
 }
 
 /// Computes the bitmask of `adt`'s generic type parameters (`0..64`) bounded in `world`'s
@@ -184,11 +194,8 @@ pub fn capability_param_mask<'a, W: World>(
     alloc: Alloc<'a>,
 ) -> Result<u64, CheckError> {
     let mut reads = Reads::new_in(world, alloc);
-    match capability_param_mask_in(&mut reads, adt, capability_traits, alloc) {
-        Ok(mask) => Ok(mask),
-        Err(Stop::Error(e)) => Err(e),
-        Err(Stop::Need(_)) => Ok(0),
-    }
+    let result = capability_param_mask_in(&mut reads, adt, capability_traits, alloc);
+    complete_capability_check(result, &reads)
 }
 
 /// Queries `reads.predicates(adt)` to determine which generic type parameters `PNode::Param(ix)`
@@ -210,17 +217,11 @@ pub(crate) fn capability_param_mask_in<'a, W: World>(
     for &clause in preds.clauses {
         match clause {
             PClause::Trait { trait_, args } => {
-                let Ok(arg_slice) = preds.types.list(args) else {
+                let PNode::Param(ix) = trait_self_node(preds.types, args)? else {
                     continue;
                 };
-                let Some(&self_ty) = arg_slice.first() else {
-                    continue;
-                };
-                let Ok(PNode::Param(ix)) = preds.types.node(self_ty) else {
-                    continue;
-                };
-                if ix < 64 && is_capability_trait_in(reads, trait_, &known, alloc)? {
-                    mask |= 1u64 << ix;
+                if is_capability_trait_in(reads, trait_, &known, alloc)? {
+                    mask |= 1u64.checked_shl(ix).ok_or(CheckError::Limit(Limit::Table))?;
                 }
             }
             PClause::Projection { .. }
@@ -232,6 +233,15 @@ pub(crate) fn capability_param_mask_in<'a, W: World>(
         }
     }
     Ok(mask)
+}
+
+fn trait_self_node(types: PTys<'_>, args: crate::ids::List) -> Result<PNode, CheckError> {
+    let &self_ty = types.list(args)?.first().ok_or(CheckError::Malformed(crate::Malformed::List {
+        column: "trait arguments including Self",
+        start: args.start,
+        len: args.len,
+    }))?;
+    types.node(self_ty)
 }
 
 /// Iterative, cycle-safe, bounded check (`MAX_SUPERTRAIT_STEPS`, Rule 18) for whether
@@ -250,7 +260,7 @@ fn is_capability_trait_in<'a, W: World>(
 
     while let Some(tr) = work.pop() {
         if steps >= MAX_SUPERTRAIT_STEPS {
-            break;
+            return Err(CheckError::Limit(Limit::Supertraits).into());
         }
         steps += 1;
         if !visited.insert(tr) {
@@ -263,13 +273,7 @@ fn is_capability_trait_in<'a, W: World>(
             for &sup in def.supertraits {
                 match sup {
                     PClause::Trait { trait_: super_tr, args } => {
-                        let self_is_param0 = def
-                            .types
-                            .list(args)
-                            .ok()
-                            .and_then(|s| s.first().copied())
-                            .and_then(|p| def.types.node(p).ok())
-                            == Some(PNode::Param(0));
+                        let self_is_param0 = trait_self_node(def.types, args)? == PNode::Param(0);
                         if self_is_param0 && !visited.contains(&super_tr) {
                             work.push(super_tr);
                         }
@@ -299,17 +303,14 @@ pub fn check_adt_generic_capability_params<'a, W: World>(
     alloc: Alloc<'a>,
 ) -> Result<Vec<StrictCapabilityFinding<'a>, Alloc<'a>>, CheckError> {
     let mut reads = Reads::new_in(world, alloc);
-    match check_adt_generic_capability_params_in(
+    let result = check_adt_generic_capability_params_in(
         &mut reads,
         adt,
         capability_param_mask,
         capability_traits,
         alloc,
-    ) {
-        Ok(findings) => Ok(findings),
-        Err(Stop::Error(e)) => Err(e),
-        Err(Stop::Need(_)) => Ok(Vec::new_in(alloc)),
-    }
+    );
+    complete_capability_check(result, &reads)
 }
 
 /// Sans-IO core for [`check_adt_generic_capability_params`]: performs the O(1) attribute fast
@@ -376,18 +377,15 @@ pub fn check_adt_capabilities_classified<'a, W: World>(
     alloc: Alloc<'a>,
 ) -> Result<Vec<StrictCapabilityFinding<'a>, Alloc<'a>>, CheckError> {
     let mut reads = Reads::new_in(world, alloc);
-    match check_adt_capabilities_classified_in(
+    let result = check_adt_capabilities_classified_in(
         &mut reads,
         adt,
         capability_param_mask,
         classifier,
         cap_classes,
         alloc,
-    ) {
-        Ok(findings) => Ok(findings),
-        Err(Stop::Error(e)) => Err(e),
-        Err(Stop::Need(_)) => Ok(Vec::new_in(alloc)),
-    }
+    );
+    complete_capability_check(result, &reads)
 }
 
 /// Shared sans-IO core for [`check_adt_capabilities_classified`] over a sealed [`Reads`] recorder.
@@ -423,17 +421,14 @@ pub fn check_actor_spawn_closure<'a, W: World>(
     alloc: Alloc<'a>,
 ) -> Result<Vec<StrictCapabilityFinding<'a>, Alloc<'a>>, CheckError> {
     let mut reads = Reads::new_in(world, alloc);
-    match check_actor_spawn_closure_in(
+    let result = check_actor_spawn_closure_in(
         &mut reads,
         closure_adt,
         capability_param_mask,
         cap_classes,
         alloc,
-    ) {
-        Ok(findings) => Ok(findings),
-        Err(Stop::Error(e)) => Err(e),
-        Err(Stop::Need(_)) => Ok(Vec::new_in(alloc)),
-    }
+    );
+    complete_capability_check(result, &reads)
 }
 
 /// Shared sans-IO core for [`check_actor_spawn_closure`] over a sealed [`Reads`] recorder.
@@ -487,11 +482,8 @@ pub fn check_fork_safe_closure<'a, W: World>(
     alloc: Alloc<'a>,
 ) -> Result<Vec<StrictCapabilityFinding<'a>, Alloc<'a>>, CheckError> {
     let mut reads = Reads::new_in(world, alloc);
-    match check_fork_safe_closure_in(&mut reads, closure_adt, capability_param_mask, alloc) {
-        Ok(findings) => Ok(findings),
-        Err(Stop::Error(e)) => Err(e),
-        Err(Stop::Need(_)) => Ok(Vec::new_in(alloc)),
-    }
+    let result = check_fork_safe_closure_in(&mut reads, closure_adt, capability_param_mask, alloc);
+    complete_capability_check(result, &reads)
 }
 
 /// Shared sans-IO core for [`check_fork_safe_closure`] over a sealed [`Reads`] recorder.
@@ -524,6 +516,19 @@ pub fn check_fork_safe_closure_in<'a, W: World>(
     )
 }
 
+fn variant_fields<'t>(
+    fields: &'t [crate::world::Field],
+    list: crate::ids::List,
+) -> Result<&'t [crate::world::Field], CheckError> {
+    list.start.checked_add(list.len)
+        .and_then(|_| fields.get(list.range()))
+        .ok_or(CheckError::Malformed(crate::Malformed::List {
+            column: "ADT fields",
+            start: list.start,
+            len: list.len,
+        }))
+}
+
 /// Walks every field of every variant of `adt` via [`walk_pty`] under `classifier`, reporting
 /// concrete `#[blaze::capability]` ADTs rejected by `classifier` and root generic parameters
 /// selected by `capability_param_mask`.
@@ -546,10 +551,7 @@ fn walk_adt_fields_capabilities_in<'a, W: World>(
 
     for variant in def.variants {
         let variant_name = is_enum.then_some(variant.name);
-        let Some(fields) = def.fields.get(variant.fields.range()) else {
-            continue;
-        };
-        for field in fields {
+        for field in variant_fields(def.fields, variant.fields)? {
             visited.clear();
             visited.insert(adt);
             path_buf.clear();
@@ -730,7 +732,7 @@ enum WalkStep<'t> {
     },
     PushField(Name),
     PopField,
-    PopVisited { adt: ItemKey, monomorphic: bool },
+    PopVisited { adt: ItemKey, monomorphic: bool, skipped_at_entry: usize },
 }
 
 fn walk_pty<'a, 't, W: World>(
@@ -745,6 +747,9 @@ fn walk_pty<'a, 't, W: World>(
 ) -> Result<(), Stop> {
     let mut substs: Vec<SubstNode<'t>, Alloc<'a>> = Vec::with_capacity_in(16, alloc);
     let mut clean_mono = blaze_hash::HashSet::new_in(alloc);
+    // Each skipped edge invalidates every active frame's completeness proof, but
+    // not later siblings. At most one skip per visit, bounded by MAX_WALK_STEPS.
+    let mut skipped = 0usize;
     let mut work: Vec<WalkStep<'t>, Alloc<'a>> = Vec::with_capacity_in(32, alloc);
     let mut steps: usize = 0;
     work.push(WalkStep::Visit {
@@ -762,16 +767,16 @@ fn walk_pty<'a, 't, W: World>(
             WalkStep::PopField => {
                 let _ = path_buf.pop();
             }
-            WalkStep::PopVisited { adt, monomorphic } => {
+            WalkStep::PopVisited { adt, monomorphic, skipped_at_entry } => {
                 visited.remove(&adt);
                 let _ = substs.pop();
-                if monomorphic && hit.is_none() {
+                if monomorphic && hit.is_none() && skipped == skipped_at_entry && reads.first_hole().is_none() {
                     clean_mono.insert(adt);
                 }
             }
             WalkStep::Visit { types, ty, subst, depth, borrowed, via_adt } => {
-                if hit.is_some() || depth >= MAX_WALK_DEPTH || steps >= MAX_WALK_STEPS {
-                    continue;
+                if depth >= MAX_WALK_DEPTH || steps >= MAX_WALK_STEPS {
+                    return Err(CheckError::Limit(Limit::Steps).into());
                 }
                 steps += 1;
                 // A node or list the table cannot read fails the walk by name: skipping it could
@@ -780,9 +785,15 @@ fn walk_pty<'a, 't, W: World>(
                 match node {
                     PNode::Param(ix) => {
                         if let Some(s_idx) = subst {
-                            let Some(s) = substs.get(s_idx) else { continue };
-                            let Ok(arg_ix) = usize::try_from(ix) else { continue };
-                            let Some(&arg_ty) = s.args.get(arg_ix) else { continue };
+                            let s = substs.get(s_idx).ok_or(CheckError::Limit(Limit::Frames))?;
+                            let arg_ix = usize::try_from(ix).map_err(|_| CheckError::Limit(Limit::Table))?;
+                            let Some(&arg_ty) = s.args.get(arg_ix) else {
+                                return Err(CheckError::Malformed(crate::Malformed::Param {
+                                    index: ix,
+                                    args: u32::try_from(s.args.len()).map_err(|_| CheckError::Limit(Limit::Table))?,
+                                    site: crate::ParamSite::PortableSubstitution { root: root_ty, node: ty },
+                                }).into());
+                            };
                             work.push(WalkStep::Visit {
                                 types: s.caller_types,
                                 ty: arg_ty,
@@ -884,16 +895,23 @@ fn walk_pty<'a, 't, W: World>(
                         // 1. Queued last (runs first): inspect inner ADT's fields with generic
                         //    arguments substituted so `Wrap<T>` reports full nested field paths.
                         let monomorphic = arg_slice.is_empty();
-                        if (!monomorphic || !clean_mono.contains(&inner_adt)) && !visited.contains(&inner_adt) {
-                            let Some(inner_def) = reads.adt(inner_adt)? else { continue };
+                        if visited.contains(&inner_adt) {
+                            skipped += 1;
+                        } else if !monomorphic || !clean_mono.contains(&inner_adt) {
+                            let Some(inner_def) = reads.adt(inner_adt)? else {
+                                skipped += 1;
+                                continue;
+                            };
                             visited.insert(inner_adt);
                             let next_subst = substs.len();
                             substs.push(SubstNode { caller_types: types, args: arg_slice, parent: subst });
-                            work.push(WalkStep::PopVisited { adt: inner_adt, monomorphic });
+                            work.push(WalkStep::PopVisited {
+                                adt: inner_adt,
+                                monomorphic,
+                                skipped_at_entry: skipped,
+                            });
                             for variant in inner_def.variants.iter().rev() {
-                                let Some(fields) = inner_def.fields.get(variant.fields.range()) else {
-                                    continue;
-                                };
+                                let fields = variant_fields(inner_def.fields, variant.fields)?;
                                 for field in fields.iter().rev() {
                                     work.push(WalkStep::PopField);
                                     work.push(WalkStep::Visit {
@@ -1414,6 +1432,8 @@ mod tests {
     struct PredWorld<'a> {
         inner: &'a Fx,
         adt_preds: &'a [(ItemKey, &'a [PClause])],
+        watch_adt: Option<ItemKey>,
+        adt_reads: core::cell::Cell<usize>,
     }
 
     impl World for PredWorld<'_> {
@@ -1433,6 +1453,9 @@ mod tests {
             self.inner.predicates(seal, item)
         }
         fn adt(&self, seal: crate::world::Seal, item: ItemKey) -> crate::world::Fetch<Option<crate::world::Adt<'_>>> {
+            if self.watch_adt == Some(item) {
+                self.adt_reads.set(self.adt_reads.get() + 1);
+            }
             self.inner.adt(seal, item)
         }
         fn impls_of(&self, seal: crate::world::Seal, trait_: ItemKey, shape: crate::world::Shape) -> crate::world::Fetch<&[ItemKey]> {
@@ -1732,7 +1755,12 @@ mod tests {
             (bump_state, &bump_clauses),
             (cyclic_ok, &cyclic_clauses),
         ];
-        let world = PredWorld { inner: &fx, adt_preds: &adt_preds };
+        let world = PredWorld {
+            inner: &fx,
+            adt_preds: &adt_preds,
+            watch_adt: None,
+            adt_reads: core::cell::Cell::new(0),
+        };
         let alloc = blaze_own::testing::heap().alloc();
 
         // 1. `Allocator` predicate on `Param(0)` -> mask == 0b01 -> catches `records.buf.alloc`.
@@ -2345,6 +2373,143 @@ mod tests {
             ),
             Ok(())
         );
+    }
+
+    #[test]
+    fn deep_adt_cannot_hide_a_capability() {
+        let mut fx = Fx::new();
+        let cap = fx.strukt("Net", 0, &[]);
+        fx.set_attrs(cap, TypeAttrs(TypeAttrs::CAPABILITY));
+        let mut inner = Fx::adt(&mut fx, cap, &[]);
+        for i in 0..=MAX_WALK_DEPTH {
+            let layer = fx.strukt(&std::format!("Layer{i}"), 0, &[("inside", inner)]);
+            inner = Fx::adt(&mut fx, layer, &[]);
+        }
+        let root = fx.strukt("State", 0, &[("data", inner)]);
+        fx.set_attrs(root, TypeAttrs(TypeAttrs::SANS_IO));
+        fx.finish();
+        let alloc = blaze_own::testing::heap().alloc();
+        assert_eq!(
+            check_adt_capabilities_strict(&fx, root, 0, alloc),
+            Err(CheckError::Limit(Limit::Steps)),
+        );
+    }
+
+    #[test]
+    fn wide_tuple_cannot_hide_a_capability_beyond_the_step_limit() {
+        let mut fx = Fx::new();
+        let cap = fx.strukt("Net", 0, &[]);
+        fx.set_attrs(cap, TypeAttrs(TypeAttrs::CAPABILITY));
+        let mut fields = std::vec![fx.u8(); MAX_WALK_STEPS - 1];
+        fields.push(Fx::adt(&mut fx, cap, &[]));
+        let tuple = fx.tuple(&fields);
+        let root = fx.strukt("State", 0, &[("data", tuple)]);
+        fx.set_attrs(root, TypeAttrs(TypeAttrs::SANS_IO));
+        fx.finish();
+        let alloc = blaze_own::testing::heap().alloc();
+        assert_eq!(
+            check_adt_capabilities_strict(&fx, root, 0, alloc),
+            Err(CheckError::Limit(Limit::Steps)),
+        );
+    }
+
+    #[test]
+    fn supertrait_budget_cannot_certify_a_negative_result() {
+        let mut fx = Fx::new();
+        let param = fx.param(0);
+        let cap = fx.tr("Capability", 1, [].into(), &[]);
+        fx.set_attrs(cap, TypeAttrs(TypeAttrs::CAPABILITY));
+        let mut root = cap;
+        for i in 0..MAX_SUPERTRAIT_STEPS {
+            let parent = fx.bound(root, &[param]);
+            root = fx.tr(&std::format!("Sub{i}"), 1, [parent].into(), &[]);
+        }
+        fx.finish();
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut reads = Reads::new_in(&fx, alloc);
+        let known = blaze_hash::HashSet::new_in(alloc);
+        assert_eq!(
+            is_capability_trait_in(&mut reads, root, &known, alloc),
+            Err(Stop::Error(CheckError::Limit(Limit::Supertraits))),
+        );
+    }
+
+    #[test]
+    fn incomplete_capability_bounds_cannot_produce_an_empty_mask() {
+        let mut fx = Fx::new();
+        let cap = fx.tr("Capability", 1, [].into(), &[]);
+        let missing_self = fx.bound(cap, &[]);
+        let sub = fx.tr("Sub", 1, [missing_self].into(), &[]);
+        let first = fx.param(0);
+        let last = fx.param(64);
+        let malformed = fx.strukt("Malformed", 1, &[]);
+        let wide = fx.strukt("Wide", 65, &[]);
+        let missing = fx.strukt("Missing", 1, &[]);
+        let unavailable = fx.tr("Unavailable", 1, [].into(), &[]);
+        fx.withhold(crate::world::Question::TraitDef(unavailable));
+        let malformed_bounds = [fx.bound(sub, &[first])];
+        let wide_bounds = [fx.bound(cap, &[last])];
+        let missing_bounds = [fx.bound(unavailable, &[first])];
+        fx.finish();
+        let adt_preds: [(ItemKey, &[PClause]); 3] = [
+            (malformed, &malformed_bounds),
+            (wide, &wide_bounds),
+            (missing, &missing_bounds),
+        ];
+        let world = PredWorld {
+            inner: &fx,
+            adt_preds: &adt_preds,
+            watch_adt: None,
+            adt_reads: core::cell::Cell::new(0),
+        };
+        let alloc = blaze_own::testing::heap().alloc();
+        assert!(matches!(
+            capability_param_mask(&world, malformed, &[cap], alloc),
+            Err(CheckError::Malformed(crate::Malformed::List { len: 0, .. }))
+        ));
+        assert_eq!(capability_param_mask(&world, wide, &[cap], alloc), Err(CheckError::Limit(Limit::Table)));
+        assert_eq!(
+            capability_param_mask(&world, missing, &[cap], alloc),
+            Err(CheckError::Malformed(crate::Malformed::HoleInAnswer)),
+        );
+    }
+
+    #[test]
+    fn cyclic_subtree_is_revisited_before_checking_the_second_entry_payload() {
+        let mut fx = Fx::new();
+        let cap = fx.strukt("Net", 0, &[]);
+        fx.set_attrs(cap, TypeAttrs(TypeAttrs::CAPABILITY));
+        let cap_ty = Fx::adt(&mut fx, cap, &[]);
+        let byte = fx.u8();
+        let entry = fx.strukt("Entry", 1, &[]);
+        let first = Fx::adt(&mut fx, entry, &[byte]);
+        let second = Fx::adt(&mut fx, entry, &[cap_ty]);
+        let back = fx.ty(PNode::Ptr(crate::ids::Mutbl::Not, first));
+        let link = fx.strukt("Link", 0, &[("back", back)]);
+        let link_ty = Fx::adt(&mut fx, link, &[]);
+        let shared = fx.strukt("Shared", 0, &[("link", link_ty)]);
+        let shared_ty = Fx::adt(&mut fx, shared, &[]);
+        let param = fx.param(0);
+        fx.set_struct_fields(entry, &[("shared", shared_ty), ("payload", param)]);
+        // Both entries must be in the same field walk to share clean_mono.
+        let pair = fx.tuple(&[first, second]);
+        let root = fx.strukt("State", 0, &[("pair", pair)]);
+        fx.set_attrs(root, TypeAttrs(TypeAttrs::SANS_IO));
+        fx.finish();
+
+        let world = PredWorld {
+            inner: &fx,
+            adt_preds: &[],
+            watch_adt: Some(shared),
+            adt_reads: core::cell::Cell::new(0),
+        };
+        let alloc = blaze_own::testing::heap().alloc();
+        let findings = check_adt_capabilities_strict(&world, root, 0, alloc).expect("walk");
+        // Link skipped its active Entry ancestor. Shared inherits that incomplete walk.
+        assert_eq!(world.adt_reads.get(), 2);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].kind, CapabilityFindingKind::ConcreteCapability(cap));
+        assert_eq!(findings[0].path.as_slice(), &[Name::of("pair"), Name::of("payload")]);
     }
 }
 
