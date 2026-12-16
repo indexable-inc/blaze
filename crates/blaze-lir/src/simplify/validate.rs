@@ -145,7 +145,8 @@ pub struct Counterexample<A: Allocator> {
 pub struct ValidationReport<A: Allocator> {
     /// Total concrete input vectors evaluated before completion or first counterexample.
     pub cases_checked: u64,
-    /// `true` iff every input in the entire bit-vector domain was checked with zero mismatches.
+    /// `true` iff the entire bit-vector domain was checked with no mismatches and no
+    /// inconclusive evaluations due to exhausted instruction fuel.
     pub exhaustive: bool,
     /// First counterexample found, if any.
     pub counterexample: Option<Counterexample<A>>,
@@ -294,43 +295,65 @@ fn summarize_outcome<A: Allocator>(
     }
 }
 
-fn outcomes_compatible<A: Allocator>(
+enum OutcomeVerdict {
+    Equivalent,
+    Inconclusive,
+    Mismatch,
+}
+
+fn compare_outcomes<A: Allocator>(
     before: &Result<Outcome<A>, EvalError>,
     after: &Result<Outcome<A>, EvalError>,
     ret_bits: Option<u32>,
     allow_trap_refinement: bool,
-) -> bool {
+) -> OutcomeVerdict {
     let (Ok(b), Ok(a)) = (before, after) else {
-        return false;
+        return OutcomeVerdict::Mismatch;
     };
-    match (b, a) {
+    let equivalent = match (b, a) {
         (Outcome::Returned(vb), Outcome::Returned(va)) => {
-            match (vb.as_slice(), va.as_slice(), ret_bits) {
-                (&[], &[], None) => true,
-                (&[Val::Int(xb)], &[Val::Int(xa)], Some(bits)) if bits <= 64 => {
-                    let m = u128::from(mask_u64(bits));
-                    (xb & m) == (xa & m)
-                }
-                _ => vb.as_slice() == va.as_slice(),
+            if let (&[Val::Int(xb)], &[Val::Int(xa)], Some(bits)) =
+                (vb.as_slice(), va.as_slice(), ret_bits)
+            {
+                let m = u128::from(mask_u64(bits));
+                (xb & m) == (xa & m)
+            } else {
+                vb.as_slice() == va.as_slice()
             }
         }
-        (Outcome::Returned(_), _) => false,
+        (
+            Outcome::Returned(_),
+            Outcome::Trapped(_) | Outcome::Undefined { .. } | Outcome::OutOfFuel,
+        ) => false,
         (Outcome::Trapped(_), Outcome::Trapped(_)) => true,
         (Outcome::Trapped(_), Outcome::Returned(_)) => allow_trap_refinement,
-        (Outcome::Trapped(_), _) => false,
-        // Alive2 UB refinement: if source exhibits UB, any non-error target execution is valid.
-        (Outcome::Undefined { .. }, _) => true,
-        // Source hit fuel bound; target either also hit fuel or optimized the path enough to
-        // complete/trap within fuel. Introducing UB is still forbidden.
-        (Outcome::OutOfFuel, Outcome::OutOfFuel | Outcome::Returned(_) | Outcome::Trapped(_)) => {
-            true
+        (Outcome::Trapped(_), Outcome::Undefined { .. } | Outcome::OutOfFuel) => false,
+        // Any completed target execution refines source UB.
+        (
+            Outcome::Undefined { .. },
+            Outcome::Returned(_) | Outcome::Trapped(_) | Outcome::Undefined { .. },
+        ) => true,
+        // Exhausting fuel cannot establish equivalence. Introducing UB is still forbidden.
+        (Outcome::Undefined { .. }, Outcome::OutOfFuel)
+        | (Outcome::OutOfFuel, Outcome::OutOfFuel | Outcome::Returned(_) | Outcome::Trapped(_)) => {
+            return OutcomeVerdict::Inconclusive;
         }
         (Outcome::OutOfFuel, Outcome::Undefined { .. }) => false,
+    };
+    if equivalent {
+        OutcomeVerdict::Equivalent
+    } else {
+        OutcomeVerdict::Mismatch
     }
 }
 
-/// Evaluates one concrete input vector on both `before` and `after`, returning `Some(Counterexample)`
-/// on the first refinement violation.
+enum EvalOutcome<A: Allocator> {
+    Equivalent,
+    Inconclusive,
+    Counterexample(Counterexample<A>),
+}
+
+/// Evaluates one concrete input vector, recording a witness only for a refinement violation.
 fn eval_pair<A: Allocator + Copy>(
     before: View<'_>,
     after: View<'_>,
@@ -339,16 +362,18 @@ fn eval_pair<A: Allocator + Copy>(
     ret_bits: Option<u32>,
     opts: ValidationOpts,
     alloc: A,
-) -> Option<Counterexample<A>> {
+) -> EvalOutcome<A> {
     let res_b = eval::run_in(before, args_vals, opts.max_steps, alloc);
     let res_a = eval::run_in(after, args_vals, opts.max_steps, alloc);
-    if outcomes_compatible(&res_b, &res_a, ret_bits, opts.allow_trap_refinement) {
-        return None;
+    match compare_outcomes(&res_b, &res_a, ret_bits, opts.allow_trap_refinement) {
+        OutcomeVerdict::Equivalent => EvalOutcome::Equivalent,
+        OutcomeVerdict::Inconclusive => EvalOutcome::Inconclusive,
+        OutcomeVerdict::Mismatch => EvalOutcome::Counterexample(Counterexample {
+            args: Vec::from_slice_in(args_u64, alloc),
+            before: summarize_outcome(&res_b, ret_bits),
+            after: summarize_outcome(&res_a, ret_bits),
+        }),
     }
-    let sum_b = summarize_outcome(&res_b, ret_bits);
-    let sum_a = summarize_outcome(&res_a, ret_bits);
-    let ce_args: Vec<u64, A> = Vec::from_slice_in(args_u64, alloc);
-    Some(Counterexample { args: ce_args, before: sum_b, after: sum_a })
 }
 
 /// Builds the deduplicated deterministic SMT boundary set for a scalar integer of width `bits`.
@@ -420,6 +445,7 @@ pub fn validate_equivalence<A: Allocator + Copy>(
     // 1. Exhaustive bit-vector mode: evaluate EVERY SINGLE input bit pattern!
     if let Some(total) = total_domain {
         if total <= u128::from(opts.max_exhaustive_inputs) {
+            let mut all_conclusive = true;
             for idx in 0..total {
                 let mut rem = idx;
                 for i in (0..n_params).rev() {
@@ -432,7 +458,7 @@ pub fn validate_equivalence<A: Allocator + Copy>(
                     rem >>= bits;
                 }
                 cases_checked += 1;
-                if let Some(ce) = eval_pair(
+                match eval_pair(
                     before,
                     after,
                     args_u64.as_slice(),
@@ -441,16 +467,20 @@ pub fn validate_equivalence<A: Allocator + Copy>(
                     opts,
                     alloc,
                 ) {
-                    return ValidationReport {
-                        cases_checked,
-                        exhaustive: false,
-                        counterexample: Some(ce),
-                    };
+                    EvalOutcome::Equivalent => {}
+                    EvalOutcome::Inconclusive => all_conclusive = false,
+                    EvalOutcome::Counterexample(ce) => {
+                        return ValidationReport {
+                            cases_checked,
+                            exhaustive: false,
+                            counterexample: Some(ce),
+                        };
+                    }
                 }
             }
             return ValidationReport {
                 cases_checked,
-                exhaustive: true,
+                exhaustive: all_conclusive,
                 counterexample: None,
             };
         }
@@ -487,7 +517,7 @@ pub fn validate_equivalence<A: Allocator + Copy>(
                     set_at(args_vals.as_mut_slice(), i, Val::Int(u128::from(v)));
                 }
                 cases_checked += 1;
-                if let Some(ce) = eval_pair(
+                if let EvalOutcome::Counterexample(ce) = eval_pair(
                     before,
                     after,
                     args_u64.as_slice(),
@@ -532,7 +562,7 @@ pub fn validate_equivalence<A: Allocator + Copy>(
                 }
                 boundary_run += 1;
                 cases_checked += 1;
-                if let Some(ce) = eval_pair(
+                if let EvalOutcome::Counterexample(ce) = eval_pair(
                     before,
                     after,
                     args_u64.as_slice(),
@@ -575,7 +605,7 @@ pub fn validate_equivalence<A: Allocator + Copy>(
                         }
                         boundary_run += 1;
                         cases_checked += 1;
-                        if let Some(ce) = eval_pair(
+                        if let EvalOutcome::Counterexample(ce) = eval_pair(
                             before,
                             after,
                             args_u64.as_slice(),
@@ -614,7 +644,7 @@ pub fn validate_equivalence<A: Allocator + Copy>(
                 }
                 boundary_run += 1;
                 cases_checked += 1;
-                if let Some(ce) = eval_pair(
+                if let EvalOutcome::Counterexample(ce) = eval_pair(
                     before,
                     after,
                     args_u64.as_slice(),
@@ -664,7 +694,7 @@ pub fn validate_equivalence<A: Allocator + Copy>(
             set_at(args_vals.as_mut_slice(), i, Val::Int(u128::from(v)));
         }
         cases_checked += 1;
-        if let Some(ce) = eval_pair(
+        if let EvalOutcome::Counterexample(ce) = eval_pair(
             before,
             after,
             args_u64.as_slice(),
@@ -786,6 +816,38 @@ mod tests {
         let out = f(&mut b, x, y);
         b.ret(&[out]);
         b.finish_checked().unwrap()
+    }
+
+    #[test]
+    fn exhausted_fuel_cannot_prove_an_i8_rewrite() {
+        let before = build_i8_unary(|b, x| {
+            let body = b.create_block(BlockKind::Normal);
+            let exit = b.create_block(BlockKind::Normal);
+            let zero = b.iconst(Ty::I8, 0);
+            let one = b.iconst(Ty::I8, 1);
+            let limit = b.iconst(Ty::I8, 20);
+            b.jump((body, &[zero]));
+            b.begin(body);
+            let i = b.param(Ty::I8);
+            let next = b.binary(Op::Add, Flags::NONE, i, one);
+            let again = b.icmp(IntCond::Ult, next, limit);
+            b.br(Flags::NONE, again, (body, &[next]), (exit, &[]));
+            b.begin(exit);
+            b.binary(Op::Add, Flags::NONE, x, one)
+        });
+        let after = build_i8_unary(|b, _| b.iconst(Ty::I8, 42));
+
+        let limited = prove_i8_rewrite_exact(before.view(), after.view(), 10, TestHeap);
+        assert_eq!(limited.cases_checked, 256);
+        assert!(!limited.exhaustive);
+        assert!(!limited.is_proven_exhaustive());
+        assert!(limited.counterexample.is_none());
+
+        let full = prove_i8_rewrite_exact(before.view(), after.view(), 10_000, TestHeap);
+        let ce = full.counterexample.expect("x + 1 differs from 42 at x = 0");
+        assert_eq!(ce.args.as_slice(), &[0]);
+        assert_eq!(ce.before, OutcomeSummary::Return(1));
+        assert_eq!(ce.after, OutcomeSummary::Return(42));
     }
 
     #[test]

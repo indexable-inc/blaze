@@ -29,7 +29,7 @@ use crate::{
     func::{ParamFactsRec, RefId, RefKind, SigId, SlotId},
 };
 
-/// Maximum `PtrAdd` / `Freeze` / `Bitcast` chain hops walked when decomposing a pointer.
+/// Maximum provenance-preserving hops walked when decomposing a pointer.
 const MAX_PTR_HOPS: usize = 16;
 
 /// Maximum depth when decomposing an integer offset expression (`Add`/`Mul`/`Shl`/`Zext`).
@@ -74,30 +74,37 @@ impl BaseObj {
     }
 }
 
-/// Walks up to [`MAX_PTR_HOPS`] `Op::PtrAdd` / `Op::Freeze` / `Op::Bitcast` hops to find the
-/// root SSA pointer value of `ptr`.
+/// Returns the root SSA pointer, or `NONE` if the bounded walk cannot resolve it.
 #[inline]
-pub fn ptr_root(view: &View<'_>, mut ptr: u32) -> u32 {
-    for _ in 0..MAX_PTR_HOPS {
-        let pi = to_idx(ptr);
-        if pi >= view.len() {
-            break;
-        }
-        let op = view.op(pi);
-        if op == Op::PtrAdd {
-            let at = to_idx(at_u32(view.data, pi));
-            ptr = at_u32(view.extra, at);
-        } else if matches!(op, Op::Freeze | Op::Bitcast) {
-            ptr = at_u32(view.data, pi);
-        } else {
-            break;
-        }
-    }
-    ptr
+pub fn ptr_root(view: &View<'_>, ptr: u32) -> u32 {
+    ptr_root_checked(view, ptr).unwrap_or(NONE)
 }
 
-/// Classifies a root SSA pointer value (already stripped of `PtrAdd`/`Freeze`/`Bitcast`) into
-/// its canonical [`BaseObj`].
+fn ptr_root_checked(view: &View<'_>, mut ptr: u32) -> Option<u32> {
+    for hops in 0..=MAX_PTR_HOPS {
+        let pi = to_idx(ptr);
+        if pi >= view.len() {
+            return None;
+        }
+        let op = view.op(pi);
+        let indirect = matches!(op, Op::PtrAdd | Op::PtrWithAddr);
+        if !indirect && !matches!(op, Op::Freeze | Op::Bitcast | Op::AddrSpaceCast) {
+            return Some(ptr);
+        }
+        if hops == MAX_PTR_HOPS {
+            return None;
+        }
+        let data = *view.data.get(pi)?;
+        ptr = if indirect {
+            *view.extra.get(to_idx(data))?
+        } else {
+            data
+        };
+    }
+    None
+}
+
+/// Classifies a resolved root SSA pointer value into its canonical [`BaseObj`].
 pub fn base_obj_of_root(view: &View<'_>, root: u32) -> BaseObj {
     let ri = to_idx(root);
     if ri >= view.len() {
@@ -146,7 +153,8 @@ pub fn base_obj_of(view: &View<'_>, ptr: u32) -> BaseObj {
 /// when they are **provably disjoint** (canonical relation used by `memssa::AliasAnalysis`).
 ///
 /// Disjointness proofs:
-/// - Immutable `BaseObj::DataAddr(_)` (`RefKind::Data | RefKind::Vtable`) vs ANY base -> `false`.
+/// - Immutable `BaseObj::DataAddr(_)` vs a non-`DataAddr` base -> `false` (writes to rodata are UB;
+///   two `DataAddr`s fail closed to `true` because distinct `RefId`s may name the same symbol).
 /// - `BaseObj::Slot(s1)` vs `BaseObj::Slot(s2)` with `s1 != s2` -> `false`.
 /// - Non-escaping `BaseObj::Slot(s)` vs `Param` / `DataAddr` / `Unknown` -> `false`.
 /// - Distinct `BaseObj::Param`s (`p1 != p2`) when at least one carries `ParamFactsRec::NOALIAS`
@@ -158,6 +166,7 @@ pub fn may_alias_base_objs(
     is_slot_non_escaping: impl Fn(u32) -> bool,
 ) -> bool {
     match (a, b) {
+        (BaseObj::DataAddr(_), BaseObj::DataAddr(_)) => true,
         (BaseObj::DataAddr(_), _) | (_, BaseObj::DataAddr(_)) => false,
         (BaseObj::Slot(s1), BaseObj::Slot(s2)) => s1 == s2,
         (BaseObj::Slot(s), BaseObj::Param { .. } | BaseObj::Unknown)
@@ -195,14 +204,37 @@ pub fn provably_noalias_bases_with_escape(
     b: u32,
     is_slot_non_escaping: impl Fn(u32) -> bool,
 ) -> bool {
-    let ra = ptr_root(view, a);
-    let rb = ptr_root(view, b);
+    let Some(ra) = ptr_root_checked(view, a) else { return false };
+    let Some(rb) = ptr_root_checked(view, b) else { return false };
     if ra == rb {
         return false;
     }
+    // An invalid data reference would otherwise classify as Unknown and be
+    // declared disjoint from a valid immutable reference.
+    for root in [to_idx(ra), to_idx(rb)] {
+        if view.op(root) == Op::DataAddr && to_idx(at_u32(view.data, root)) >= view.refs.len() {
+            return false;
+        }
+    }
+    // Local SSA operations (including selects and block parameters) can
+    // forward a slot address without escaping it.
+    let disjoint_from_slot = |slot: SlotId, root: u32| {
+        let op = view.op(to_idx(root));
+        op == Op::DataAddr
+            || (matches!(
+                op,
+                Op::Load | Op::AtomicLoad | Op::Call | Op::CallIndirect | Op::Invoke
+                    | Op::InvokeIndirect | Op::FromExposed | Op::FuncAddr | Op::TlsAddr
+                    | Op::DynAlloca | Op::StackSave | Op::FrameAddress | Op::ReturnAddress
+                    | Op::StackPointer
+            ) && is_slot_non_escaping(slot.0))
+    };
     let oa = base_obj_of_root(view, ra);
     let ob = base_obj_of_root(view, rb);
     match (oa, ob) {
+        (BaseObj::DataAddr(d1), BaseObj::DataAddr(d2)) => {
+            d1 != d2 && view.refs[to_idx(d1.0)] != view.refs[to_idx(d2.0)]
+        }
         (BaseObj::DataAddr(_), _) | (_, BaseObj::DataAddr(_)) => true,
         (BaseObj::Slot(s1), BaseObj::Slot(s2)) => s1 != s2,
         // Entry `Op::Param` SSA pointer existed before this frame's local stack slot was created.
@@ -213,15 +245,8 @@ pub fn provably_noalias_bases_with_escape(
             BaseObj::Param { index: p1, is_noalias: n1 },
             BaseObj::Param { index: p2, is_noalias: n2 },
         ) => p1 != p2 && (n1 || n2),
-        (BaseObj::Slot(s), BaseObj::Unknown) => {
-            // A local stack slot can never alias any global/static `Op::DataAddr` (even mutable).
-            let bi = to_idx(rb);
-            (bi < view.len() && view.op(bi) == Op::DataAddr) || is_slot_non_escaping(s.0)
-        }
-        (BaseObj::Unknown, BaseObj::Slot(s)) => {
-            let ai = to_idx(ra);
-            (ai < view.len() && view.op(ai) == Op::DataAddr) || is_slot_non_escaping(s.0)
-        }
+        (BaseObj::Slot(s), BaseObj::Unknown) => disjoint_from_slot(s, rb),
+        (BaseObj::Unknown, BaseObj::Slot(s)) => disjoint_from_slot(s, ra),
         (BaseObj::Param { is_noalias: true, .. }, BaseObj::Unknown) => {
             let bi = to_idx(rb);
             bi < view.len() && view.op(bi) == Op::DataAddr
@@ -513,6 +538,15 @@ pub fn decompose_slab_ptr(view: &View<'_>, ptr: u32, extra_const_off: i64) -> Sl
         }
     }
 
+    let ri = to_idx(cur);
+    if ri >= view.len()
+        || matches!(
+            view.op(ri),
+            Op::PtrAdd | Op::PtrWithAddr | Op::Freeze | Op::Bitcast | Op::AddrSpaceCast
+        )
+    {
+        exact = false;
+    }
     SlabPtr {
         root: cur,
         const_off,
@@ -1574,6 +1608,65 @@ mod tests {
         };
         assert_eq!(eval_fn(&out_assume.func, 7, 10), eval_fn(&f_assume, 7, 10));
         assert_eq!(eval_fn(&out_assume.func, 0, 10), eval_fn(&f_assume, 0, 10));
+    }
+
+    #[test]
+    fn incomplete_walks_and_local_derivations_cannot_exclude_a_slot() {
+        let mut b = Builder::<_, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I1)], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let cond = b.param(Ty::I1);
+        let slot = b.slot(32, 3, SlotKind::Named);
+        let sa0 = b.slot_addr(slot);
+        let one = b.iconst(Ty::I64, 1);
+        let mut ptr = sa0;
+        for _ in 0..MAX_PTR_HOPS {
+            ptr = b.ptr_add(Flags::NONE, ptr, one);
+        }
+        let deep_ptr = b.ptr_add(Flags::NONE, ptr, one);
+        let selected = b.select(Flags::NONE, cond, sa0, ptr);
+        let retagged = b.ptr_with_addr(sa0, one);
+        b.ret(&[]);
+        let f = b.finish_checked().expect("valid slot derivations");
+        let v = f.view();
+        assert_eq!(ptr_root(&v, retagged.0), sa0.0);
+        assert_eq!(ptr_root(&v, ptr.0), sa0.0);
+        assert!(decompose_slab_ptr(&v, ptr.0, 0).exact);
+        assert_eq!(ptr_root(&v, deep_ptr.0), NONE);
+        assert!(!decompose_slab_ptr(&v, deep_ptr.0, 0).exact);
+        for derived in [deep_ptr, selected] {
+            assert!(!provably_noalias_bases_with_escape(&v, sa0.0, derived.0, |_| true));
+            assert!(!provably_noalias_bases_with_escape(&v, derived.0, sa0.0, |_| true));
+        }
+    }
+
+    #[test]
+    fn immutable_addresses_alias_by_reference_and_symbol() {
+        let mut b = Builder::<_, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+        b.set_signature(sig);
+        let r = b.data(&[1], 0, &[]);
+        let other = b.data(&[2], 0, &[]);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let a = b.data_addr(r);
+        let same = b.data_addr(r);
+        let second = b.data_addr(other);
+        b.ret(&[]);
+        let mut f = b.finish_checked().expect("valid data addresses");
+        assert!(may_alias_base_objs(BaseObj::DataAddr(r), BaseObj::DataAddr(r), |_| true));
+        assert!(provably_noalias_bases(&f.view(), a.0, second.0));
+        // The builder interns references, but a borrowed view can have duplicate rows.
+        f.refs[to_idx(other.0)] = f.refs[to_idx(r.0)];
+        let v = f.view();
+        for alias in [same, second] {
+            assert!(!provably_noalias_bases(&v, a.0, alias.0));
+            assert!(!provably_noalias_bases_with_escape(&v, a.0, alias.0, |_| true));
+        }
+        let truncated = View { refs: &v.refs[..1], ..v };
+        assert!(!provably_noalias_bases(&truncated, a.0, second.0));
     }
 
     #[test]

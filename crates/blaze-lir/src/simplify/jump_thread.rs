@@ -1042,6 +1042,14 @@ fn eval_terminator_static(view: &View<'_>, term: usize, lookup: impl Fn(u32) -> 
     }
 }
 
+fn is_nonneg_int(view: &View<'_>, inst: usize) -> bool {
+    if inst >= view.len() {
+        return false;
+    }
+    // Verified Zext strictly widens its operand, so the result's sign bit is clear.
+    view.op(inst) == Op::Zext || signed_const(view, inst).is_some_and(|c| c >= 0)
+}
+
 /// Returns whether byte offset `off` is a provably non-negative multiple of `step` (or any
 /// non-negative offset when `step == 1`), so a pointer loop stepping by `+step` from `entry_base`
 /// to `PtrAdd[INBOUNDS](entry_base, off)` cannot overshoot `end` and wrap through address 0.
@@ -1115,15 +1123,23 @@ fn offset_is_step_multiple(
                 }
             }
             Op::Mul => {
-                if step == 1 {
-                    continue;
-                }
                 let mut o = view.operands(cur);
                 let a = to_idx(o.value().0);
                 let b = to_idx(o.value().0);
-                let a_ok = signed_const(view, a).is_some_and(|m| m > 0 && (m % step) == 0);
-                let b_ok = signed_const(view, b).is_some_and(|m| m > 0 && (m % step) == 0);
-                if !(a_ok || b_ok) {
+                let multiple = |idx: usize| signed_const(view, idx).is_some_and(|m| m > 0 && m % step == 0);
+                let other = if multiple(a) {
+                    b
+                } else if multiple(b) {
+                    a
+                } else {
+                    return false;
+                };
+                // Wrapping can change the residue modulo step. NSW alone also permits
+                // negative products, whose unsigned value is not a multiple of a non-power-of-two
+                // step even under an unsigned `<` guard with `PtrAdd[NUW]`.
+                if !(flags.contains(Flags::NUW)
+                    || (flags.contains(Flags::NSW) && is_nonneg_int(view, other)))
+                {
                     return false;
                 }
             }
@@ -4282,6 +4298,64 @@ mod tests {
                 matches!(after, Outcome::Returned(ref vals) if vals[..] == [Val::Int(expected)]),
                 "unexpected result for n={n_val}: {after:?}"
             );
+        }
+    }
+
+    #[test]
+    fn stride_three_null_check_needs_a_nonwrapping_length() {
+        let alloc = blaze_own::testing::heap().alloc();
+        // With wrapping multiplication, 0x5555_5555_5555_5556 * 3 gives 2.
+        // With signed multiplication, -1 * 3 puts the end before the base.
+        for (flags, len_ty, expected_branches) in [
+            (Flags::NONE, Ty::I64, 2),
+            (Flags::NSW, Ty::I64, 2),
+            (Flags::NUW, Ty::I64, 1),
+            (Flags::NSW, Ty::I32, 1),
+        ] {
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let mut ptr = Param::of(Ty::PTR);
+            ptr.facts = Facts { bits: ParamFactsRec::NONNULL, ..Facts::default() };
+            let sig = b.sig(Conv::C, Variadic::No, &[ptr, Param::of(len_ty)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let [entry, hdr, body, hit_null, exit] = [(); 5].map(|_| b.create_block(BlockKind::Normal));
+
+            b.begin(entry);
+            let base = b.param(Ty::PTR);
+            let n = b.param(len_ty);
+            let step = b.iconst(Ty::I64, 3);
+            let bytes = if len_ty == Ty::I32 {
+                let wide = b.convert(Op::Zext, Flags::NONE, Ty::I64, n);
+                b.binary(Op::Mul, flags, step, wide)
+            } else {
+                b.binary(Op::Mul, flags, n, step)
+            };
+            let end = b.ptr_add(Flags::NUW, base, bytes);
+            b.jump((hdr, &[base]));
+
+            b.begin(hdr);
+            let p = b.param(Ty::PTR);
+            let more = b.icmp(IntCond::Ne, p, end);
+            b.br(Flags::NONE, more, (body, &[]), (exit, &[]));
+
+            b.begin(body);
+            let q = b.ptr_add(Flags::NONE, p, step);
+            let null = b.null();
+            let is_null = b.icmp(IntCond::Eq, q, null);
+            b.br(Flags::NONE, is_null, (hit_null, &[]), (hdr, &[q]));
+
+            b.begin(hit_null);
+            let one = b.iconst(Ty::I64, 1);
+            b.ret(&[one]);
+            b.begin(exit);
+            let zero = b.iconst(Ty::I64, 0);
+            b.ret(&[zero]);
+
+            let input = b.finish_checked().expect("valid stride-three loop");
+            let out = thread_jumps(input.view(), alloc).expect("thread_jumps");
+            let v = out.view();
+            verify(v).expect("output verifies");
+            assert_eq!(count_op(v, Op::Br), expected_branches, "{flags:?} {len_ty:?}:\n{}", print(v));
+            assert_eq!(count_op(v, Op::Return), expected_branches);
         }
     }
 

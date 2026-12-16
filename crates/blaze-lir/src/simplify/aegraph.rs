@@ -1079,8 +1079,6 @@ enum ClassShape {
     Ext { inner: EClassId, signed: bool },
     /// `fmul(a, b)` for `Flags::CONTRACT` FMA fusion.
     Fmul { a: EClassId, b: EClassId },
-    /// `expose(p)` or `ptr_addr(p)`.
-    PtrToInt(EClassId),
     /// `from_exposed(x)`.
     IntToPtr(EClassId),
 }
@@ -2838,29 +2836,10 @@ pub fn aegraph_optimize<'a>(
                         Op::FromExposed => {
                             if let Some(a) = view.data.get(inst).copied().and_then(|r| resolve(&mut eg, &inst_class, r))
                             {
-                                if let ClassShape::PtrToInt(p) = eg.shape_of(a) {
-                                    let p_root = eg.find(p);
-                                    if eg.ty_of(p_root) == ty.0 {
-                                        if let Some(slot) = inst_class.get_mut(inst) {
-                                            *slot = p_root.0;
-                                        }
-                                        stats.rewrites = stats.rewrites.saturating_add(1);
-                                        continue;
-                                    }
-                                }
-                                let key = GvnKey { op: op.to_byte(), cond: 0, ty: ty.0, a: a.0, b: 0, c: 0 };
-                                if let Some(prev) = gvn.lookup(key) {
-                                    let prev_root = eg.find(prev);
-                                    intersect_owner_flags(&eg, prev_root, flags.0, &mut flags_and);
-                                    if let Some(slot) = inst_class.get_mut(inst) {
-                                        *slot = prev_root.0;
-                                    }
-                                    stats.cse_hits = stats.cse_hits.saturating_add(1);
-                                    continue;
-                                }
+                                // Equal addresses can carry different provenance, and `from_exposed`
+                                // depends on prior `expose` side effects so it must not be CSE'd.
                                 let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
                                 eg.set_shape(c, ClassShape::IntToPtr(a));
-                                gvn.insert(key, c);
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = c.0;
                                 }
@@ -2872,7 +2851,8 @@ pub fn aegraph_optimize<'a>(
                             }
                         }
 
-                        Op::PtrAddr | Op::Expose => {
+                        // Only the address read is pure. Expose must keep its provenance effect.
+                        Op::PtrAddr => {
                             if let Some(a) = view.data.get(inst).copied().and_then(|r| resolve(&mut eg, &inst_class, r))
                             {
                                 if let ClassShape::IntToPtr(x) = eg.shape_of(a) {
@@ -2896,7 +2876,6 @@ pub fn aegraph_optimize<'a>(
                                     continue;
                                 }
                                 let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
-                                eg.set_shape(c, ClassShape::PtrToInt(a));
                                 gvn.insert(key, c);
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = c.0;
@@ -4790,6 +4769,38 @@ mod tests {
         func::{BlockKind, Conv, SlotKind},
         verify::{verify, verify_in},
     };
+
+    #[test]
+    fn from_exposed_preserves_provenance_but_ptr_addr_recovers_the_address() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        for op in [Op::PtrAddr, Op::Expose] {
+            let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+            let ptr = Param::of(Ty::PTR);
+            let int = Param::of(Ty::I64);
+            let sig = b.sig(Conv::C, Variadic::No, &[ptr], &[ptr, int, int]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let q = b.param(Ty::PTR);
+            let addr = b.convert(op, Flags::NONE, Ty::I64, q);
+            let r = b.convert(Op::FromExposed, Flags::NONE, Ty::PTR, addr);
+            let bits = b.convert(Op::PtrAddr, Flags::NONE, Ty::I64, r);
+            let exposed = b.convert(Op::Expose, Flags::NONE, Ty::I64, r);
+            b.ret(&[r, bits, exposed]);
+            let f = b.finish_verified().unwrap();
+            let out = aegraph_optimize(f.view(), AegraphOpts::new(true), alloc).unwrap();
+            let v = out.func.view();
+            verify_in(v, alloc).unwrap();
+            let ret = v.operands(v.len() - 1).values().0;
+            let recovered = super::u32_ix(ret[0]);
+            assert_eq!(v.op(recovered), Op::FromExposed);
+            assert_eq!(v.data[recovered], ret[1]);
+            assert_eq!(v.op(super::u32_ix(ret[1])), op);
+            assert_eq!(v.op(super::u32_ix(ret[2])), Op::Expose);
+            assert_ne!(ret[1], ret[2]);
+        }
+    }
 
     #[test]
     fn intrinsic_cse_preserves_identity_and_ordered_vector_operands() {
