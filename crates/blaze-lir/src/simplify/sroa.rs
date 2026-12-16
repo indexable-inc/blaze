@@ -1874,8 +1874,8 @@ fn split_accesses<A: Allocator + Copy>(
     }
     let n = view.len();
     let mut plan = filled(n, Split::Keep, &alloc);
-    let mut uses = Vec::new_in(alloc);
-    let mut outside = Vec::new_in(alloc);
+    let mut uses: Vec<u8, A> = Vec::new_in(alloc);
+    let mut outside: Vec<bool, A> = Vec::new_in(alloc);
     if cuts.iter().any(|c| !c.skip && c.floats != 0) {
         uses = filled(n, 0u8, &alloc);
         outside = filled(n, false, &alloc);

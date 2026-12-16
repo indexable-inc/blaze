@@ -847,17 +847,21 @@ static void push_c_ctor_param(MbStrBuf *sb, const MbType *ty, MbStr name) {
     push_c_field_decl(sb, ty, name);
 }
 
-static void push_nonnull_dangling(MbStrBuf *sb, const MbType *ptr) {
-    bool slice = is_raw_slice_pointer(ptr);
-    bool str = is_str_pointer(ptr);
+static void push_nonnull_dangling(MbStrBuf *sb, const MbType *src, const MbType *dst) {
+    bool slice = is_raw_slice_pointer(dst);
+    bool str = is_str_pointer(dst);
     mb_strbuf_push_cstr(sb, "{ ");
     if (slice || str) { mb_strbuf_push_cstr(sb, "{ "); }
     if (str) {
         mb_strbuf_push_cstr(sb, "(const char *)(uintptr_t)1u");
+    } else if (is_str_pointer(src)) {
+        mb_strbuf_push_char(sb, '(');
+        push_c_type(sb, dst);
+        mb_strbuf_push_cstr(sb, ")(uintptr_t)1u");
     } else {
-        MbType data_ptr = *ptr;
-        const MbType *elem = slice ? ptr->inner->inner : ptr->inner;
-        if (slice) { data_ptr.inner = ptr->inner->inner; }
+        MbType data_ptr = *dst;
+        const MbType *elem = is_raw_slice_pointer(src) ? src->inner->inner : src->inner;
+        if (slice) { data_ptr.inner = dst->inner->inner; }
         mb_strbuf_push_char(sb, '(');
         push_c_type(sb, &data_ptr);
         mb_strbuf_push_cstr(sb, ")(uintptr_t)(");
@@ -912,6 +916,20 @@ static void push_fn_c_name(const MbEmitter *em, MbStrBuf *sb, const MbItem *fn) 
     } else {
         mb_strbuf_push_cstr(sb, "mb_fn_");
         mb_strbuf_push_str(sb, fn->name);
+    }
+}
+
+static void push_float_literal(MbStrBuf *sb, const MbExpr *e) {
+    MbStr digits = e->str_val;
+    mb_strbuf_push_str(sb, digits);
+    /* C99 requires a decimal point or exponent even with an f suffix. */
+    if (!memchr(digits.ptr, '.', digits.len) && !memchr(digits.ptr, 'e', digits.len) &&
+        !memchr(digits.ptr, 'E', digits.len)) {
+        mb_strbuf_push_cstr(sb, ".0");
+    }
+    if (e->resolved_ty != NULL && e->resolved_ty->kind == MB_TY_PRIM &&
+        e->resolved_ty->prim == MB_PRIM_F32) {
+        mb_strbuf_push_char(sb, 'f');
     }
 }
 
@@ -6478,11 +6496,7 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
 
         case MB_EXPR_FLOAT: {
             mb_strbuf_init(&sb);
-            mb_strbuf_push_str(&sb, e->str_val);
-            if (e->resolved_ty != NULL && e->resolved_ty->kind == MB_TY_PRIM &&
-                e->resolved_ty->prim == MB_PRIM_F32) {
-                mb_strbuf_push_char(&sb, 'f');
-            }
+            push_float_literal(&sb, e);
             res = mb_arena_copy_str(em->arena, mb_strbuf_as_str(&sb));
             mb_strbuf_free(&sb);
             return res;
@@ -8826,7 +8840,8 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
                 em_indent(em);
                 push_c_decl(em->out, e->resolved_ty, tmp);
                 mb_strbuf_push_cstr(em->out, " = ");
-                push_nonnull_dangling(em->out, em->prog->structs[e->resolved_struct_idx]->fields[0].ty);
+                const MbType *ptr = em->prog->structs[e->resolved_struct_idx]->fields[0].ty;
+                push_nonnull_dangling(em->out, ptr, ptr);
                 mb_strbuf_push_cstr(em->out, ";\n");
                 return tmp;
             }
@@ -22791,10 +22806,21 @@ static void emit_const_expr_inner(MbEmitter *em, const MbExpr *e) {
         mb_strbuf_push_cstr(em->out, ", 0u }");
         return;
     }
-    if (e->kind == MB_EXPR_CALL && e->rt_method == MB_RT_NONNULL_DANGLING &&
+    if ((e->rt_method == MB_RT_NONNULL_DANGLING || e->rt_method == MB_RT_NONNULL_CAST) &&
         e->resolved_struct_idx >= 0 && em->prog->structs[e->resolved_struct_idx]->field_count > 0u) {
-        push_nonnull_dangling(em->out, em->prog->structs[e->resolved_struct_idx]->fields[0].ty);
-        return;
+        /* NonNull::cast changes the pointer type, never the original dangling address. */
+        const MbExpr *base = e;
+        while (base->kind == MB_EXPR_METHOD_CALL && base->rt_method == MB_RT_NONNULL_CAST &&
+               mb_str_eq_cstr(base->name, "cast") && base->lhs != NULL) {
+            base = base->lhs;
+        }
+        if (base->kind == MB_EXPR_CALL && base->rt_method == MB_RT_NONNULL_DANGLING &&
+            (size_t)base->resolved_struct_idx < em->prog->struct_count &&
+            em->prog->structs[base->resolved_struct_idx]->field_count > 0u) {
+            push_nonnull_dangling(em->out, em->prog->structs[base->resolved_struct_idx]->fields[0].ty,
+                                  em->prog->structs[e->resolved_struct_idx]->fields[0].ty);
+            return;
+        }
     }
     if (e->kind == MB_EXPR_CALL && e->rt_method == MB_RT_NONNULL_WITHOUT_PROVENANCE &&
         e->arg_count == 1u && e->resolved_struct_idx >= 0 &&
@@ -22852,11 +22878,7 @@ static void emit_const_expr_inner(MbEmitter *em, const MbExpr *e) {
         return;
     }
     if (e->kind == MB_EXPR_FLOAT) {
-        mb_strbuf_push_str(em->out, e->str_val);
-        if (e->resolved_ty != NULL && e->resolved_ty->kind == MB_TY_PRIM &&
-            e->resolved_ty->prim == MB_PRIM_F32) {
-            mb_strbuf_push_char(em->out, 'f');
-        }
+        push_float_literal(em->out, e);
         return;
     }
     if (e->kind == MB_EXPR_BYTE_STR) {

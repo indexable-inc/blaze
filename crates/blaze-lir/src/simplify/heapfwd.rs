@@ -266,7 +266,7 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
             if b != cb && !forward[to_idx(b)] {
                 return false;
             }
-            last[to_idx(b)] = last[to_idx(b)].max(Some(r));
+            last[to_idx(b)] = Some(last[to_idx(b)].unwrap_or(r).max(r));
             work.push(b);
         }
         // Walk backwards only through blocks also reachable from the copy.
@@ -447,9 +447,9 @@ pub fn forward_readonly_heap_clones<A: Allocator + Copy>(
     let analysis = Analysis { view, cfg, owner: dce::owners(&view, &alloc), root };
     let alternates = analysis.alternates(&classify_call, alloc);
     let n = view.len();
-    let mut offsets = filled(n + 1, 0, &alloc);
-    let mut users = Vec::new_in(alloc);
-    build_csr(&mut offsets, &mut users, |v, len| v.resize(len, 0), |emit| {
+    let mut offsets = filled(n + 1, 0u32, &alloc);
+    let mut users: Vec<usize, A> = Vec::new_in(alloc);
+    build_csr::<usize, _>(&mut offsets, &mut users, |v, len| v.resize(len, 0usize), |emit| {
         for i in 0..n {
             dce::for_each_use(&view, i, |v| {
                 let p = analysis.root[to_idx(v)];
@@ -460,7 +460,7 @@ pub fn forward_readonly_heap_clones<A: Allocator + Copy>(
         }
     });
     let mut source = filled(n, NONE, &alloc);
-    let mut unique = Vec::new_in(alloc);
+    let mut unique: Vec<usize, A> = Vec::new_in(alloc);
     for (p, &r) in analysis.root.iter().enumerate() {
         if r != to_u32(p) {
             continue;

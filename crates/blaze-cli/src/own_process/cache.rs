@@ -129,7 +129,7 @@ impl<'m> CachedLir<'m> {
             }
             Ok(hit) => hit,
             Err(why) => {
-                front.record_lir_error(why);
+                front.defer_error(ParentError::OptStore(why));
                 None
             }
         }
