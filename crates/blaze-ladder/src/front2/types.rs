@@ -862,6 +862,25 @@ fn target_pointer_width<'n, S: NamesSource<'n>>(names: S, module: LibKey, r: Ran
         .ok_or(Why::Unsupported("a pointer-sized constant literal whose crate cfg has no valid `target_pointer_width`", r))
 }
 
+/// Evaluated bits carry their own primitive type. Only an inference hole may
+/// adopt that type. Equal widths or a value fitting both types prove nothing.
+fn evaluated_type(text: &str, actual: Option<PNode>, expected: PNode, r: Range) -> Result<PNode, Why> {
+    let Some(prim @ (PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_))) = actual else {
+        return Err(Why::ConstPath(format!("{text}: missing or non-scalar constant type {actual:?}, expected {expected:?}").into_boxed_str(), r));
+    };
+    if expected != PNode::Infer && expected != prim {
+        return Err(program(format!("mismatched types: the constant `{text}` has type {prim:?}, expected {expected:?}"), r));
+    }
+    Ok(prim)
+}
+
+fn evaluated_term(tys: &mut PortableTys<'_>, text: &str, bits: u128, actual: Option<PNode>, want: PTy, r: Range) -> Result<PTy, Why> {
+    let expected = tys.view().get(want).copied().ok_or(Why::Unsupported("a missing const argument type", r))?;
+    let prim = evaluated_type(text, actual, expected, r)?;
+    let ty = if expected == PNode::Infer { intern(tys, prim)? } else { want };
+    intern(tys, PNode::ConstValue { ty, bits })
+}
+
 /// A const argument's value as the checker holds it (`PNode::ConstValue`), from the literal
 /// `text` of type `want` (the Reference, "Literal expressions"): `true`, `false`, or an integer
 /// literal, `-` before it for a signed type; its bits are the value's in `want`'s width, as
@@ -1266,7 +1285,9 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     /// ([`Why::ConstPath`] naming the text).
     fn const_value_bits(&self, env: &Env<'_>, text: &str, r: Range, ty: Option<PNode>) -> Result<u128, Why> {
         let text = text.trim();
-        self.const_value_bits_owned_typed(env, text, text, r, ty, None, None).map(|(bits, _)| bits)
+        let (bits, actual) = self.const_value_bits_owned_typed(env, text, text, r, ty, None, None)?;
+        evaluated_type(text, actual, ty.unwrap_or(PNode::Infer), r)?;
+        Ok(bits)
     }
 
     #[expect(clippy::too_many_arguments, reason = "const value evaluation carrying original text, head owner, and substitution edits")]
@@ -1424,7 +1445,16 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             return intern(tys, PNode::Infer);
         }
         if let Some(&(_, i)) = env.params.iter().find(|(n, _)| *n == Name::of(text)) {
-            if env.consts.iter().any(|(c, _)| *c == i) {
+            if let Some(&(_, declared)) = env.consts.iter().find(|(c, _)| *c == i) {
+                let expected = want(tys)?;
+                let actual = tys.view().get(declared).copied();
+                let wanted = tys.view().get(expected).copied();
+                if matches!(actual, None | Some(PNode::Error | PNode::Infer)) || matches!(wanted, None | Some(PNode::Error)) {
+                    return Err(Why::Unsupported("a const parameter with a missing or unresolved type", r));
+                }
+                if declared != expected && wanted != Some(PNode::Infer) {
+                    return Err(program(format!("mismatched types: the const parameter `{text}` has type {actual:?}, expected {wanted:?}"), r));
+                }
                 return intern(tys, PNode::ConstParam(i));
             }
             return Err(program(format!("`{text}` is a type parameter; a constant is expected here"), r));
@@ -1538,15 +1568,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             Some((self_ty, self_node)) => super::anon::self_value_typed(self.heads, env.module, edition, node, orig_text, text, self_ty, self_node, active_marks, orig_owner, inherent_edits, r)?,
             None => self.const_value_bits_owned_typed(env, orig_text, text, r, node, orig_owner, inherent_edits)?,
         };
-        let ty = if node == Some(PNode::Infer) {
-            match eval_ty {
-                Some(prim) => intern(tys, prim)?,
-                None => ty,
-            }
-        } else {
-            ty
-        };
-        intern(tys, PNode::ConstValue { ty, bits })
+        evaluated_term(tys, orig_text, bits, eval_ty, ty, r)
     }
 
     /// The declared type of the const parameter that argument `index` of `target` fills:
@@ -1755,21 +1777,8 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                             if is_type {
                                 self.path_ty(tys, env, v, tp, &[])?
                             } else if let Ok(Some(super::const_open::LocalArg::Const(bits, eval_ty))) = local {
-                                // The constant's bits in its evaluated primitive type (falling
-                                // back to the parameter's expected type only when evaluation
-                                // carried no primitive type), as `const_term` does for module
-                                // constants. A scalar parameter only: a fieldless enum's value
-                                // is its variant under the enum's key (const_enum.rs), which a
-                                // body's constant's bits are not.
                                 let ty = self.const_want(tys, env, v, target, index, ar)?;
-                                if !matches!(tys.view().get(ty), Some(PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Infer | PNode::Error)) {
-                                    return Err(Why::Unsupported("a const argument naming a `const` the body declares, for a parameter whose type is no integer, `bool` or `char`", ar));
-                                }
-                                let val_ty = match eval_ty {
-                                    Some(prim) => intern(tys, prim)?,
-                                    None => ty,
-                                };
-                                intern(tys, PNode::ConstValue { ty: val_ty, bits })?
+                                evaluated_term(tys, name, bits, eval_ty, ty, ar)?
                             } else if let Err(why) = local {
                                 // A body's constant not evaluated yet (`Why::NeedConst`: the
                                 // driver evaluates it and lowers again), or a body's value
@@ -2075,7 +2084,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 let n = match usize_literal(text, lr)? {
                     Some(bits) => intern(tys, PNode::ConstValue { ty: usize_ty, bits })?,
                     None => match body_const_len(&self.resolver, self.marks, self.heads, env, v, t, text, lr)? {
-                        Some(bits) => intern(tys, PNode::ConstValue { ty: usize_ty, bits })?,
+                        Some((bits, actual)) => evaluated_term(tys, text, bits, actual, usize_ty, lr)?,
                         None => self.const_term(tys, env, text, lr, &|_| Ok(usize_ty))?,
                     },
                 };
@@ -2944,7 +2953,8 @@ fn body_const_len<'n, H: Heads + ?Sized, S: NamesSource<'n>>(
     t: lf::TypeId,
     text: &str,
     r: Range,
-) -> Result<Option<u128>, Why> {
+) -> Result<Option<(u128, Option<PNode>)>, Why> {
+    use super::locals::{LocalKind, LocalNs};
     let Some(body) = env.body else { return Ok(None) };
     let mut name = text.trim();
     if let Some(inner) = name.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
@@ -2957,7 +2967,7 @@ fn body_const_len<'n, H: Heads + ?Sized, S: NamesSource<'n>>(
     let Some((owner, scope)) = body.locals.scope_or_declared(body.owner, v.type_scope(t)?.map(|s| s.0)) else {
         return Ok(None);
     };
-    super::const_open::local_const_in_scope(
+    let Some(bits) = super::const_open::local_const_in_scope(
         resolver,
         marks,
         body.locals,
@@ -2970,7 +2980,33 @@ fn body_const_len<'n, H: Heads + ?Sized, S: NamesSource<'n>>(
         name,
         r,
         super::const_open::ArrayLenSite::Type,
-    )
+    )? else { return Ok(None) };
+    // The shared repeat-length reader returns only bits. Recover the value
+    // binding's key, following an import at the same site as resolve_use_target
+    // with no path token. The import's own key has no evaluated type.
+    let missing = || Why::Unsupported("an array length whose constant binding is unavailable", r);
+    let row = body.locals.find(owner, Some(scope), name, LocalNs::Value).ok_or_else(missing)?;
+    let key = if row.kind == LocalKind::Const {
+        row.key
+    } else if row.kind == LocalKind::Use {
+        let mut module = body.module;
+        if !row.abs {
+            if let Some(&head) = row.path.first() {
+                if let Some(item) = body.locals.find(owner, Some(row.scope), head, LocalNs::Type).filter(|i| i.kind.in_block_module()) {
+                    module = item.module.ok_or(Why::Unsupported(item.kind.unplaced(), r))?;
+                }
+            }
+        }
+        let dollar = if row.abs { None } else { super::glob_uses::dollar_of(row.path.first().copied(), row.first_mark) };
+        let target = resolver.path_with(module, dollar, row.abs, row.path, Ns::Value).map_err(|e| Why::Resolve(e, r))?;
+        if target.kind != Kind::Const || target.consumed as usize != row.path.len() {
+            return Err(missing());
+        }
+        target.key
+    } else {
+        return Err(missing());
+    };
+    Ok(Some((bits, heads.const_ty(key))))
 }
 
 /// The types `t` is made of, in order; `None` past the table.
@@ -7800,7 +7836,7 @@ fn arg_slots<'p>(
 }
 
 #[cfg(test)]
-mod ptr_width_tests {
+mod const_tests {
     use super::*;
     use blaze_ids::ContentId;
 
@@ -7889,6 +7925,53 @@ mod ptr_width_tests {
         fn key_beginning(self, _first: [u8; 16]) -> Option<LibKey> { None }
         fn declared_lifetimes(self, _key: LibKey) -> Option<u32> { None }
         fn assoc_lifetimes(self, _trait_: LibKey, _name: blaze_typeck::Name) -> Option<u32> { None }
+    }
+
+    #[test]
+    fn named_constant_requires_its_evaluated_type() {
+        use crate::front2::tables::head_tests::{a, world_of};
+        let (names, _, _) = world_of("#![no_std]\npub const N: u8 = 3;\npub const LEN: usize = 3;\n");
+        let module = NamesSource::root_module(names, 0).expect("app");
+        let alloc = a();
+        let mut tys = PortableTys::new_in(alloc);
+        let usize_node = PNode::Uint(tc::UintTy::Usize);
+        let u8_node = PNode::Uint(tc::UintTy::U8);
+        let usize_ty = tys.intern(usize_node).expect("usize");
+        let env = Env {
+            module, params: &[], bounds: Bounds::Done(&[]),
+            self_: SelfTy::None, self_assoc: &[], anon: &[], consts: &[], body: None,
+        };
+        let r = Range::new(0, 1);
+        // Same bits for every declaration, including `const N: u8 = 3` in [u8; N].
+        for (actual, expected) in [
+            (Some(u8_node), usize_ty),
+            (Some(u8_node), tys.intern(PNode::Uint(tc::UintTy::U16)).expect("u16")),
+            (Some(u8_node), tys.intern(PNode::Int(tc::IntTy::I8)).expect("i8")),
+            (Some(PNode::Str), usize_ty),
+            (None, usize_ty),
+            (Some(usize_node), usize_ty),
+        ] {
+            let mut heads = super::super::heads::Maps::new_in(alloc);
+            let name = if actual == Some(usize_node) { "LEN" } else { "N" };
+            let resolver = Paths { names };
+            let key = resolver.path(module, false, &[name], Ns::Value).expect("constant").key;
+            heads.file_bits_with_ty(key, 3, actual);
+            let builder = Builder {
+                resolver, heads: &heads, marks: None, owner: None,
+                owner_key: None, expanded: None, expanded_marks: None,
+            };
+            let value = builder.const_term(&mut tys, &env, name, r, &|_| Ok(expected));
+            if actual == Some(usize_node) {
+                let term = value.expect("const LEN: usize = 3");
+                assert_eq!(tys.view().get(term), Some(&PNode::ConstValue { ty: usize_ty, bits: 3 }));
+                assert_eq!(builder.array_len(&env, name, r).expect("usize length"), 3);
+            } else if matches!(actual, None | Some(PNode::Str)) {
+                assert!(matches!(value, Err(Why::ConstPath(..))));
+            } else {
+                assert!(matches!(value, Err(Why::Program(msg, _)) if msg.contains("mismatched types")));
+                assert!(matches!(builder.array_len(&env, name, r), Err(Why::Program(..))));
+            }
+        }
     }
 
     #[test]

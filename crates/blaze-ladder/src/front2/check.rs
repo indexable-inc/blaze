@@ -1475,21 +1475,37 @@ fn adt_args_shown<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, tys: tc::PTys<
 /// Whether `t` of `tys` reaches no parameter, hole or error type (a work list, capped: a
 /// malformed table is "names one").
 fn names_no_param(tys: tc::PTys<'_>, t: tc::PTy, alloc: blaze_own::Alloc<'_>) -> bool {
-    let mut todo: blaze_own::Vec<tc::PTy, blaze_own::Alloc<'_>> = blaze_own::Vec::new_in(alloc);
-    let mut kids: blaze_own::Vec<tc::PTy, blaze_own::Alloc<'_>> = blaze_own::Vec::new_in(alloc);
-    todo.push(t);
-    let mut steps = 0u32;
-    while let Some(t) = todo.pop() {
-        steps += 1;
-        let Ok(node) = tys.node(t) else { return false };
-        if steps > 4096 || matches!(node, tc::PNode::Param(_) | tc::PNode::ConstParam(_) | tc::PNode::Infer | tc::PNode::Error) {
-            return false;
+    // The spelling budget counts occurrences. Charge a shared subtree its full
+    // size on every use, but expand it only once. Zero marks an active node.
+    let mut sizes = blaze_hash::HashMap::new_in(alloc);
+    let mut todo = blaze_own::Vec::new_in(alloc);
+    let mut kids = blaze_own::Vec::new_in(alloc);
+    let mut steps = 0usize;
+    todo.push((t, None));
+    while let Some((ty, start)) = todo.pop() {
+        if let Some(before) = start {
+            sizes.insert(ty, steps - before);
+        } else if let Some(&size) = sizes.get(&ty) {
+            if size == 0 || size > 4096 - steps {
+                return false;
+            }
+            steps += size;
+        } else {
+            let Ok(node) = tys.node(ty) else { return false };
+            if steps == 4096 || matches!(node, tc::PNode::Param(_) | tc::PNode::ConstParam(_) | tc::PNode::Infer | tc::PNode::Error) {
+                return false;
+            }
+            kids.clear();
+            if tys.children_of(node, &mut kids).is_err() || kids.len() > 4095 - steps {
+                return false;
+            }
+            sizes.insert(ty, 0usize);
+            todo.push((ty, Some(steps)));
+            steps += 1;
+            for &child in kids.iter() {
+                todo.push((child, None));
+            }
         }
-        kids.clear();
-        if blaze_build::instance::each_child(tys, node, &mut kids).is_err() {
-            return false;
-        }
-        todo.extend_from_slice(&kids);
     }
     true
 }
@@ -2905,46 +2921,116 @@ pub fn reach_capture_copy<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, sc
 /// Whether any type of `args` holds a type or const parameter (or a projection or opaque type,
 /// which name one in a generic body), by a work list.
 fn holds_param(v: tc::PTys<'_>, args: tc::List, alloc: blaze_own::Alloc<'static>) -> Result<bool, tc::CheckError> {
-    let mut work: blaze_own::Vec<tc::PTy, blaze_own::Alloc<'static>> = blaze_own::Vec::new_in(alloc);
-    work.extend_from_slice(v.list(args)?);
-    while let Some(t) = work.pop() {
-        let lists = match v.node(t)? {
-            tc::PNode::Param(_) | tc::PNode::ConstParam(_) | tc::PNode::Alias { .. } | tc::PNode::Opaque(..) => return Ok(true),
-            tc::PNode::Bool
-            | tc::PNode::Char
-            | tc::PNode::Int(_)
-            | tc::PNode::Uint(_)
-            | tc::PNode::Float(_)
-            | tc::PNode::Str
-            | tc::PNode::Never
-            | tc::PNode::Infer
-            | tc::PNode::Error
-            | tc::PNode::ExAuto(_)
-            | tc::PNode::Foreign(_) => None,
-            tc::PNode::Closure { args: l, .. } | tc::PNode::Coroutine { args: l, .. } => Some(l),
-            tc::PNode::Ref(_, a) | tc::PNode::OutRef(a) | tc::PNode::Ptr(_, a) | tc::PNode::Slice(a) | tc::PNode::ConstValue { ty: a, .. } => {
-                work.push(a);
-                None
+    any_type_node(v, v.list(args)?, alloc, |node| {
+        matches!(node, tc::PNode::Param(_) | tc::PNode::ConstParam(_) | tc::PNode::Alias { .. } | tc::PNode::Opaque(..))
+    })
+}
+
+/// Mark on enqueue so even a wide list of repeated children occupies one slot.
+/// Children precede parents in the table. Keep the 64 IDs below and including
+/// the last root inline, and never size scratch by the shared table's length.
+struct TypeWork<'a> {
+    top: u32,
+    seen: u64,
+    distant: blaze_hash::HashSet<tc::PTy, blaze_own::Alloc<'a>>,
+    pending: blaze_own::FixedVec<tc::PTy, 16>,
+    spill: blaze_own::Vec<tc::PTy, blaze_own::Alloc<'a>>,
+}
+
+impl Extend<tc::PTy> for TypeWork<'_> {
+    fn extend<I: IntoIterator<Item = tc::PTy>>(&mut self, items: I) {
+        for ty in items {
+            let offset = self.top.wrapping_sub(ty.0);
+            let fresh = if offset < 64 {
+                let bit = 1u64 << offset;
+                let new = self.seen & bit == 0;
+                self.seen |= bit;
+                new
+            } else {
+                self.distant.insert(ty)
+            };
+            if fresh {
+                if let Err(full) = self.pending.push(ty) {
+                    self.spill.push(full.value);
+                }
             }
-            tc::PNode::Array(a, b) | tc::PNode::Future(_, a, b) => {
-                work.extend([a, b]);
-                None
-            }
-            tc::PNode::Pat(a, l) => {
-                work.push(a);
-                Some(l)
-            }
-            tc::PNode::ExProj { args: l, term, .. } => {
-                work.push(term);
-                Some(l)
-            }
-            tc::PNode::Tuple(l) | tc::PNode::Record(_, l) | tc::PNode::Union(l) | tc::PNode::Adt(_, l) | tc::PNode::FnDef(_, l) | tc::PNode::FnPtr(l, _) | tc::PNode::Dynamic(l) | tc::PNode::ExTrait(_, l) => Some(l),
-        };
-        if let Some(l) = lists {
-            work.extend_from_slice(v.list(l)?);
         }
     }
+}
+
+fn any_type_node(
+    tys: tc::PTys<'_>,
+    roots: &[tc::PTy],
+    alloc: blaze_own::Alloc<'_>,
+    mut matches_node: impl FnMut(tc::PNode) -> bool,
+) -> Result<bool, tc::CheckError> {
+    let Some(last) = roots.last() else { return Ok(false) };
+    let mut work = TypeWork {
+        top: last.0,
+        seen: 0,
+        distant: blaze_hash::HashSet::new_in(alloc),
+        pending: blaze_own::FixedVec::new(),
+        spill: blaze_own::Vec::new_in(alloc),
+    };
+    work.extend(roots.iter().copied());
+    while let Some(t) = work.spill.pop().or_else(|| work.pending.pop()) {
+        let node = tys.node(t)?;
+        if matches_node(node) {
+            return Ok(true);
+        }
+        tys.children_of(node, &mut work)?;
+    }
     Ok(false)
+}
+
+#[cfg(test)]
+#[test]
+fn holds_param_visits_each_shared_tuple_once() {
+    let alloc = blaze_own::testing::heap().alloc();
+    for (leaf, expected) in [(tc::PNode::Bool, false), (tc::PNode::Param(0), true)] {
+        let mut tys = tc::PortableTys::new_in(alloc);
+        let mut root = tys.intern(leaf).unwrap();
+        for depth in 1..=40 {
+            let pair = tys.intern_list(&[root, root]).unwrap();
+            root = tys.intern(tc::PNode::Tuple(pair)).unwrap();
+            if depth == 11 || depth == 12 {
+                assert_eq!(names_no_param(tys.view(), root, alloc), !expected && depth == 11);
+            }
+        }
+        let args = tys.intern_list(&[root]).unwrap();
+        assert_eq!(holds_param(tys.view(), args, alloc).unwrap(), expected);
+        assert!(!names_no_param(tys.view(), root, alloc));
+        let mut visits = 0;
+        let found = any_type_node(tys.view(), &[root], alloc, |node| {
+            visits += 1;
+            assert!(visits <= 41);
+            node == tc::PNode::Param(0)
+        });
+        assert_eq!(found.unwrap(), expected);
+        assert_eq!(visits, 41);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn holds_param_spills_wide_roots_and_deduplicates_distant_ids() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut tys = tc::PortableTys::new_in(alloc);
+    let mut ty = tys.intern(tc::PNode::Param(0)).unwrap();
+    let mut roots = [ty; 81];
+    for slot in &mut roots[1..] {
+        ty = tys.intern(tc::PNode::Slice(ty)).unwrap();
+        *slot = ty;
+    }
+    let args = tys.intern_list(&roots).unwrap();
+    assert!(holds_param(tys.view(), args, alloc).unwrap());
+    let mut visits = 0;
+    let found = any_type_node(tys.view(), &roots, alloc, |_| {
+        visits += 1;
+        false
+    });
+    assert!(!found.unwrap());
+    assert_eq!(visits, roots.len());
 }
 
 /// `args` for a failure's text: each argument's node and, for a node over a list, its

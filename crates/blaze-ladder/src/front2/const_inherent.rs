@@ -235,26 +235,6 @@ pub enum Stop {
     Full,
 }
 
-fn ident_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_' || b >= 0x80
-}
-
-fn ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
-}
-
-fn skip_ws(b: &[u8], mut i: usize) -> usize {
-    while i < b.len() && b[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    i
-}
-
-/// The last byte before `i` that is not whitespace.
-fn prev_byte(b: &[u8], i: usize) -> Option<u8> {
-    b[..i].iter().rev().copied().find(|c| !c.is_ascii_whitespace())
-}
-
 /// One candidate: `prefix::NAME` at `start..end` of the text; `prefix` is `segs[..n - 1]`.
 struct Candidate<'t> {
     start: usize,
@@ -263,140 +243,107 @@ struct Candidate<'t> {
     n: usize,
 }
 
-/// Reads the path `a::b::c` starting at the identifier at `i`: its segments and end, and
-/// whether it is a value path a leaf can be (not followed by `::<`, `(`, `!`, or `{` outside
-/// a no-struct header such as `if`/`while`/`match`). `None` for a longer path than [`MOST_SEGS`].
-fn read_path<'t>(text: &'t str, i: usize, allow_brace: bool) -> (usize, Option<([&'t str; MOST_SEGS], usize)>) {
-    let b = text.as_bytes();
-    let mut segs = [""; MOST_SEGS];
-    let mut n = 0usize;
-    let mut at = i;
-    let mut ok = true;
-    loop {
-        let s = at;
-        while at < b.len() && ident_byte(b[at]) {
-            at += 1;
-        }
-        if n == MOST_SEGS {
-            ok = false;
-        } else {
-            segs[n] = text.get(s..at).unwrap_or("");
-            n += 1;
-        }
-        let j = skip_ws(b, at);
-        if b.get(j) == Some(&b':') && b.get(j + 1) == Some(&b':') {
-            let k = skip_ws(b, j + 2);
-            match b.get(k) {
-                Some(&c) if ident_start(c) => {
-                    at = k;
-                    continue;
-                }
-                // `size_of::<Self>()`: a turbofish, never a constant's path.
-                _ => return (k, None),
-            }
-        }
-        let next = b.get(j).copied();
-        if matches!(next, Some(b'(' | b'!')) || (!allow_brace && next == Some(b'{')) || !ok {
-            return (at, None);
-        }
-        return (at, Some((segs, n)));
-    }
-}
-
-/// The candidates of `text`, in order: `T::NAME` paths and `<T>::NAME` (a `<` where an
-/// operand starts, a plain path inside, `>::NAME` after it). A path after `.`, `::` or `'`,
-/// an absolute path, and a number's suffix are none. Inside an `if`/`while`/`match` header
-/// (Rust's no-struct expression grammar), a trailing `{` opens the branch block rather than
-/// a struct literal, so paths like `if Self::ENABLE { ... }` are still recognized.
+/// Only identifier tokens can form segments. The parser keeps literals (including
+/// their suffixes) and lifetimes indivisible, and reports original byte spans.
 fn candidates<'t>(text: &'t str, out: &mut [Option<Candidate<'t>>; MOST_IN_TEXT]) -> Option<usize> {
-    let b = text.as_bytes();
-    let mut i = 0usize;
+    use parser::SyntaxKind as K;
+
+    let lexed = parser::LexedStr::new(parser::Edition::CURRENT, text);
+    let kind = |i: usize| (i < lexed.len()).then(|| lexed.kind(i));
+    let significant = |from: usize| {
+        (from..lexed.len()).find(|&j| !lexed.kind(j).is_trivia()).unwrap_or(lexed.len())
+    };
+    // The colons in `::` must be joint.
+    let separator = |i: usize| kind(i) == Some(K::COLON) && kind(i + 1) == Some(K::COLON);
     let mut count = 0usize;
-    let mut paren_depth = 0u32;
-    let mut no_struct_depth: Option<u32> = None;
-    while i < b.len() {
-        let c = b[i];
-        if c == b'(' || c == b'[' {
-            paren_depth = paren_depth.saturating_add(1);
-            i += 1;
+    let mut depth = 0u32;
+    let mut no_struct_depth = None;
+    let mut i = significant(0);
+    while i < lexed.len() {
+        let start = i;
+        let token = lexed.kind(start);
+        i = significant(start + 1);
+        if matches!(token, K::L_PAREN | K::L_BRACK) {
+            depth = depth.saturating_add(1);
+        } else if matches!(token, K::R_PAREN | K::R_BRACK) {
+            depth = depth.saturating_sub(1);
+        } else if token == K::L_CURLY && no_struct_depth == Some(depth) {
+            no_struct_depth = None;
+        }
+        let qualified = token == K::L_ANGLE;
+        if !qualified && !token.is_any_identifier() {
             continue;
         }
-        if c == b')' || c == b']' {
-            paren_depth = paren_depth.saturating_sub(1);
-            i += 1;
-            continue;
-        }
-        if c == b'{' {
-            if no_struct_depth == Some(paren_depth) {
-                no_struct_depth = None;
-            }
-            i += 1;
-            continue;
-        }
-        if c.is_ascii_digit() {
-            while i < b.len() && ident_byte(b[i]) {
-                i += 1;
-            }
-            continue;
-        }
-        if c == b'<' {
-            // `<T>::NAME` where an operand may start: not after an operand, where `<`
-            // compares or shifts.
-            let operand_before = prev_byte(b, i).is_some_and(|p| ident_byte(p) || p == b')' || p == b']' || p == b'>');
-            let j = skip_ws(b, i + 1);
-            if !operand_before && b.get(j).is_some_and(|&x| ident_start(x)) {
-                let (end, path) = read_path(text, j, false);
-                let k = skip_ws(b, end);
-                let after = skip_ws(b, k + 1);
-                if let Some((inner, inner_n)) = path
-                    && b.get(k) == Some(&b'>')
-                    && b.get(after) == Some(&b':')
-                    && b.get(after + 1) == Some(&b':')
-                {
-                    let ns = skip_ws(b, after + 2);
-                    let ne = (ns..b.len()).find(|&x| !ident_byte(b[x])).unwrap_or(b.len());
-                    let tail = skip_ws(b, ne);
-                    let allow_brace = no_struct_depth == Some(paren_depth);
-                    let call = matches!(b.get(tail), Some(b'(' | b'!'))
-                        || (!allow_brace && b.get(tail) == Some(&b'{'))
-                        || b.get(tail) == Some(&b':');
-                    if ne > ns && b.get(ns).is_some_and(|&x| ident_start(x)) && !call && inner_n < MOST_SEGS {
-                        let mut segs = inner;
-                        segs[inner_n] = text.get(ns..ne).unwrap_or("");
-                        if count == MOST_IN_TEXT {
-                            return None;
-                        }
-                        out[count] = Some(Candidate { start: i, end: ne, segs, n: inner_n + 1 });
-                        count += 1;
-                        i = ne;
-                        continue;
-                    }
-                }
-                i = end.max(i + 1);
+        let previous = (0..start).rev().find(|&j| !lexed.kind(j).is_trivia());
+        let prev = previous.map(|j| lexed.kind(j));
+        let mut segment = start;
+        if qualified {
+            // A comparison or shift after an operand cannot open `<T>::N`.
+            if prev.is_some_and(|k| {
+                (k.is_any_identifier() && !matches!(k, K::IF_KW | K::WHILE_KW | K::MATCH_KW | K::RETURN_KW | K::BREAK_KW))
+                    || k.is_literal() || matches!(k, K::R_PAREN | K::R_BRACK)
+            }) {
                 continue;
             }
-            i += 1;
+            segment = i;
+        } else if previous.is_some_and(|j| {
+            // Exclude continuations of a path or field access, but keep
+            // expressions after a field initializer colon or range operator.
+            (j > 0 && separator(j - 1))
+                || (prev == Some(K::DOT) && (j == 0 || kind(j - 1) != Some(K::DOT)))
+        }) {
+            continue;
+        } else if matches!(lexed.text(start), "if" | "while" | "match") {
+            // A trailing brace opens the branch, not a struct literal.
+            no_struct_depth = Some(depth);
             continue;
         }
-        if !ident_start(c) {
-            i += 1;
-            continue;
-        }
-        let after_path = prev_byte(b, i).is_some_and(|p| p == b'.' || p == b':' || p == b'\'');
-        let allow_brace = no_struct_depth == Some(paren_depth);
-        let (end, path) = read_path(text, i, allow_brace);
-        if !after_path && let Some((segs, n)) = path {
-            if n == 1 && matches!(segs[0], "if" | "while" | "match") {
-                no_struct_depth = Some(paren_depth);
-            } else if n >= 2 {
-                if count == MOST_IN_TEXT {
-                    return None;
+
+        let mut segs = [""; MOST_SEGS];
+        let mut n = 0;
+        let mut inside_angles = qualified;
+        while kind(segment).is_some_and(K::is_any_identifier) {
+            let word = text.get(lexed.text_range(segment))?;
+            if n < MOST_SEGS {
+                segs[n] = word.strip_prefix("r#").unwrap_or(word);
+            }
+            n += 1;
+            i = significant(segment + 1);
+            if inside_angles && kind(i) == Some(K::R_ANGLE) {
+                let after = significant(i + 1);
+                if !separator(after) || !kind(significant(after + 2)).is_some_and(K::is_any_identifier) {
+                    break;
                 }
-                out[count] = Some(Candidate { start: i, end, segs, n });
-                count += 1;
+                inside_angles = false;
+                segment = significant(after + 2);
+            } else if separator(i) && (!qualified || inside_angles) {
+                segment = significant(i + 2);
+            } else {
+                break;
             }
         }
-        i = end.max(i + 1);
+        if inside_angles {
+            // The second '<' in a shift may have consumed the right operand.
+            // Leave the type prefix of <T as Trait>::N to trait resolution.
+            if kind(i) != Some(K::AS_KW) || (start > 0 && kind(start - 1) == Some(K::L_ANGLE)) {
+                i = significant(start + 1);
+            }
+            continue;
+        }
+        if !(2..=MOST_SEGS).contains(&n) || separator(i)
+            || kind(i) == Some(K::L_PAREN)
+            || (kind(i) == Some(K::BANG) && kind(i + 1) != Some(K::EQ))
+            || (kind(i) == Some(K::L_CURLY) && no_struct_depth != Some(depth))
+        {
+            continue;
+        }
+        *out.get_mut(count)? = Some(Candidate {
+            start: lexed.text_start(start),
+            end: lexed.text_range(segment).end,
+            segs,
+            n,
+        });
+        count += 1;
     }
     Some(count)
 }
@@ -452,7 +399,8 @@ pub fn substitute_mapped<'a, H: Heads + ?Sized>(
     mut edits: Option<&mut crate::guarded::Covariant<'static, blaze_own::cap::Vec<super::anon::TextEdit>>>,
 ) -> Result<Option<String<Alloc<'a>>>, Stop> {
     let Some(table) = heads.inherent_leaves() else { return Ok(None) };
-    let mut found: [Option<Candidate<'_>>; MOST_IN_TEXT] = [const { None }; MOST_IN_TEXT];
+    const EMPTY: Option<Candidate<'static>> = None;
+    let mut found: [Option<Candidate<'_>>; MOST_IN_TEXT] = [EMPTY; MOST_IN_TEXT];
     let Some(count) = candidates(text, &mut found) else { return Err(Stop::Full) };
     let mut out = String::new_in(alloc);
     let mut copied = 0usize;
@@ -968,6 +916,43 @@ mod tests {
     use blaze_scope::body_macros::Prepares;
     use blaze_surface::ItemDetail;
     use blaze_typeck::ItemKey;
+
+    #[test]
+    fn only_code_paths_are_substituted() {
+        use super::{Entry, Kind, Name, PNode, State, Target, substitute};
+        use crate::front2::heads::Maps;
+
+        let module = LibKey(ContentId([1; 32]));
+        let key = LibKey(ContentId([2; 32]));
+        let adt = checker_of(key);
+        let need = need_key(adt, module, None, "N");
+        let mut maps = Maps::new_in(a());
+        maps.file_bits(need, 1);
+        assert!(maps.inherents.get_mut().ask(Entry {
+            need, adt, lib: Some(key), module, impl_trait: None, name: Name::of("N"),
+            state: State::Answered(PNode::Uint(blaze_typeck::UintTy::Usize)),
+        }));
+        let resolve = |_: bool, prefix: &[&str]| {
+            assert_eq!(prefix, ["S"]);
+            Ok(Target { key, kind: Kind::Struct, consumed: 1 })
+        };
+        let protected = r###""S::N".len(), "\"S::N\\", b"\"S::N", c"\"S::N",
+            r"S::N", r#"S::N"#, r##""# S::N"##, br"S::N", br#" "S::N"#, cr"S::N", cr#" "S::N"#,
+            'a', '\'', b'x', '"', b'"', // S::N <S>::N
+            /* S::N /* S::N */ S::N */"###;
+        assert!(substitute(&maps, &resolve, None, module, None, protected, a()).unwrap().is_none());
+        let shift = "1 << S::N as usize + <T as Trait>::N";
+        let rewritten = substitute(&maps, &resolve, None, module, None, shift, a()).unwrap().expect("shift operand");
+        assert_eq!(rewritten.as_str(), "1 << 1usize as usize + <T as Trait>::N");
+        let expr = "if <S>::N != 0 { X { n: S::N, r: 0..S::N } }";
+        let rewritten = substitute(&maps, &resolve, None, module, None, expr, a()).unwrap().expect("conditional paths");
+        assert_eq!(rewritten.as_str(), "if 1usize != 0 { X { n: 1usize, r: 0..1usize } }");
+        let text = r#""S::N".len() + S::N /* S::N */ + <S>::N // S::N
+            + ('"' as usize) + S::N, &'a S::N, &'static S::N"#;
+        let rewritten = substitute(&maps, &resolve, None, module, None, text, a()).unwrap().expect("code paths");
+        assert_eq!(rewritten.as_str(), r#""S::N".len() + 1usize /* S::N */ + 1usize // S::N
+            + ('"' as usize) + 1usize, &'a 1usize, &'static 1usize"#);
+    }
 
     const ROW_APP: &str = "#![no_std]
 pub enum Row {

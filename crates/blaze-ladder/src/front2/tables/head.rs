@@ -3367,116 +3367,389 @@ impl<'n, N: NamesSource<'n>> HeadSource for SeededHeads<'n, '_, N> {
     }
 }
 
-/// Reusable bump scratch frame for `SeededHeads` batches and lazy dependency head freezes:
-/// keeps the single `Alloc<'w>` -> `Alloc<'static>` lifetime extension audited inside `blaze-ladder`
-/// beside [`SeededHeads::made`]'s `ClearScratchGuard` so callers in `blaze-cli` stay 100% safe.
-pub struct FreezeScratch {
-    frame: blaze_mem::Frame,
-    keep: usize,
-}
+pub use freeze_scratch::{FreezeReset, FreezeScratch};
 
-/// Single-threaded reset handle passed into [`FreezeScratch::with_resettable_alloc`].
-pub struct FreezeReset<'k, 'm> {
-    cell: &'k core::cell::RefCell<&'m mut blaze_mem::Frame>,
-    keep: usize,
-}
+mod freeze_scratch {
+    use blaze_mem::Frame;
+    use blaze_own::{Alloc, Erased, ExtendTop};
+    use core::alloc::{AllocError, Allocator, Layout};
+    use core::cell::RefCell;
+    use core::ptr::{self, NonNull};
+    use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicUsize, Ordering::{Acquire, AcqRel, Release}};
+    use std::boxed::Box;
 
-impl FreezeReset<'_, '_> {
-    /// Resets the backing frame and trims committed memory down to `keep`.
-    /// Callers must ensure every allocation made from the paired scratch `Alloc<'static>`
-    /// (such as `SeededHeads::made`'s transient `MakingFrame`s and pooled `Store`s) has already
-    /// dropped before invoking this.
-    pub fn reset_and_trim(&self) -> Option<(usize, usize)> {
-        let mut frame = self.cell.borrow_mut();
-        let exhausted = frame.take_refusal().map(|full| (full.used, frame.reserved()));
-        frame.reset();
-        if frame.committed() > self.keep {
-            frame.trim(self.keep);
-        }
-        exhausted
-    }
-}
+    const FREE: u8 = 0;
+    const ACTIVE: u8 = 1;
+    const DETACHED: u8 = 2;
+    // Each counted block occupies at least one byte in the frame. The high bit
+    // hands reclamation to the last deallocator without a check-then-store race.
+    const CLOSED: usize = 1 << (usize::BITS - 1);
 
-struct ResettableFrameAlloc<'k, 'm>(&'k core::cell::RefCell<&'m mut blaze_mem::Frame>);
+    #[thread_local]
+    static THREAD_TAG: u8 = 0;
 
-unsafe impl core::alloc::Allocator for ResettableFrameAlloc<'_, '_> {
-    #[inline(never)]
-    fn allocate(&self, layout: core::alloc::Layout) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
-        let frame = self.0.borrow();
-        core::alloc::Allocator::allocate(&**frame, layout)
+    fn current_thread_tag() -> usize {
+        (&raw const THREAD_TAG) as usize
     }
 
-    #[inline(never)]
-    unsafe fn deallocate(&self, ptr: core::ptr::NonNull<u8>, layout: core::alloc::Layout) {
-        let frame = self.0.borrow();
-        // SAFETY: forwards to `Frame`'s allocator impl for a pointer from this frame.
-        unsafe { core::alloc::Allocator::deallocate(&**frame, ptr, layout) }
+    type Block = Result<NonNull<[u8]>, AllocError>;
+    type Backing<'m> = RefCell<&'m mut Option<Frame>>;
+
+    // The handle can outlive any batch. Only the owning thread can follow
+    // backing, and the guard clears it before the stack cell goes away.
+    struct ScratchSlot {
+        state: AtomicU8,
+        owner_tid: AtomicUsize,
+        live_allocs: AtomicUsize,
+        backing: AtomicPtr<()>,
+        detached: AtomicPtr<Frame>,
     }
 
-    #[inline(never)]
-    unsafe fn grow(&self, ptr: core::ptr::NonNull<u8>, old_layout: core::alloc::Layout, new_layout: core::alloc::Layout) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
-        let frame = self.0.borrow();
-        // SAFETY: forwards to `Frame`'s allocator impl for a live block from this frame.
-        unsafe { core::alloc::Allocator::grow(&**frame, ptr, old_layout, new_layout) }
-    }
+    static SCRATCH_SLOTS: [Erased<ScratchSlot>; 512] =
+        [const { Erased::new(ScratchSlot::new(FREE)) }; 512];
 
-    #[inline(never)]
-    unsafe fn grow_zeroed(&self, ptr: core::ptr::NonNull<u8>, old_layout: core::alloc::Layout, new_layout: core::alloc::Layout) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
-        let frame = self.0.borrow();
-        // SAFETY: forwards to `Frame`'s allocator impl for a live block from this frame.
-        unsafe { core::alloc::Allocator::grow_zeroed(&**frame, ptr, old_layout, new_layout) }
-    }
-
-    #[inline(never)]
-    unsafe fn shrink(&self, ptr: core::ptr::NonNull<u8>, old_layout: core::alloc::Layout, new_layout: core::alloc::Layout) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
-        let frame = self.0.borrow();
-        // SAFETY: forwards to `Frame`'s allocator impl for a live block from this frame.
-        unsafe { core::alloc::Allocator::shrink(&**frame, ptr, old_layout, new_layout) }
-    }
-}
-
-impl FreezeScratch {
-    pub fn new(reserve: usize, keep: usize, tag: blaze_mem::Tag) -> Result<Self, blaze_mem::MemError> {
-        Ok(Self { frame: blaze_mem::Frame::with_reserve(reserve, tag)?, keep })
-    }
-
-    /// Runs one batch with a scratch `Alloc<'static>` backed by this frame, resetting and trimming
-    /// the frame before and after `f`. Nothing allocated through the handle may escape `f`.
-    pub fn with_batch_alloc<R>(&mut self, f: impl FnOnce(Alloc<'static>, &blaze_mem::Frame) -> R) -> R {
-        if self.frame.used() > 0 {
-            self.frame.reset();
-            if self.frame.committed() > self.keep {
-                self.frame.trim(self.keep);
+    impl ScratchSlot {
+        const fn new(state: u8) -> Self {
+            Self {
+                state: AtomicU8::new(state),
+                owner_tid: AtomicUsize::new(0),
+                live_allocs: AtomicUsize::new(0),
+                backing: AtomicPtr::new(ptr::null_mut()),
+                detached: AtomicPtr::new(ptr::null_mut()),
             }
         }
-        let out = {
-            let erased = blaze_own::Erased::new(&self.frame);
-            // SAFETY: `Alloc<'_>` and `Alloc<'static>` are instantiations of the same handle
-            // differing only in their phantom lifetime marker; `erased` and `self.frame` outlive
-            // `f`, and every scratch-backed local inside `f` drops before `with_batch_alloc`
-            // returns and resets `self.frame`.
-            let scratch_alloc: Alloc<'static> = unsafe { core::mem::transmute::<Alloc<'_>, Alloc<'static>>(erased.handle()) };
-            f(scratch_alloc, &self.frame)
-        };
-        if self.frame.used() > 0 {
-            self.frame.reset();
-            if self.frame.committed() > self.keep {
-                self.frame.trim(self.keep);
+
+        fn acquire() -> &'static Erased<Self> {
+            for slot in &SCRATCH_SLOTS {
+                if slot.inner().state.compare_exchange(FREE, ACTIVE, AcqRel, Acquire).is_ok() {
+                    return slot;
+                }
             }
+            Box::leak(Box::new(Erased::new(Self::new(ACTIVE))))
         }
-        out
+
+        fn release(&self) {
+            let frame = self.detached.swap(ptr::null_mut(), AcqRel);
+            if !frame.is_null() {
+                // SAFETY: only the closer or the last deallocator reaches
+                // release, after all blocks are retired. A non-task Frame
+                // is Send and returns storage through the process cache.
+                unsafe { drop(Box::from_raw(frame)) };
+            }
+            self.live_allocs.store(0, Release);
+            self.state.store(FREE, Release);
+        }
+
+        fn with_frame<T>(&self, f: impl FnOnce(&Frame) -> Result<T, AllocError>) -> Result<T, AllocError> {
+            let tid = current_thread_tag();
+            // A TLS address may be recycled after thread exit. An RMW
+            // checks the current owner even in the presence of an old tag.
+            if self.state.load(Acquire) != ACTIVE
+                || self.owner_tid.compare_exchange(tid, tid, Acquire, Acquire).is_err()
+            {
+                return Err(AllocError);
+            }
+            let raw = self.backing.load(Acquire);
+            if raw.is_null() {
+                return Err(AllocError);
+            }
+            // SAFETY: the slot is published with this thread's TLS address
+            // only while SlotGuard protects the cell. This thread alone can
+            // detach it, and f cannot return a borrow. Reset takes the
+            // exclusive borrow of the very same cell.
+            let cell = unsafe { &*raw.cast::<Backing<'_>>() };
+            let frame = cell.try_borrow().map_err(|_| AllocError)?;
+            f(frame.as_ref().ok_or(AllocError)?)
+        }
+
+        fn empty(layout: Layout) -> Block {
+            let align = core::num::NonZeroUsize::new(layout.align()).ok_or(AllocError)?;
+            Ok(NonNull::slice_from_raw_parts(NonNull::without_provenance(align), 0))
+        }
     }
 
-    /// Runs one stretch with a resettable scratch `Alloc<'static>` backed by this frame and a
-    /// [`FreezeReset`] handle that callers invoke after each `SeededHeads::made` returns.
-    pub fn with_resettable_alloc<R>(&mut self, f: impl FnOnce(Alloc<'static>, &FreezeReset<'_, '_>) -> R) -> R {
-        let cell = core::cell::RefCell::new(&mut self.frame);
-        let reset = FreezeReset { cell: &cell, keep: self.keep };
-        let erased = blaze_own::Erased::new(ResettableFrameAlloc(&cell));
-        // SAFETY: `erased` and `cell` outlive `f`; callers only invoke `reset.reset_and_trim()`
-        // once all scratch-backed `MakingFrame`s and pooled `Store`s have dropped.
-        let scratch_alloc: Alloc<'static> = unsafe { core::mem::transmute::<Alloc<'_>, Alloc<'static>>(erased.handle()) };
-        f(scratch_alloc, &reset)
+    // SAFETY: the slot has a stable address. Each successful nonempty allocation
+    // pins its frame until deallocation or shrink to zero. Nonzero resizes keep
+    // the same pin. A detached slot can only retire blocks in preserved storage.
+    unsafe impl Allocator for ScratchSlot {
+        fn allocate(&self, layout: Layout) -> Block {
+            if layout.size() == 0 {
+                return Self::empty(layout);
+            }
+            let block = self.with_frame(|frame| frame.allocate(layout))?;
+            self.live_allocs.fetch_add(1, AcqRel);
+            Ok(block)
+        }
+
+        // Allocator's default allocate_zeroed calls allocate, then clears the block.
+
+        unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+            if layout.size() == 0 {
+                return;
+            }
+            // Reclaim the top block when possible. Otherwise the frame
+            // retains the bytes and only the allocation count changes.
+            let _ = self.with_frame(|frame| {
+                // SAFETY: this slot cannot be reused while ptr is live.
+                unsafe { frame.deallocate(ptr, layout) };
+                Ok(())
+            });
+            if self.live_allocs.fetch_sub(1, AcqRel) == CLOSED + 1 {
+                self.release();
+            }
+        }
+
+        unsafe fn grow(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Block {
+            if old.size() == 0 {
+                return self.allocate(new);
+            }
+            self.with_frame(|frame| {
+                if old.align() == new.align() {
+                    // SAFETY: grow supplies a live, exclusively owned block.
+                    // ExtendTop returns frame provenance for the extended range,
+                    // even if ptr was reborrowed for just the original bytes.
+                    if let Some(block) = unsafe { frame.extend_top(ptr, old, new) }? {
+                        return Ok(block);
+                    }
+                }
+                let block = frame.allocate(new)?;
+                // SAFETY: the new block is disjoint and at least as large.
+                // Its pin replaces the old block's without changing the count.
+                unsafe {
+                    ptr::copy_nonoverlapping(ptr.as_ptr(), block.cast().as_ptr(), old.size());
+                    frame.deallocate(ptr, old);
+                }
+                Ok(block)
+            })
+        }
+
+        unsafe fn grow_zeroed(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Block {
+            // SAFETY: grow_zeroed has grow's preconditions. The returned block
+            // covers the entire new layout, including the newly added bytes.
+            let block = unsafe { self.grow(ptr, old, new) }?;
+            unsafe { block.cast::<u8>().as_ptr().add(old.size()).write_bytes(0, new.size() - old.size()) };
+            Ok(block)
+        }
+
+        unsafe fn shrink(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Block {
+            if new.size() == 0 {
+                // SAFETY: shrink consumes the caller's live block.
+                unsafe { self.deallocate(ptr, old) };
+                return Self::empty(new);
+            }
+            // SAFETY: as for grow. Detached blocks can still shrink in place
+            // provided the new alignment is satisfied.
+            let result = self.with_frame(|frame| unsafe { frame.shrink(ptr, old, new) });
+            if result.is_err() && ptr.as_ptr().align_offset(new.align()) == 0 {
+                return Ok(NonNull::slice_from_raw_parts(ptr, new.size()));
+            }
+            result
+        }
+    }
+
+    /// Reusable bump frame for head freezes. Escaping allocations keep their
+    /// original frame until the last deallocation. Later batches start fresh.
+    pub struct FreezeScratch {
+        frame: Option<Frame>,
+        reserve: usize,
+        tag: blaze_mem::Tag,
+        keep: usize,
+    }
+
+    /// Single-threaded reset handle for a dependency head freeze.
+    pub struct FreezeReset<'k, 'm> {
+        cell: &'k Backing<'m>,
+        slot: &'static ScratchSlot,
+        keep: usize,
+    }
+
+    impl FreezeReset<'_, '_> {
+        /// Returns the previous refusal on reset. A live block or a
+        /// conflicting borrow leaves the frame untouched.
+        pub fn reset_and_trim(&self) -> Option<(usize, usize)> {
+            if self.slot.live_allocs.load(Acquire) != 0 {
+                return None;
+            }
+            let Ok(mut backing) = self.cell.try_borrow_mut() else { return None };
+            let frame = backing.as_mut()?;
+            let exhausted = frame.take_refusal().map(|full| (full.used, frame.reserved()));
+            frame.reset();
+            if frame.committed() > self.keep {
+                frame.trim(self.keep);
+            }
+            exhausted
+        }
+    }
+
+    struct SlotGuard<'k, 'm> {
+        reset: FreezeReset<'k, 'm>,
+    }
+
+    impl Drop for SlotGuard<'_, '_> {
+        fn drop(&mut self) {
+            let slot = self.reset.slot;
+            slot.backing.store(ptr::null_mut(), Release);
+            slot.owner_tid.store(0, Release);
+            if slot.live_allocs.load(Acquire) == 0 {
+                let _ = self.reset.reset_and_trim();
+                slot.release();
+            } else {
+                let frame = self.reset.cell.borrow_mut().take().expect("active scratch frame");
+                // Publish ownership before closing the counter. From CLOSED
+                // onward the last deallocator may immediately destroy frame.
+                slot.detached.store(Box::into_raw(Box::new(frame)), Release);
+                slot.state.store(DETACHED, Release);
+                if slot.live_allocs.fetch_or(CLOSED, AcqRel) == 0 {
+                    slot.release();
+                }
+            }
+        }
+    }
+
+    impl FreezeScratch {
+        pub fn new(reserve: usize, keep: usize, tag: blaze_mem::Tag) -> Result<Self, blaze_mem::MemError> {
+            Ok(Self { frame: Some(Frame::with_reserve(reserve, tag)?), reserve, tag, keep })
+        }
+
+        /// Both modes use the same backing. The shared borrow lasts for
+        /// the entire batch and ends before the guard attempts a reset.
+        pub fn with_batch_alloc<R>(&mut self, f: impl FnOnce(Alloc<'static>, &Frame) -> R) -> R {
+            self.with_resettable_alloc(|alloc, reset| {
+                let frame = reset.cell.borrow();
+                f(alloc, frame.as_ref().expect("active scratch frame"))
+            })
+        }
+
+        /// The guard detaches on both return and unwind, before cell drops.
+        pub fn with_resettable_alloc<R>(&mut self, f: impl FnOnce(Alloc<'static>, &FreezeReset<'_, '_>) -> R) -> R {
+            // An escaped block took the previous frame. Keep replacement
+            // construction out of SlotGuard::drop, which may run on unwind.
+            if self.frame.is_none() {
+                self.frame = Some(Frame::with_reserve(self.reserve, self.tag).expect("empty scratch replacement"));
+            }
+            let cell = RefCell::new(&mut self.frame);
+            let erased = ScratchSlot::acquire();
+            let slot = erased.inner();
+            let guard = SlotGuard {
+                reset: FreezeReset { cell: &cell, slot, keep: self.keep },
+            };
+            slot.backing.store(ptr::from_ref(&cell).cast_mut().cast(), Release);
+            slot.owner_tid.store(current_thread_tag(), Release);
+            f(erased.handle(), &guard.reset)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn scratch() -> FreezeScratch {
+            FreezeScratch::new(8 << 20, 0, blaze_mem::Tag::Infer).expect("reserve scratch")
+        }
+
+        #[test]
+        fn escaped_handle_refuses_new_allocations() {
+            let alloc = scratch().with_batch_alloc(|alloc, _| alloc);
+            assert!(alloc.allocate(Layout::new::<u64>()).is_err());
+        }
+
+        #[test]
+        fn escaped_block_survives_reuse_and_owner_drop() {
+            let mut scratch = scratch();
+            let value = scratch.with_batch_alloc(|alloc, _| Box::new_in(73u64, alloc));
+            scratch.with_resettable_alloc(|alloc, reset| {
+                assert_eq!(reset.cell.borrow().as_ref().expect("replacement frame").used(), 0);
+                let _ = reset.reset_and_trim();
+                let other = Box::new_in(29u64, alloc);
+                assert_ne!(core::ptr::from_ref(&*value), core::ptr::from_ref(&*other));
+            });
+            drop(scratch);
+            assert_eq!(*value, 73);
+        }
+
+        #[test]
+        fn only_owner_can_allocate_but_another_thread_can_retire_a_detached_block() {
+            // Alloc itself is thread-local. Exercise the Sync slot directly.
+            let value = scratch().with_resettable_alloc(|_, reset| {
+                let slot = reset.slot;
+                std::thread::scope(|scope| {
+                    scope.spawn(move || assert!(slot.allocate(Layout::new::<u64>()).is_err()));
+                });
+                Box::new_in(73u64, slot)
+            });
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    assert_eq!(*value, 73);
+                    drop(value);
+                });
+            });
+        }
+
+        #[test]
+        fn reset_waits_for_last_live_block() {
+            scratch().with_resettable_alloc(|alloc, reset| {
+                let value = Box::new_in(73u64, alloc);
+                let used = reset.cell.borrow().as_ref().expect("active scratch frame").used();
+                assert!(used > 0);
+                assert_eq!(reset.reset_and_trim(), None);
+                assert_eq!(reset.cell.borrow().as_ref().expect("active scratch frame").used(), used);
+                let other = Box::new_in(29u64, alloc);
+                assert_eq!(*value, 73);
+                // Drop out of order so the bump cursor cannot rewind to zero on its own.
+                drop(value);
+                drop(other);
+                assert!(reset.cell.borrow().as_ref().expect("active scratch frame").used() > 0);
+                let _ = reset.reset_and_trim();
+                assert_eq!(reset.cell.borrow().as_ref().expect("active scratch frame").used(), 0);
+            });
+        }
+
+        #[test]
+        fn resize_across_zero_pins_only_the_nonempty_block() {
+            scratch().with_resettable_alloc(|alloc, reset| {
+                let empty = Layout::new::<[u64; 0]>();
+                let word = Layout::new::<u64>();
+                let block = alloc.allocate(empty).expect("empty allocation");
+                assert_eq!(reset.slot.live_allocs.load(Acquire), 0);
+                // SAFETY: block is live with layout empty, and word is larger.
+                let grown = unsafe { alloc.grow_zeroed(block.cast(), empty, word) }.expect("grow");
+                assert_eq!(reset.slot.live_allocs.load(Acquire), 1);
+                let used = reset.cell.borrow().as_ref().expect("active scratch frame").used();
+                assert!(used > 0);
+                assert_eq!(reset.reset_and_trim(), None);
+                assert_eq!(reset.cell.borrow().as_ref().expect("active scratch frame").used(), used);
+                // SAFETY: grown holds one aligned, zero-initialized u64.
+                assert_eq!(unsafe { grown.cast::<u64>().as_ptr().read() }, 0);
+                // SAFETY: grown is live with layout word, and empty is smaller.
+                let shrunk = unsafe { alloc.shrink(grown.cast(), word, empty) }.expect("shrink");
+                assert_eq!(reset.slot.live_allocs.load(Acquire), 0);
+                let _ = reset.reset_and_trim();
+                assert_eq!(reset.cell.borrow().as_ref().expect("active scratch frame").used(), 0);
+                // SAFETY: the zero-sized grant is independent of the frame.
+                unsafe { alloc.deallocate(shrunk.cast(), empty) };
+                assert_eq!(reset.slot.live_allocs.load(Acquire), 0);
+            });
+        }
+
+        #[cfg(panic = "unwind")]
+        #[test]
+        fn unwind_detaches_without_invalidating_escaped_storage() {
+            let mut value = None;
+            let mut scratch = scratch();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                scratch.with_batch_alloc(|alloc, _| {
+                    value = Some(Box::new_in(73u64, alloc));
+                    panic!("unwind through scratch guard");
+                });
+            }));
+            assert!(result.is_err());
+            assert!(scratch.frame.is_none());
+            scratch.with_batch_alloc(|_, frame| assert_eq!(frame.used(), 0));
+            drop(scratch);
+            let value = value.expect("escaped block");
+            assert_eq!(*value, 73);
+            assert!(Box::allocator(&value).allocate(Layout::new::<u64>()).is_err());
+        }
     }
 }
 
