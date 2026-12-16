@@ -384,11 +384,12 @@ pub mod pat_ty;
 /// First-class extensible `PatternDomain<T>` (`IntIntervalDomain`, `SemverDomain`, `Ipv4CidrDomain`)
 /// for domain refinement subtyping, dead-arm detection, and exhaustive `match` witnesses.
 pub mod pattern_domain;
-/// Zero-copy shared Prefabs (`LocalShare` + `TypeSet!`) and reactive Templates with retractions.
 /// Zero-unsafe, sans-IO, Flecs 4.2-equivalent archetype Entity-Component-System (`World`,
 /// generational `Entity`, `(Rel, Target)` pairs with `ChildOf` cascade & `IsA` prefab inheritance,
 /// incrementally synced `CachedQuery`, reactive observers, and conflict-free phased `Pipeline`).
+#[cfg(feature = "batteries")]
 pub use blaze_ecs as ecs;
+/// Zero-copy shared Prefabs (`LocalShare` + `TypeSet!`) and reactive Templates with retractions.
 pub mod prefab;
 /// The native backend's reads of its host's facts.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -639,7 +640,7 @@ pub mod paths {
 /// |---|---|
 /// | ordinary keys | [`map::Map`] on [`hash::FixedState`] (was [`map::HashMap`]) |
 /// | keys that are hashes already | [`map::Map`] on [`hash::BuildKeyHasher`] (was [`map::ByHash`]) |
-/// | values stored once, found by their content | [`map::ContentMap`] (one owner), [`id::Sharded`] (shared, dense indices) |
+/// | values stored once, found by their content | `map::ContentMap` (one owner, `batteries`), [`id::Sharded`] (shared, dense indices) |
 /// | iteration in insertion order, lookup by position | [`map::OrderMap`] on [`hash::FixedState`] (was [`map::IndexMap`]) |
 /// | sorted keys, compact flat sorted map | [`cap::FlatMap`] |
 /// | sorted keys, changed after the build, ranges | [`map::BTreeMap`] |
@@ -668,8 +669,8 @@ pub mod map {
     pub use blaze_hash::SharedMapOpts;
     /// The hashers, here too so that a map's whole explicit form is under one path.
     pub use blaze_hash::{BuildKeyHasher, FixedState, SipKey};
+    #[cfg(feature = "batteries")]
     pub use blaze_hashcons::{Consed as Content, ContentMap, Mismatch, content_of};
-    pub use blaze_hash::UnmanagedMap;
 }
 
 /// The sets, as [`map`]; a set of dense ids is [`id::TableSet`] or one of [`bits`]. A hash set
@@ -736,8 +737,7 @@ pub mod arena {
 
 /// Branded allocator handles, contextual [`brand::DropWith`] teardown, and [`brand::LinearGuard`].
 ///
-/// Legacy `Unmanaged*` container duplicates have been retired in favor of the unified zero-stored-allocator
-/// `using alloc: Alloc<'_>` containers in [`cap`], [`rows`], and [`soa`].
+/// Containers take `using alloc: Alloc<'_>` containers in [`cap`], [`rows`], and [`soa`].
 pub mod brand {
     pub use blaze_own::{
         Brand, BrandedAlloc, BrandedBump, BucketBuilder, BucketCounts, BucketsIter, DropWith,
@@ -793,6 +793,7 @@ pub mod newtype;
 /// equality saturation (`simplify`), symbolic equation solving (`solve_for`), `const fn`
 /// compile-time expression graphs (`comptime::ConstGraph`), and CSE Rust SSA emission
 /// (`blaze-algebra`; `docs/plan/design/symbolic-algebra.md`).
+#[cfg(any(test, feature = "batteries"))]
 pub mod algebra {
     pub use blaze_algebra::*;
 }
@@ -917,6 +918,7 @@ pub mod search {
     };
 
     /// Generic, multi-signal, cross-script search engine (`blaze-search`).
+    #[cfg(feature = "batteries")]
     pub mod engine {
         pub use blaze_search::*;
     }
@@ -940,6 +942,7 @@ pub mod math {
 }
 
 /// Typed quantities (lengths, angles, areas, volumes, masses, `Nanos`, `Bytes`, `Count`; `blaze-units`).
+#[cfg(any(test, feature = "batteries"))]
 pub mod units {
     pub use blaze_units::*;
 }
@@ -950,6 +953,7 @@ pub mod int {
 }
 
 /// Sans-IO RFC 9113 HTTP/2 with RFC 7541 HPACK (`blaze-h2`).
+#[cfg(feature = "batteries")]
 pub mod h2 {
     pub use blaze_h2::*;
 }
@@ -960,6 +964,7 @@ pub mod columns {
 }
 
 /// Zero-dependency Apache Arrow IPC stream and file reader/writer over [`columns`] (`blaze-arrow-ipc`).
+#[cfg(feature = "batteries")]
 pub mod arrow {
     pub use blaze_arrow_ipc::*;
 }
@@ -1006,10 +1011,11 @@ pub mod http {
 /// seed and the line that replays it ([`test::granted`]; docs/plan/design/bstd-sim-test.md).
 /// Then blaze-core's seeded simulation itself ([`test::Sim`]: a virtual clock, shuffled
 /// completions, failures, crashes), the model checker for lock-free code ([`test::model`], its
-/// shims in [`test::checked`]), and allocation counting ([`test::Counting`], [`test::measure`]).
+/// shims in [`test::checked`]), and allocation counting (`test::Counting`, `test::measure` with `batteries`).
 /// A property test over generated inputs is `blaze_sim::check`, a direct dev-dependency
 /// (docs/plan/design/sim.md), not re-exported here: it is blaze's own tests' engine.
 pub mod test {
+    #[cfg(feature = "batteries")]
     pub use blaze_alloc_count::{Counting, Used, assert_at_most, installed, measure};
     #[cfg(blaze_check)]
     pub use blaze_check::{Builder, MAX_THREADS, model};

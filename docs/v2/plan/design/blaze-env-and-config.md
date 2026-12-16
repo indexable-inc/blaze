@@ -3,7 +3,7 @@ status: plan
 summary: "2040 Pure-Blaze Config (`blaze.rs`/`home.rs`/`system.rs`) and unified `blazeOS` declarative state engine: replaces TOML, Starlark, direnv, Home Manager, nix-darwin, and NixOS with one statically typed `#[blaze::pure]` graph, mandatory `BLZENV01` repo lockfiles, sub-ms built-in direnv, 0-ms-RTT outdated-Blaze warnings, and atomic `BLZGEN01` generations with O(1) rollback."
 date: 2026-12-04
 phase: partial
-built: [crates/blaze-env, crates/blaze-cli/src/env_cmd.rs]
+built: [crates/blaze-env, crates/blaze-tool-env, crates/blaze-cli/src/env_cmd.rs]
 ---
 
 # 2040 Pure-Blaze Config & Unified `blazeOS` Declarative State Engine
@@ -11,7 +11,7 @@ built: [crates/blaze-env, crates/blaze-cli/src/env_cmd.rs]
 ## Today
 
 The `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]` core in `crates/blaze-env` and its
-thin host CLI driver in `crates/blaze-cli/src/env_cmd.rs` (wired through
+sibling commands in `crates/blaze-tool-env` (wired through
 `crates/blaze-cli-spec/src/blaze_app.rs` and `crates/blaze-cli/src/main.rs`) implement:
 
 - Pure deterministic Blaze config evaluation (`PureBlazeEval`, `eval_env_source`,
@@ -29,8 +29,9 @@ thin host CLI driver in `crates/blaze-cli/src/env_cmd.rs` (wired through
   prepending into `~/.blaze/store/env/<digest>/bin`, clean global restore on leaving a repo, and
   zero-injection escaping for `bash`, `zsh`, and `fish`.
 - Non-blocking 0-ms-RTT loud outdated-Blaze detection (`check_blaze_freshness`,
-  `render_freshness_banner`) wired at CLI startup and one-command `blaze update`, `blaze env`,
-  `blaze home`, and `blaze os`.
+  `render_freshness_banner`) runs in `crates/blaze-cli/src/env_cmd.rs` at CLI startup.
+  `blaze build -p blaze-tool-env` provides the `blaze-update`, `blaze-env`, `blaze-home` and
+  `blaze-os` sibling binaries.
 - Atomic transactional generations and O(1) rollback (`GenerationLedger`, `SwitchPlan`,
   `VerifiedSwitch`, sealed `BLZGEN01` wire format) across standalone `HomeSpec` and unified
   `SystemSpec`.

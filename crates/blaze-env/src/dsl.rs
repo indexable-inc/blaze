@@ -62,12 +62,7 @@ pub struct ReadOnlyTree<'a> {
     pub content_digest: Digest32,
 }
 
-/// Deterministic environment variable assignment (explicit only; zero ambient inheritance).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct EnvVar<'a> {
-    pub key: &'a str,
-    pub value: &'a str,
-}
+pub use crate::lock::EnvVar;
 
 impl<'a> ArenaGuard<'a, EnvVar<'a>> {
     pub(crate) fn upsert(&mut self, var: EnvVar<'a>) -> Result<(), EnvError> using alloc: Alloc<'a> {
@@ -1386,9 +1381,7 @@ impl<'a> PureBlazeEval<'a> {
             }
             if tok.kind == TokenKind::Ident && (tok.text == "const" || tok.text == "let") {
                 let save = self.pos;
-                if let Some(after_let) = self.peek_at(1)
-                    && after_let.kind == TokenKind::Ident
-                    && after_let.text != "mut"
+                if self.peek_at(1).is_some_and(|t| t.kind == TokenKind::Ident && t.text != "mut")
                     && self.peek_at(2).is_some_and(|t| t.kind == TokenKind::Eq)
                     && self.peek_at(3).is_some_and(|t| {
                         matches!(

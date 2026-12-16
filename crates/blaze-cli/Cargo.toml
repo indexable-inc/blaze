@@ -38,7 +38,7 @@ blaze-hex.workspace = true
 blaze-sys.workspace = true
 # The system, reached only through bstd: the files, the output, the host's core count, frames.
 # `requests`: bstd's `Http` alone (blaze-h1 over `Net`), for the shared cache's http origin.
-blaze-std = { workspace = true, features = ["requests"] }
+blaze-std = { path = "../blaze-std", default-features = false, features = ["requests"] }
 # `outline`: a file's text to its items, the `FileItems` task's work.
 blaze-zir.workspace = true
 # `tokenize`: the literal `include_str!`/`include_bytes!` calls a file's outline lists as data
@@ -77,20 +77,17 @@ blaze-lir.workspace = true
 blaze-export.workspace = true
 # Declarative CLI schema, argv parser, and help/usage renderer (single source of truth, rule 30).
 blaze-cli-spec.workspace = true
-# Pure deterministic Blaze config (`blaze.rs`/`home.rs`/`system.rs`), `BLZENV01` lockfiles,
-# sub-ms built-in direnv, non-blocking outdated-Blaze detector, and `blazeOS` generations.
+# Read and verify the lock for the outdated-version warning.
 blaze-env.workspace = true
 blaze-sha256.workspace = true
 # Typed LLM/REPL request/response ADT & strict JSON/TAB codec (`blaze --api`).
 blaze-api.workspace = true
 # Shared no_std runtime helpers for core `blaze` and `git`-style sibling tool binaries (`tool_dispatch.rs`, `guarded`, `checkout`).
-blaze-tool-rt.workspace = true
+blaze-tool-rt = { workspace = true, features = ["auth", "host-path", "monitor", "pkg-index"] }
 # Canonical dynamic data `Value` / `ToValue` for structured encoding (`bin_shelf.rs`, `engine_heads_once.rs`).
 blaze-data.workspace = true
 # Causal rebuild provenance, O(E) causal-forest attribution, Parquet & `blaze-tab` queries (`blaze why`).
 blaze-causal.workspace = true
-# Instrumented `std` / capability-checked comptime runtime for safe native `build.rs` & proc macros.
-blaze-comptime-sys.workspace = true
 # The run parent (run_parent.rs): the run wire to the launcher's run mode, the records' ISA, and
 # the BLAKE3 a record's file is named by (blaze-launch-rt `run_mode::Folder`).
 blaze-launch.workspace = true
@@ -162,8 +159,6 @@ blaze-sha1.workspace = true
 # root manifest's `[workspace.metadata.blaze] lints` step read with blaze-toml.
 blaze-lint.workspace = true
 blaze-toml.workspace = true
-# Built-in deterministic time-travel replay & reverse debugger (`blaze replay`).
-blaze-replay.workspace = true
 
 [features]
 default = ["fetch", "sandbox"]
@@ -179,10 +174,12 @@ sandbox = ["blaze-proc-macro/runtime"]
 publish = ["blaze-remote/sign"]
 
 [dev-dependencies]
+# native_module_compile.rs compares the exported C names with the runtime.
+blaze-comptime-sys.workspace = true
 # `blaze_meter::testing::stop`: the meter's readers off, for the on/off byte-equality test.
 blaze-meter = { workspace = true, features = ["testing"] }
 # The names fixture runs a real worker pool over its simulated filesystem.
-blaze-std = { workspace = true, features = ["testing"] }
+blaze-std = { path = "../blaze-std", default-features = false, features = ["testing"] }
 # `check` and `control`: the sweep's simulation and its planted-bug control.
 blaze-sim.workspace = true
 # `blaze_own::testing::heap()`: the tests' root allocator capability (D102).
@@ -191,7 +188,6 @@ blaze-own = { workspace = true, features = ["std", "testing"] }
 # and a bare git packfile for cargo's `git/db` adoption (fetch.md piece 14).
 blaze-tar.workspace = true
 blaze-deflate.workspace = true
-blaze-git-fetch.workspace = true
 # The HTTP origin's test publishes a signed origin (`read::publish`, behind `sign`) of segments
 # sealed by blaze-cas.
 blaze-remote = { workspace = true, default-features = false, features = ["sign"] }

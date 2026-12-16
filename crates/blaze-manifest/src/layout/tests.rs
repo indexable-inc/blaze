@@ -1299,3 +1299,66 @@ fn dual_bl_and_rs_targets_are_explicit_ambiguity_errors() {
         other => panic!("expected TargetRefused::Ambiguous, got {other}"),
     }
 }
+
+#[test]
+fn workspace_dependency_respects_member_default_features_override() {
+    let root = r#"
+[workspace]
+members = ["crates/app"]
+
+[workspace.dependencies]
+ws_default = { path = "libs/ws_default" }
+ws_disabled = { path = "libs/ws_disabled", default-features = false }
+ws_enabled = { path = "libs/ws_enabled", default-features = true }
+ws_keep_on = { path = "libs/ws_keep_on" }
+ws_keep_off = { path = "libs/ws_keep_off", default-features = false }
+"#;
+    let app = r#"
+[package]
+name = "app"
+edition = "2024"
+
+[dependencies]
+ws_default = { workspace = true, default-features = false }
+ws_disabled = { workspace = true, default-features = true }
+ws_enabled = { workspace = true, default-features = false }
+ws_keep_on = { workspace = true }
+ws_keep_off = { workspace = true }
+"#;
+    let tree = Tree {
+        files: &[
+            ("ws/Cargo.toml", root),
+            ("ws/crates/app/Cargo.toml", app),
+            ("ws/crates/app/src/lib.rs", ""),
+            ("ws/libs/ws_default/Cargo.toml", "[package]\nname = \"ws_default\"\n"),
+            ("ws/libs/ws_default/src/lib.rs", ""),
+            ("ws/libs/ws_disabled/Cargo.toml", "[package]\nname = \"ws_disabled\"\n"),
+            ("ws/libs/ws_disabled/src/lib.rs", ""),
+            ("ws/libs/ws_enabled/Cargo.toml", "[package]\nname = \"ws_enabled\"\n"),
+            ("ws/libs/ws_enabled/src/lib.rs", ""),
+            ("ws/libs/ws_keep_on/Cargo.toml", "[package]\nname = \"ws_keep_on\"\n"),
+            ("ws/libs/ws_keep_on/src/lib.rs", ""),
+            ("ws/libs/ws_keep_off/Cargo.toml", "[package]\nname = \"ws_keep_off\"\n"),
+            ("ws/libs/ws_keep_off/src/lib.rs", ""),
+        ],
+    };
+    let (units, _) = tree.read("ws").expect("workspace layout reads cleanly");
+    let app_member = units
+        .members
+        .iter()
+        .find(|m| m.name.as_str() == "app")
+        .expect("app member present");
+    let flag = |name: &str| {
+        app_member
+            .dependencies
+            .iter()
+            .find(|d| d.name.as_str() == name)
+            .expect("dependency present")
+            .default_features
+    };
+    assert!(!flag("ws_default"), "member `default-features = false` must override implicit workspace default");
+    assert!(flag("ws_disabled"), "member `default-features = true` must override workspace `default-features = false`");
+    assert!(!flag("ws_enabled"), "member `default-features = false` must override workspace `default-features = true`");
+    assert!(flag("ws_keep_on"), "omitted member `default-features` inherits implicit workspace true");
+    assert!(!flag("ws_keep_off"), "omitted member `default-features` inherits workspace `default-features = false`");
+}

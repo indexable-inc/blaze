@@ -32,83 +32,9 @@ const MAX_CONTEXT_FILES: usize = 32;
 /// Maximum combined bytes across all loaded context files (rule 18 bounded work).
 const MAX_CONTEXT_BYTES: usize = 2 * 1024 * 1024;
 
-/// Parsed CLI options for `blaze inspect`.
-struct InspectArgs<'a> {
-    target: Option<&'a str>,
-    lines_flag: Option<LineRange>,
-    json: bool,
-    view_opts: ViewOpts,
-    edition: edition::PackageEdition,
-}
-
-fn parse_args(args: &Args) -> Result<InspectArgs<'_>, CliError> {
-    let mut parsed = InspectArgs {
-        target: None,
-        lines_flag: None,
-        json: false,
-        view_opts: ViewOpts::default(),
-        edition: BLAZE_EDITION,
-    };
-    let mut at = 2usize;
-    while let Some(arg) = args.get(at) {
-        at += 1;
-        match arg {
-            "--json" => parsed.json = true,
-            "--no-docs" => parsed.view_opts.show_docs = false,
-            "--no-outline" => parsed.view_opts.show_outline = false,
-            "--no-types" => parsed.view_opts.show_types = false,
-            "--all-exprs" => parsed.view_opts.inspect.all_exprs = true,
-            "--no-coercions" => parsed.view_opts.inspect.coercions = false,
-            "--no-defaults" => parsed.view_opts.inspect.defaults = false,
-            "--no-try" => parsed.view_opts.inspect.try_sites = false,
-            "--no-bindings" => parsed.view_opts.inspect.bindings = false,
-            "--lines" => {
-                let Some(val) = args.get(at) else {
-                    return Err(CliError::Usage("`blaze inspect --lines` takes a range (e.g. 10-80 or 42)"));
-                };
-                at += 1;
-                parsed.lines_flag = Some(LineRange::parse(val).ok_or_else(|| CliError::Usage(
-                    "`blaze inspect --lines` expects 1-based range like `10-80`, `10..=80`, or `42`",
-                ))?);
-            }
-            _ if let Some(val) = arg.strip_prefix("--lines=") => {
-                parsed.lines_flag = Some(LineRange::parse(val).ok_or_else(|| CliError::Usage(
-                    "`blaze inspect --lines` expects 1-based range like `10-80`, `10..=80`, or `42`",
-                ))?);
-            }
-            "--edition" => {
-                let Some(val) = args.get(at) else {
-                    return Err(CliError::Usage("`blaze inspect --edition` takes a value (e.g. 2024 or blaze-2026.11)"));
-                };
-                at += 1;
-                parsed.edition = edition::PackageEdition::of_manifest(val)
-                    .map_err(|_| CliError::Usage("`blaze inspect --edition` must be 2015, 2018, 2021, 2024, or blaze-2026.11"))?;
-            }
-            _ if let Some(val) = arg.strip_prefix("--edition=") => {
-                parsed.edition = edition::PackageEdition::of_manifest(val)
-                    .map_err(|_| CliError::Usage("`blaze inspect --edition` must be 2015, 2018, 2021, 2024, or blaze-2026.11"))?;
-            }
-            _ if arg.starts_with("--") => {
-                return Err(CliError::Usage(
-                    "`blaze inspect`: unknown flag (supported: --lines, --json, --no-docs, --no-outline, --no-types, --all-exprs, --no-coercions, --no-defaults, --no-try, --no-bindings, --edition)",
-                ));
-            }
-            _ if parsed.target.is_some() => {
-                return Err(CliError::Usage(
-                    "`blaze inspect` takes at most one target (<file.rs[:start-end|::item]> or directory)",
-                ));
-            }
-            _ => parsed.target = Some(arg),
-        }
-    }
-    Ok(parsed)
-}
-
 /// Splits `<path[::item_filter]>` or `<path:line-range>` into `(path, target_slice)`.
 fn split_target<'a>(raw: &'a str, lines_flag: Option<LineRange>) -> Result<(&'a str, InspectTarget<'a>), CliError> {
-    if let Some((path, item)) = raw.split_once("::")
-        && !item.is_empty()
-    {
+    if let Some((path, item)) = raw.split_once("::").filter(|(_, item)| !item.is_empty()) {
         if let Some(lines) = lines_flag {
             return Ok((path, InspectTarget::Lines(lines)));
         }
@@ -234,9 +160,7 @@ fn read_target_source<'f>(
     }
     let rel_path = Path::new(clean.as_str())?;
     let root = fs.root();
-    if let Ok(Some(meta)) = root.stat(cx, &rel_path)
-        && meta.dir
-    {
+    if matches!(root.stat(cx, &rel_path), Ok(Some(meta)) if meta.dir) {
         let sub = root.subdir(&rel_path);
         let entry = read_dir_entry(cx, &sub, out)?;
         clean.push('/');
@@ -427,9 +351,7 @@ fn load_workspace_context<'f>(
     }
 
     // If the file is inside a crate and didn't already load its crate root, load `lib.{bl,rs}` once.
-    if !saw_crate_or_super
-        && let Some(src_dir) = crate_src_dir
-    {
+    if let Some(src_dir) = crate_src_dir.filter(|_| !saw_crate_or_super) {
         for root_name in ["lib.bl", "lib.rs"] {
             let root_lib = join_rel(src_dir, root_name, frame);
             try_load(root_lib.as_str(), "crate", &mut loaded, &mut seen);
@@ -501,17 +423,42 @@ pub(crate) fn run(
     args: &Args,
     fs: &Fs,
     out: &Out,
-    _err: &Out,
     heap: &'static blaze_own::Heap,
 ) -> Result<Status, CliError> {
-    let parsed = parse_args(args)?;
+    let alloc = heap.alloc();
+    let bstd::cli::ParseOutcome::Matched(parsed) = crate::entry::parse(args, alloc)? else {
+        return crate::entry::print_help(cx, Some("inspect"), out);
+    };
+    let target_arg = match parsed.positionals() {
+        [] => None,
+        &[target] => Some(target),
+        _extra => return Err(CliError::Usage("blaze inspect takes at most one target")),
+    };
+    let lines = parsed.opt("lines").map(|val| LineRange::parse(val).ok_or(CliError::Usage(
+        "`blaze inspect --lines` expects a 1-based range like `10-80`, `10..=80`, or `42`",
+    ))).transpose()?;
+    let edition = match parsed.opt("edition") {
+        Some(val) => edition::PackageEdition::of_manifest(val).map_err(|_| CliError::Usage(
+            "`blaze inspect --edition` must be 2015, 2018, 2021, 2024, or blaze-2026.11",
+        ))?,
+        None => BLAZE_EDITION,
+    };
+    let mut opts = ViewOpts::default();
+    opts.show_docs = !parsed.flag("no-docs");
+    opts.show_outline = !parsed.flag("no-outline");
+    opts.show_types = !parsed.flag("no-types");
+    opts.inspect.all_exprs = parsed.flag("all-exprs");
+    opts.inspect.coercions = !parsed.flag("no-coercions");
+    opts.inspect.defaults = !parsed.flag("no-defaults");
+    opts.inspect.try_sites = !parsed.flag("no-try");
+    opts.inspect.bindings = !parsed.flag("no-bindings");
     let frame = cx.frame();
-    let (path_arg, target) = match parsed.target {
+    let (path_arg, target) = match target_arg {
         Some(raw) => {
-            let (p, t) = split_target(raw, parsed.lines_flag)?;
+            let (p, t) = split_target(raw, lines)?;
             (Some(p), t)
         }
-        None => (None, parsed.lines_flag.map_or(InspectTarget::WholeFile, InspectTarget::Lines)),
+        None => (None, lines.map_or(InspectTarget::WholeFile, InspectTarget::Lines)),
     };
 
     let mut raw_bytes = Bytes::new_in(frame, "inspect source");
@@ -520,8 +467,8 @@ pub(crate) fn run(
         what: "inspect target file is not valid UTF-8",
     })?;
 
-    let loaded_ctx = if parsed.view_opts.show_docs && is_workspace_rel {
-        load_workspace_context(cx, fs, display_path.as_str(), source, parsed.edition, frame)
+    let loaded_ctx = if opts.show_docs && is_workspace_rel {
+        load_workspace_context(cx, fs, display_path.as_str(), source, edition, frame)
     } else {
         OwnVec::new_in(frame)
     };
@@ -538,16 +485,16 @@ pub(crate) fn run(
     let view = inspect_file_view(
         display_path.as_str(),
         source,
-        parsed.edition,
+        edition,
         target,
         ctx_refs.as_slice(),
-        parsed.view_opts,
+        opts,
         store_alloc,
         frame,
     )
-    .map_err(|e| CliError::Inspect(OwnBox::new_in(e, store_alloc)))?;
+    .map_err(|e| CliError::Tool(OwnBox::new_in(e, store_alloc)))?;
 
-    let rendered = if parsed.json {
+    let rendered = if parsed.flag("json") {
         render_llm_json(&view, frame)
     } else {
         render_llm_view(&view, frame)

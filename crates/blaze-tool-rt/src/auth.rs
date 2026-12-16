@@ -1,0 +1,398 @@
+//! Local opt-in credentials for ix Code DB and explicitly configured Remote CAS.
+
+use core::fmt;
+
+pub mod endpoint;
+
+use self::endpoint::{RemoteCasClientError, RemoteCasEndpoint};
+use crate::cli_util::{EnvReadError, env_var};
+use crate::home::HomeRoot;
+use blaze_fetch::remote_cas::{MAX_AUTH_HEADER_BYTES, MAX_OIDC_JWT_BYTES, MAX_URL_BYTES, RemoteCasError};
+use blaze_own::fixed::FixedString;
+use blaze_text::{DebugForm, Put, Show, Writes};
+use bstd::{
+    cx::Cx,
+    env::Env,
+    fs::{Dir, EntryKind, FileMode, Fs, FsKind, ReadWrite, Unsynced},
+    json::{Event, Reader},
+    mem::{Bytes, Frame},
+    path::Path,
+    rng::Rng,
+};
+
+pub const BLAZE_CODE_DB_URL_VAR: &str = "BLAZE_CODE_DB_URL";
+pub const BLAZE_TOKEN_VAR: &str = "BLAZE_TOKEN";
+pub const REDACTED: &str = "[REDACTED]";
+const MODE_0600: FileMode = match FileMode::new(0o600) {
+    Ok(mode) => mode,
+    Err(_) => panic!("0600 is a valid file mode"),
+};
+const MAX_AUTH_JSON_BYTES: usize = 6 * (MAX_URL_BYTES + MAX_OIDC_JWT_BYTES) + 256;
+
+pub struct RedactedToken(FixedString<MAX_OIDC_JWT_BYTES>);
+
+impl RedactedToken {
+    pub fn parse(text: &str) -> Result<Self, AuthError> {
+        if text.is_empty()
+            || text.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        {
+            return Err(AuthError::InvalidToken);
+        }
+        let mut token = FixedString::new();
+        token.try_push_str(text).map_err(|_| AuthError::InvalidToken)?;
+        Ok(Self(token))
+    }
+
+    pub fn authorization_header(&self) -> Result<FixedString<MAX_AUTH_HEADER_BYTES>, RemoteCasClientError> {
+        let mut header = FixedString::new();
+        header.str("Authorization: Bearer ").str(self.0.as_str());
+        if header.is_refused() {
+            return Err(RemoteCasClientError::Cas(RemoteCasError::FormattedTextOverflow));
+        }
+        Ok(header)
+    }
+
+    pub fn appears_in(&self, text: &str) -> bool {
+        text.contains(self.0.as_str())
+    }
+}
+
+impl fmt::Display for RedactedToken {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(REDACTED)
+    }
+}
+
+impl fmt::Debug for RedactedToken {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, out)
+    }
+}
+
+impl Show for RedactedToken {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str(REDACTED);
+    }
+}
+
+impl DebugForm for RedactedToken {
+    fn debug_form(&self, out: &mut dyn Put) {
+        self.show(out);
+    }
+}
+
+pub struct OrgCodeDbAuth {
+    pub endpoint: RemoteCasEndpoint,
+    token: RedactedToken,
+}
+
+impl OrgCodeDbAuth {
+    pub fn new(url: &str, org: &str, token: &str) -> Result<Self, AuthError> {
+        let endpoint = RemoteCasEndpoint::parse(url).map_err(|_| AuthError::InvalidEndpoint)?;
+        let endpoint = if endpoint.mode.org_id_str().is_none() {
+            let mut url = FixedString::<MAX_URL_BYTES>::new();
+            url.str(endpoint.origin_str()).str("/orgs/").str(org);
+            if url.is_refused() || endpoint.origin_str() != endpoint.base_url.as_str() {
+                return Err(AuthError::InvalidEndpoint);
+            }
+            RemoteCasEndpoint::parse(url.as_str()).map_err(|_| AuthError::InvalidEndpoint)?
+        } else {
+            endpoint
+        };
+        if endpoint.mode.org_id_str() != Some(org) {
+            return Err(AuthError::InvalidEndpoint);
+        }
+        let token = RedactedToken::parse(token)?;
+        Ok(Self { endpoint, token })
+    }
+
+    fn org(&self) -> &str {
+        self.endpoint.mode.org_id_str().unwrap_or("")
+    }
+
+    pub fn token(&self) -> &RedactedToken {
+        &self.token
+    }
+
+    pub fn display_url(&self) -> &str {
+        let url = self.endpoint.base_url.as_str();
+        if self.token.appears_in(url) { REDACTED } else { url }
+    }
+
+    pub fn display_org(&self) -> &str {
+        let org = self.org();
+        if self.token.appears_in(org) { REDACTED } else { org }
+    }
+}
+
+impl fmt::Display for OrgCodeDbAuth {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "{} (org {}, token {})", self.display_url(), self.display_org(), self.token())
+    }
+}
+
+impl fmt::Debug for OrgCodeDbAuth {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, out)
+    }
+}
+
+impl Show for OrgCodeDbAuth {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str(self.display_url()).str(" (org ").str(self.display_org()).str(", token ").show(self.token()).str(")");
+    }
+}
+
+impl DebugForm for OrgCodeDbAuth {
+    fn debug_form(&self, out: &mut dyn Put) {
+        self.show(out);
+    }
+}
+
+pub enum AuthError {
+    Env(EnvReadError),
+    Home(bstd::fs::HomeError),
+    NoHome,
+    Endpoint(RemoteCasClientError),
+    InvalidEndpoint,
+    InvalidToken,
+    InvalidJson,
+    OpenMode { mode: u32 },
+    NotAFile,
+    Read,
+    Write,
+}
+
+impl fmt::Debug for AuthError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, out)
+    }
+}
+
+impl fmt::Display for AuthError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Env(error) => fmt::Display::fmt(error, out),
+            Self::Home(error) => fmt::Display::fmt(error, out),
+            Self::NoHome => out.write_str("set BLAZE_HOME or HOME to store Code DB credentials"),
+            Self::Endpoint(error) => {
+                let mut msg = FixedString::<256>::new();
+                msg.show(error);
+                out.write_str(msg.as_str())
+            }
+            Self::InvalidEndpoint => out.write_str("expected a Code DB URL and matching, valid organization slug"),
+            Self::InvalidToken => out.write_str("invalid Code DB bearer token"),
+            Self::InvalidJson => out.write_str("invalid auth.json credentials"),
+            Self::OpenMode { mode } => write!(out, "auth.json has mode {mode:#05o}; set its mode to 0600"),
+            Self::NotAFile => out.write_str("auth.json must be a regular file"),
+            Self::Read => out.write_str("cannot read auth.json"),
+            Self::Write => out.write_str("cannot update auth.json"),
+        }
+    }
+}
+
+blaze_own::enum_from!(AuthError {
+    Env(EnvReadError),
+    Home(bstd::fs::HomeError),
+});
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuthModePolicy {
+    Posix0600,
+    WindowsInheritedDacl,
+}
+
+impl AuthModePolicy {
+    const fn for_host() -> Self {
+        if cfg!(windows) { Self::WindowsInheritedDacl } else { Self::Posix0600 }
+    }
+}
+
+fn parse_auth_json(bytes: &[u8], frame: &Frame) -> Result<OrgCodeDbAuth, AuthError> {
+    let limits = bstd::json::Limits { most_bytes: MAX_AUTH_JSON_BYTES, ..bstd::json::Limits::SMALLEST };
+    let mut reader = Reader::new_in(bytes, limits, frame).map_err(|_| AuthError::InvalidJson)?;
+    let mut next = || reader.next().map(|item| item.map(|item| item.event)).map_err(|_| AuthError::InvalidJson);
+    if next()? != Some(Event::StartMap) {
+        return Err(AuthError::InvalidJson);
+    }
+    let (mut version, mut url, mut org, mut token) = (false, None, None, None);
+    loop {
+        let key = match next()? {
+            Some(Event::EndMap) => break,
+            Some(Event::Key(key)) => key.to_string_in(frame),
+            _ => return Err(AuthError::InvalidJson),
+        };
+        let value = next()?;
+        if key.as_str() == "version" {
+            if version || !matches!(value, Some(Event::Int(n)) if n.as_u64() == Some(1)) {
+                return Err(AuthError::InvalidJson);
+            }
+            version = true;
+            continue;
+        }
+        let field = match key.as_str() {
+            "code_db_url" => &mut url,
+            "org" => &mut org,
+            "token" => &mut token,
+            _ => return Err(AuthError::InvalidJson),
+        };
+        let Some(Event::Text(value)) = value else { return Err(AuthError::InvalidJson) };
+        if field.is_some() {
+            return Err(AuthError::InvalidJson);
+        }
+        *field = Some(value.to_string_in(frame));
+    }
+    match (version, url, org, token, next()?) {
+        (true, Some(url), Some(org), Some(token), None) => {
+            OrgCodeDbAuth::new(url.as_str(), org.as_str(), token.as_str())
+        }
+        _ => Err(AuthError::InvalidJson),
+    }
+}
+
+fn auth_path() -> Result<Path, AuthError> {
+    Path::new(blaze_paths::home::names::AUTH_JSON).map_err(|_| AuthError::Write)
+}
+
+#[derive(Clone, Copy)]
+enum Ignore {
+    CleanupAfterFailure,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::CleanupAfterFailure => {
+                "auth-json-cleanup-after-failure: temporary auth.json cleanup error dropped after primary failure"
+            }
+        }
+    }
+}
+
+pub fn save_auth_json(
+    cx: &Cx,
+    home: &Dir<ReadWrite>,
+    auth: &OrgCodeDbAuth,
+    rng: &mut Rng,
+    frame: &Frame,
+) -> Result<(), AuthError> {
+    let mut json = FixedString::<MAX_AUTH_JSON_BYTES>::new();
+    json.str("{\"version\":1,\"code_db_url\":")
+        .json_str(auth.endpoint.base_url.as_str())
+        .str(",\"org\":").json_str(auth.org())
+        .str(",\"token\":").json_str(auth.token.0.as_str())
+        .str("}\n");
+    if json.is_refused() {
+        return Err(AuthError::InvalidJson);
+    }
+    let path = auth_path()?;
+    let nonce = rng.next_u64();
+    let tmp_name = bstd::mem::format_in!(frame, ".auth.{nonce:016x}.tmp");
+    let tmp_path = Path::new(tmp_name.as_str()).map_err(|_| AuthError::Write)?;
+    let file = home.create(cx, &tmp_path).map_err(|_| AuthError::Write)?;
+    let written = (|| {
+        if AuthModePolicy::for_host() == AuthModePolicy::Posix0600 {
+            home.set_mode_synced(cx, &tmp_path, MODE_0600)?;
+        }
+        file.write_at_synced(cx, 0, json.as_str().as_bytes())
+    })();
+    let result = if written.is_ok() {
+        file.close_synced(cx).map(|_| ()).and_then(|()| home.rename_replacing_synced(cx, &tmp_path, &path))
+    } else {
+        if let Err(cleanup) = file.close_unsynced(Unsynced::No) {
+            bstd::error::ignored(cleanup, Ignore::CleanupAfterFailure);
+        }
+        written.map(|_| ())
+    };
+    if result.is_err() {
+        if let Err(cleanup) = home.remove_unsynced(cx, &tmp_path, Unsynced::No) {
+            bstd::error::ignored(cleanup, Ignore::CleanupAfterFailure);
+        }
+        return Err(AuthError::Write);
+    }
+    Ok(())
+}
+
+pub fn load_auth_json(cx: &Cx, home: &Dir<ReadWrite>, frame: &Frame) -> Result<Option<OrgCodeDbAuth>, AuthError> {
+    let path = auth_path()?;
+    let stamp = home.look(cx, &path).map_err(|_| AuthError::Read)?;
+    match stamp.look.kind {
+        EntryKind::Gone => return Ok(None),
+        EntryKind::File => {}
+        _ => return Err(AuthError::NotAFile),
+    }
+    let mode = stamp.mode & 0o7777;
+    if AuthModePolicy::for_host() == AuthModePolicy::Posix0600 && stamp.mode != 0 && mode != 0o600 {
+        return Err(AuthError::OpenMode { mode });
+    }
+    let mut bytes = Bytes::new_in(frame, "Code DB credentials");
+    match home.open_read(cx, &path) {
+        Ok(file) => {
+            file.read_at(cx, 0, MAX_AUTH_JSON_BYTES + 1, &mut bytes).map_err(|_| AuthError::Read)?;
+            parse_auth_json(bytes.as_slice(), frame).map(Some)
+        }
+        Err(error) if error.kind == FsKind::NotFound => Ok(None),
+        Err(_) => Err(AuthError::Read),
+    }
+}
+
+pub fn clear_auth_json(cx: &Cx, home: &Dir<ReadWrite>) -> Result<bool, AuthError> {
+    let path = auth_path()?;
+    if home.look(cx, &path).map_err(|_| AuthError::Read)?.look.kind == EntryKind::Gone {
+        return Ok(false);
+    }
+    home.remove_synced(cx, &path).map_err(|_| AuthError::Write)?;
+    Ok(true)
+}
+
+pub struct ResolvedRemoteCas {
+    pub endpoint: RemoteCasEndpoint,
+    pub bearer_token: Option<RedactedToken>,
+}
+
+pub fn resolve_opt_in_code_db_auth(
+    cx: &Cx, fs: &Fs, env: Option<&Env>, endpoint_override: Option<&str>, frame: &Frame,
+) -> Result<Option<ResolvedRemoteCas>, AuthError> {
+    let parse_endpoint = |url: &str| RemoteCasEndpoint::parse(url).map_err(AuthError::Endpoint);
+    let endpoint = match endpoint_override {
+        Some(url) => Some(parse_endpoint(url)?),
+        None => match env_var(env, BLAZE_CODE_DB_URL_VAR)? {
+            Some(url) => Some(parse_endpoint(url)?),
+            None => None,
+        },
+    };
+    if let Some(endpoint) = endpoint {
+        if endpoint.mode.org_id_str().is_none() {
+            return Ok(Some(ResolvedRemoteCas { endpoint, bearer_token: None }));
+        }
+        if let Some(raw_token) = env_var(env, BLAZE_TOKEN_VAR)? {
+            let token_is_for_endpoint = if endpoint_override.is_some() {
+                match env_var(env, BLAZE_CODE_DB_URL_VAR)? {
+                    Some(url) => parse_endpoint(url)?.same_namespace_origin(&endpoint),
+                    None => true,
+                }
+            } else {
+                true
+            };
+            if token_is_for_endpoint {
+                let bearer_token = Some(RedactedToken::parse(raw_token)?);
+                return Ok(Some(ResolvedRemoteCas { endpoint, bearer_token }));
+            }
+        }
+    }
+    let saved = match HomeRoot::from_env(env)? {
+        Some(root) => {
+            let home = root.open_private(cx, fs)?;
+            load_auth_json(cx, &home, frame)?
+        }
+        None => None,
+    };
+    Ok(match (endpoint, saved) {
+        (Some(endpoint), saved) => Some(ResolvedRemoteCas {
+            endpoint,
+            bearer_token: saved.filter(|auth| auth.endpoint.same_namespace_origin(&endpoint)).map(|auth| auth.token),
+        }),
+        (None, Some(auth)) => Some(ResolvedRemoteCas { endpoint: auth.endpoint, bearer_token: Some(auth.token) }),
+        (None, None) => None,
+    })
+}

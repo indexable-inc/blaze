@@ -15,10 +15,9 @@
 use core::fmt::Write as _;
 use core::time::Duration;
 
-use blaze_cli_spec::blaze_app::BLAZE_APP;
 use blaze_own::{String, Vec};
 use bstd::args::Args;
-use bstd::cli::{ParseOutcome, parse_in};
+use bstd::cli::ParseOutcome;
 use bstd::clock::Clock;
 use bstd::cx::Cx;
 use bstd::entry::Status;
@@ -39,7 +38,8 @@ use bstd::telemetry::{
     },
 };
 
-use crate::CliError;
+use blaze_tool_rt::home::HomeRoot;
+use blaze_tool_rt::entry::{CliError, check_cancelled};
 
 /// Why prof.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
 #[derive(Clone, Copy)]
@@ -48,8 +48,6 @@ enum Ignore {
     StaleSocketProbe,
     /// Saving a live snapshot to disk failed; the snapshot is still printed to stdout.
     SnapshotSaveOptional,
-    /// Optional default `$HOME/.blaze/profiles/jit-latest.tab` file is absent; falls back to in-process JIT snapshot.
-    JitTraceOptional,
 }
 
 impl bstd::error::Why for Ignore {
@@ -57,7 +55,6 @@ impl bstd::error::Why for Ignore {
         match self {
             Ignore::StaleSocketProbe => "stale-socket-probe: probing a candidate live profiling socket failed during `blaze prof ls`; the socket is printed as stale or unresponsive",
             Ignore::SnapshotSaveOptional => "snapshot-save-optional: persisting a live profiling snapshot file failed; the snapshot is still written to stdout",
-            Ignore::JitTraceOptional => "jit-trace-optional: default jit-latest.tab trace file is absent; falling back to in-process JIT telemetry snapshot",
         }
     }
 }
@@ -89,29 +86,11 @@ fn prof_err(msg: &'static str) -> CliError {
 fn open_profiles_dirs(
     cx: &Cx,
     fs: &Fs,
-    home: crate::store::HomeRoot<'_>,
+    home: HomeRoot<'_>,
 ) -> Result<(Dir<ReadWrite>, Dir<ReadWrite>), CliError> {
-    let (profiles_base, profiles_rel, live_rel) = match home {
-        crate::store::HomeRoot::BlazeHome(bh) => (
-            bh,
-            blaze_paths::home::names::PROFILES,
-            "profiles/live",
-        ),
-        crate::store::HomeRoot::UserHome(uh) => (
-            uh,
-            blaze_paths::home::PROFILES,
-            blaze_paths::home::PROFILES_LIVE,
-        ),
-    };
-    let profiles_path = Path::new(profiles_rel)
-        .map_err(|_| prof_err("blaze prof: invalid profiles directory path"))?;
-    let live_path = Path::new(live_rel)
-        .map_err(|_| prof_err("blaze prof: invalid live profiles directory path"))?;
-    let profiles = fs
-        .home(cx, profiles_base, &profiles_path)
+    let profiles = home.open_subpath(cx, fs, blaze_paths::home::PROFILES, cx.frame())
         .map_err(|_| prof_err("blaze prof: could not open profiles directory"))?;
-    let live = fs
-        .home(cx, profiles_base, &live_path)
+    let live = home.open_subpath(cx, fs, blaze_paths::home::PROFILES_LIVE, cx.frame())
         .map_err(|_| prof_err("blaze prof: could not open live profiles directory"))?;
     Ok((profiles, live))
 }
@@ -242,7 +221,7 @@ fn write_snapshot_out(
 ) -> Result<(), CliError> {
     if cbor {
         let raw = encode_snapshot_in(snap, frame);
-        let _ = out.write_all(cx, raw.as_slice());
+        out.write_all(cx, raw.as_slice())?;
         return Ok(());
     }
     let mut text = String::new_in(frame);
@@ -252,7 +231,7 @@ fn write_snapshot_out(
     } else {
         let _ = format_snapshot_text_into(snap, &mut text);
     }
-    let _ = out.write_all(cx, text.as_bytes());
+    out.write_all(cx, text.as_bytes())?;
     Ok(())
 }
 
@@ -267,21 +246,14 @@ pub(crate) fn command(
     err: &Out,
 ) -> Result<Status, CliError> {
     let frame = cx.frame();
-    let mut argv: Vec<&str, &Frame> = Vec::with_capacity_in(args.len(), frame);
-    argv.extend(args.each());
-    let parsed = match parse_in(&BLAZE_APP, argv.as_slice().get(1..).unwrap_or(&[]), frame) {
-        Ok(ParseOutcome::Matched(m)) => m,
-        Ok(ParseOutcome::Help { command, path }) => {
-            let mut buf = String::new_in(frame);
-            let _ = bstd::cli::format_help_with_path_into(command, path.as_slice(), false, &mut buf);
-            let _ = out.write_all(cx, buf.as_bytes());
+    let erased = blaze_own::Erased::new(frame);
+    let parsed = match blaze_tool_rt::entry::parse(args, erased.handle())? {
+        ParseOutcome::Matched(m) => m,
+        ParseOutcome::Help { .. } => return blaze_tool_rt::entry::print_help(cx, Some("prof"), out),
+        ParseOutcome::Version { name, version } => {
+            out.line(cx, format_args!("{name} {version}"))?;
             return Ok(Status::OK);
         }
-        Ok(ParseOutcome::Version { name, version }) => {
-            let _ = out.line(cx, format_args!("{name} {version}"));
-            return Ok(Status::OK);
-        }
-        Err(err) => return Err(crate::parse_error_to_cli(err)),
     };
     let pos = parsed.pre_passthrough_positionals();
     let action = pos.first().copied().unwrap_or("ls");
@@ -293,7 +265,7 @@ pub(crate) fn command(
     } else {
         None
     };
-    let home = crate::store::HomeRoot::from_env(env)?
+    let home = HomeRoot::from_env(env)?
         .ok_or_else(|| prof_err("blaze prof: BLAZE_HOME and HOME are unset"))?;
     let prof_args = ProfArgs {
         action,
@@ -323,7 +295,7 @@ fn run_jit_prof(
     err: &Out,
     frame: &Frame,
 ) -> Result<Status, CliError> {
-    use blaze_launch_rt::jit_telemetry::{JitTelemetryReport, analyze_global};
+    use blaze_launch_rt::jit_telemetry::JitTelemetryReport;
 
     if cbor {
         return Err(prof_err(
@@ -331,56 +303,34 @@ fn run_jit_prof(
         ));
     }
 
-    let report = match selector {
-        Some(name) if !name.is_empty() && name != "latest" => {
-            let rel = Path::new(name)
-                .map_err(|_| prof_err("blaze prof --jit: invalid JIT trace file path"))?;
-            let mut bytes = Bytes::new_in(frame, "blaze prof --jit trace read");
-            _ = profiles_dir
-                .read_all(cx, &rel, &mut bytes)
-                .map_err(|_| prof_err("blaze prof --jit: JIT trace file not found"))?;
-            let text = core::str::from_utf8(bytes.as_slice())
-                .map_err(|_| prof_err("blaze prof --jit: JIT trace file is not valid UTF-8"))?;
-            JitTelemetryReport::analyze_tab_lines(text)
-        }
-        _ => {
-            let mut bytes = Bytes::new_in(frame, "blaze prof --jit default trace read");
-            match Path::new("jit-latest.tab") {
-                Ok(rel) => match profiles_dir.read_all(cx, &rel, &mut bytes) {
-                    Ok(_) => match core::str::from_utf8(bytes.as_slice()) {
-                        Ok(text) => JitTelemetryReport::analyze_tab_lines(text),
-                        Err(why) => {
-                            bstd::error::ignored(why, Ignore::JitTraceOptional);
-                            analyze_global()
-                        }
-                    },
-                    Err(why) => {
-                        bstd::error::ignored(why, Ignore::JitTraceOptional);
-                        analyze_global()
-                    }
-                },
-                Err(why) => {
-                    bstd::error::ignored(why, Ignore::JitTraceOptional);
-                    analyze_global()
-                }
-            }
-        }
-    };
+    // The sibling has no access to the profiled process's in-memory JIT counters.
+    let name = selector.filter(|s| !s.is_empty() && *s != "latest").unwrap_or("jit-latest.tab");
+    let rel = Path::new(name)
+        .map_err(|_| prof_err("blaze prof --jit: invalid JIT trace file path"))?;
+    let mut bytes = Bytes::new_in(frame, "blaze prof --jit trace read");
+    profiles_dir.read_all(cx, &rel, &mut bytes).map_err(|error| {
+        CliError::UsageText(blaze_tool_rt::cli_util::format_usage_text(&format_args!(
+            "blaze prof --jit: cannot read profiles/{name}. Select a saved trace with --jit-trace. {error}"
+        )))
+    })?;
+    let text = core::str::from_utf8(bytes.as_slice())
+        .map_err(|_| prof_err("blaze prof --jit: JIT trace file is not valid UTF-8"))?;
+    let report = JitTelemetryReport::analyze_tab_lines(text);
 
     if report.total_functions == 0 {
-        _ = err.write_all(
+        err.write_all(
             cx,
             b"blaze prof --jit: no JIT telemetry records captured yet (enable with BLAZE_JIT_TRACE=1)\n",
-        );
+        )?;
     }
 
     let mut text = String::new_in(frame);
     if json {
-        _ = report.render_json(&mut text);
+        report.render_json(&mut text)
     } else {
-        _ = report.render_blaze_tab(&mut text);
-    }
-    _ = out.write_all(cx, text.as_bytes());
+        report.render_blaze_tab(&mut text)
+    }.map_err(|_| prof_err("blaze prof --jit: cannot format trace"))?;
+    out.write_all(cx, text.as_bytes())?;
     Ok(Status::OK)
 }
 
@@ -389,7 +339,7 @@ pub(crate) fn run(
     cx: &Cx,
     clock: &Clock,
     fs: &Fs,
-    home: crate::store::HomeRoot<'_>,
+    home: HomeRoot<'_>,
     out: &Out,
     err: &Out,
     args: ProfArgs<'_>,
@@ -415,7 +365,7 @@ pub(crate) fn run(
             let mut live_count = 0usize;
             if let Ok(entries) = live_dir.own_entries(cx) {
                 for i in 0..entries.len() {
-                    crate::check_cancelled()?;
+                    check_cancelled()?;
                     let name = entries.name(i);
                     let Some(pid) = name.strip_suffix(".sock") else { continue };
                     match rpc_roundtrip(cx, clock, &live_dir, pid, &RpcRequest::Status, PROBE_WAIT, frame) {
@@ -464,7 +414,7 @@ pub(crate) fn run(
                     let _ = writeln!(buf, "  {}", f.as_str());
                 }
             }
-            let _ = out.write_all(cx, buf.as_bytes());
+            out.write_all(cx, buf.as_bytes())?;
             Ok(Status::OK)
         }
         "status" => {
@@ -488,15 +438,19 @@ pub(crate) fn run(
                         st.custom_metrics,
                         st.snapshots_kept,
                     );
-                    let _ = out.write_all(cx, buf.as_bytes());
+                    out.write_all(cx, buf.as_bytes())?;
                     Ok(Status::OK)
                 }
                 RpcResponse::Error { message, .. } => {
-                    let _ = err.write_all(cx, message.as_bytes());
-                    let _ = err.write_all(cx, b"\n");
+                    err.write_all(cx, message.as_bytes())?;
+                    err.write_all(cx, b"\n")?;
                     Ok(Status::FAILED)
                 }
-                _ => Err(prof_err("blaze prof status: unexpected RPC reply variant")),
+                RpcResponse::ProfilingSet { .. }
+                | RpcResponse::Snapshot(_)
+                | RpcResponse::Analysis { .. }
+                | RpcResponse::Annotated { .. }
+                | RpcResponse::Snapshots(_) => Err(prof_err("blaze prof status: unexpected RPC reply variant")),
             }
         }
         "on" | "off" => {
@@ -521,15 +475,19 @@ pub(crate) fn run(
                         level.name(),
                         if sampler { "on" } else { "off" },
                     );
-                    let _ = out.write_all(cx, buf.as_bytes());
+                    out.write_all(cx, buf.as_bytes())?;
                     Ok(Status::OK)
                 }
                 RpcResponse::Error { message, .. } => {
-                    let _ = err.write_all(cx, message.as_bytes());
-                    let _ = err.write_all(cx, b"\n");
+                    err.write_all(cx, message.as_bytes())?;
+                    err.write_all(cx, b"\n")?;
                     Ok(Status::FAILED)
                 }
-                _ => Err(prof_err("blaze prof on|off: unexpected RPC reply variant")),
+                RpcResponse::Status(_)
+                | RpcResponse::Snapshot(_)
+                | RpcResponse::Analysis { .. }
+                | RpcResponse::Annotated { .. }
+                | RpcResponse::Snapshots(_) => Err(prof_err("blaze prof on|off: unexpected RPC reply variant")),
             }
         }
         "snapshot" => {
@@ -544,7 +502,7 @@ pub(crate) fn run(
                             Ok(saved) => {
                                 let mut note = String::new_in(frame);
                                 let _ = writeln!(note, "saved $HOME/{}/{}", blaze_paths::home::PROFILES, saved.as_str());
-                                let _ = err.write_all(cx, note.as_bytes());
+                                err.write_all(cx, note.as_bytes())?;
                             }
                             Err(why) => bstd::error::ignored(why, Ignore::SnapshotSaveOptional),
                         }
@@ -553,11 +511,15 @@ pub(crate) fn run(
                     Ok(Status::OK)
                 }
                 RpcResponse::Error { message, .. } => {
-                    let _ = err.write_all(cx, message.as_bytes());
-                    let _ = err.write_all(cx, b"\n");
+                    err.write_all(cx, message.as_bytes())?;
+                    err.write_all(cx, b"\n")?;
                     Ok(Status::FAILED)
                 }
-                _ => Err(prof_err("blaze prof snapshot: unexpected RPC reply variant")),
+                RpcResponse::Status(_)
+                | RpcResponse::ProfilingSet { .. }
+                | RpcResponse::Analysis { .. }
+                | RpcResponse::Annotated { .. }
+                | RpcResponse::Snapshots(_) => Err(prof_err("blaze prof snapshot: unexpected RPC reply variant")),
             }
         }
         "show" => {
@@ -574,15 +536,19 @@ pub(crate) fn run(
                     RpcResponse::Analysis { advice, .. } => {
                         let mut buf = String::new_in(frame);
                         let _ = format_advice_into(advice.as_slice(), &mut buf);
-                        let _ = out.write_all(cx, buf.as_bytes());
+                        out.write_all(cx, buf.as_bytes())?;
                         return Ok(Status::OK);
                     }
                     RpcResponse::Error { message, .. } => {
-                        let _ = err.write_all(cx, message.as_bytes());
-                        let _ = err.write_all(cx, b"\n");
+                        err.write_all(cx, message.as_bytes())?;
+                        err.write_all(cx, b"\n")?;
                         return Ok(Status::FAILED);
                     }
-                    _ => return Err(prof_err("blaze prof advise: unexpected RPC reply variant")),
+                    RpcResponse::Status(_)
+                    | RpcResponse::ProfilingSet { .. }
+                    | RpcResponse::Snapshot(_)
+                    | RpcResponse::Annotated { .. }
+                    | RpcResponse::Snapshots(_) => return Err(prof_err("blaze prof advise: unexpected RPC reply variant")),
                 }
             }
             let selector = args.rest.first().copied().unwrap_or("latest");
@@ -594,7 +560,7 @@ pub(crate) fn run(
             } else {
                 let _ = format_advice_into(snap.advice.as_slice(), &mut buf);
             }
-            let _ = out.write_all(cx, buf.as_bytes());
+            out.write_all(cx, buf.as_bytes())?;
             Ok(Status::OK)
         }
         "annotate" => {
@@ -618,19 +584,46 @@ pub(crate) fn run(
                 RpcResponse::Annotated { at_ns } => {
                     let mut buf = String::new_in(frame);
                     let _ = writeln!(buf, "annotated pid={pid} tag={tag} at_ms={}", at_ns / 1_000_000);
-                    let _ = out.write_all(cx, buf.as_bytes());
+                    out.write_all(cx, buf.as_bytes())?;
                     Ok(Status::OK)
                 }
                 RpcResponse::Error { message, .. } => {
-                    let _ = err.write_all(cx, message.as_bytes());
-                    let _ = err.write_all(cx, b"\n");
+                    err.write_all(cx, message.as_bytes())?;
+                    err.write_all(cx, b"\n")?;
                     Ok(Status::FAILED)
                 }
-                _ => Err(prof_err("blaze prof annotate: unexpected RPC reply variant")),
+                RpcResponse::Status(_)
+                | RpcResponse::ProfilingSet { .. }
+                | RpcResponse::Snapshot(_)
+                | RpcResponse::Analysis { .. }
+                | RpcResponse::Snapshots(_) => Err(prof_err("blaze prof annotate: unexpected RPC reply variant")),
             }
         }
-        _ => Err(prof_err(
+        _unknown => Err(prof_err(
             "blaze prof: unknown action (expected `ls`, `status`, `on`, `off`, `snapshot`, `show`, `advise`, or `annotate`)",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bstd::io::{Io, Limits, SimWorld};
+
+    #[test]
+    fn missing_trace_names_the_requested_file_instead_of_sampling_the_sibling() {
+        let io = Io::simulated(SimWorld::new(19, Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
+        let fs = io.need_fs().expect("fs");
+        let profiles = fs.open_dir(&cx, &Path::new("profiles").unwrap()).expect("profiles");
+        let out = io.need_out().expect("stdout");
+        let err = io.need_err().expect("stderr");
+        for (selector, name) in [(None, "jit-latest.tab"), (Some("saved.tab"), "saved.tab")] {
+            let failure = run_jit_prof(&cx, &profiles, selector, false, false, &out, &err, cx.frame())
+                .expect_err("a missing trace must fail");
+            let CliError::UsageText(message) = failure else { panic!("expected a trace diagnostic") };
+            assert!(message.as_str().contains(name));
+            assert!(message.as_str().contains("--jit-trace"));
+        }
     }
 }

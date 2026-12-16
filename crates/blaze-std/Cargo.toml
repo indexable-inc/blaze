@@ -32,13 +32,13 @@ blaze-roots.workspace = true
 # Typed comptime structural type construction (`Type::struct_from`) and `comptime for` impl expansion.
 blaze-comptime.workspace = true
 # The facade (lib.rs, "Batteries"): each re-exported under bstd's names, none depending on bstd.
-blaze-algebra.workspace = true
-blaze-alloc-count.workspace = true
+blaze-algebra = { workspace = true, optional = true }
+blaze-alloc-count = { workspace = true, optional = true }
 blaze-bytes.workspace = true
 blaze-format.workspace = true
 blaze-hash.workspace = true
 # `map::ContentMap`: values stored once, by content.
-blaze-hashcons.workspace = true
+blaze-hashcons = { workspace = true, optional = true }
 # The sans-IO cores only: its `tokio` feature (the drivers) stays off. Behind `net`.
 blaze-http = { workspace = true, optional = true }
 # HTTP/1.1's request writer and response parser (`requests::Http::over`). Behind `net`.
@@ -78,7 +78,7 @@ blaze-spin.workspace = true
 # `bstd::glob`, `bstd::unicode`, `bstd::math`, `bstd::units`, `bstd::int`, `bstd::h2`, `bstd::columns`,
 # `bstd::arrow`, `bstd::sort` (`blaze-sort` + `blaze-radix`), `bstd::hex`, and `bstd::compress` /
 # `bstd::digest::{Crc32, Adler32}`.
-blaze-arrow-ipc.workspace = true
+blaze-arrow-ipc = { workspace = true, optional = true }
 blaze-base64.workspace = true
 blaze-hex.workspace = true
 blaze-zstd.workspace = true
@@ -86,15 +86,15 @@ blaze-bzip2.workspace = true
 blaze-bitflags.workspace = true
 blaze-columns.workspace = true
 blaze-deflate.workspace = true
-blaze-ecs.workspace = true
+blaze-ecs = { workspace = true, optional = true }
 blaze-ed25519.workspace = true
 blaze-pqc.workspace = true
 blaze-glob.workspace = true
-blaze-h2.workspace = true
+blaze-h2 = { workspace = true, optional = true }
 blaze-int.workspace = true
 blaze-math.workspace = true
 blaze-memchr.workspace = true
-blaze-search.workspace = true
+blaze-search = { workspace = true, optional = true }
 blaze-semver.workspace = true
 blaze-sort.workspace = true
 blaze-tab.workspace = true
@@ -103,7 +103,7 @@ blaze-toml.workspace = true
 # `error::ignored` records each ignored error (why, file, line) on the profile ring.
 blaze-trace.workspace = true
 blaze-unicode.workspace = true
-blaze-units.workspace = true
+blaze-units = { workspace = true, optional = true }
 # bstd::git: sans-IO Starship-class Git prompt and status core driven over bstd::fs.
 blaze-git = { workspace = true, optional = true }
 # bstd::cad: pure `#![no_std]` sans-IO implicit/mesh CAD, PBR, 3D-print DFM, and garment cloth stack.
@@ -128,13 +128,20 @@ objc2-core-media = { workspace = true, optional = true }
 objc2-core-video = { workspace = true, optional = true }
 objc2-video-toolbox = { workspace = true, optional = true }
 
-# A bstd program pays at start only for what it calls (std.md, "What a program pays for at
-# start"): the default is the core a command-line tool needs (files, output, the host's core
-# count, frames, threads, time, text, the capabilities with no dependency of their own), and
-# each heavy area, with the dependencies it links, is behind its feature. A crate that uses one
-# names it in its own manifest.
 [features]
-default = []
+# Keep the full facade for applications and implicit bstd. Compiler hosts use
+# default-features = false to omit batteries only exposed by re-export.
+default = ["batteries"]
+batteries = [
+    "dep:blaze-algebra",
+    "dep:blaze-alloc-count",
+    "dep:blaze-arrow-ipc",
+    "dep:blaze-ecs",
+    "dep:blaze-h2",
+    "dep:blaze-hashcons",
+    "dep:blaze-search",
+    "dep:blaze-units",
+]
 # `bstd::quic` and `bstd::http` (and `requests`): QUIC and blaze-http's client, which bring
 # rustls, ring, quinn-proto and the rest. blaze-cli builds none of it (it takes `requests`
 # alone, below). `net::Net` itself is
@@ -182,6 +189,9 @@ video = [
 ]
 
 [dev-dependencies]
+# newtype.rs and tests/forms.rs exercise these even with defaults disabled.
+blaze-algebra.workspace = true
+blaze-units.workspace = true
 blaze-sim.workspace = true
 # `blaze_own::testing::heap()`: a test's root allocator capability (D102).
 blaze-own = { workspace = true, features = ["testing"] }

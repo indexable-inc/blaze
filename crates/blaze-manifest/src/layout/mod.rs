@@ -1582,7 +1582,7 @@ impl<'l, 'a> Passing<'l, 'a> {
             None => dep.key.clone_in(alloc),
         };
         let default_features = match dep.workspace {
-            true => from.default_features.unwrap_or(true),
+            true => dep.default_features.or(from.default_features).unwrap_or(true),
             false => dep.default_features.unwrap_or(true),
         };
         let artifact_kinds = match (&dep.artifact, dep.workspace) {

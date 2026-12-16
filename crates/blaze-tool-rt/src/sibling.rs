@@ -7,114 +7,107 @@ use blaze_own::cap::String;
 use blaze_own::Alloc;
 use blaze_report::frame::{Caps, FixBox, FixOption, fix_box};
 
-use crate::guarded::{Guarded, Scratch, guard};
+use crate::guarded::{Guarded, Scratch, format_scratch, guard};
 
-/// Optional heavy tool binaries split out of lean core `blaze` (`crates/blaze-cli`) and
-/// dispatched transparently via `git`-style sibling binary lookup.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SiblingTool {
-    /// Formal verification, BitVec-LRAT/CIC solver, and PCC auditing (`blaze prove`, `blaze check --verify`).
-    Prove,
-    /// Stateful typed relational REPL and `blaze eval` (`blaze repl`, `blaze eval`).
-    Repl,
-    /// Stdio JSON-RPC 2.0 MCP connector (`blaze mcp`).
-    Mcp,
-    /// Syntax-aware Rust codemod engine (`blaze codemod`).
-    Codemod,
-    /// Proof-carrying serverless deployment client (`blaze deploy`).
-    Deploy,
+// Each canonical command has one executable. Related executables can share a package.
+macro_rules! sibling_tools {
+    (@build $name:literal, $package:literal) => { concat!("blaze build -p blaze-tool-", $package) };
+    (@build $name:literal, $package:literal, multi) => {
+        concat!("blaze build -p blaze-tool-", $package, " --bin blaze-", $name)
+    };
+    ($($variant:ident => $name:literal $(| $alias:literal)*, $package:literal $(, $kind:ident)?;)*) => {
+        /// Optional commands dispatched to known workspace binaries.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum SiblingTool {
+            $($variant,)*
+        }
+
+        impl SiblingTool {
+            pub const ALL: &'static [Self] = &[$(Self::$variant,)*];
+
+            pub fn from_subcommand(subcommand: &str) -> Option<Self> {
+                match subcommand {
+                    $($name $(| $alias)* => Some(Self::$variant),)*
+                    _unknown => None,
+                }
+            }
+
+            pub const fn subcommand(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)*
+                }
+            }
+
+            pub const fn binary_name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => concat!("blaze-", $name),)*
+                }
+            }
+
+            pub const fn package_name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => concat!("blaze-tool-", $package),)*
+                }
+            }
+
+            pub const fn build_command(self) -> &'static str {
+                match self {
+                    $(Self::$variant => sibling_tools!(@build $name, $package $(, $kind)?),)*
+                }
+            }
+
+            pub const fn fix_label(self) -> &'static str {
+                match self {
+                    $(Self::$variant => concat!("Build the `blaze-", $name, "` sibling binary for `blaze ", $name, "`"),)*
+                }
+            }
+        }
+    };
 }
 
-impl SiblingTool {
-    /// All sibling tools known to core `blaze`.
-    pub const ALL: &'static [Self] = &[
-        Self::Prove,
-        Self::Repl,
-        Self::Mcp,
-        Self::Codemod,
-        Self::Deploy,
-    ];
+sibling_tools! {
+    Prove => "prove", "prove";
+    Repl => "repl" | "eval", "repl";
+    Mcp => "mcp", "mcp";
+    Codemod => "codemod", "codemod";
+    Deploy => "deploy", "deploy";
+    Replay => "replay", "replay";
+    Size => "size", "size";
+    Inspect => "inspect", "inspect";
+    Env => "env", "env", multi;
+    Home => "home", "env", multi;
+    Os => "os", "env", multi;
+    Update => "update", "env", multi;
+    Prof => "prof", "prof";
+    Top => "top", "top";
+    Query => "query", "query", multi;
+    Login => "login", "query", multi;
+    Logout => "logout", "query", multi;
+    Completions => "completions", "shell", multi;
+    Man => "man", "shell", multi;
+    Complete => "__complete", "shell", multi;
+}
 
-    /// Maps a canonical `blaze` subcommand name to its sibling tool binary, if split out.
-    pub fn from_subcommand(subcommand: &str) -> Option<Self> {
-        match subcommand {
-            "prove" => Some(Self::Prove),
-            "repl" | "eval" => Some(Self::Repl),
-            "mcp" => Some(Self::Mcp),
-            "codemod" => Some(Self::Codemod),
-            "deploy" => Some(Self::Deploy),
-            _ => None,
-        }
-    }
-
-    /// Stem of the sibling binary executable (`blaze-<tool>`).
-    pub const fn binary_name(self) -> &'static str {
-        match self {
-            Self::Prove => "blaze-prove",
-            Self::Repl => "blaze-repl",
-            Self::Mcp => "blaze-mcp",
-            Self::Codemod => "blaze-codemod",
-            Self::Deploy => "blaze-deploy",
-        }
-    }
-
-    /// Workspace Cargo package that builds this sibling binary.
-    pub const fn package_name(self) -> &'static str {
-        match self {
-            Self::Prove => "blaze-tool-prove",
-            Self::Repl => "blaze-tool-repl",
-            Self::Mcp => "blaze-tool-mcp",
-            Self::Codemod => "blaze-tool-codemod",
-            Self::Deploy => "blaze-tool-deploy",
-        }
-    }
-
-    /// Primary `blaze` subcommand dispatched to this sibling binary.
-    pub const fn subcommand(self) -> &'static str {
-        match self {
-            Self::Prove => "prove",
-            Self::Repl => "repl",
-            Self::Mcp => "mcp",
-            Self::Codemod => "codemod",
-            Self::Deploy => "deploy",
-        }
-    }
-
-    /// Copy-paste-ready build command shown in the missing-tool `FixBox`.
-    pub const fn build_command(self) -> &'static str {
-        match self {
-            Self::Prove => "blaze build -p blaze-tool-prove",
-            Self::Repl => "blaze build -p blaze-tool-repl",
-            Self::Mcp => "blaze build -p blaze-tool-mcp",
-            Self::Codemod => "blaze build -p blaze-tool-codemod",
-            Self::Deploy => "blaze build -p blaze-tool-deploy",
-        }
-    }
-
-    /// Human-readable one-line label shown in the missing-tool `FixBox`.
-    pub const fn fix_label(self) -> &'static str {
-        match self {
-            Self::Prove => "Build the `blaze-prove` sibling binary (formal verifier / `blaze prove`)",
-            Self::Repl => "Build the `blaze-repl` sibling binary (`blaze repl` / `blaze eval`)",
-            Self::Mcp => "Build the `blaze-mcp` sibling binary (MCP JSON-RPC 2.0 server)",
-            Self::Codemod => "Build the `blaze-codemod` sibling binary (syntax-aware Rust codemod)",
-            Self::Deploy => "Build the `blaze-deploy` sibling binary (serverless deployment client)",
-        }
-    }
+/// An external command must be a single portable token, never a path or flag.
+pub fn valid_subcommand(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 /// Ordered candidate filesystem paths searched for a sibling binary:
 /// 1. `<current_exe_dir>/<binary><exe_suffix>`
 /// 2. `<BLAZE_HOME>/bin/<binary><exe_suffix>` (or `<user_home>/.blaze/bin/<binary><exe_suffix>`)
+/// 3. Nonempty PATH entries in order, excluding previously tested paths.
 #[derive(Debug, PartialEq, Eq)]
 pub struct CandidatePaths<'a> {
     pub paths: Scratch<'a, Guarded<'a, String>>,
 }
 
-/// Extracts the parent directory of `exe_path`, supporting both `/` and `\` separators.
-fn parent_dir(exe_path: &str) -> Option<&str> {
-    let trimmed = exe_path.trim_end_matches(['/', '\\']);
-    let idx = trimmed.rfind(['/', '\\'])?;
+/// Backslashes in Unix directory names are literal bytes.
+fn parent_dir(exe_path: &str, sep: char) -> Option<&str> {
+    let trimmed = exe_path.trim_end_matches(['/', sep]);
+    let idx = trimmed.rfind(['/', sep])?;
     if idx == 0 {
         Some(&trimmed[..1])
     } else {
@@ -126,12 +119,12 @@ fn join_path(out: &mut String, dir: &str, parts: &[&str], sep: char, suffix: &st
     using alloc: Alloc<'_>
 {
     out.clear();
-    out.push_str(dir.trim_end_matches(['/', '\\']));
-    if out.is_empty() && dir.starts_with(sep) {
+    out.push_str(dir.trim_end_matches(['/', sep]));
+    if out.is_empty() && dir.starts_with(['/', sep]) {
         out.push(sep);
     }
     for part in parts {
-        if !out.is_empty() && !out.as_str().ends_with(['/', '\\']) {
+        if !out.is_empty() && !out.as_str().ends_with(['/', sep]) {
             out.push(sep);
         }
         out.push_str(part);
@@ -145,6 +138,7 @@ pub fn candidate_paths<'a>(
     exe_path: Option<&str>,
     blaze_home_dir: Option<&str>,
     user_home_dir: Option<&str>,
+    path_env: Option<&str>,
     binary_name: &str,
     exe_suffix: &str,
     alloc: Alloc<'a>,
@@ -153,18 +147,24 @@ pub fn candidate_paths<'a>(
     let beside = [binary_name];
     let under_blaze = ["bin", binary_name];
     let under_user = [blaze_paths::ROOT, "bin", binary_name];
-    let local = exe_path.and_then(parent_dir).map(|dir| (dir, &beside[..]));
+    let local = exe_path.and_then(|path| parent_dir(path, sep)).map(|dir| (dir, &beside[..]));
     let home = blaze_home_dir
         .filter(|dir| !dir.is_empty())
         .map(|dir| (dir, &under_blaze[..]))
         .or_else(|| user_home_dir.filter(|dir| !dir.is_empty()).map(|dir| (dir, &under_user[..])));
 
+    let path_dirs = path_env
+        .unwrap_or("")
+        .split(if exe_suffix == ".exe" { ';' } else { ':' })
+        .map(|dir| if exe_suffix == ".exe" { dir.trim_matches('"') } else { dir })
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| (dir, &beside[..]));
     with alloc = alloc {
         let mut paths: Scratch<'a, Guarded<'a, String>> = Scratch::with_capacity(2);
-        for (dir, parts) in [local, home].into_iter().flatten() {
+        for (dir, parts) in [local, home].into_iter().flatten().chain(path_dirs) {
             let mut path = guard(String::new(), alloc);
             join_path(&mut path.0, dir, parts, sep, exe_suffix);
-            if paths.is_empty() || paths[0].as_str() != path.as_str() {
+            if !paths.as_slice().iter().any(|seen| seen.as_str() == path.as_str()) {
                 paths.push(path);
             }
         }
@@ -205,17 +205,22 @@ impl fmt::Display for MissingTool<'_> {
             self.tool.binary_name(),
             self.tool.subcommand()
         )?;
-        if !self.searched.is_empty() {
-            f.write_str("; searched: ")?;
-            for (idx, path) in self.searched.as_slice().iter().enumerate() {
-                if idx > 0 {
-                    f.write_str(", ")?;
-                }
-                f.write_str(path.as_str())?;
-            }
-        }
-        Ok(())
+        write_searched(f, self.searched.as_slice())
     }
+}
+
+impl fmt::Display for CandidatePaths<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_searched(f, self.paths.as_slice())
+    }
+}
+
+fn write_searched(f: &mut fmt::Formatter<'_>, paths: &[Guarded<'_, String>]) -> fmt::Result {
+    for (idx, path) in paths.iter().enumerate() {
+        f.write_str(if idx == 0 { "; searched: " } else { ", " })?;
+        f.write_str(path.as_str())?;
+    }
+    Ok(())
 }
 
 impl core::error::Error for MissingTool<'_> {}
@@ -246,36 +251,73 @@ pub fn resolve_tool_with<'a>(
     exe_path: Option<&str>,
     blaze_home_dir: Option<&str>,
     user_home_dir: Option<&str>,
+    path_env: Option<&str>,
     exe_suffix: &str,
-    mut exists: impl FnMut(&str) -> bool,
+    exists: impl FnMut(&str) -> bool,
     alloc: Alloc<'a>,
 ) -> Result<Guarded<'a, String>, MissingTool<'a>> {
     let mut candidates = candidate_paths(
         exe_path,
         blaze_home_dir,
         user_home_dir,
+        path_env,
         tool.binary_name(),
         exe_suffix,
         alloc,
     );
-    if let Some(index) = candidates.paths.as_slice().iter().position(|cand| exists(cand.as_str())) {
-        return Ok(candidates.paths.remove_swap(index));
-    }
-    Err(MissingTool { tool, searched: candidates.paths })
+    candidates.take_first(exists).ok_or_else(|| MissingTool { tool, searched: candidates.paths })
 }
 
-/// Builds the exact argv slice forwarded from `blaze <subcmd> [rest...]` to `blaze-<tool>`.
-///
-/// Preserves `<subcmd>` as arg 0 passed to the sibling binary (e.g., `blaze eval -e '1+1'`
-/// forwards `["eval", "-e", "1+1"]` to `blaze-repl`, and `blaze prove --fuel 100` forwards
-/// `["prove", "--fuel", "100"]` to `blaze-prove`).
-pub fn forwarded_args<'a, 'b>(raw_argv: &[&'a str], alloc: Alloc<'b>) -> Scratch<'b, &'a str> {
-    let tail = raw_argv.get(1..).unwrap_or(&[]);
-    with alloc = alloc {
-        let mut out = Scratch::with_capacity(tail.len());
-        out.extend_from_slice(tail);
-        out
+impl<'a> CandidatePaths<'a> {
+    pub fn take_first(&mut self, mut exists: impl FnMut(&str) -> bool) -> Option<Guarded<'a, String>> {
+        let index = self.paths.as_slice().iter().position(|cand| exists(cand.as_str()))?;
+        Some(self.paths.remove_swap(index))
     }
+}
+
+/// Probe an unregistered command without inventing a workspace package or a build hint.
+pub fn resolve_external_with<'a>(
+    subcommand: &str,
+    exe_path: Option<&str>,
+    blaze_home_dir: Option<&str>,
+    user_home_dir: Option<&str>,
+    path_env: Option<&str>,
+    exe_suffix: &str,
+    exists: impl FnMut(&str) -> bool,
+    alloc: Alloc<'a>,
+) -> Result<Guarded<'a, String>, CandidatePaths<'a>> {
+    if !valid_subcommand(subcommand) {
+        return Err(CandidatePaths { paths: with alloc = alloc { Scratch::new() } });
+    }
+    let binary = format_scratch(alloc, format_args!("blaze-{subcommand}"));
+    let mut candidates = candidate_paths(
+        exe_path,
+        blaze_home_dir,
+        user_home_dir,
+        path_env,
+        binary.as_str(),
+        exe_suffix,
+        alloc,
+    );
+    candidates.take_first(exists).ok_or(candidates)
+}
+
+/// Workspace siblings normalize their own argv and need the command word (e.g. `eval` vs
+/// `repl`). Git-style external commands receive only the arguments following that word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Forwarding {
+    Workspace,
+    External,
+}
+
+pub fn forwarded_args<'a>(
+    raw: impl Iterator<Item = &'a str>,
+    mode: Forwarding,
+) -> impl Iterator<Item = &'a str> {
+    raw.skip(match mode {
+        Forwarding::Workspace => 1,
+        Forwarding::External => 2,
+    })
 }
 
 /// Normalizes a sibling binary's own argv so BOTH direct invocation (`blaze-prove --fuel 100`)
@@ -314,6 +356,7 @@ mod tests {
             Some("/opt/blaze/bin/blaze"),
             None,
             Some("/Users/dev"),
+            None,
             "",
             |path| path == "/opt/blaze/bin/blaze-prove" || path == "/Users/dev/.blaze/bin/blaze-prove",
             alloc,
@@ -330,6 +373,7 @@ mod tests {
             Some("/tmp/out/blaze"),
             Some("/custom/blaze-home"),
             Some("/Users/dev"),
+            None,
             "",
             |path| path == "/custom/blaze-home/bin/blaze-repl",
             alloc,
@@ -346,6 +390,7 @@ mod tests {
             Some("/usr/local/bin/blaze"),
             None,
             Some("/Users/dev"),
+            None,
             "",
             |_| false,
             alloc,
@@ -371,8 +416,9 @@ mod tests {
     #[test]
     fn forwards_and_normalizes_args_verbatim() {
         let alloc = blaze_own::testing::heap().alloc();
-        let fwd = forwarded_args(&["blaze", "eval", "-e", "1 + 1", "--", "extra"], alloc);
-        assert_eq!(fwd.as_slice(), &["eval", "-e", "1 + 1", "--", "extra"]);
+        let raw = ["blaze", "eval", "-e", "1 + 1", "--", "extra"];
+        assert!(forwarded_args(raw.into_iter(), Forwarding::Workspace).eq(["eval", "-e", "1 + 1", "--", "extra"]));
+        assert!(forwarded_args(raw.into_iter(), Forwarding::External).eq(["-e", "1 + 1", "--", "extra"]));
 
         let from_dispatch =
             normalize_tool_argv("repl", &["repl", "eval"], &["blaze-repl", "eval", "-e", "1 + 1"], alloc);
@@ -390,6 +436,7 @@ mod tests {
             Some("/Users/dev/.blaze/bin/blaze"),
             None,
             Some("/Users/dev"),
+            None,
             "blaze-codemod",
             "",
             alloc,
@@ -405,12 +452,94 @@ mod tests {
             Some(r"C:\tools\blaze\blaze.exe"),
             None,
             Some(r"C:\Users\dev"),
+            Some(r";C:\tools\blaze;D:\other;;D:\other;"),
             "blaze-deploy",
             ".exe",
             alloc,
         );
-        assert_eq!(cands.paths.len(), 2);
+        assert_eq!(cands.paths.len(), 3);
+        assert_eq!(cands.paths[2].as_str(), r"D:\other\blaze-deploy.exe");
         assert_eq!(cands.paths[0].as_str(), r"C:\tools\blaze\blaze-deploy.exe");
         assert_eq!(cands.paths[1].as_str(), r"C:\Users\dev\.blaze\bin\blaze-deploy.exe");
+    }
+
+    #[test]
+    fn ordered_search_skips_empty_and_duplicate_path_entries() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let missing = resolve_tool_with(
+            SiblingTool::Replay,
+            Some("/out/blaze"),
+            Some("/custom"),
+            Some("/ignored"),
+            Some(":/out/:/other::/custom/bin/:/other:/last:"),
+            "",
+            |_| false,
+            alloc,
+        ).expect_err("all candidates should be reported");
+        assert_eq!(missing.searched.len(), 4);
+        assert_eq!(missing.searched[0].as_str(), "/out/blaze-replay");
+        assert_eq!(missing.searched[1].as_str(), "/custom/bin/blaze-replay");
+        assert_eq!(missing.searched[2].as_str(), "/other/blaze-replay");
+        assert_eq!(missing.searched[3].as_str(), "/last/blaze-replay");
+        let message = format_scratch(alloc, format_args!("{missing}"));
+        for path in missing.searched.as_slice() {
+            assert!(message.as_str().contains(path.as_str()));
+        }
+    }
+
+    #[test]
+    fn external_command_uses_same_path_order_and_stops_at_first_hit() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut probes = 0;
+        let path = resolve_external_with(
+            "custom_2-x",
+            Some("/out/blaze"),
+            None,
+            Some("/home"),
+            Some("/out:/home/.blaze/bin:/first:/last"),
+            "",
+            |path| {
+                probes += 1;
+                path.starts_with("/first/") || path.starts_with("/last/")
+            },
+            alloc,
+        ).expect("first PATH hit");
+        assert_eq!(path.as_str(), "/first/blaze-custom_2-x");
+        assert_eq!(probes, 3);
+    }
+
+    #[test]
+    fn invalid_external_names_cannot_reach_probe() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for sub in ["", ".", "..", "../foo", "/foo", r"a\b", "--foo", "-h", "x y", "ü", "x:y"] {
+            let rejected = resolve_external_with(
+                sub, Some("/out/blaze"), None, None, Some("/bin"), "",
+                |_| panic!("invalid subcommand reached filesystem"), alloc,
+            ).expect_err("invalid command");
+            assert!(rejected.paths.is_empty());
+        }
+    }
+
+    #[test]
+    fn all_registered_commands_round_trip_and_render_actionable_fixes() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for &tool in SiblingTool::ALL {
+            assert_eq!(SiblingTool::from_subcommand(tool.subcommand()), Some(tool));
+            assert_eq!(tool.binary_name().strip_prefix("blaze-"), Some(tool.subcommand()));
+            let mut words = tool.build_command().split_ascii_whitespace();
+            assert_eq!(words.nth(3), Some(tool.package_name()));
+            if SiblingTool::ALL.iter().any(|other| *other != tool && other.package_name() == tool.package_name()) {
+                assert_eq!(words.next(), Some("--bin"));
+                assert_eq!(words.next(), Some(tool.binary_name()));
+            }
+            assert_eq!(words.next(), None);
+            assert!(tool.fix_label().contains(tool.binary_name()));
+            let missing = resolve_tool_with(
+                tool, None, None, None, Some("/bin"), "", |_| false, alloc,
+            ).expect_err("missing sibling");
+            let fix = render_missing_tool_fix_box(&missing, Caps::LINES, alloc);
+            assert!(fix.as_str().contains(tool.build_command()));
+            assert!(fix.as_str().contains(tool.binary_name()));
+        }
     }
 }

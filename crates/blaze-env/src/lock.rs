@@ -7,7 +7,8 @@ use blaze_own::{Arena, LinearGuard, cap::String};
 use blaze_text::{Put, Writes};
 
 use crate::{ArenaGuard, Encoded};
-use crate::dsl::{EnvVar, RepoEnv};
+#[cfg(any(feature = "commands", test))]
+use crate::dsl::RepoEnv;
 use crate::types::{
     ArtifactBlake3, ArtifactSha256, CapManifestDigest, EnvError, HostPlatform, LayerKind,
     LockDigest, ManifestDigest, SlsaAttestationDigest,
@@ -21,6 +22,13 @@ pub const LOCK_VERSION: u32 = 1;
 pub const MAX_LOCK_PACKAGES: usize = 4_096;
 /// Hard bound on env var rows in one lockfile (Rule 18).
 pub const MAX_LOCK_VARS: usize = 1_024;
+
+/// Deterministic environment variable assignment (explicit only; zero ambient inheritance).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct EnvVar<'a> {
+    pub key: &'a str,
+    pub value: &'a str,
+}
 
 /// A single pinned, cryptographically verified binary/package entry in a `BLZENV01` lockfile.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -508,6 +516,7 @@ pub enum RepoValidation<'r, 'a> {
 /// - Missing lockfile -> `Err(EnvError::MissingRepoLockfile)` naming `blaze env lock` / `blaze update`.
 /// - Stale lockfile -> `Err(EnvError::StaleRepoLockfile { expected, found })` naming `blaze update`.
 /// - Never silently resolves floating versions inside a Git repository!
+#[cfg(any(feature = "commands", test))]
 pub fn validate_repo_env<'r, 'a>(
     repo_kind: RepoKind,
     manifest: Option<&RepoEnv<'a>>,

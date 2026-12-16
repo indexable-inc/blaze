@@ -13,7 +13,6 @@
 //!   `--format json`):** zero ANSI escapes, deterministic `bstd::tab` / `bstd::json` over one
 //!   canonical `bstd::data::Value`.
 
-use blaze_cli_spec::blaze_app::BLAZE_APP;
 use blaze_own::{Alloc, Erased, String, Vec};
 use blaze_report::terminal::{self, Color, Config, Terminal};
 use blaze_screen::{
@@ -21,10 +20,12 @@ use blaze_screen::{
     MAX_TOP_PROCS, MIN_TOP_INTERVAL_MS, Theme, ThemePreset, TopAction, TopProcRow, TopSnapshot,
     TopSort, TopView, TopViewOpts, parse_key_bytes,
 };
-use blaze_sys::{CoreTicks, Fd, MAX_CORES, ProcTelemetry, Timespec, WindowSize};
+use blaze_sys::{CoreTicks, MAX_CORES, ProcTelemetry};
+#[cfg(unix)]
+use blaze_sys::{Fd, Timespec};
 use bstd::Cx;
 use bstd::args::Args;
-use bstd::cli::{ParseOutcome, parse_in};
+use bstd::cli::ParseOutcome;
 use bstd::data::{Int, Map, Value};
 use bstd::entry::Status;
 use bstd::env::{Env, VarName};
@@ -32,9 +33,10 @@ use bstd::fs::{Dir, Fs, ReadWrite};
 use bstd::mem::Frame;
 use bstd::out::Out;
 
-use crate::CliError;
-use crate::live_slot::{open_live_dir, scan_and_reap_live_slots};
-use crate::split_pane_driver::load_user_theme;
+use blaze_tool_rt::entry::{CliError, check_cancelled};
+use blaze_tool_rt::monitor::{load_user_theme, open_live_dir};
+
+use crate::live_slot::scan_and_reap_live_slots;
 
 /// Output presentation mode for `blaze top`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -130,8 +132,8 @@ impl FleetSampler {
                 let mut io_read_bps = 0u64;
                 let mut io_write_bps = 0u64;
 
-                if let Ok(raw_pid) = i32::try_from(slot.pid)
-                    && let Ok(curr) = blaze_sys::sample_proc_telemetry(raw_pid)
+                if let Some(curr) = i32::try_from(slot.pid).ok()
+                    .and_then(|pid| blaze_sys::sample_proc_telemetry(pid).ok())
                 {
                     slot.footprint_bytes = curr.phys_footprint_bytes;
                     slot.rss_bytes = curr.rss_bytes;
@@ -139,9 +141,7 @@ impl FleetSampler {
                     slot.write_bytes = curr.disk_write_bytes;
                     slot.threads = curr.threads;
 
-                    if elapsed_ms > 0
-                        && let Some(prev) = self.find_prev_pid(slot.pid, slot.start_time_ns)
-                    {
+                    if let Some(prev) = self.find_prev_pid(slot.pid, slot.start_time_ns).filter(|_| elapsed_ms > 0) {
                         slot.cpu_pct_x10 = blaze_sys::compute_proc_cpu_x10(prev, curr, elapsed_ms);
                         let rates = blaze_sys::compute_proc_rates(prev, curr, elapsed_ms);
                         io_read_bps = rates.io_read_bps;
@@ -173,9 +173,7 @@ impl FleetSampler {
         host.clock_hms = blaze_sys::display_clock_hms(now_ms);
 
         let mut curr_cores = [CoreTicks::ZERO; MAX_CORES];
-        if let Ok(n) = blaze_sys::sample_per_core_ticks(&mut curr_cores)
-            && n > 0
-        {
+        if let Some(n) = blaze_sys::sample_per_core_ticks(&mut curr_cores).ok().filter(|&n| n > 0) {
             if self.has_prev_cores && self.prev_core_count == n {
                 let mut pcts = [0u8; MAX_CORES];
                 let got = blaze_sys::compute_per_core_pct(
@@ -220,7 +218,7 @@ pub(crate) fn command(
     out: &Out,
 ) -> Result<Status, CliError> {
     let frame = cx.frame();
-    let opts = parse_top_opts(args, out.is_terminal(), frame)?;
+    let Some(opts) = parse_top_opts(cx, args, out, frame)? else { return Ok(Status::OK) };
 
     let var = |name: &str| -> Option<&str> {
         let env = env?;
@@ -228,7 +226,7 @@ pub(crate) fn command(
         env.get(&key).ok().flatten()
     };
     let (theme, preset) = load_user_theme(&var, opts.theme_override)
-        .map_err(|err| CliError::UsageText(crate::format_usage_text(&err)))?;
+        .map_err(|err| CliError::UsageText(blaze_tool_rt::cli_util::format_usage_text(&err)))?;
 
     let live_dir = open_live_dir(cx, fs, env);
     let mut sampler = FleetSampler::new();
@@ -266,29 +264,26 @@ pub(crate) fn command(
 }
 
 fn parse_top_opts<'a>(
+    cx: &Cx,
     args: &'a Args,
-    stdout_tty: bool,
+    out: &Out,
     frame: &Frame,
-) -> Result<TopCliOpts<'a>, CliError> {
-    let mut argv: Vec<&'a str, &Frame> = Vec::with_capacity_in(args.len(), frame);
-    argv.extend(args.each());
-    let erased = Erased::new(frame);
-    let parsed = match parse_in(&BLAZE_APP, argv.as_slice().get(1..).unwrap_or(&[]), erased.handle()) {
-        Ok(ParseOutcome::Matched(m)) => m,
-        Ok(ParseOutcome::Help { .. } | ParseOutcome::Version { .. }) => {
-            return Ok(TopCliOpts {
-                once: true,
-                format: TopFormat::Tab,
-                theme_override: None,
-                interval_ms: DEFAULT_TOP_INTERVAL_MS,
-                sort: TopSort::Cpu,
-            });
+) -> Result<Option<TopCliOpts<'a>>, CliError> {
+    let erased = blaze_own::Erased::new(frame);
+    let parsed = match blaze_tool_rt::entry::parse(args, erased.handle())? {
+        ParseOutcome::Matched(m) => m,
+        ParseOutcome::Help { .. } => {
+            blaze_tool_rt::entry::print_help(cx, Some("top"), out)?;
+            return Ok(None);
         }
-        Err(err) => return Err(crate::parse_error_to_cli(err)),
+        ParseOutcome::Version { name, version } => {
+            out.line(cx, format_args!("{name} {version}"))?;
+            return Ok(None);
+        }
     };
 
     let once_flag = parsed.flag("once");
-    let once = once_flag || !stdout_tty;
+    let once = once_flag || !out.is_terminal();
 
     let format = match parsed.opt("format") {
         Some(raw) => TopFormat::parse(raw)
@@ -320,21 +315,17 @@ fn parse_top_opts<'a>(
         None => TopSort::Cpu,
     };
 
-    Ok(TopCliOpts { once, format, theme_override, interval_ms, sort })
+    Ok(Some(TopCliOpts { once, format, theme_override, interval_ms, sort }))
 }
 
 fn query_terminal_size(out: &Out) -> (u16, u16) {
     #[cfg(unix)]
-    if let Ok(ws) = blaze_sys::tty::get_winsize(Fd::new(1))
-        && ws.cols > 0
-        && ws.rows > 0
-    {
+    if let Some(ws) = blaze_sys::tty::get_winsize(Fd::new(1)).ok().filter(|ws| ws.cols > 0 && ws.rows > 0) {
         return (ws.cols, ws.rows);
     }
     if let Some(sz) = out.size() {
         return (sz.cols.max(20), sz.rows.max(6));
     }
-    let _ = WindowSize { cols: 120, rows: 36 };
     (120, 36)
 }
 
@@ -355,7 +346,7 @@ struct AltScreenGuard {
 #[cfg(unix)]
 impl AltScreenGuard {
     fn enter(fd: Fd) -> AltScreenGuard {
-        crate::split_pane_driver::write_all_fd(fd, ENTER_TOP_ALT);
+        blaze_tool_rt::monitor::write_all_fd(fd, ENTER_TOP_ALT);
         AltScreenGuard { fd }
     }
 }
@@ -363,11 +354,10 @@ impl AltScreenGuard {
 #[cfg(unix)]
 impl Drop for AltScreenGuard {
     fn drop(&mut self) {
-        crate::split_pane_driver::write_all_fd(self.fd, LEAVE_TOP_ALT);
+        blaze_tool_rt::monitor::write_all_fd(self.fd, LEAVE_TOP_ALT);
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "interactive TUI loop taking explicit capabilities")]
 fn run_interactive_tui(
     cx: &Cx,
     env: Option<&Env>,
@@ -410,7 +400,7 @@ fn run_interactive_tui(
             unicode: blaze_screen::unicode(&var),
         });
 
-        let mut frame_buf = std::string::String::with_capacity(16 * 1024);
+        let mut frame_buf = String::with_capacity_in(16 * 1024, cx.frame());
         let mut scratch = Frame::with_reserve(256 * 1024, bstd::mem::Tag::Other)
             .map_err(|_| CliError::Text { what: "blaze top: cannot allocate scratch frame" })?;
 
@@ -420,14 +410,14 @@ fn run_interactive_tui(
         scratch.reset();
 
         loop {
-            crate::check_cancelled()?;
+            check_cancelled()?;
 
             let (cols, rows) = query_terminal_size(out);
             let terminal = detect_terminal(&var, true, cols);
             let active_theme = view.theme();
-            frame_buf.clear();
+            frame_buf.truncate(0);
             let _ = view.render(cols, rows, &terminal, &active_theme, &mut frame_buf);
-            crate::split_pane_driver::write_all_fd(stdout_fd, frame_buf.as_bytes());
+            blaze_tool_rt::monitor::write_all_fd(stdout_fd, frame_buf.as_bytes());
 
             let timeout_ms = view.interval_ms();
             let ts = Timespec {
@@ -438,9 +428,7 @@ fn run_interactive_tui(
             match poll(&mut fds, Some(ts)) {
                 Ok(n) if n > 0 => {
                     let mut input = [0u8; 32];
-                    if let Ok(read_n) = read(stdin_fd, &mut input)
-                        && read_n > 0
-                    {
+                    if let Ok(read_n) = read(stdin_fd, &mut input) {
                         let mut slice = input.get(..read_n).unwrap_or(&[]);
                         while !slice.is_empty() {
                             if let Some((key, consumed)) = parse_key_bytes(slice) {
@@ -705,7 +693,7 @@ mod tests {
         let (io, args_tab) = make_args(83, &["blaze", "top", "--once"]);
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
         let fs = io.need_fs().expect("fs");
-        let _guard = crate::live_slot::LiveSlotGuard::enter(
+        let _guard = blaze_tool_rt::monitor::LiveSlotGuard::enter(
             &cx,
             &fs,
             Some(&env),
@@ -737,7 +725,7 @@ mod tests {
         let (io_json, args_json) = make_args(84, &["blaze", "top", "--once", "--format", "json"]);
         let cx_j = io_json.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx_j");
         let fs_j = io_json.need_fs().expect("fs_j");
-        let _guard_j = crate::live_slot::LiveSlotGuard::enter(
+        let _guard_j = blaze_tool_rt::monitor::LiveSlotGuard::enter(
             &cx_j,
             &fs_j,
             Some(&env),

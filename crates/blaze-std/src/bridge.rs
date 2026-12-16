@@ -16,6 +16,8 @@
 
 extern crate std;
 
+/// Host paths for adapters to native filesystem APIs.
+pub use self::std::path::{Path as StdPath, PathBuf as StdPathBuf};
 use self::std::{alloc::Global, string::String as StdString, vec::Vec as StdVec};
 use core::{
     alloc::{AllocError, Allocator, AllocatorClone, Layout, StaticAllocator},

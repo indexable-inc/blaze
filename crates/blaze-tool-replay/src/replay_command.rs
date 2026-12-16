@@ -4,13 +4,11 @@
 //! Thin host driver over `blaze-replay`'s `#![no_std]` `#![blaze::sans_io]` verifier and
 //! `blaze-tab` formatters: all filesystem reads and stdout writes flow exclusively through `bstd`.
 
-use blaze_cli_spec::blaze_app::BLAZE_APP;
 use blaze_own::cap::String;
 use blaze_own::{Alloc, Heap};
 use blaze_replay::{EventSeq, ReplayReader, format_events_tab, format_log_summary_tab};
 use bstd::Cx;
 use bstd::args::Args;
-use bstd::cli::{ParseOutcome, parse_in};
 use bstd::entry::Status;
 use bstd::fs::{Dir, Fs, ReadWrite};
 use bstd::mem::{Bytes, Frame, Tag};
@@ -18,7 +16,7 @@ use bstd::out::Out;
 use bstd::path::Path;
 
 use crate::CliError;
-use crate::guarded::{Scratch, guard};
+use blaze_tool_rt::guarded::guard;
 
 const DEFAULT_INSPECT_LIMIT: usize = 64;
 
@@ -55,7 +53,7 @@ fn trace_location(cx: &Cx, fs: &Fs, raw: &str, alloc: Alloc<'_>) -> Result<(Dir<
     };
     let dir = fs
         .home(cx, root, &Path::new(folder)?)
-        .map_err(|err| CliError::UsageText(crate::format_usage_text(&err)))?;
+        .map_err(|err| CliError::UsageText(blaze_tool_rt::cli_util::format_usage_text(&err)))?;
     Ok((dir, Path::new(leaf)?))
 }
 
@@ -96,13 +94,8 @@ fn parse_usize_opt(raw: &str, flag_name: &'static str) -> Result<usize, CliError
 
 pub(crate) fn run(cx: &Cx, args: &Args, fs: &Fs, out: &Out, heap: &Heap) -> Result<Status, CliError> {
     let alloc = heap.alloc();
-    let argv = with alloc = alloc {
-        let mut argv = Scratch::with_capacity(args.len().saturating_sub(1));
-        argv.extend_from_iter(args.each().skip(1));
-        argv
-    };
-    let ParseOutcome::Matched(parsed) = parse_in(&BLAZE_APP, argv.as_slice(), alloc).map_err(crate::parse_error_to_cli)? else {
-        return crate::print_help(cx, Some("replay"), out);
+    let bstd::cli::ParseOutcome::Matched(parsed) = crate::entry::parse(args, alloc)? else {
+        return crate::entry::print_help(cx, Some("replay"), out);
     };
     let &[trace_arg] = parsed.positionals() else {
         return Err(CliError::Usage("blaze replay requires exactly one trace path"));
@@ -134,11 +127,11 @@ pub(crate) fn run(cx: &Cx, args: &Args, fs: &Fs, out: &Out, heap: &Heap) -> Resu
     let (dir, path) = trace_location(cx, fs, trace_arg, alloc)?;
     read_trace(cx, &dir, &path, |bytes| {
         let verified = ReplayReader::verify_all(bytes)
-            .map_err(|err| CliError::UsageText(crate::format_usage_text(&err)))?;
+            .map_err(|err| CliError::UsageText(blaze_tool_rt::cli_util::format_usage_text(&err)))?;
         if let Some(pubkey) = &expected_pubkey {
             verified
                 .verify_with_key(pubkey)
-                .map_err(|err| CliError::UsageText(crate::format_usage_text(&err)))?;
+                .map_err(|err| CliError::UsageText(blaze_tool_rt::cli_util::format_usage_text(&err)))?;
         }
         let write_tab = |text: &str| -> Result<Status, CliError> {
             out.write_all(cx, text.as_bytes())?;
@@ -149,7 +142,7 @@ pub(crate) fn run(cx: &Cx, args: &Args, fs: &Fs, out: &Out, heap: &Heap) -> Resu
         };
         if inspect {
             let tab = format_events_tab::<16384>(&verified, from_seq, to_seq, limit)
-                .map_err(|err| CliError::UsageText(crate::format_usage_text(&err)))?;
+                .map_err(|err| CliError::UsageText(blaze_tool_rt::cli_util::format_usage_text(&err)))?;
             if tab.is_truncated() {
                 return Err(CliError::Text {
                     what: "blaze replay: inspect output exceeded 16 KiB buffer; pass a narrower `--from`/`--to`/`--limit`",

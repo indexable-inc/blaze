@@ -17,7 +17,7 @@ doctest = false
 # The plain store: its segment is the wire format; its `Source` and `Verifier` are the seam.
 blaze-cas.workspace = true
 # Stateless QUIC Merkle-task compute shipping protocol (`BZQC01`) and sans-IO LPT scheduler.
-blaze-compute-quic.workspace = true
+blaze-compute-quic = { workspace = true, optional = true }
 # The one vocabulary: the store's (`SegmentRef`, `SegmentLen`, `Statement`, `Source`,
 # `Verifier`, `StoreError`), `Origin` and `namespace_of` (privacy), `RecordRef` and
 # `ActionResult` (actions).
@@ -51,7 +51,9 @@ blaze-machine.workspace = true
 # The bucket's HTTP drivers (S3 over HTTP/1.1, anonymous reads over HTTP/3) and `blaze cache`'s
 # entry point over them. Off for the binary's read path (`read`, a folder origin), which then
 # brings no TLS or QUIC stack (remote-read.md).
-default = ["bucket"]
+default = ["bucket", "compute"]
+# Task shipping is independent of the local cache reader.
+compute = ["dep:blaze-compute-quic"]
 # A bucket's drivers sign every request (SigV4) and a pusher signs what it pushes.
 bucket = ["dep:blaze-http", "dep:blaze-core", "blaze-http/h3", "sign"]
 # Code that holds a secret key: `Signer`, pushing (`push`, `cmd`, `settings`, `s3`), the

@@ -41,7 +41,6 @@ mod clean;
 ))]
 mod daemon;
 mod data_include;
-mod auth_command;
 mod env_cmd;
 mod fast_run;
 mod fetch;
@@ -57,7 +56,7 @@ mod job_texts;
 mod launcher_stub;
 mod lazy_demand;
 mod lints;
-mod live_slot;
+use blaze_tool_rt::monitor as live_slot;
 mod macro_files;
 mod macros;
 mod multi_target;
@@ -77,7 +76,6 @@ mod native_sysroot;
 mod script_modules;
 mod scripts;
 mod sdk;
-mod shell_assets;
 mod not_checked;
 mod par_split;
 mod patch_command;
@@ -90,13 +88,10 @@ mod prebuilt_run;
 mod cap_sandbox;
 mod print;
 mod producers;
-mod prof;
 mod profile_cmd;
 mod program;
 mod pkg_picker;
 mod pkg_selector;
-mod query_command;
-mod replay_command;
 mod single_flight;
 // Remote GitHub repository checkout cache (`github:owner/repo[@rev]`, `https://github.com/...`).
 mod remote_checkout;
@@ -173,7 +168,6 @@ mod test_drive;
 mod test_loop;
 mod test_run;
 mod toolchain;
-mod top_command;
 mod unbuilt_stub;
 mod units;
 mod unused_deps;
@@ -181,9 +175,7 @@ mod native_module_compile;
 mod work;
 mod check_command;
 mod ci_command;
-mod inspect_command;
 mod doctor_command;
-mod size_command;
 mod tool_dispatch;
 mod engine_answer;
 mod engine_answer_rows;
@@ -260,9 +252,7 @@ pub(crate) fn show_windows_banner(subcommand: &str) -> bool {
 /// or an `Env` narrowed so it may not read it, is the error naming it, never read as unset
 /// (rule 3). The one reader of an edge variable (rule 30).
 pub(crate) fn env_var<'e>(env: Option<&'e bstd::env::Env>, name: &str) -> Result<Option<&'e str>, CliError> {
-    let Some(env) = env else { return Ok(None) };
-    let key = bstd::env::VarName::new(name).map_err(CliError::EnvName)?;
-    env.get(&key).map_err(CliError::EnvNotAllowed)
+    blaze_tool_rt::cli_util::env_var(env, name).map_err(CliError::from)
 }
 
 /// Resolves the explicit `BLAZE_HOME` override from the command's environment (rule 75, rule 30):
@@ -270,7 +260,7 @@ pub(crate) fn env_var<'e>(env: Option<&'e bstd::env::Env>, name: &str) -> Result
 /// `docs/plan/design/caches.md` and `site/install.sh`), else `None` (callers fall back to
 /// `<user_home>/.blaze`).
 pub(crate) fn blaze_home<'e>(env: Option<&'e bstd::env::Env>) -> Result<Option<&'e str>, CliError> {
-    Ok(env_var(env, blaze_paths::env_vars::BLAZE_HOME)?.filter(|val| !val.is_empty()))
+    blaze_tool_rt::cli_util::blaze_home(env).map_err(CliError::from)
 }
 
 /// Resolves the user's home root from the command's environment:
@@ -278,25 +268,7 @@ pub(crate) fn blaze_home<'e>(env: Option<&'e bstd::env::Env>) -> Result<Option<&
 /// - Windows: `HOME` (if set and non-empty), else `USERPROFILE` (`%USERPROFILE%\.blaze`),
 ///   else `LOCALAPPDATA` (`%LOCALAPPDATA%\.blaze`).
 pub(crate) fn user_home<'e>(env: Option<&'e bstd::env::Env>) -> Result<Option<&'e str>, CliError> {
-    #[cfg(not(windows))]
-    {
-        env_var(env, blaze_paths::env_vars::HOME)
-    }
-    #[cfg(windows)]
-    {
-        for name in [
-            blaze_paths::env_vars::HOME,
-            blaze_paths::env_vars::USERPROFILE,
-            blaze_paths::env_vars::LOCALAPPDATA,
-        ] {
-            if let Some(val) = env_var(env, name)? {
-                if !val.is_empty() {
-                    return Ok(Some(val));
-                }
-            }
-        }
-        Ok(None)
-    }
+    blaze_tool_rt::cli_util::user_home(env).map_err(CliError::from)
 }
 
 /// Why a command stopped: each names its thing (rule 19).
@@ -425,21 +397,17 @@ pub enum CliError {
     RunLine(run_line::RunLineError),
     /// `blaze peer` failed (peer.rs).
     Peer(peer::PeerError),
-    /// `blaze update` / `blaze env` / `blaze home` / `blaze os` failed (env_cmd.rs). Boxed in the process heap (`CliError`'s size cap).
-    Env(blaze_own::Box<env_cmd::EnvCliError, blaze_own::Alloc<'static>>),
     /// `blaze self` failed (bin_shelf.rs). Boxed in the process heap (`CliError`'s size cap).
     SelfShelf(blaze_own::Box<bin_shelf::BinShelfError, blaze_own::Alloc<'static>>),
     /// `blaze sysroot` failed (sysroot_stream.rs). Boxed in the process heap (`CliError`'s size cap).
     Sysroot(blaze_own::Box<sysroot_stream::SysrootError, blaze_own::Alloc<'static>>),
     /// `run` or `test` could not start from the engine's answer (engine_start.rs).
     Start(engine_start::StartError),
-    /// `blaze inspect` failed (inspect_command.rs). Boxed in the process heap (`CliError`'s size).
-    Inspect(blaze_own::Box<blaze_ladder::front2::inspect::InspectError, blaze_own::Alloc<'static>>),
     /// `blaze build` failed to build or write the executable (build/mod.rs).
     /// Boxed in the process heap (`CliError`'s size cap).
     Export(blaze_own::Box<build::ExportCliError, blaze_own::Alloc<'static>>),
-    /// `blaze completions`, `blaze man`, or `blaze __complete` failed (shell_assets.rs).
-    ShellAssets(blaze_own::String<blaze_own::Alloc<'static>>),
+    /// Package picker assets could not be loaded.
+    PackagePicker(blaze_own::String<blaze_own::Alloc<'static>>),
     /// Pinned clang toolchain shelf fetch/verification/unpack failed (`clang_shelf.rs`).
     /// Boxed in the process heap (`CliError`'s size cap).
     ClangShelf(blaze_own::Box<blaze_proc_macro::clang_shelf::ClangShelfError, blaze_own::Alloc<'static>>),
@@ -550,13 +518,11 @@ impl fmt::Display for CliError {
             CliError::TestArgs => write!(f, "`blaze test`'s words after `--` were refused (the line above, test_args.rs)"),
             CliError::TestPool(error) => write!(f, "`blaze test`'s pool: {error}"),
             CliError::Start(error) => write!(f, "{error}"),
-            CliError::Inspect(error) => write!(f, "{error}"),
             CliError::Export(error) => write!(f, "{error}"),
-            CliError::ShellAssets(error) => write!(f, "{error}"),
+            CliError::PackagePicker(error) => write!(f, "{error}"),
             CliError::ClangShelf(error) => write!(f, "{error}"),
             CliError::RunLine(error) => write!(f, "{error}"),
             CliError::Peer(error) => write!(f, "{error}"),
-            CliError::Env(error) => write!(f, "{error}"),
             CliError::SelfShelf(error) => write!(f, "{error}"),
             CliError::Sysroot(error) => write!(f, "{error}"),
             CliError::CpuSlots(error) => write!(f, "could not reserve CPU slots: {error}"),
@@ -1510,15 +1476,7 @@ fn color_choice(word: &str) -> Option<Choice> {
 #[global_allocator]
 static HEAP: blaze_mem::counted::Counted = blaze_mem::counted::Counted;
 
-const RELEASE_FILE: &str = include_str!("../RELEASE");
-
-/// Minecraft-style `MAJOR.MINOR` release version (`BLAZE_RELEASE` in cargo builds, else
-/// `crates/blaze-cli/RELEASE`, which `release.yaml` stamps before self-hosted `blaze build`
-/// and defaults to `0.2-dev` on local development builds; never ambiguous `0.0.0`).
-pub(crate) const BLAZE_VERSION: &str = match option_env!("BLAZE_RELEASE") {
-    Some(v) => v,
-    None => RELEASE_FILE,
-};
+pub(crate) use blaze_tool_rt::BLAZE_VERSION;
 
 /// Formats `blaze-<version>` into a NUL-terminated fixed buffer fitting within `max_bytes`
 /// (31 bytes for macOS XNU `pbi_name`, 15 bytes for Linux `TASK_COMM_LEN - 1`).
@@ -1743,8 +1701,27 @@ impl bstd::error::Why for Ignore {
     }
 }
 
+fn external_candidate(name: &str) -> bool {
+    use blaze_cli_spec::blaze_app::{BLAZE_APP, find_subcommand};
+    blaze_tool_rt::sibling::valid_subcommand(name)
+        && !matches!(name, "help" | "daemon" | "status")
+        && find_subcommand(name).is_none()
+        && !BLAZE_APP.renamed.iter().any(|renamed| renamed.old == name)
+}
+
 // Transport options never reach the command parser or consume guest arguments.
 fn transport_args(args: Args, alloc: blaze_own::SharedAlloc<'static>) -> (Args, bool) {
+    // An external tool owns all words after its name, including `--no-daemon`.
+    if args.get(1).is_some_and(external_candidate) {
+        return (args, true);
+    }
+    if args.get(1) == Some("status") {
+        let mut words = Vec::with_capacity_in(args.len() + 1, alloc);
+        words.push("blaze");
+        words.push("daemon");
+        words.extend(args.each().skip(1));
+        return (Args::from_list(bstd::args::ArgList::from_slices_in(words.as_slice(), alloc)), true);
+    }
     if !args.each().skip(1).take_while(|word| *word != "--").any(|word| word == "--no-daemon") {
         return (args, false);
     }
@@ -1766,6 +1743,14 @@ fn run(_os: &'static bstd::entry::Os, cx: &Cx, io: Io, heap: bstd::mem::Heap) ->
     // (Rule 30). Restores all signal dispositions and closes its self-pipe on drop.
     let _command_interrupt = bstd::procs::CommandInterrupt::install().map_err(CliError::Signals)?;
     let (args, _local) = transport_args(io.need_args()?, heap.shared());
+    // Only the invoking process may replace itself. Never exec from a daemon request.
+    if !cx.is_simulated() && args.get(1).is_some_and(external_candidate) {
+        let env = io.env();
+        let err = io.need_err()?;
+        if let Some(status) = tool_dispatch::dispatch_external(cx, &args, env.as_ref(), &err, heap.root())? {
+            return Ok(status);
+        }
+    }
     #[cfg(any(
         target_os = "macos",
         all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
@@ -2018,21 +2003,8 @@ fn print_blaze_version_inner(
 }
 
 fn print_help(cx: &Cx, sub: Option<&str>, out: &Out) -> Result<Status, CliError> {
-    let mut buf = blaze_own::String::new_in(cx.frame());
-    let color = out.is_terminal();
-    let res = if let Some(entry) = sub.and_then(blaze_cli_spec::blaze_app::find_subcommand) {
-        bstd::cli::format_help_with_path_into(entry.spec, &["blaze", entry.name], color, &mut buf)
-    } else {
-        bstd::cli::format_help_with_path_into(
-            &blaze_cli_spec::blaze_app::BLAZE_APP,
-            &["blaze"],
-            color,
-            &mut buf,
-        )
-    };
-    if res.is_err() {
-        return Err(CliError::Text { what: "cannot render CLI help text" });
-    }
+    let buf = blaze_tool_rt::entry::render_help(cx, sub, out.is_terminal())
+        .map_err(|what| CliError::Text { what })?;
     out.line(cx, format_args!("{}", buf.as_str().trim_end_matches('\n')))?;
     Ok(Status::OK)
 }
@@ -2112,6 +2084,9 @@ fn command(
         }
         env_cmd::maybe_warn_outdated_blaze(cx, effective_args, fs, env, &clock, err);
     }
+    if let Some(tool) = tool_dispatch::SiblingTool::from_subcommand(spec.name) {
+        return tool_dispatch::dispatch_sibling_tool(cx, tool, args, env, err, heap);
+    }
     let manifest_path = if matches!(spec.name, "check" | "build" | "run" | "test" | "why" | "patch") {
         let path = extract_manifest_path(effective_args)?;
         if let Some(raw) = path {
@@ -2134,17 +2109,7 @@ fn command(
         // (rule 30). `engine-check` is its alias in `BLAZE_APP`.
         "check" => check_command::run(cx, effective_args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         "ci" => ci_command::run(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
-        "inspect" => inspect_command::run(cx, args, fs, out, err, heap),
-        "size" => size_command::run(cx, args, fs, env, out, heap),
         "doctor" => doctor_command::run(cx, args, fs, env, &clock, out),
-        "prove" => tool_dispatch::dispatch_sibling_tool(
-            cx,
-            tool_dispatch::SiblingTool::Prove,
-            args,
-            env,
-            err,
-            heap,
-        ),
         "why" => engine_check::why(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         // Hidden: the edit path's forward wake over the stored answer, dry (D187; engine_dry.rs).
         "engine-dry" => engine_dry::run(cx, args, fs, env, host, rng, out, err, phases, heap, engine_dry::Mode::Dry),
@@ -2159,15 +2124,6 @@ fn command(
         // The commands are `check`, `build`, `run` and `test` (1:1 with Cargo).
         "build" => build::command(cx, effective_args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         "patch" => patch_command::command(cx, args, fs, env, net, host, rng, out, err, phases, heap),
-        // Primary typed relational & stateful REPL interface (`blaze repl` and `blaze eval`).
-        "repl" | "eval" => tool_dispatch::dispatch_sibling_tool(
-            cx,
-            tool_dispatch::SiblingTool::Repl,
-            args,
-            env,
-            err,
-            heap,
-        ),
         "explain" => explain(cx, args.get(2), out),
         // The checkout's state, and with `--store` the home's store, removed (clean.rs).
         "clean" => clean::run(cx, fs, env, args, host, rng, out, heap),
@@ -2195,45 +2151,8 @@ fn command(
             }
         }
         "peer" => peer::run(cx, args, fs, env, net, &clock, rng, out),
-        "completions" => shell_assets::completions(cx, args, fs, env, out, heap),
-        "man" => shell_assets::man(cx, args, fs, env, out, heap),
-        "prof" => prof::command(cx, args, fs, env, &clock, out, err),
-        "replay" => replay_command::run(cx, args, fs, out, heap),
-        "top" => top_command::command(cx, args, fs, env, out),
-        "query" => query_command::command(cx, args, fs, env, out, heap),
-        "codemod" => tool_dispatch::dispatch_sibling_tool(
-            cx,
-            tool_dispatch::SiblingTool::Codemod,
-            args,
-            env,
-            err,
-            heap,
-        ),
         "rpc" => rpc_command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
-        "mcp" => tool_dispatch::dispatch_sibling_tool(
-            cx,
-            tool_dispatch::SiblingTool::Mcp,
-            args,
-            env,
-            err,
-            heap,
-        ),
-        "deploy" => tool_dispatch::dispatch_sibling_tool(
-            cx,
-            tool_dispatch::SiblingTool::Deploy,
-            args,
-            env,
-            err,
-            heap,
-        ),
-        "login" => auth_command::run_login(cx, args, fs, env, rng, out, heap),
-        "logout" => auth_command::run_logout(cx, args, fs, env, out, heap),
         "self" => bin_shelf::run_self_command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
-        "update" => env_cmd::run_update(cx, args, fs, env, &clock, out, err, heap),
-        "env" => env_cmd::run_env(cx, args, fs, env, &clock, out, err, heap),
-        "home" => env_cmd::run_home(cx, args, fs, env, out, heap),
-        "os" => env_cmd::run_os(cx, args, fs, env, out, heap),
-        "__complete" => shell_assets::complete(cx, args, fs, env, &clock, out, heap),
         _unknown => Err(parse_error_to_cli(bstd::cli::CliError::UnknownSubcommand {
             name: sub,
             suggestion: bstd::cli::suggest_subcommand(&blaze_cli_spec::blaze_app::BLAZE_APP, sub),
@@ -2875,9 +2794,7 @@ fn rpc_error_code(error: &CliError) -> &'static str {
         | CliError::Draw(_)
         | CliError::Lints(_)
         | CliError::Peer(_)
-        | CliError::Env(_)
-        | CliError::Inspect(_)
-        | CliError::ShellAssets(_)
+        | CliError::PackagePicker(_)
         | CliError::Prebuilt(_)
         | CliError::CapSandbox(_)
         | CliError::PgoProfile(_)

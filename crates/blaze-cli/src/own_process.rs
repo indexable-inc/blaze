@@ -94,7 +94,7 @@ use bstd::Deadline;
 use bstd::clock::Clock;
 use bstd::env::VarName;
 use bstd::io::Missing;
-use bstd::map::UnmanagedMap;
+use bstd::cap::Map as CapMap;
 use bstd::mem::Frame;
 use bstd::path::Path;
 use bstd::procs::{
@@ -3871,7 +3871,8 @@ const TIER_PROMOTED: usize = 5;
 /// A single index for tiering and PGO, with sparse storage for promoted code.
 #[blaze::linear]
 struct SymbolTierTable<'id, 't> {
-    index: UnmanagedMap<'id, [u8; 32], u32, BuildKeyHasher>,
+    index: CapMap<[u8; 32], u32, BuildKeyHasher>,
+    _brand: blaze_own::Brand<'id>,
     cols: SymbolTierCols,
     promoted: CapVec<OptPromoted<'t>>,
     // Only the delta from the authenticated base. Keep the full GC root log separately.
@@ -3899,7 +3900,8 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
 
     fn new() -> Self {
         Self {
-            index: UnmanagedMap::with_hasher(BuildKeyHasher::default()),
+            index: CapMap::with_hasher(BuildKeyHasher::default()),
+            _brand: blaze_own::Brand::PHANTOM,
             cols: SymbolTierCols::new(),
             promoted: CapVec::new(),
             opt_bindings: LtHashMap::new(),
@@ -3958,8 +3960,8 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
         let idx = u32::try_from(self.cols.len()).expect("SymbolTierTable row index fits u32");
         with alloc = *alloc.alloc() {
             self.cols.push((sym, SymbolTierFlags::EMPTY, 0, 0, 0, PROMOTED_NONE));
+            self.index.insert(sym, idx);
         }
-        self.index.insert(alloc, sym, idx);
         idx as usize
     }
 
@@ -4183,7 +4185,7 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
 
     #[blaze::consumes]
     fn free(self, alloc: &BrandedAlloc<'id, Alloc<'_>>) {
-        self.index.free(alloc);
+        self.index.drop_with(*alloc.alloc());
         self.cols.drop_with(*alloc.alloc());
         self.promoted.drop_with(*alloc.alloc());
         self.opt_bindings.drop_with(*alloc.alloc());

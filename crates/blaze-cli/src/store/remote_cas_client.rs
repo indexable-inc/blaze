@@ -20,16 +20,16 @@ use blaze_cas::Key as CasKey;
 use blaze_cas::plain::{Lent, Namespace as CasNamespace};
 use blaze_core::Driver;
 use blaze_fetch::delta_sync::{
-    CrossWorktreeSync, DeltaSyncError, DeltaSyncLimits, ReconcileStep, RecordTrust, WorktreeSyncHit,
+    CrossWorktreeSync, DeltaSyncLimits, ReconcileStep, RecordTrust, WorktreeSyncHit,
     WorktreeSyncKind,
 };
 use blaze_fetch::remote_cas::{
     BatchItemStatus, BatchPushItem, BatchRespItem, DEFAULT_FLUSH_WINDOW_MS,
-    DEFAULT_MAX_RECORD_BYTES, FixedOrgId, DeltaKeyResolution, RECONCILE_PATH_SUFFIX, RIBBON_PATH_SUFFIX,
+    DEFAULT_MAX_RECORD_BYTES, DeltaKeyResolution,
     MAX_AUTH_HEADER_BYTES, MAX_BATCH_KEYS, MAX_BATCH_PAYLOAD_BYTES, MAX_OIDC_JWT_BYTES,
     MAX_URL_BYTES, ProducedRecord, PushAuth, PushBatchAck,
     PushEnqueueOutcome, RecordNamespace, RemoteCasAction, RemoteCasError, RemoteCasStats,
-    RemoteCasSync, RemoteCasSyncConfig, VerifiedRemoteRecord, decode_pull_batch_resp,
+    RemoteCasSync, VerifiedRemoteRecord, decode_pull_batch_resp,
     decode_push_batch_resp, encode_pull_batch_req, encode_pull_batch_resp, encode_push_batch_req,
     format_oidc_authorization_header, verify_fetched_record,
 };
@@ -40,7 +40,11 @@ use blaze_own::cap::Vec;
 use blaze_own::{Brand, BrandedAlloc, DropWith, Erased, FixedVec, LinearGuard, with_brand};
 
 use crate::guarded::{Scratch, guard};
-use blaze_text::{Put, Show, Writes};
+use blaze_text::Writes;
+use blaze_tool_rt::auth::{RedactedToken, resolve_opt_in_code_db_auth};
+use blaze_tool_rt::auth::endpoint::{CasMode, RemoteCasClientError, RemoteCasEndpoint};
+#[cfg(test)]
+use blaze_fetch::{delta_sync::DeltaSyncError, remote_cas::{RECONCILE_PATH_SUFFIX, RIBBON_PATH_SUFFIX}};
 
 use crate::CliError;
 use crate::store::plain_place::StoreAlloc;
@@ -81,9 +85,6 @@ const GITHUB_BASE_REF_VAR: &str = "GITHUB_BASE_REF";
 /// GitHub Actions current branch ref fallback for `BootSeedPrefetch`.
 const GITHUB_REF_NAME_VAR: &str = "GITHUB_REF_NAME";
 
-/// Path prefix for checkout-overlapped branch working-set seed packs (`BLZBAT01`).
-pub(crate) const BRANCH_SEED_PATH_PREFIX: &str = "/v1/cas/seed/";
-
 /// Maximum wire size accepted by the Ribbon decoder.
 const MAX_RIBBON_WIRE_BYTES: u64 = 32 * 1024 * 1024 + 24 + 32;
 
@@ -110,241 +111,6 @@ const REMOTE_CAS_TIMEOUT: Duration = Duration::from_secs(30);
 /// Extra mailbox wait slack beyond `REMOTE_CAS_TIMEOUT`.
 #[cfg(feature = "fetch")]
 const REMOTE_CAS_WAIT_SLACK: Duration = Duration::from_secs(5);
-
-/// Operating namespace mode inferred from `--remote-cache <URL>` / `BLAZE_REMOTE_CACHE`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CasMode {
-    /// Read-only public OSS R2 CDN (`https://cdn.pkg.ix.dev/pub/v1/...`).
-    PublicOss,
-    /// Authenticated org-private 1-RTT `BLZBAT01` batch endpoint (`.../orgs/<org_id>`).
-    OrgPrivate { org_id: FixedOrgId },
-}
-
-impl CasMode {
-    /// Converts this mode into the matching [`RecordNamespace`].
-    #[inline]
-    pub(crate) const fn namespace(self) -> RecordNamespace {
-        match self {
-            CasMode::PublicOss => RecordNamespace::PublicOss,
-            CasMode::OrgPrivate { org_id } => RecordNamespace::OrgPrivate { org_id },
-        }
-    }
-
-    /// Optional organization slug when in [`CasMode::OrgPrivate`].
-    #[inline]
-    pub(crate) fn org_id_str(&self) -> Option<&str> {
-        match self {
-            CasMode::PublicOss => None,
-            CasMode::OrgPrivate { org_id } => Some(org_id.as_str()),
-        }
-    }
-}
-
-/// Validated Remote CAS endpoint configuration parsed from `--remote-cache` or `BLAZE_REMOTE_CACHE`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RemoteCasEndpoint {
-    pub(crate) base_url: FixedString<MAX_URL_BYTES>,
-    pub(crate) mode: CasMode,
-}
-
-impl RemoteCasEndpoint {
-    /// Validates and classifies a Remote CAS URL:
-    /// - Requires `https://` (or local loopback `http://127.0.0.1` / `http://localhost` for tests).
-    /// - Rejects control bytes, whitespace, or oversized URLs.
-    /// - Detects `/orgs/<org_id>` for [`CasMode::OrgPrivate`]; otherwise selects [`CasMode::PublicOss`].
-    pub(crate) fn parse(raw_url: &str) -> Result<RemoteCasEndpoint, RemoteCasClientError> {
-        let trimmed = raw_url.trim().trim_end_matches('/');
-        if trimmed.is_empty() || trimmed.len() > MAX_URL_BYTES {
-            return Err(RemoteCasClientError::InvalidCacheUrl);
-        }
-        let scheme_ok = trimmed.starts_with("https://")
-            || trimmed.starts_with("http://127.0.0.1:")
-            || trimmed.starts_with("http://localhost:");
-        if !scheme_ok {
-            return Err(RemoteCasClientError::InvalidCacheUrl);
-        }
-        for &b in trimmed.as_bytes() {
-            if b <= 0x20 || b >= 0x7f {
-                return Err(RemoteCasClientError::InvalidCacheUrl);
-            }
-        }
-
-        let (_, address) = trimmed.split_once("://").ok_or(RemoteCasClientError::InvalidCacheUrl)?;
-        let (authority, path) = address.split_once('/').unwrap_or((address, ""));
-        if authority.is_empty()
-            || !authority.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
-            || path.contains(['?', '#', '\\'])
-        {
-            return Err(RemoteCasClientError::InvalidCacheUrl);
-        }
-        let mut base_url = FixedString::<MAX_URL_BYTES>::new();
-        if base_url.try_push_str(trimmed).is_err() {
-            return Err(RemoteCasClientError::InvalidCacheUrl);
-        }
-
-        let mode = if let Some((_, after_orgs)) = trimmed.split_once("/orgs/") {
-            let slug = after_orgs.split('/').next().unwrap_or("");
-            match RecordNamespace::org_private(slug) {
-                Ok(RecordNamespace::OrgPrivate { org_id }) => CasMode::OrgPrivate { org_id },
-                _ => return Err(RemoteCasClientError::Cas(RemoteCasError::InvalidOrgId)),
-            }
-        } else {
-            CasMode::PublicOss
-        };
-
-        Ok(RemoteCasEndpoint { base_url, mode })
-    }
-
-    /// Extracts the scheme+authority origin (`https://host[:port]`) of `self.base_url`.
-    pub(crate) fn origin_str(&self) -> &str {
-        let base = self.base_url.as_str();
-        let origin_end = base
-            .find("://")
-            .and_then(|scheme_end| {
-                let rest = base.get(scheme_end + 3..)?;
-                match rest.find('/') {
-                    Some(slash) => Some(scheme_end + 3 + slash),
-                    None => Some(base.len()),
-                }
-            })
-            .unwrap_or(base.len());
-        base.get(..origin_end).unwrap_or(base)
-    }
-
-    pub(crate) fn same_namespace_origin(&self, other: &Self) -> bool {
-        self.mode == other.mode && self.origin_str().eq_ignore_ascii_case(other.origin_str())
-    }
-
-    pub(crate) fn ribbon_url(&self) -> Result<FixedString<MAX_URL_BYTES>, RemoteCasClientError> {
-        self.cas_url(RIBBON_PATH_SUFFIX)
-    }
-
-    pub(crate) fn reconcile_url(&self) -> Result<FixedString<MAX_URL_BYTES>, RemoteCasClientError> {
-        self.cas_url(RECONCILE_PATH_SUFFIX)
-    }
-
-    pub(crate) fn batch_url(&self) -> Result<FixedString<MAX_URL_BYTES>, RemoteCasClientError> {
-        self.cas_url("/v1/cas/batch")
-    }
-
-    fn cas_url(&self, suffix: &str) -> Result<FixedString<MAX_URL_BYTES>, RemoteCasClientError> {
-        let mut out = FixedString::<MAX_URL_BYTES>::new();
-        out.str(self.origin_str());
-        if let CasMode::OrgPrivate { org_id } = self.mode {
-            out.str("/orgs/").str(org_id.as_str());
-        }
-        out.str(suffix);
-        if out.is_refused() {
-            return Err(RemoteCasClientError::Cas(RemoteCasError::FormattedTextOverflow));
-        }
-        Ok(out)
-    }
-
-    /// Rewrites a canonical `RemoteCasAction` URL onto this endpoint's configured base URL when a
-    /// custom `--remote-cache` host is configured (preserving the exact path suffix).
-    pub(crate) fn resolve_action_url(
-        &self,
-        action_url: &str,
-    ) -> Result<FixedString<MAX_URL_BYTES>, RemoteCasClientError> {
-        // Extract path after `https://<host>` and rebase onto `self.base_url` origin.
-        let path_start = action_url
-            .find("://")
-            .and_then(|scheme_end| {
-                let rest = action_url.get(scheme_end + 3..)?;
-                let slash = rest.find('/')?;
-                Some(scheme_end + 3 + slash)
-            })
-            .unwrap_or(action_url.len());
-        let path = action_url.get(path_start..).unwrap_or("");
-        let origin = self.origin_str();
-        let mut out = FixedString::<MAX_URL_BYTES>::new();
-        let _ = out.str(origin).str(path);
-        if out.is_refused() {
-            return Err(RemoteCasClientError::Cas(RemoteCasError::FormattedTextOverflow));
-        }
-        Ok(out)
-    }
-
-    fn batch_auth<'a>(
-        &self, namespace: RecordNamespace, url: &str, auth: Option<&'a str>,
-    ) -> Result<Option<&'a str>, RemoteCasClientError> {
-        if namespace == RecordNamespace::PublicOss {
-            return Ok(None);
-        }
-        const PREFIX: &str = "Authorization: Bearer ";
-        if self.mode.namespace() != namespace || !url.starts_with("https://")
-            || !auth.is_some_and(|header| header.strip_prefix(PREFIX).is_some_and(|jwt| !jwt.is_empty()))
-        {
-            return Err(RemoteCasClientError::UnauthenticatedBatch);
-        }
-        Ok(auth)
-    }
-
-    /// Formats the checkout-overlapped branch working-set seed URL (validating every path segment):
-    /// - [`CasMode::OrgPrivate`]: `<origin>/orgs/<org_id>/v1/cas/seed/<repo>/<branch>` (`Route::OrgSeedGet`/`OrgSeedPut`).
-    /// - [`CasMode::PublicOss`]: `<origin>/v1/cas/seed/<owner>/<repo>/<branch>`.
-    pub(crate) fn branch_seed_url(
-        &self,
-        owner: &str,
-        repo: &str,
-        branch: &str,
-    ) -> Result<FixedString<MAX_URL_BYTES>, RemoteCasClientError> {
-        let valid_seg = |s: &str, allow_slash: bool| -> bool {
-            if s.is_empty() || s.contains("..") || s.starts_with('/') || s.ends_with('/') {
-                return false;
-            }
-            for &b in s.as_bytes() {
-                if b <= 0x20 || b >= 0x7f || b == b'\\' || (!allow_slash && b == b'/') {
-                    return false;
-                }
-            }
-            true
-        };
-        if !valid_seg(owner, false) || !valid_seg(repo, false) || !valid_seg(branch, true) {
-            return Err(RemoteCasClientError::InvalidCacheUrl);
-        }
-        let origin = self.origin_str();
-        let mut out = FixedString::<MAX_URL_BYTES>::new();
-        match self.mode {
-            CasMode::OrgPrivate { org_id } => {
-                let _ = out
-                    .str(origin)
-                    .str("/orgs/")
-                    .str(org_id.as_str())
-                    .str(BRANCH_SEED_PATH_PREFIX)
-                    .str(repo)
-                    .str("/")
-                    .str(branch);
-            }
-            CasMode::PublicOss => {
-                let _ = out
-                    .str(origin)
-                    .str(BRANCH_SEED_PATH_PREFIX)
-                    .str(owner)
-                    .str("/")
-                    .str(repo)
-                    .str("/")
-                    .str(branch);
-            }
-        }
-        if out.is_refused() {
-            return Err(RemoteCasClientError::Cas(RemoteCasError::FormattedTextOverflow));
-        }
-        Ok(out)
-    }
-
-    /// Builds the matching [`RemoteCasSyncConfig`] for [`RemoteCasSync::start`].
-    pub(crate) fn sync_config(
-        &self,
-        prefetch_pgo: bool,
-    ) -> Result<RemoteCasSyncConfig, RemoteCasClientError> {
-        let mut cfg = RemoteCasSyncConfig::try_new(self.mode.org_id_str())
-            .map_err(RemoteCasClientError::Cas)?;
-        cfg.prefetch_pgo = prefetch_pgo;
-        cfg.max_record_bytes = DEFAULT_MAX_RECORD_BYTES;
-        Ok(cfg)
-    }
-}
 
 /// Resolves `--remote-cache <URL>` or falls back to `BLAZE_REMOTE_CACHE` from the command env.
 pub(crate) fn resolve_remote_cache_url<'a>(
@@ -387,74 +153,6 @@ impl<'a> OidcEnvCredentials<'a> {
                 Ok(Some(OidcEnvCredentials { request_url: u, request_token: t }))
             }
             _ => Ok(None),
-        }
-    }
-}
-
-/// Typed error produced by the streaming Remote CAS CLI client (zero `core::fmt`).
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RemoteCasClientError {
-    InvalidCacheUrl,
-    Cas(RemoteCasError),
-    HttpStatus { status: u16 },
-    TransportUnavailable,
-    TransportFailed,
-    TransportTimedOut,
-    OidcTokenMalformed,
-    LocalStoreFailed,
-    MissingBatchRecord,
-    UnexpectedBatchResponse,
-    UnauthenticatedBatch,
-    ReconciliationUnavailable,
-    PeerRecordRejected { count: u32, why: DeltaSyncError },
-    AllocFailure,
-}
-
-impl Show for RemoteCasClientError {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        match *self {
-            RemoteCasClientError::InvalidCacheUrl => {
-                out.str("remote cache URL must be a valid https:// endpoint (or loopback http://127.0.0.1:<port>)");
-            }
-            RemoteCasClientError::Cas(ref err) => {
-                out.str("remote CAS refused: ").show(err);
-            }
-            RemoteCasClientError::HttpStatus { status } => {
-                out.str("remote CAS HTTP request refused with status ").int(status);
-            }
-            RemoteCasClientError::TransportUnavailable => {
-                out.str("remote CAS HTTPS transport unavailable (blaze built without `fetch` feature)");
-            }
-            RemoteCasClientError::TransportFailed => {
-                out.str("remote CAS HTTP transport request failed");
-            }
-            RemoteCasClientError::TransportTimedOut => {
-                out.str("remote CAS HTTP request timed out");
-            }
-            RemoteCasClientError::OidcTokenMalformed => {
-                out.str("GitHub Actions OIDC response did not contain a valid JWT `value`");
-            }
-            RemoteCasClientError::LocalStoreFailed => {
-                out.str("local CAS store refused remote cache record read or write");
-            }
-            RemoteCasClientError::MissingBatchRecord => {
-                out.str("local CAS store missing payload for queued delta push record");
-            }
-            RemoteCasClientError::UnexpectedBatchResponse => {
-                out.str("remote CAS batch response keys do not match the request in order");
-            }
-            RemoteCasClientError::UnauthenticatedBatch => {
-                out.str("private CAS batch requires the expected HTTPS organization endpoint and authorization");
-            }
-            RemoteCasClientError::ReconciliationUnavailable => {
-                out.str("remote CAS reconciliation requires an explicit complete local key list and IBLT transport");
-            }
-            RemoteCasClientError::PeerRecordRejected { count, ref why } => {
-                out.str("peer worktree CAS records rejected (").int(count).str("): ").show(why);
-            }
-            RemoteCasClientError::AllocFailure => {
-                out.str("remote CAS client allocation failed");
-            }
         }
     }
 }
@@ -2078,7 +1776,7 @@ impl RemoteCasSession {
     #[expect(clippy::too_many_arguments, reason = "explicit boot capabilities for RemoteCasSession")]
     fn start<'id, A: Allocator>(
         endpoint: RemoteCasEndpoint,
-        bearer_token: Option<crate::auth_command::RedactedToken>,
+        bearer_token: Option<RedactedToken>,
         seed_pack_path: Option<FixedString<512>>,
         peer_worktree_store: Option<FixedString<512>>,
         emit_branch_seed: bool,
@@ -2101,10 +1799,7 @@ impl RemoteCasSession {
         }
         let auth_str = auth_header.as_ref().map(FixedString::as_str);
         let boot_ribbon = BootRibbonPrefetch::start(endpoint, auth_str, offline, heap)?;
-        let boot_seed = if seed_pack_path.is_none()
-            && !offline
-            && let Some(coords) = seed_coords
-        {
+        let boot_seed = if let Some(coords) = seed_coords.filter(|_| seed_pack_path.is_none() && !offline) {
             let seed_auth = ribbon_request_auth(&endpoint, auth_str);
             Some(BootSeedPrefetch::start(
                 endpoint,
@@ -2654,7 +2349,7 @@ pub(crate) fn with_remote_cas_session<R>(
     let Some(url) = resolve_remote_cache_url(flag, env)? else {
         return f(None);
     };
-    let Some(resolved) = crate::auth_command::resolve_opt_in_code_db_auth(cx, fs, env, Some(url), frame)? else {
+    let Some(resolved) = resolve_opt_in_code_db_auth(cx, fs, env, Some(url), frame)? else {
         return f(None);
     };
     let read_seed_path = |var: &str| match crate::env_var(env, var)? {
@@ -2891,10 +2586,10 @@ pub(crate) mod tests {
                     out_buf
                         .try_extend_from_slice(rec.as_slice())
                         .map_err(|_| RemoteCasClientError::AllocFailure)?;
-                    if self.tamper_key == Some(rec.key)
-                        && let Some(first) = out_buf.as_mut_slice().get_mut(start)
-                    {
-                        *first ^= 0x01;
+                    if self.tamper_key == Some(rec.key) {
+                        if let Some(first) = out_buf.as_mut_slice().get_mut(start) {
+                            *first ^= 0x01;
+                        }
                     }
                     return Ok(true);
                 }
@@ -2966,9 +2661,7 @@ pub(crate) mod tests {
                 self.post_pull_calls += 1;
                 let mut tampered_buf = [0u8; 128];
                 let mut tampered_len = 0usize;
-                if let Some(tk) = self.tamper_key
-                    && let Some(rec) = self.find_remote(&tk)
-                {
+                if let Some(rec) = self.tamper_key.and_then(|tk| self.find_remote(&tk)) {
                     tampered_len = rec.len;
                     tampered_buf[..tampered_len].copy_from_slice(rec.as_slice());
                     if tampered_len > 0 {

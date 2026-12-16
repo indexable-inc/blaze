@@ -6,14 +6,13 @@
 
 use core::fmt;
 
-use blaze_cli_spec::blaze_app::BLAZE_APP;
 use blaze_own::cap::String as CapString;
 use blaze_own::{Alloc, Erased, Heap, SharedAlloc, Vec};
 use blaze_report::Severity;
 use blaze_report::frame::{self, Caps, Choice, FixBox, FixOption};
 use bstd::Cx;
 use bstd::args::Args;
-use bstd::cli::{ParseOutcome, parse_in};
+use bstd::cli::ParseOutcome;
 use bstd::data::Int;
 use bstd::entry::Status;
 use bstd::env::Env;
@@ -23,9 +22,9 @@ use bstd::mem::{Bytes, Frame};
 use bstd::out::Out;
 
 use crate::CliError;
-use crate::auth_command::{RedactedToken, resolve_opt_in_code_db_auth};
-use crate::checkout::{Checkout, checkout};
-use crate::guarded::{Guarded, Scratch, format_into, format_scratch, guard};
+use blaze_tool_rt::auth::{RedactedToken, resolve_opt_in_code_db_auth};
+use blaze_tool_rt::checkout::{Checkout, checkout};
+use blaze_tool_rt::guarded::{Guarded, Scratch, format_into, format_scratch, guard};
 
 const MAX_RESPONSE_BYTES: u32 = 8 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
@@ -49,7 +48,6 @@ impl ExecOutputFormat {
         }
     }
 
-    #[cfg(any(feature = "fetch", test))]
     const fn accept_header(self) -> &'static str {
         match self {
             Self::BlazeTab => "text/tab-separated-values",
@@ -116,7 +114,6 @@ struct CodeDbQueryRequest<'a> {
     token: RedactedToken,
 }
 
-#[cfg(any(feature = "fetch", test))]
 impl CodeDbQueryRequest<'_> {
     fn url(&self) -> &str {
         self.url
@@ -130,7 +127,6 @@ impl CodeDbQueryRequest<'_> {
         self.format.accept_header()
     }
 
-    #[cfg(feature = "fetch")]
     fn to_http(&self, alloc: SharedAlloc<'static>) -> Result<blaze_http::Request<'static>, QueryTransportError> {
         use blaze_http::{Method, Request};
         use blaze_own::String;
@@ -173,23 +169,15 @@ impl fmt::Debug for CodeDbQueryRequest<'_> {
 
 #[derive(Clone, Copy, Debug)]
 enum QueryTransportError {
-    #[cfg(any(feature = "fetch", test))]
     RequestFailed,
-    #[cfg(any(feature = "fetch", test))]
     TimedOut,
-    #[cfg(not(feature = "fetch"))]
-    FetchUnavailable,
 }
 
 impl fmt::Display for QueryTransportError {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            #[cfg(any(feature = "fetch", test))]
             Self::RequestFailed => out.write_str("could not complete the Code DB request"),
-            #[cfg(any(feature = "fetch", test))]
             Self::TimedOut => out.write_str("Code DB request timed out"),
-            #[cfg(not(feature = "fetch"))]
-            Self::FetchUnavailable => out.write_str("this Blaze binary was built without HTTP fetch support"),
         }
     }
 }
@@ -198,11 +186,9 @@ impl fmt::Display for QueryTransportError {
 enum ResponseWireFormat {
     BlazeTab,
     Json,
-    #[cfg(any(feature = "fetch", test))]
     Other,
 }
 
-#[cfg(any(feature = "fetch", test))]
 fn classify_response_headers<S: AsRef<str>>(headers: &[(S, S)]) -> ResponseWireFormat {
     let mut content_type: Option<&str> = None;
     let mut blaze_format: Option<&str> = None;
@@ -287,7 +273,6 @@ impl QueryStdin for HostQueryStdin {
 }
 
 struct HttpCodeDbQueryTransport {
-    #[cfg(feature = "fetch")]
     heap: &'static Heap,
 }
 
@@ -297,40 +282,32 @@ impl CodeDbQueryTransport for HttpCodeDbQueryTransport {
         cx: &Cx,
         request: &CodeDbQueryRequest<'_>,
     ) -> Result<CodeDbHttpResponse, QueryTransportError> {
-        #[cfg(not(feature = "fetch"))]
-        {
-            let _ = (cx, &request.url, &request.body, request.format);
-            Err(QueryTransportError::FetchUnavailable)
-        }
-        #[cfg(feature = "fetch")]
-        {
-            use blaze_http::driver::{Fetched, Handle};
-            use blaze_http::{Client, Config, ConfigOpts};
-            use core::time::Duration;
+        use blaze_http::driver::{Fetched, Handle};
+        use blaze_http::{Client, Config, ConfigOpts};
+        use core::time::Duration;
 
-            const TIMEOUT: Duration = Duration::from_secs(30);
-            let failed = QueryTransportError::RequestFailed;
-            let bound = cx.bound();
-            let timeout = bound.remaining(TIMEOUT).map_err(|_| QueryTransportError::TimedOut)?;
-            let shared = self.heap.shared();
-            let wire = request.to_http(shared)?;
-            let places = blaze_http::roots::Places { cert_file: None, cert_dir: None };
-            let tls = blaze_http::roots::system(places, self.heap.alloc()).map_err(|_| failed)?;
-            let mut config = Config::new(ConfigOpts { tls, user_agent: "blaze-query", timeout, alloc: shared });
-            config.redirects = 0;
-            let handle = Handle::spawn(Client::new(config), 1).map_err(|_| failed)?;
-            let (tx, rx) = blaze_core::chan::unbounded();
-            handle.fetch(wire, timeout, 0, &tx);
-            drop(tx);
-            let wait = bound.remaining(TIMEOUT).map_err(|_| QueryTransportError::TimedOut)?;
-            match blaze_http::mailbox::answer("Code DB query", &rx, wait) {
-                Ok(Some((0, Fetched::Answered { status, headers, body, .. }))) => {
-                    let wire_format = classify_response_headers(headers.as_slice());
-                    Ok(CodeDbHttpResponse { status, wire_format, body })
-                }
-                Ok(Some((0, Fetched::TimedOut))) | Err(_) => Err(QueryTransportError::TimedOut),
-                Ok(_) => Err(failed),
+        const TIMEOUT: Duration = Duration::from_secs(30);
+        let failed = QueryTransportError::RequestFailed;
+        let bound = cx.bound();
+        let timeout = bound.remaining(TIMEOUT).map_err(|_| QueryTransportError::TimedOut)?;
+        let shared = self.heap.shared();
+        let wire = request.to_http(shared)?;
+        let places = blaze_http::roots::Places { cert_file: None, cert_dir: None };
+        let tls = blaze_http::roots::system(places, self.heap.alloc()).map_err(|_| failed)?;
+        let mut config = Config::new(ConfigOpts { tls, user_agent: "blaze-query", timeout, alloc: shared });
+        config.redirects = 0;
+        let handle = Handle::spawn(Client::new(config), 1).map_err(|_| failed)?;
+        let (tx, rx) = blaze_core::chan::unbounded();
+        handle.fetch(wire, timeout, 0, &tx);
+        drop(tx);
+        let wait = bound.remaining(TIMEOUT).map_err(|_| QueryTransportError::TimedOut)?;
+        match blaze_http::mailbox::answer("Code DB query", &rx, wait) {
+            Ok(Some((0, Fetched::Answered { status, headers, body, .. }))) => {
+                let wire_format = classify_response_headers(headers.as_slice());
+                Ok(CodeDbHttpResponse { status, wire_format, body })
             }
+            Ok(Some((0, Fetched::TimedOut))) | Err(_) => Err(QueryTransportError::TimedOut),
+            Ok(_) => Err(failed),
         }
     }
 }
@@ -707,7 +684,7 @@ fn read_script_file(
 }
 
 fn login_fix(cx: &Cx, out: &Out, caps: Caps, alloc: Alloc<'_>) -> Result<Status, CliError> {
-    let mut rendered = crate::guarded::guard(blaze_own::cap::String::new(), alloc);
+    let mut rendered = blaze_tool_rt::guarded::guard(blaze_own::cap::String::new(), alloc);
     with alloc = alloc {
         frame::message(
             &mut rendered.0,
@@ -752,12 +729,7 @@ pub(crate) fn command(
     out: &Out,
     heap: &'static Heap,
 ) -> Result<Status, CliError> {
-    #[cfg(not(feature = "fetch"))]
-    let _ = heap;
-    let mut transport = HttpCodeDbQueryTransport {
-        #[cfg(feature = "fetch")]
-        heap,
-    };
+    let mut transport = HttpCodeDbQueryTransport { heap };
     let mut stdin = HostQueryStdin;
     command_with_transport_and_stdin(cx, args, fs, env, out, &mut transport, &mut stdin)
 }
@@ -774,21 +746,16 @@ fn command_with_transport_and_stdin(
     let frame = cx.frame();
     let erased = Erased::new(frame);
     let alloc = erased.handle();
-    let argv = with alloc = alloc {
-        let mut argv = Scratch::with_capacity(args.len().saturating_sub(1));
-        argv.extend_from_iter(args.each().skip(1));
-        argv
-    };
-    let parsed = match parse_in(&BLAZE_APP, argv.as_slice(), alloc) {
+    let parsed = match blaze_tool_rt::entry::parse::<crate::AuthError>(args, alloc) {
         Ok(ParseOutcome::Matched(matched)) => matched,
         Ok(ParseOutcome::Help { .. } | ParseOutcome::Version { .. }) => return Ok(Status::OK),
         Err(_) => return Err(CliError::Usage("invalid blaze query arguments; see blaze query --help")),
     };
-    let Some(resolved) = resolve_opt_in_code_db_auth(cx, fs, env, None, frame)? else {
-        return login_fix(cx, out, crate::print::report_caps(env, out, Choice::Auto)?, alloc);
+    let Some(resolved) = resolve_opt_in_code_db_auth(cx, fs, env, None, frame).map_err(CliError::Tool)? else {
+        return login_fix(cx, out, blaze_tool_rt::entry::report_caps(env, out, Choice::Auto)?, alloc);
     };
     let (Some(org), Some(token)) = (resolved.endpoint.mode.org_id_str(), resolved.bearer_token) else {
-        return login_fix(cx, out, crate::print::report_caps(env, out, Choice::Auto)?, alloc);
+        return login_fix(cx, out, blaze_tool_rt::entry::report_caps(env, out, Choice::Auto)?, alloc);
     };
     let origin = resolved.endpoint.origin_str();
     if !origin.starts_with("https://") {
@@ -848,25 +815,19 @@ fn command_with_transport_and_stdin(
     let fuel = parsed
         .opt_parse::<u64>("fuel")
         .map_err(|_| CliError::Usage("blaze query: --fuel must be an integer between 1 and 100000"))?;
-    if let Some(limit) = fuel
-        && (limit == 0 || limit > MAX_EXEC_FUEL)
-    {
+    if fuel.is_some_and(|limit| limit == 0 || limit > MAX_EXEC_FUEL) {
         return Err(CliError::Usage(
             "blaze query: --fuel must be an integer between 1 and 100000",
         ));
     }
 
     let branch = parsed.opt("branch");
-    if let Some(name) = branch
-        && !is_valid_branch_name(name)
-    {
+    if branch.is_some_and(|name| !is_valid_branch_name(name)) {
         return Err(CliError::Usage("blaze query: invalid --branch name"));
     }
 
     let snap_id = parsed.opt("snap-id");
-    if let Some(hex) = snap_id
-        && !is_valid_snap_id(hex)
-    {
+    if snap_id.is_some_and(|hex| !is_valid_snap_id(hex)) {
         return Err(CliError::Usage(
             "blaze query: --snap-id must be a non-zero 64-character hex BLAKE3 digest",
         ));

@@ -1,21 +1,19 @@
 //! Transparent `git`-style sibling tool dispatcher for lean core `blaze`.
 //!
-//! Heavy optional subcommands (`prove`, `repl`/`eval`, `mcp`, `codemod`, `deploy`) live in
-//! dedicated lean workspace binary crates (`blaze-tool-*`) sharing the exact same workspace
-//! libraries with zero code duplication. When invoked via `blaze <subcmd> ...`, core `blaze`
-//! locates `blaze-<tool>` beside `current_exe()` or in `$BLAZE_HOME/bin` (`~/.blaze/bin`),
-//! forwards all arguments/stdio/exit status cleanly (`exec` on Unix, inherited child spawn on
-//! Windows), and fails loudly with a crisp `FixBox` build command when absent (Rule 3).
+//! Resolve beside the current executable, then in the Blaze home bin directory, then on PATH.
+//! Known workspace commands retain their command word (for aliases) and get a build hint on a
+//! miss. External commands see only their own arguments and preserve parser diagnostics on a miss.
 
 #![blaze::host_glue]
 
 use std::process::{Command, Stdio};
 
-use blaze_own::{Alloc, Erased, Heap};
+use blaze_own::{Alloc, Heap};
 use blaze_report::frame::{Caps, Choice};
 use blaze_report::frame::plain::View;
 pub(crate) use blaze_tool_rt::sibling::{
-    MissingTool, SiblingTool, forwarded_args, render_missing_tool_fix_box, resolve_tool_with,
+    Forwarding, MissingTool, SiblingTool, forwarded_args, render_missing_tool_fix_box,
+    resolve_external_with, resolve_tool_with, valid_subcommand,
 };
 use bstd::Cx;
 use bstd::args::Args;
@@ -24,61 +22,105 @@ use bstd::env::Env;
 use bstd::out::Out;
 
 use crate::CliError;
-use crate::guarded::Scratch;
 
 #[cfg(windows)]
 const EXE_SUFFIX: &str = ".exe";
 #[cfg(not(windows))]
 const EXE_SUFFIX: &str = "";
 
-enum ToolEnvIgnore {
-    InvalidHomeVar,
+struct ToolSearch<'a> {
+    exe: std::path::PathBuf,
+    blaze_home: Option<&'a str>,
+    user_home: Option<&'a str>,
+    path_env: Option<&'a str>,
 }
 
-impl bstd::error::Why for ToolEnvIgnore {
-    fn id(self) -> &'static str {
-        match self {
-            ToolEnvIgnore::InvalidHomeVar => {
-                "invalid-home-var: malformed BLAZE_HOME/HOME env var is skipped while probing sibling tool paths"
-            }
-        }
+impl<'a> ToolSearch<'a> {
+    fn read(env: Option<&'a Env>) -> Result<Self, CliError> {
+        let exe = std::env::current_exe().map_err(|error| {
+            CliError::UsageText(crate::format_usage_text(&format_args!("locating blaze for sibling lookup: {error}")))
+        })?;
+        let blaze_home = crate::blaze_home(env)?;
+        let user_home = if blaze_home.is_none() { crate::user_home(env)? } else { None };
+        Ok(Self { exe, blaze_home, user_home, path_env: crate::env_var(env, "PATH")? })
+    }
+
+    fn exe_path(&self) -> Result<&str, CliError> {
+        self.exe.to_str().ok_or(CliError::Text { what: "blaze executable path is not UTF-8 during sibling lookup" })
+    }
+
+    fn known<'b>(&self, tool: SiblingTool, alloc: Alloc<'b>) -> Result<Result<Command, MissingTool<'b>>, CliError> {
+        Ok(resolve_tool_with(
+            tool,
+            Some(self.exe_path()?),
+            self.blaze_home,
+            self.user_home,
+            self.path_env,
+            EXE_SUFFIX,
+            executable,
+            alloc,
+        ).map(|path| Command::new(path.as_str())))
     }
 }
 
-/// Builds a command for `tool` by searching `[current_exe_dir, $BLAZE_HOME/bin]`,
-/// returning a typed [`MissingTool`] carrying the exact build command and searched paths when absent.
-pub(crate) fn resolve_sibling_tool<'a>(
-    tool: SiblingTool,
-    env: Option<&Env>,
-    alloc: Alloc<'a>,
-) -> Result<Command, MissingTool<'a>> {
-    let exe_owned = std::env::current_exe().ok();
-    let exe_str = exe_owned.as_ref().and_then(|p| p.to_str());
-    let bh = match crate::blaze_home(env) {
-        Ok(v) => v,
-        Err(err) => {
-            bstd::error::ignored(err, ToolEnvIgnore::InvalidHomeVar);
-            None
-        }
+/// Skip directories and non-executable files. On a probe error other than absence, try the
+/// exact path so exec/spawn reports the OS refusal instead of running a lower-priority tool.
+fn executable(candidate: &str) -> bool {
+    let metadata = match std::fs::metadata(candidate) {
+        Ok(metadata) => metadata,
+        Err(error) => return !matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory),
     };
-    let uh = match crate::user_home(env) {
-        Ok(v) => v,
-        Err(err) => {
-            bstd::error::ignored(err, ToolEnvIgnore::InvalidHomeVar);
-            None
-        }
-    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
 
-    resolve_tool_with(
-        tool,
-        exe_str,
-        bh,
-        uh,
+pub(crate) fn dispatch_external(
+    cx: &Cx,
+    args: &Args,
+    env: Option<&Env>,
+    err: &Out,
+    heap: &'static Heap,
+) -> Result<Option<Status>, CliError> {
+    let Some(sub) = args.get(1).filter(|word| valid_subcommand(word)) else {
+        return Ok(None);
+    };
+    let search = ToolSearch::read(env)?;
+    let path = match resolve_external_with(
+        sub,
+        Some(search.exe_path()?),
+        search.blaze_home,
+        search.user_home,
+        search.path_env,
         EXE_SUFFIX,
-        |candidate| std::path::Path::new(candidate).is_file(),
-        alloc,
-    )
-    .map(|path| Command::new(path.as_str()))
+        executable,
+        heap.alloc(),
+    ) {
+        Ok(path) => path,
+        Err(searched) => {
+            let unknown = bstd::cli::CliError::UnknownSubcommand {
+                name: sub,
+                suggestion: bstd::cli::suggest_subcommand(&blaze_cli_spec::blaze_app::BLAZE_APP, sub),
+            };
+            bstd::cli::write_error(cx, err, env, &blaze_cli_spec::blaze_app::BLAZE_APP, &[sub], &unknown)?;
+            err.line(cx, format_args!(
+                "`blaze-{sub}` was not found beside `blaze`, in the Blaze home bin directory or on PATH{searched}"
+            ))?;
+            return Ok(Some(Status::FAILED));
+        }
+    };
+    let mut cmd = Command::new(path.as_str());
+    cmd.args(forwarded_args(args.each(), Forwarding::External));
+    exec_or_spawn_inherited(cx, cmd, err).map(Some)
 }
 
 /// Prints a typed missing-tool refusal and crisp copy-paste `FixBox` to `err`.
@@ -111,7 +153,7 @@ pub(crate) fn dispatch_sibling_tool(
     heap: &'static Heap,
 ) -> Result<Status, CliError> {
     let alloc = heap.alloc();
-    let cmd = match resolve_sibling_tool(tool, env, alloc) {
+    let mut cmd = match ToolSearch::read(env)?.known(tool, alloc)? {
         Ok(cmd) => cmd,
         Err(missing) => {
             emit_missing_tool(cx, err, &missing, alloc)?;
@@ -119,24 +161,15 @@ pub(crate) fn dispatch_sibling_tool(
         }
     };
 
-    let erased = Erased::new(cx.frame());
-    let raw = with alloc = erased.handle() {
-        let mut raw = Scratch::with_capacity(args.len());
-        raw.extend_from_iter(args.each());
-        raw
-    };
-    let fwd = forwarded_args(raw.as_slice(), alloc);
-    exec_or_spawn_inherited(cx, cmd, fwd.as_slice(), err)
+    cmd.args(forwarded_args(args.each(), Forwarding::Workspace));
+    exec_or_spawn_inherited(cx, cmd, err)
 }
 
 fn exec_or_spawn_inherited(
     cx: &Cx,
     mut cmd: Command,
-    fwd_args: &[&str],
     err: &Out,
 ) -> Result<Status, CliError> {
-    cmd.args(fwd_args);
-
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
@@ -155,10 +188,14 @@ fn exec_or_spawn_inherited(
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
         match cmd.status() {
-            Ok(status) => {
-                let code = status.code().unwrap_or(1);
-                Ok(Status(u8::try_from(code.clamp(0, 255)).unwrap_or(1)))
-            }
+            Ok(status) => match status.code() {
+                Some(code) => match u8::try_from(code) {
+                    Ok(byte) => Ok(Status(byte)),
+                    // Windows process codes have 32 bits, whereas bstd Status has eight.
+                    Err(_) => std::process::exit(code),
+                },
+                None => Err(CliError::Text { what: "sibling process ended without an exit code" }),
+            },
             Err(spawn_err) => {
                 let bin_path = cmd.get_program().to_string_lossy();
                 err.line(
@@ -199,7 +236,7 @@ pub(crate) fn run_check_verify_hook(
     }
 
     let alloc = heap.alloc();
-    let mut cmd = match resolve_sibling_tool(SiblingTool::Prove, env, alloc) {
+    let mut cmd = match ToolSearch::read(env)?.known(SiblingTool::Prove, alloc)? {
         Ok(cmd) => cmd,
         Err(missing) => {
             if explicit_verify {
@@ -272,6 +309,7 @@ mod tests {
             Some("/opt/blaze/bin/blaze"),
             Some("/var/blaze-home"),
             Some("/Users/dev"),
+            Some("/opt/blaze/bin:/other"),
             "",
             |p| p == "/opt/blaze/bin/blaze-prove" || p == "/var/blaze-home/bin/blaze-prove",
             alloc,
@@ -284,17 +322,23 @@ mod tests {
             Some("/opt/blaze/bin/blaze"),
             Some("/var/blaze-home"),
             Some("/Users/dev"),
+            Some("/opt/blaze/bin:/other"),
             "",
-            |p| p == "/var/blaze-home/bin/blaze-prove",
+            |p| p == "/var/blaze-home/bin/blaze-prove" || p == "/other/blaze-prove",
             alloc,
         )
         .expect("should fall back to BLAZE_HOME/bin when absent beside exe");
         assert_eq!(from_home.as_str(), "/var/blaze-home/bin/blaze-prove");
+
+        let from_path = resolve_tool_with(
+            SiblingTool::Prove, Some("/out/blaze"), None, Some("/home"), Some("/other:/last"), "",
+            |p| p == "/other/blaze-prove" || p == "/last/blaze-prove", alloc,
+        ).expect("first PATH entry");
+        assert_eq!(from_path.as_str(), "/other/blaze-prove");
     }
 
     #[test]
     fn preserves_all_forwarded_args_verbatim() {
-        let alloc = blaze_own::testing::heap().alloc();
         let raw = [
             "blaze",
             "prove",
@@ -305,28 +349,76 @@ mod tests {
             "--",
             "extra",
         ];
-        let fwd = forwarded_args(&raw, alloc);
-        assert_eq!(
-            fwd.as_slice(),
-            &["prove", "--fuel", "4096", "--view=json", "crates/foo/src/lib.rs", "--", "extra"]
-        );
+        assert!(forwarded_args(raw.into_iter(), Forwarding::Workspace).eq(raw[1..].iter().copied()));
+        assert!(forwarded_args(raw.into_iter(), Forwarding::External).eq(raw[2..].iter().copied()));
+    }
+
+    #[test]
+    fn only_valid_unregistered_names_can_reach_external_dispatch() {
+        use blaze_cli_spec::blaze_app::BLAZE_APP;
+        for spec in BLAZE_APP.subcommands {
+            assert!(!crate::external_candidate(spec.name));
+            for &alias in spec.aliases {
+                assert!(!crate::external_candidate(alias));
+            }
+        }
+        for renamed in BLAZE_APP.renamed {
+            assert!(!crate::external_candidate(renamed.old));
+        }
+        for sub in ["", "../foo", "--foo", "help", "status", "daemon"] {
+            assert!(!crate::external_candidate(sub));
+        }
+        let raw = ["blaze", "third_party-2", "--no-daemon", "--", "a b"];
+        assert!(crate::external_candidate(raw[1]));
+        let alloc = blaze_own::testing::heap().shared();
+        let args = Args::from_list(bstd::args::ArgList::from_slices_in(&raw, alloc));
+        let (args, local) = crate::transport_args(args, alloc);
+        assert!(local);
+        assert!(forwarded_args(args.each(), Forwarding::External).eq(raw[2..].iter().copied()));
+    }
+
+    #[test]
+    fn external_path_miss_reports_all_candidates_and_rejects_invalid_tokens() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for sub in ["../foo", "--foo", "", "external-ok"] {
+            let searched = resolve_external_with(
+                sub, Some("/out/blaze"), Some("/home"), None, Some("/bin:/out:/bin::"), "", |_| false, alloc,
+            ).expect_err("no match");
+            if sub == "external-ok" {
+                assert_eq!(searched.paths.len(), 3);
+                assert_eq!(searched.paths[2].as_str(), "/bin/blaze-external-ok");
+            } else {
+                assert!(searched.paths.is_empty());
+            }
+        }
     }
 
     #[test]
     fn returns_typed_missing_tool_with_exact_build_command_when_absent() {
         let alloc = blaze_own::testing::heap().alloc();
-        for &(tool, expected_bin, expected_pkg, expected_cmd) in &[
-            (SiblingTool::Prove, "blaze-prove", "blaze-tool-prove", "blaze build -p blaze-tool-prove"),
-            (SiblingTool::Repl, "blaze-repl", "blaze-tool-repl", "blaze build -p blaze-tool-repl"),
-            (SiblingTool::Mcp, "blaze-mcp", "blaze-tool-mcp", "blaze build -p blaze-tool-mcp"),
-            (SiblingTool::Codemod, "blaze-codemod", "blaze-tool-codemod", "blaze build -p blaze-tool-codemod"),
-            (SiblingTool::Deploy, "blaze-deploy", "blaze-tool-deploy", "blaze build -p blaze-tool-deploy"),
-        ] {
+        for &tool in SiblingTool::ALL {
+            let spec = blaze_cli_spec::blaze_app::find_subcommand(tool.subcommand())
+                .expect("workspace tool must have a registered CLI spec");
+            assert_eq!(SiblingTool::from_subcommand(spec.name), Some(tool));
+            let package = match spec.name {
+                "env" | "home" | "os" | "update" => "env",
+                "login" | "logout" | "query" => "query",
+                "man" | "completions" | "__complete" => "shell",
+                name => name,
+            };
+            let expected_bin = crate::guarded::format_scratch(alloc, format_args!("blaze-{}", spec.name));
+            let expected_pkg = crate::guarded::format_scratch(alloc, format_args!("blaze-tool-{package}"));
+            let expected_cmd = if matches!(package, "env" | "shell" | "query") {
+                crate::guarded::format_scratch(alloc, format_args!("blaze build -p blaze-tool-{package} --bin {}", expected_bin.as_str()))
+            } else {
+                crate::guarded::format_scratch(alloc, format_args!("blaze build -p blaze-tool-{package}"))
+            };
             let missing = resolve_tool_with(
                 tool,
                 Some("/tmp/nonexistent/blaze"),
                 None,
                 Some("/Users/dev"),
+                Some("/opt/blaze/bin:/other"),
                 "",
                 |_| false,
                 alloc,
@@ -334,11 +426,13 @@ mod tests {
             .expect_err("absent tool must return MissingTool");
 
             assert_eq!(missing.tool, tool);
-            assert_eq!(missing.binary_name(), expected_bin);
-            assert_eq!(missing.package_name(), expected_pkg);
-            assert_eq!(missing.build_command(), expected_cmd);
-            assert_eq!(missing.searched.len(), 2);
+            assert_eq!(missing.binary_name(), expected_bin.as_str());
+            assert_eq!(missing.package_name(), expected_pkg.as_str());
+            assert_eq!(missing.build_command(), expected_cmd.as_str());
+            assert_eq!(missing.searched.len(), 4);
 
+            let expected_bin = expected_bin.as_str();
+            let expected_cmd = expected_cmd.as_str();
             let rendered = render_missing_tool_fix_box(&missing, Caps::LINES, alloc);
             assert!(
                 rendered.as_str().contains(expected_cmd),
@@ -357,7 +451,7 @@ mod tests {
         assert_eq!(SiblingTool::from_subcommand("codemod"), Some(SiblingTool::Codemod));
         assert_eq!(SiblingTool::from_subcommand("deploy"), Some(SiblingTool::Deploy));
 
-        for core_cmd in ["check", "build", "run", "test", "gc", "self", "store", "why", "explain", "prof", "jit-exec", "rpc"] {
+        for core_cmd in ["check", "build", "run", "test", "gc", "self", "store", "why", "explain", "profile", "jit-exec", "rpc"] {
             assert_eq!(SiblingTool::from_subcommand(core_cmd), None, "`{core_cmd}` must remain in core blaze");
         }
     }

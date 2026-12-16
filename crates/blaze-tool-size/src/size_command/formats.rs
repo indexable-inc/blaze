@@ -1,14 +1,13 @@
 //! Bounds-checked, read-only decoding of little-endian executable formats.
 
-use blaze_ladder::Covariant;
 use blaze_own::Alloc;
 use blaze_own::cap::String;
 
-use crate::guarded::{Guarded, Scratch, format_into, guard};
+use blaze_tool_rt::guarded::{Guarded, Scratch, format_into, guard};
 
 use super::{Format, Row, SizeReport, demangle::demangle};
 
-pub(super) fn analyze<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<Covariant<'a, SizeReport>> {
+pub(super) fn analyze<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<Guarded<'a, SizeReport>> {
     let total = u64::try_from(bytes.len()).ok()?;
     with alloc = alloc {
         if bytes.starts_with(&0xfeedfacfu32.to_le_bytes()) {
@@ -92,16 +91,16 @@ fn rows<'a>(
     format: Format,
     mut sections: Scratch<'a, Section<'a>>,
     mut symbols: Scratch<'a, Symbol<'_>>,
-) -> Option<Covariant<'a, SizeReport>> using alloc: Alloc<'a> {
+) -> Option<Guarded<'a, SizeReport>> using alloc: Alloc<'a> {
     // Keep aliases, but give each the extent to the next distinct address. For an ELF
     // symbol appearing in two tables, prefer the row with the larger declared size.
     symbols.sort_unstable_by(|a, b| {
         (a.section, a.address, a.name).cmp(&(b.section, b.address, b.name))
             .then_with(|| b.size.cmp(&a.size))
     });
-    crate::engine_listing_record::dedup_sorted_by_key(&mut symbols, |s| (s.section, s.address, s.name));
+    blaze_tool_rt::guarded::dedup_sorted_by_key(&mut symbols, |s| (s.section, s.address, s.name));
     let mut report = SizeReport::new(total, format, alloc);
-    report.symbols.reserve(symbols.len());
+    report.0.symbols.reserve(symbols.len());
     for section_symbols in symbols.chunk_by(|a, b| a.section == b.section) {
         let section = sections.get(section_symbols.first()?.section)?;
         let mut aliases = section_symbols.chunk_by(|a, b| a.address == b.address).peekable();
@@ -115,7 +114,7 @@ fn rows<'a>(
                     Ok(name) => demangle(name, alloc),
                     Err(_) => display_name(symbol.name),
                 };
-                report.symbols.push(Row {
+                report.0.symbols.push(Row {
                     section: String::from_str(section.name.0.as_str()),
                     name: name.dismiss().0,
                     bytes: symbol.size.unwrap_or_else(|| end.saturating_sub(symbol.address)),
@@ -123,10 +122,10 @@ fn rows<'a>(
             }
         }
     }
-    report.sections.reserve(sections.len());
+    report.0.sections.reserve(sections.len());
     sections.reverse();
     while let Some(section) = sections.pop() {
-        report.sections.push(Row {
+        report.0.sections.push(Row {
             name: section.name.dismiss().0,
             section: String::new(),
             bytes: section.size,
@@ -135,7 +134,7 @@ fn rows<'a>(
     Some(report)
 }
 
-fn macho<'a>(bytes: &[u8], total: u64) -> Option<Covariant<'a, SizeReport>> using alloc: Alloc<'a> {
+fn macho<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using alloc: Alloc<'a> {
     const LC_SEGMENT_64: u32 = 0x19;
     const LC_SYMTAB: u32 = 0x02;
     let count = index(le32(bytes, 16)?)?;
@@ -206,7 +205,7 @@ fn macho<'a>(bytes: &[u8], total: u64) -> Option<Covariant<'a, SizeReport>> usin
     rows(total, Format::MachO, sections, symbols)
 }
 
-fn elf<'a>(bytes: &[u8], total: u64) -> Option<Covariant<'a, SizeReport>> using alloc: Alloc<'a> {
+fn elf<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using alloc: Alloc<'a> {
     const SHT_SYMTAB: u32 = 2;
     const SHT_STRTAB: u32 = 3;
     const SHT_NOBITS: u32 = 8;
@@ -323,7 +322,7 @@ fn elf<'a>(bytes: &[u8], total: u64) -> Option<Covariant<'a, SizeReport>> using 
     rows(total, Format::Elf, sections, symbols)
 }
 
-fn pe<'a>(bytes: &[u8], total: u64) -> Option<Covariant<'a, SizeReport>> using alloc: Alloc<'a> {
+fn pe<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using alloc: Alloc<'a> {
     let signature = index(le32(bytes, 0x3c)?)?;
     if signature < 64 || span(bytes, signature, 4)? != b"PE\0\0" {
         return None;
@@ -498,13 +497,13 @@ mod tests {
         }
 
         let report = analyze(&bytes, erased.handle()).expect("Mach-O");
-        assert!(matches!(report.format, Format::MachO));
-        assert_eq!(report.sections.len(), 1);
-        assert_eq!(report.sections[0].name.as_str(), "__TEXT,__text");
-        assert_eq!(report.sections[0].bytes, 24);
-        assert_eq!(report.symbols.len(), 2);
-        assert_eq!((report.symbols[0].name.as_str(), report.symbols[0].bytes), ("_a", 9));
-        assert_eq!((report.symbols[1].name.as_str(), report.symbols[1].bytes), ("_b", 15));
+        assert!(matches!(report.0.format, Format::MachO));
+        assert_eq!(report.0.sections.len(), 1);
+        assert_eq!(report.0.sections[0].name.as_str(), "__TEXT,__text");
+        assert_eq!(report.0.sections[0].bytes, 24);
+        assert_eq!(report.0.symbols.len(), 2);
+        assert_eq!((report.0.symbols[0].name.as_str(), report.0.symbols[0].bytes), ("_a", 9));
+        assert_eq!((report.0.symbols[1].name.as_str(), report.0.symbols[1].bytes), ("_b", 15));
         assert!(analyze(&bytes[..bytes.len() - 1], erased.handle()).is_none());
         put32(&mut bytes, 36, 0);
         assert!(analyze(&bytes, erased.handle()).is_none());
@@ -553,12 +552,12 @@ mod tests {
         }
 
         let report = analyze(&bytes, erased.handle()).expect("ELF");
-        assert!(matches!(report.format, Format::Elf));
-        assert_eq!(report.sections.len(), 4);
-        assert_eq!((report.sections[0].name.as_str(), report.sections[0].bytes), (".text", 24));
-        assert_eq!(report.symbols.len(), 2);
-        assert_eq!((report.symbols[0].name.as_str(), report.symbols[0].bytes), ("alpha", 6));
-        assert_eq!((report.symbols[1].name.as_str(), report.symbols[1].bytes), ("beta", 9));
+        assert!(matches!(report.0.format, Format::Elf));
+        assert_eq!(report.0.sections.len(), 4);
+        assert_eq!((report.0.sections[0].name.as_str(), report.0.sections[0].bytes), (".text", 24));
+        assert_eq!(report.0.symbols.len(), 2);
+        assert_eq!((report.0.symbols[0].name.as_str(), report.0.symbols[0].bytes), ("alpha", 6));
+        assert_eq!((report.0.symbols[1].name.as_str(), report.0.symbols[1].bytes), ("beta", 9));
         assert!(analyze(&bytes[..bytes.len() - 1], erased.handle()).is_none());
         put32(&mut bytes, 296, 5);
         assert!(analyze(&bytes, erased.handle()).is_none());
@@ -611,12 +610,12 @@ mod tests {
         put(&mut bytes, 1082, b"long_symbol\0");
 
         let report = analyze(&bytes, erased.handle()).expect("PE32+");
-        assert!(matches!(report.format, Format::Pe32Plus));
-        assert_eq!(report.sections.len(), 1);
-        assert_eq!((report.sections[0].name.as_str(), report.sections[0].bytes), (".text", 24));
-        assert_eq!(report.symbols.len(), 2);
-        assert_eq!((report.symbols[0].name.as_str(), report.symbols[0].bytes), ("long_symbol", 5));
-        assert_eq!((report.symbols[1].name.as_str(), report.symbols[1].bytes), ("tail", 16));
+        assert!(matches!(report.0.format, Format::Pe32Plus));
+        assert_eq!(report.0.sections.len(), 1);
+        assert_eq!((report.0.sections[0].name.as_str(), report.0.sections[0].bytes), (".text", 24));
+        assert_eq!(report.0.symbols.len(), 2);
+        assert_eq!((report.0.symbols[0].name.as_str(), report.0.symbols[0].bytes), ("long_symbol", 5));
+        assert_eq!((report.0.symbols[1].name.as_str(), report.0.symbols[1].bytes), ("tail", 16));
         assert!(analyze(&bytes[..bytes.len() - 1], erased.handle()).is_none());
         bytes[1041] = 3;
         assert!(analyze(&bytes, erased.handle()).is_none());
