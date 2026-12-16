@@ -981,6 +981,80 @@ const _: () = {
     assert!(core::mem::size_of::<MOp>() <= 40);
 };
 
+/// How AArch64 encodes `base ± off` for a frame offset `off` (any `u32`): the one home of that
+/// split, taken by misel's pre-RA `SP + off` addresses, its prologue/epilogue `SP` adjustments,
+/// far saves and incoming-argument loads, and mra's far spill slots. A frame of any size is
+/// addressed; nothing refuses a function for its frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum FrameOffForm {
+    /// `add dst, base, #lo` (`off < 4096`).
+    Low(u16),
+    /// `add dst, base, #hi, lsl #12` (`off` a multiple of 4096 below 16 MiB).
+    High(u16),
+    /// `add mid, base, #hi, lsl #12; add dst, mid, #lo` (below 16 MiB).
+    HighLow(u16, u16),
+    /// `mov wMid, #off; add dst, base, wMid, uxtw` (16 MiB and up). The extended-register form
+    /// is the one register-operand `add`/`sub` whose `Rd` and `Rn` read register 31 as `SP`; the
+    /// shifted-register form reads it as `XZR`, so `add xD, sp, xM` cannot be written with it.
+    Reg(u32),
+}
+
+impl FrameOffForm {
+    pub(super) fn of(off: u32) -> Self {
+        match (u16::try_from(off >> 12), u16::try_from(off & 0xfff)) {
+            (Ok(0), Ok(lo)) => Self::Low(lo),
+            (Ok(hi), Ok(0)) if hi <= 0xfff => Self::High(hi),
+            (Ok(hi), Ok(lo)) if hi <= 0xfff => Self::HighLow(hi, lo),
+            // A page count past `imm12` (16 MiB and up): the offset goes in a register.
+            (Ok(_), Ok(_)) | (Err(_), Ok(_)) | (Ok(_), Err(_)) | (Err(_), Err(_)) => Self::Reg(off),
+        }
+    }
+
+    /// Whether the form writes a register besides `dst` (`HighLow`'s page sum, `Reg`'s offset).
+    pub(super) const fn needs_mid(self) -> bool {
+        matches!(self, Self::HighLow(..) | Self::Reg(_))
+    }
+}
+
+/// The one or two instructions putting `base ± off` in `dst` ([`FrameOffForm`]), as an array
+/// and the count of it to emit. `base` and `dst` may be `SP`. `mid` is read only by the forms
+/// that [`FrameOffForm::needs_mid`]: for `HighLow` any register an immediate `add` writes (`SP`,
+/// `dst` itself, or a fresh vreg in SSA); for `Reg` a general register other than `base`.
+pub(super) fn frame_off_ops(
+    dst: MReg,
+    base: MReg,
+    off: u32,
+    mid: MReg,
+    is_sub: bool,
+) -> ([MOp; 2], usize) {
+    let imm = |dst, rn, imm12, shift12| {
+        if is_sub {
+            MOp::SubImm { dst, rn, imm12, shift12, wide: true, sets_flags: false }
+        } else {
+            MOp::AddImm { dst, rn, imm12, shift12, wide: true, sets_flags: false }
+        }
+    };
+    match FrameOffForm::of(off) {
+        FrameOffForm::Low(lo) => {
+            let op = imm(dst, base, lo, false);
+            ([op, op], 1)
+        }
+        FrameOffForm::High(hi) => {
+            let op = imm(dst, base, hi, true);
+            ([op, op], 1)
+        }
+        FrameOffForm::HighLow(hi, lo) => ([imm(mid, base, hi, true), imm(dst, mid, lo, false)], 2),
+        FrameOffForm::Reg(off) => {
+            let ext = if is_sub {
+                MOp::SubExt { dst, rn: base, rm: mid, ext: MExt::Uxtw, wide: true, sets_flags: false }
+            } else {
+                MOp::AddExt { dst, rn: base, rm: mid, ext: MExt::Uxtw, wide: true, sets_flags: false }
+            };
+            ([MOp::MovImm { dst: mid, imm: u64::from(off), wide: false }, ext], 2)
+        }
+    }
+}
+
 /// The size class is independent of fallthrough. Even B.cond AL/NV has the
 /// relaxable encoding, although it is an unconditional terminator.
 enum EncodingSize {

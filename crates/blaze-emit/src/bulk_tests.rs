@@ -16,6 +16,8 @@ use crate::{
     tests::{ISA, run},
 };
 
+// SAFETY: C memory routines use byte pointers, size_t lengths and an int fill.
+// The fixtures keep memcpy ranges disjoint and use memmove for overlap.
 unsafe extern "C" {
     fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
     fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
@@ -44,10 +46,7 @@ fn calls_a_routine(code: &Code<Global>) -> bool {
 /// `f(dst, src) = op(dst, src, len)`, `len` a constant (or, for `None`, `f(dst, src, len)`).
 pub(crate) fn bulk(op: Op, len: Option<u64>) -> Func<Global> {
     let mut b = Builder::<Global, Full>::new_in(64, Global);
-    let src_ty = match op {
-        Op::Memset => Ty::I8,
-        _ => Ty::PTR,
-    };
+    let src_ty = if op == Op::Memset { Ty::I8 } else { Ty::PTR };
     let sig = b.sig(
         Conv::C,
         Variadic::No,
@@ -84,25 +83,23 @@ fn bulk_operations_write_exactly_their_bytes() {
                 let exec = run::place_all(&code, |_| unreachable!(), routine);
                 // Distinct bytes, a guard on each side of the written stretch.
                 let fresh = || (0..512u32).map(|i| (i * 7 + 3) as u8).collect::<Vec<u8>>();
-                let cases: &[(usize, usize)] = match op {
-                    // (dst, src) offsets in one buffer: apart, and overlapping either way.
-                    Op::Memmove => &[(300, 100), (100, 103), (103, 100), (64, 64 + 8), (72, 64)],
-                    _ => &[(300, 100)],
+                // (dst, src) offsets in one buffer: apart, and overlapping either way.
+                let cases: &[(usize, usize)] = if op == Op::Memmove {
+                    &[(300, 100), (100, 103), (103, 100), (64, 64 + 8), (72, 64)]
+                } else {
+                    &[(300, 100)]
                 };
                 for &(d, s) in cases {
                     let mut buf = fresh();
                     let mut want = fresh();
                     let base = buf.as_mut_ptr() as u64;
                     let n_ = n as usize;
-                    let src_arg = match op {
-                        Op::Memset => {
-                            want[d..d + n_].fill(0xc3);
-                            0xc3
-                        }
-                        _ => {
-                            want.copy_within(s..s + n_, d);
-                            base + s as u64
-                        }
+                    let src_arg = if op == Op::Memset {
+                        want[d..d + n_].fill(0xc3);
+                        0xc3
+                    } else {
+                        want.copy_within(s..s + n_, d);
+                        base + s as u64
                     };
                     run::call(&exec, [base + d as u64, src_arg, n, 0]);
                     assert_eq!(buf, want, "{op:?} of {n} bytes to +{d} from +{s}, {len:?} up to {most}");

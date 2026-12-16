@@ -14903,6 +14903,8 @@ mod tests {
     use blaze_tier::{Arch, Machine, Named, Names, Os, Outside, RelocKind, RoutinePlaces, TierError};
 
     use super::{CallMode, MIseOpts, emit_mfunc_ssa_a64};
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    use crate::opt::tests::Aligned16;
 
     struct NoNames;
     impl Names for NoNames {
@@ -19343,9 +19345,9 @@ mod tests {
                 let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
                 // SAFETY: Valid AAPCS64 function matching `(*const u32, *const u32, *mut u32)`.
                 let f: extern "C" fn(*const u32, *const u32, *mut u32) = unsafe { exec.as_fn() };
-                let input: [u32; 4] = [0x8000_1234, 0x7fff_abcd, 0x0000_0001, 0xffff_fffe];
-                let shifts: [u32; 4] = [0, 3, 15, 31];
-                let mut out = [0u32; 24];
+                let input = &Aligned16([0x8000_1234u32, 0x7fff_abcd, 0x0000_0001, 0xffff_fffe]).0;
+                let shifts = &Aligned16([0u32, 3, 15, 31]).0;
+                let out = &mut Aligned16([0u32; 24]).0;
                 f(input.as_ptr(), shifts.as_ptr(), out.as_mut_ptr());
                 for i in 0..4 {
                     assert_eq!(out[i], input[i].rotate_right(12), "rotr12 lane {i}");
@@ -19406,14 +19408,16 @@ mod tests {
                 }
                 let mut expect = buf;
                 expect.copy_within(8..8 + n, 16);
-                // SAFETY: Both ranges lie within `buf`.
-                unsafe { f(buf.as_mut_ptr().add(16), buf.as_ptr().add(8)) };
+                // Derive both overlapping pointers from one mutable borrow, just as
+                // copy_within above uses a single buffer for both ranges.
+                let base = buf.as_mut_ptr();
+                f(base.wrapping_add(16), base.wrapping_add(8));
                 assert_eq!(buf, expect, "forward overlapping {n}B memmove mismatch");
                 // Backward overlap: dst = buf + 8, src = buf + 16
                 let mut expect2 = buf;
                 expect2.copy_within(16..16 + n, 8);
-                // SAFETY: Both ranges lie within `buf`.
-                unsafe { f(buf.as_mut_ptr().add(8), buf.as_ptr().add(16)) };
+                let base = buf.as_mut_ptr();
+                f(base.wrapping_add(8), base.wrapping_add(16));
                 assert_eq!(buf, expect2, "backward overlapping {n}B memmove mismatch");
             }
         }
@@ -19546,34 +19550,27 @@ mod tests {
         //    with a callee that explicitly clobbers the upper 64 bits of `v8..=v15` while preserving `d8..=d15`.
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
+            // SAFETY: no prologue or epilogue may restore D8..D15 and thereby zero
+            // the upper lanes. The body implements the complete AAPCS64 leaf below.
+            #[unsafe(naked)]
             extern "C" fn clobber_upper_v8_to_v15() {
-                // SAFETY: Saves/restores the low 64 bits (`d8..=d15`) per AAPCS64 while overwriting
-                // the upper 64 bits of `v8..=v15` with `0xdead_beef_cafe_babe`.
-                unsafe {
-                    core::arch::asm!(
-                        "stp d8, d9, [sp, #-64]!",
-                        "stp d10, d11, [sp, #16]",
-                        "stp d12, d13, [sp, #32]",
-                        "stp d14, d15, [sp, #48]",
-                        "mov x9, #0xbabe",
-                        "movk x9, #0xcafe, lsl #16",
-                        "movk x9, #0xbeef, lsl #32",
-                        "movk x9, #0xdead, lsl #48",
-                        "ins v8.d[1], x9",
-                        "ins v9.d[1], x9",
-                        "ins v10.d[1], x9",
-                        "ins v11.d[1], x9",
-                        "ins v12.d[1], x9",
-                        "ins v13.d[1], x9",
-                        "ins v14.d[1], x9",
-                        "ins v15.d[1], x9",
-                        "ldp d10, d11, [sp, #16]",
-                        "ldp d12, d13, [sp, #32]",
-                        "ldp d14, d15, [sp, #48]",
-                        "ldp d8, d9, [sp], #64",
-                        out("x9") _,
-                    );
-                }
+                // SAFETY: X9 is caller-saved. INS changes only caller-saved upper lanes,
+                // preserving D8..D15. SP and LR are untouched, and RET returns via LR.
+                core::arch::naked_asm!(
+                    "mov x9, #0xbabe",
+                    "movk x9, #0xcafe, lsl #16",
+                    "movk x9, #0xbeef, lsl #32",
+                    "movk x9, #0xdead, lsl #48",
+                    "ins v8.d[1], x9",
+                    "ins v9.d[1], x9",
+                    "ins v10.d[1], x9",
+                    "ins v11.d[1], x9",
+                    "ins v12.d[1], x9",
+                    "ins v13.d[1], x9",
+                    "ins v14.d[1], x9",
+                    "ins v15.d[1], x9",
+                    "ret",
+                )
             }
 
             let v4 = Ty::vector(Scalar::I32, 4).expect("v4i32");
@@ -19623,11 +19620,11 @@ mod tests {
             let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
             // SAFETY: Valid AAPCS64 function matching `(*const u32, *mut u32, extern "C" fn())`.
             let f: extern "C" fn(*const u32, *mut u32, extern "C" fn()) = unsafe { exec.as_fn() };
-            let mut input = [0u32; 16];
+            let input = &mut Aligned16([0u32; 16]).0;
             for (i, slot) in input.iter_mut().enumerate() {
                 *slot = 0x1111_0001u32.wrapping_add((i as u32).wrapping_mul(0x0102_0304));
             }
-            let mut output = [0u32; 16];
+            let output = &mut Aligned16([0u32; 16]).0;
             f(input.as_ptr(), output.as_mut_ptr(), clobber_upper_v8_to_v15);
             assert_eq!(output, input, "upper 64 bits of live Vec128 were clobbered across AAPCS64 call!");
         }
@@ -19745,8 +19742,6 @@ mod tests {
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
                 let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
-                #[repr(C, align(16))]
-                struct Aligned16<T>(T);
                 // SAFETY: Valid AAPCS64 function matching `(*const u32, *mut u32)` with 16-byte aligned buffers.
                 let f: extern "C" fn(*const u32, *mut u32) = unsafe { exec.as_fn() };
                 let input = Aligned16([0x0102_0304u32, 0x1122_3344, 0xaabb_ccdd, 0xfeed_face]);

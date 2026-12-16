@@ -1,6 +1,11 @@
 #![cfg_attr(not(test), forbid(unsafe_code))]
 //! SSA Register Allocator (`mra`) over Typed AArch64 Machine IR (`MFunc`).
 //!
+//! The allocation boundary is machine IR, including verification, immediate costs and
+//! frame addressing. Callers pass register masks and weights through [`MRaOpts`].
+//! The remaining dependencies are `blaze_own` storage, the scratch guard and
+//! `blaze_tier` register conventions. Only tests invoke selection and execution.
+//!
 //! Transforms a verified SSA [`MFunc`] (`is_ssa == true`, virtual registers [`VReg`] and
 //! [`MOp::ParallelCopy`]) into a verified post-RA [`MFunc`] (`is_ssa == false`, 100% physical
 //! [`PReg`]s, zero [`VReg`]s, zero [`MOp::ParallelCopy`]s, and exact [`CallClobbers`] summary):
@@ -45,10 +50,10 @@ use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec};
 use blaze_tier::{CallClobbers, Reg, RegSet};
 
 use super::mfunc::{
-    AddrMode, FpAluOp, MBlock, MFunc, MInst, MInstFlags, MOp, MReg,
+    AddrMode, FpAluOp, FrameOffForm, MBlock, MFunc, MInst, MInstFlags, MNoteKind, MOp, MReg,
     MVerifyError, MemSize, NO_NOTE, NO_VFLAG, PReg, VReg, VRegClass, VecAluOp, a64_abi,
+    frame_off_ops, mov_imm_inst_cost, mverify,
 };
-use super::mfunc::mverify;
 
 // -----------------------------------------------------------------------------
 // Constants & Zero-`as` Numeric Helpers
@@ -443,12 +448,11 @@ pub struct MRaOpts<'a> {
     /// Base register for spill-slot addressing (`PReg::Sp` normally; `PReg::X28` in functions
     /// containing dynamic stack allocations so moving `SP` never shifts fixed spill slots).
     pub spill_base_reg: PReg,
-    /// Fast single-pass linear-scan mode for [`super::EmitProfile::Fast`] cold compilation:
-    /// uses a bitmask scan in place of cold-exit splitting, interference and copy graph
-    /// construction, and chordal coloring.
+    /// Single-pass linear scan for cold compilation. Uses a bitmask scan in place of
+    /// cold-exit splitting, interference and copy graph construction, and chordal coloring.
     pub fast_mode: bool,
     /// Optional bitmask of GPRs (`bit r` = `Xr`) excluded from general-purpose register
-    /// allocation (e.g. `x23..=x27` under [`super::SfiEmitConfig`]; `0` by default).
+    /// allocation (e.g. `x23..=x27` under software fault isolation). Defaults to zero.
     pub reserved_gprs: u32,
     /// When `true` (default in debug/test builds), runs `mverify` at register-allocator entry
     /// and exit. In release builds (`false`), `misel` still runs the final post-RA `mverify`
@@ -894,7 +898,7 @@ fn can_save_around_call(func: &MFunc<'_>, orig: usize) -> bool {
         let Some(note) = func.notes.get(to_idx(head)) else {
             return false;
         };
-        if matches!(note.kind, super::mfunc::MNoteKind::Unwind { .. }) {
+        if matches!(note.kind, MNoteKind::Unwind { .. }) {
             return false;
         }
         head = note.next;
@@ -1324,47 +1328,6 @@ fn explicit_phys_masks(op: &MOp, copy_pairs: &[(MReg, MReg)]) -> (u64, u64) {
         }
     });
     (uses, defs)
-}
-
-/// Exact AArch64 instruction count (`1..=4`) emitted for `MOp::MovImm { imm, wide, .. }`.
-#[inline]
-fn mov_imm_inst_cost(imm: u64, wide: bool) -> u32 {
-    if !wide {
-        let val = imm & 0xffff_ffff;
-        let lo = val & 0xffff;
-        let hi = (val >> 16) & 0xffff;
-        if hi == 0 || lo == 0 || hi == 0xffff || lo == 0xffff {
-            return 1;
-        }
-        if crate::enc::logical_imm(val, 32).is_some() {
-            return 1;
-        }
-        return 2;
-    }
-
-    let chunks = [
-        imm & 0xffff,
-        (imm >> 16) & 0xffff,
-        (imm >> 32) & 0xffff,
-        (imm >> 48) & 0xffff,
-    ];
-    let mut nonzero: u32 = 0;
-    let mut non_ffff: u32 = 0;
-    for &c in &chunks {
-        if c != 0 {
-            nonzero += 1;
-        }
-        if c != 0xffff {
-            non_ffff += 1;
-        }
-    }
-    if nonzero <= 1 || non_ffff <= 1 {
-        return 1;
-    }
-    if crate::enc::logical_imm(imm, 64).is_some() {
-        return 1;
-    }
-    nonzero.min(non_ffff)
 }
 
 /// Returns `true` iff `op` is a pure, non-flag-clobbering rematerializable definition of `v`.
@@ -2352,11 +2315,11 @@ trait SpillEmitter {
         }
         // Leave the aligned low twelve bits in the access when one high add suffices.
         let scratch = MReg::P(addr_scratch);
-        let (page_off, lo) = match super::FrameOffForm::of(off) {
-            super::FrameOffForm::HighLow(_, lo) => (off & !0xfff, lo),
-            super::FrameOffForm::Low(_) | super::FrameOffForm::High(_) | super::FrameOffForm::Reg(_) => (off, 0),
+        let (page_off, lo) = match FrameOffForm::of(off) {
+            FrameOffForm::HighLow(_, lo) => (off & !0xfff, lo),
+            FrameOffForm::Low(_) | FrameOffForm::High(_) | FrameOffForm::Reg(_) => (off, 0),
         };
-        let (ops, len) = super::frame_off_ops(scratch, base, page_off, scratch, false);
+        let (ops, len) = frame_off_ops(scratch, base, page_off, scratch, false);
         for &op in ops.iter().take(len) {
             self.spill_op(op, MInstFlags::NONE);
         }
@@ -4035,18 +3998,23 @@ pub(super) mod tests {
         assert!(f.is_ssa);
     }
 
-    /// Wraps a post-RA leaf `MFunc` with a compliant AAPCS64 stack frame saving/restoring every
-    /// register in `out.used_callee_saved_gprs` / `out.used_callee_saved_fps` and reserving
-    /// `[SP + 0 .. SP + out.spill_bytes]` for spill slots.
+    /// Shared AAPCS64 harness for post-RA fixtures with SP-relative spills starting
+    /// at offset zero. Save nonvolatile registers above the spills and restore them
+    /// on every return. Each caller must match its fixture's signature and keep the
+    /// executable and any indirect callees live through the last call.
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    fn wrap_with_aapcs64_frame(
+    pub(in crate::opt) fn compile_executable(
         func: &MFunc<'static>,
         out: &MRaOut,
         alloc: Alloc<'static>,
-    ) -> MFunc<'static> {
+    ) -> blaze_launch_rt::exec::Executable {
+        // BLR writes LR even when the allocator has reserved it. Derive the
+        // extra save from the body without replacing any reported save bits.
+        let save_lr = func.ops.iter().enumerate().any(|(i, op)| super::is_call_op(op, func.flags[i]));
+        let gpr_mask = out.used_callee_saved_gprs | if save_lr { 1u32 << 30 } else { 0 };
         let mut save_gprs: Vec<u8, Alloc<'static>> = Vec::new_in(alloc);
         for r in 19u8..=30u8 {
-            if (out.used_callee_saved_gprs & (1u32 << u32::from(r))) != 0 {
+            if (gpr_mask & (1u32 << u32::from(r))) != 0 {
                 save_gprs.push(r);
             }
         }
@@ -4056,42 +4024,13 @@ pub(super) mod tests {
                 save_fps.push(v);
             }
         }
-
         let saved_bytes = u32::try_from(save_gprs.len() + save_fps.len())
-            .expect("saved reg count fits u32")
-            .saturating_mul(8);
-        let raw_frame = out.spill_bytes.saturating_add(saved_bytes);
-        let frame_bytes = (raw_frame.saturating_add(15)) & !15u32;
+            .expect("saved regs fit u32")
+            .checked_mul(8).expect("saved bytes fit u32");
+        let frame_bytes = out.spill_bytes.checked_add(saved_bytes)
+            .and_then(|size| super::align_up(size, 16))
+            .expect("test frame fits u32");
 
-        if frame_bytes == 0 {
-            let mut copy = MFunc::new(MFuncOpts {
-                os: func.os,
-                is_ssa: false,
-                ret_live_gprs: func.ret_live_gprs,
-                alloc,
-            });
-            for &align in func.block_align16.iter() {
-                copy.new_block(align);
-            }
-            for &blk in func.block_order.iter() {
-                copy.begin_block(blk);
-                let range = func.block_inst_range(blk);
-                for i in range {
-                    let inst = copy.push_inst(func.ops[i], func.flags[i]);
-                    if func.vflag_def[i] != NO_VFLAG {
-                        copy.set_vflag_def(inst, func.vflag_def[i]);
-                    }
-                    if func.vflag_use[i] != NO_VFLAG {
-                        copy.set_vflag_use(inst, func.vflag_use[i]);
-                    }
-                }
-                copy.end_block(blk);
-            }
-            copy.rebuild_cfg(alloc);
-            return copy;
-        }
-
-        let frame_imm12 = u16::try_from(frame_bytes).expect("test frame fits imm12");
         let mut wrapped = MFunc::new(MFuncOpts {
             os: func.os,
             is_ssa: false,
@@ -4101,22 +4040,20 @@ pub(super) mod tests {
         for &align in func.block_align16.iter() {
             wrapped.new_block(align);
         }
-
         for (ord_pos, &blk) in func.block_order.iter().enumerate() {
             wrapped.begin_block(blk);
-            if ord_pos == 0 {
-                wrapped.push_inst(
-                    MOp::SubImm {
-                        dst: MReg::SP,
-                        rn: MReg::SP,
-                        imm12: frame_imm12,
-                        shift12: false,
-                        wide: true,
-                        sets_flags: false,
-                    },
-                    MInstFlags::NONE,
+            if ord_pos == 0 && frame_bytes > 0 {
+                let (ops, len) = super::frame_off_ops(
+                    MReg::SP,
+                    MReg::SP,
+                    frame_bytes,
+                    MReg::p(PReg::X16),
+                    true,
                 );
-                let mut cur_off = i32::try_from(out.spill_bytes).expect("spill bytes fits i32");
+                for &op in ops.iter().take(len) {
+                    wrapped.push_inst(op, MInstFlags::NONE);
+                }
+                let mut cur_off = i32::try_from(out.spill_bytes).expect("spill_bytes fits i32");
                 for &r in save_gprs.iter() {
                     wrapped.push_inst(
                         MOp::Str {
@@ -4140,11 +4077,9 @@ pub(super) mod tests {
                     cur_off += 8;
                 }
             }
-
-            let range = func.block_inst_range(blk);
-            for i in range {
-                if matches!(func.ops[i], MOp::Ret) {
-                    let mut cur_off = i32::try_from(out.spill_bytes).expect("spill bytes fits i32");
+            for i in func.block_inst_range(blk) {
+                if matches!(func.ops[i], MOp::Ret) && frame_bytes > 0 {
+                    let mut cur_off = i32::try_from(out.spill_bytes).expect("spill_bytes fits i32");
                     for &r in save_gprs.iter() {
                         wrapped.push_inst(
                             MOp::Ldr {
@@ -4169,17 +4104,16 @@ pub(super) mod tests {
                         );
                         cur_off += 8;
                     }
-                    wrapped.push_inst(
-                        MOp::AddImm {
-                            dst: MReg::SP,
-                            rn: MReg::SP,
-                            imm12: frame_imm12,
-                            shift12: false,
-                            wide: true,
-                            sets_flags: false,
-                        },
-                        MInstFlags::NONE,
+                    let (ops, len) = super::frame_off_ops(
+                        MReg::SP,
+                        MReg::SP,
+                        frame_bytes,
+                        MReg::p(PReg::X16),
+                        false,
                     );
+                    for &op in ops.iter().take(len) {
+                        wrapped.push_inst(op, MInstFlags::NONE);
+                    }
                 }
                 let inst = wrapped.push_inst(func.ops[i], func.flags[i]);
                 if func.vflag_def[i] != NO_VFLAG {
@@ -4192,16 +4126,6 @@ pub(super) mod tests {
             wrapped.end_block(blk);
         }
         wrapped.rebuild_cfg(alloc);
-        wrapped
-    }
-
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    pub(in crate::opt) fn compile_executable(
-        func: &MFunc<'static>,
-        out: &MRaOut,
-        alloc: Alloc<'static>,
-    ) -> blaze_launch_rt::exec::Executable {
-        let wrapped = wrap_with_aapcs64_frame(func, out, alloc);
         assert_eq!(mverify(&wrapped), Ok(()), "framed post-RA MFunc must verify");
         let enc = mencode(&wrapped, alloc).expect("mencode must succeed");
         let mut bytes: Vec<u8, Alloc<'static>> = Vec::with_capacity_in(enc.words.len() * 4, alloc);
@@ -4637,8 +4561,7 @@ pub(super) mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let junk = junk_callee(alloc);
-            let frame = MRaOut { used_callee_saved_gprs: out.used_callee_saved_gprs | (1 << 30), ..out };
-            let code = compile_executable(&f, &frame, alloc);
+            let code = compile_executable(&f, &out, alloc);
             // SAFETY: AAPCS64 (iterations, optional live callee, length), with LR saved.
             let run: extern "C" fn(u64, u64, u64) -> u64 = unsafe { code.as_fn() };
             for ptr in [0, junk.code_address()] {
@@ -4693,8 +4616,7 @@ pub(super) mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let junk = junk_callee(alloc);
-            let frame = MRaOut { used_callee_saved_gprs: 1 << 30, ..out };
-            let code = compile_executable(&f, &frame, alloc);
+            let code = compile_executable(&f, &out, alloc);
             // SAFETY: AAPCS64 (selector, optional live callee, left, right), with LR saved.
             let run: extern "C" fn(u64, u64, u64, u64) -> u64 = unsafe { code.as_fn() };
             for ptr in [0, junk.code_address()] {
@@ -7585,7 +7507,9 @@ pub(super) mod tests {
                 self.live.fetch_sub(sub, Ordering::AcqRel);
             }
         }
-        // SAFETY: Delegates actual allocation to `TestHeap` while atomically tracking live bytes.
+        // SAFETY: All blocks come from the same TestHeap. Forward the caller's
+        // layouts and zeroing request unchanged. Refusing a growth leaves the
+        // old block live, and a failed heap request rolls back its reservation.
         unsafe impl Allocator for BudgetAlloc {
             fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
                 self.reserve_bytes(layout.size())?;
@@ -7922,6 +7846,10 @@ pub(super) mod tests {
             });
             let fb = framed.new_block(false);
             framed.begin_block(fb);
+            // The manual frame below has 4 KiB for spills and saves only X19..X28.
+            assert!(out.spill_bytes <= 0x1000);
+            assert_eq!(out.used_callee_saved_gprs >> 29, 0);
+            assert_eq!(out.used_callee_saved_fps, 0);
             // Reserve `0xb000` bytes on stack (`0xa000` base + `0x1000` spill + callee saves).
             framed.push_inst(
                 MOp::SubImm {
@@ -7983,7 +7911,8 @@ pub(super) mod tests {
                 }
             }
             let exec = blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("W^X mapping");
-            // SAFETY: `exec` is a valid AAPCS64 `extern "C" fn(*const u64) -> u64` preserving callee-saved regs.
+            // SAFETY: The framed leaf loads two u64s at X0, then returns one in X0.
+            // Both the aligned pair and executable remain live for the call.
             let f: extern "C" fn(*const u64) -> u64 = unsafe { exec.as_fn() };
             let pair: [u64; 2] = [0x1122_3344_5566_7788, 0x0000_0000_0000_000a];
             let got = f(pair.as_ptr());
@@ -8590,8 +8519,7 @@ pub(super) mod tests {
     /// `callee` as its callee; the frame also saves `x30`, which its `blr`s overwrite.
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
     fn run_chain(chain: &Chain, out: &MRaOut, n_blocks: usize, keep: usize, callee: &blaze_launch_rt::exec::Executable, alloc: Alloc<'static>) {
-        let framed = MRaOut { used_callee_saved_gprs: out.used_callee_saved_gprs | (1u32 << 30), ..*out };
-        let exec = compile_executable(&chain.func, &framed, alloc);
+        let exec = compile_executable(&chain.func, out, alloc);
         // SAFETY: an AAPCS64 function of `(base: u64, callee: u64) -> u64` whose frame saves every
         // callee-saved register it writes and `x30`; `callee` is a live AAPCS64 function.
         let f: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };

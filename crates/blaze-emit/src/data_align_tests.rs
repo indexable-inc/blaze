@@ -75,12 +75,18 @@ fn an_align_64_row_runs_on_64() {
     let code = emitted(func.view(), &[]).unwrap_or_else(|e| panic!("an align(64) row emits: {e}"));
     assert_eq!(code.align, 6, "the code asks 64 of its placement");
     let exec = run::place(&code, |_| unreachable!("no literal word"));
-    let at = run::call(&exec, [0, 0, 0, 0]);
+    // SAFETY: returns_row takes one i64 and returns a pointer in x0. Its mapping
+    // remains live until after the row comparison.
+    let get = unsafe { exec.as_fn::<extern "C" fn(u64) -> *const u8>() };
+    let row = get(0);
+    let at = row.addr() as u64;
     assert_eq!(at % 64, 0, "the row at {at:#x}");
-    assert_eq!((at - exec.code_address()) % 64, 0, "a multiple of 64 from the code's first byte");
-    // SAFETY: `at` is the address of the 64-byte row inside `exec`'s mapping (the function
-    // returned its `data_addr`), readable while `exec` lives.
-    let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, 64) };
+    let offset = at.checked_sub(exec.code_address()).expect("row starts inside the code");
+    assert_eq!(offset % 64, 0, "a multiple of 64 from the code's first byte");
+    assert!(offset.checked_add(ROW.len() as u64).is_some_and(|end| end <= code.bytes.len() as u64));
+    // SAFETY: the full row was checked inside the initialized, immutable RX mapping.
+    // Use the returned pointer directly, without reconstructing it from its address.
+    let bytes = unsafe { core::slice::from_raw_parts(row, ROW.len()) };
     assert_eq!(bytes, &ROW[..], "the row's bytes read back");
 }
 

@@ -106,14 +106,21 @@ mod native_meter {
     static TRAP_PC: AtomicU64 = AtomicU64::new(0);
     static TRAPPED_FUEL: AtomicU64 = AtomicU64::new(0);
 
-    extern "C" fn on_trap(_: i32, _: *mut siginfo_t, context: *mut ucontext_t) {
-        // SAFETY: Darwin passes its live machine context to this SA_SIGINFO handler.
-        let regs = unsafe { &mut (*(*context).uc_mcontext).__ss };
-        if regs.__pc != TRAP_PC.load(Relaxed) {
-            signal::abort();
+    /// # Safety
+    /// Only Darwin's SA_SIGINFO trampoline may supply the writable signal context.
+    unsafe extern "C" fn on_trap(_: i32, _: *mut siginfo_t, context: *mut ucontext_t) {
+        // SAFETY: Darwin passes a live writable machine context to this SA_SIGINFO
+        // handler. Access only saved PC and x27, without borrowing the entire
+        // register file (including reserved fields). The checked PC precedes exit.
+        unsafe {
+            let regs = &raw mut (*(*context).uc_mcontext).__ss;
+            let pc = (*regs).__pc;
+            if pc != TRAP_PC.load(Relaxed) {
+                signal::abort();
+            }
+            TRAPPED_FUEL.store((*regs).__x[27], Relaxed);
+            (*regs).__pc = pc.wrapping_add(4);
         }
-        TRAPPED_FUEL.store(regs.__x[27], Relaxed);
-        regs.__pc += 4;
     }
 
     pub(super) fn check(words: &[u32], code: &[u8]) {
@@ -147,7 +154,7 @@ mod native_meter {
         let previous = unsafe { signal::set_action(SIGTRAP, &handler) }.expect("install SIGTRAP handler");
         // SAFETY: the mapping stays live, and the prefix/suffix implement AAPCS64
         // around the verified branch-only fixture.
-        let function = unsafe { core::mem::transmute::<usize, extern "C" fn(u64)>(address as usize) };
+        let function = unsafe { executable.as_fn::<extern "C" fn(u64)>() };
         let mut observed = [0; 5];
         for (result, budget) in observed.iter_mut().zip([0, 1, 7, 64, 1024]) {
             TRAPPED_FUEL.store(0, Relaxed);

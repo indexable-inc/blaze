@@ -207,6 +207,8 @@ fn variadic_call_runs_snprintf_on_this_mac() {
     use crate::tests::run;
     use crate::{Fixup, RelocTo};
 
+    // SAFETY: Darwin snprintf takes a buffer, size_t and terminated format.
+    // The fixture passes the buffer capacity and the int and double named by fmt.
     unsafe extern "C" {
         fn snprintf(s: *mut u8, n: usize, format: *const u8, ...) -> i32;
     }

@@ -1242,7 +1242,7 @@ mod tests {
 
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
     fn call_with_saved_registers(
-        exec: &blaze_launch_rt::exec::Executable,
+        entry: extern "C" fn(u64, u64, u64) -> u64,
         mut x0: u64,
         x1: u64,
         x2: u64,
@@ -1251,9 +1251,10 @@ mod tests {
         let saved20 = !x2;
         let actual19: u64;
         let actual20: u64;
-        // SAFETY: The live RX mapping contains a verified fixture with aligned stack accesses
-        // and a balanced frame. The asm preserves Rust's x19/x20 in a 16-byte stack slot,
-        // reports the fixture's values through caller-saved outputs, and declares the call clobbers.
+        // SAFETY: Pass the typed AAPCS64 entry directly in x16 and its arguments in x0..x2.
+        // The 16-byte push preserves SP alignment and saves Rust's x19/x20 across the probe.
+        // Restore both and SP, report the observed values in x9/x10, and declare C clobbers
+        // (including the link register overwritten by blr).
         unsafe {
             core::arch::asm!(
                 "stp x19, x20, [sp, #-16]!",
@@ -1266,7 +1267,7 @@ mod tests {
                 inlateout("x0") x0,
                 in("x1") x1,
                 in("x2") x2,
-                in("x16") exec.code_address(),
+                in("x16") entry,
                 inout("x9") saved19 => actual19,
                 inout("x10") saved20 => actual20,
                 clobber_abi("C"),
@@ -1306,11 +1307,15 @@ mod tests {
 
                 let before = test_executable(&original, alloc);
                 let after = test_executable(&optimized, alloc);
+                // SAFETY: Both verified fixtures take three u64s and return x0. The interpreter
+                // above checked balanced frames and aligned stack slots for both paths. Both
+                // RX mappings outlive every call below.
+                let (baseline_fn, optimized_fn) = unsafe { (before.as_fn(), after.as_fn()) };
                 for (input, expected) in cases {
-                    let baseline = call_with_saved_registers(&before, input, iterations, addend);
+                    let baseline = call_with_saved_registers(baseline_fn, input, iterations, addend);
                     assert_eq!(baseline, expected);
                     assert_eq!(
-                        call_with_saved_registers(&after, input, iterations, addend),
+                        call_with_saved_registers(optimized_fn, input, iterations, addend),
                         baseline
                     );
                 }

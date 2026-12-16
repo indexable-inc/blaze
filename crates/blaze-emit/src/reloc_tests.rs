@@ -81,7 +81,7 @@ fn a_placed_function_reads_and_writes_a_static_and_follows_data_addresses() {
     .expect("the code maps");
     // SAFETY: the code is an emitted C function of no parameters returning an i64, its words
     // filled with the address of `cell` (alive for the call) and of its own data.
-    let f = unsafe { std::mem::transmute::<usize, extern "C" fn() -> u64>(exec.code_address() as usize) };
+    let f = unsafe { exec.as_fn::<extern "C" fn() -> u64>() };
     assert_eq!(f(), u64::from(b'i') + 42, "`i` (the text plus 1) plus the static after += 2");
     assert_eq!(*cell, 42, "the store reached the static");
     assert_eq!(f(), u64::from(b'i') + 44);

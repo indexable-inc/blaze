@@ -2,6 +2,9 @@
 //! Unified, deterministic, SoA **`BlockFreq` + Newell–Pupyrev `Ext-TSP` Basic-Block Layout Engine**
 //! for `TierName::Optimizer` (shared by AArch64 and x86-64 emitters).
 //!
+//! The shared CFG walk lives in pgo. Layout adds BPG2 edge weights and the
+//! scalar table helpers, independent of either selector.
+//!
 //! Replaces both `isel.rs::compute_hot_emit_layout` and
 //! `release_opts.rs::{compute_block_order, hoist_multi_pred_br_latches}` with a single
 //! `#![no_std]`, zero-`unsafe`, explicit-allocator, bounded-time pipeline:
@@ -43,7 +46,7 @@ use blaze_bpg2::{Bpg2BodyKey, Bpg2View};
 use blaze_lir::{Block, BlockKind, Flags, Op, View, cfg::CfgAnalysis};
 use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec, soa};
 
-use super::lir_helpers::for_each_succ;
+use super::pgo::for_each_succ;
 use crate::scalar::{
     at_bool, at_u8, at_u32, at_u64, at_u128, at_usize, has_flag, set_at, set_flag, to_idx,
     u32_or_max as u32_of,
@@ -197,7 +200,7 @@ pub(crate) fn compute_block_layout_with_bpg2<'a>(
     compute_block_layout_with_pgo(view, Some(&cb), alloc)
 }
 
-/// Fast `O(V + E)` RPO-only basic-block layout for [`super::EmitProfile::Fast`] cold compilation:
+/// Fast `O(V + E)` RPO-only basic-block layout for `EmitProfile::Fast` cold compilation:
 /// skips instruction body scanning, backward natural-loop BFS, Wu–Larus frequency solving, and
 /// Ext-TSP chain merging while preserving entry block `0` first and exact block coverage.
 pub(crate) fn compute_fast_block_layout<'a>(view: &View<'_>, alloc: Alloc<'a>) -> BlockLayout<'a> {

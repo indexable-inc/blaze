@@ -294,6 +294,8 @@ fn a_far_literal_word_is_copied_into_an_island() {
     refused_short_only("a literal word 2 MiB on", func.view(), &[Via::Address], &code);
 }
 
+// SAFETY: C memset takes a writable pointer, an int and a size_t and returns
+// the destination pointer. The emitted fixture supplies its own stack slot.
 unsafe extern "C" {
     fn memset(dst: *mut u8, byte: i32, n: usize) -> *mut u8;
 }

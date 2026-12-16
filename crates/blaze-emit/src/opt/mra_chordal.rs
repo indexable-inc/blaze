@@ -15,7 +15,7 @@ use super::mra::{
     AllocLoc, MRaError, MRaStats, RegBank, RegPools, SpillSlots, VRegMeta, meta_ranges,
     slice_at, slice_set, to_idx,
 };
-use crate::pass::scratch_vec;
+use crate::scratch_vec;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct ChordalRaStats {
@@ -1910,15 +1910,18 @@ mod tests {
         use blaze_own::{Erased, testing::TestHeap};
 
         // Count cumulative allocation traffic, including all growth and temporary
-        // graph storage. Default Allocator::grow also goes through allocate.
+        // graph storage. Allocator's default grow, grow_zeroed and shrink
+        // allocate the replacement through this wrapper before freeing the old block.
         struct Traffic(Cell<usize>);
 
         // SAFETY: All allocations and deallocations use the same TestHeap and
         // unmodified layout. The counter is private to this single-threaded test.
         unsafe impl Allocator for Traffic {
             fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-                self.0.set(self.0.get() + layout.size());
-                TestHeap.allocate(layout)
+                let total = self.0.get().checked_add(layout.size()).ok_or(AllocError)?;
+                let block = TestHeap.allocate(layout)?;
+                self.0.set(total);
+                Ok(block)
             }
 
             unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
@@ -2005,11 +2008,7 @@ mod tests {
         let out = check_fixture(&mut input, shape).expect("verified allocation");
         let alloc = test_alloc();
         let callee = junk_callee(alloc);
-        let frame = MRaOut {
-            used_callee_saved_gprs: out.used_callee_saved_gprs | if shape.call.is_some() { 1 << 30 } else { 0 },
-            ..out
-        };
-        let exec = compile_executable(&input.func, &frame, alloc);
+        let exec = compile_executable(&input.func, &out, alloc);
         // SAFETY: Both mappings are live AAPCS64 functions. The caller takes X0 and X1
         // as inputs, returns X0, and the frame saves modified nonvolatile registers and LR.
         let call: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };

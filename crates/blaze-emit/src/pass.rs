@@ -4,7 +4,7 @@
 
 use core::alloc::Allocator;
 use alloc::vec::Vec;
-use blaze_own::{Alloc, LinearGuard, cap};
+use blaze_own::{LinearGuard, cap};
 
 use blaze_lir::{
     Block, Flags, IntCond, Op, Scalar, Ty, Value, View,
@@ -39,6 +39,7 @@ pub(crate) mod unwind;
 pub(crate) mod variadic;
 mod wide;
 
+pub(super) use crate::scratch_vec;
 pub(crate) use float_width::FloatWidth;
 pub(crate) use reach::Reach;
 #[cfg(test)]
@@ -70,13 +71,6 @@ pub(crate) const FAR: Reg = X16;
 /// The most alignment a stack slot may ask: a page.
 const MOST_SLOT_ALIGN: u8 = 12;
 
-/// Keeps capability-owned scratch alive until its last use, including error paths.
-pub(super) fn scratch_vec<'a, T>(
-    #[blaze::consumes] vec: cap::Vec<T>,
-) -> crate::ScratchVecGuard<'a, T>
-using alloc: Alloc<'a> {
-    crate::guard_scratch(vec, alloc)
-}
 /// The most alignment a data row may ask, as log2: a 4 KiB page, the most a code record's part
 /// may ask of its placement (blaze-code record.rs `MOST_PART_ALIGN`). A row is placed at a
 /// multiple of its alignment from its part's first byte, and the part asks the most of its

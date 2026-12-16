@@ -222,7 +222,8 @@ fn naked_fn_emits_bare_instructions_and_sym_call_site() {
         fn name(&self, of: Outside) -> Option<Named<'_>> {
             match of {
                 Outside::Func(0) => Some(Named::Symbol(Symbol([0x11; 32]))),
-                _ => None,
+                Outside::Func(1..) | Outside::Static(_) | Outside::Vtable(_)
+                | Outside::Tls(_) | Outside::TlsDesc | Outside::TlsGetter => None,
             }
         }
         fn routines(&self) -> crate::RoutinePlaces {

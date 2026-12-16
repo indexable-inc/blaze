@@ -1,5 +1,5 @@
 //! Single-Pass Backwards SSA Linear-Scan Fast Register Allocator (`mra_fast`,
-//! `regalloc2-fastalloc` style) for [`super::super::EmitProfile::Fast`].
+//! `regalloc2-fastalloc` style) for the fast profile.
 //!
 //! Designed specifically for cold / unprofiled / mega functions (~98% of compile-time volume):
 //! - **No interference graph, live intervals or copy-edge graph.** Cross-block uses share
@@ -2509,7 +2509,7 @@ mod tests {
         MemSize, NO_VFLAG, PReg, VReg, VRegClass, VecAluOp, mverify,
     };
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    use crate::opt::mfunc::{AddrMode, mencode};
+    use super::super::tests::compile_executable;
 
     fn test_alloc() -> Alloc<'static> {
         blaze_own::testing::heap().alloc()
@@ -2724,137 +2724,6 @@ mod tests {
     }
 
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    fn compile_framed_exec(
-        func: &MFunc<'static>,
-        out: &MRaOut,
-        save_lr: bool,
-        alloc: Alloc<'static>,
-    ) -> blaze_launch_rt::exec::Executable {
-        let gpr_mask = out.used_callee_saved_gprs | if save_lr { 1u32 << 30 } else { 0 };
-        let mut save_gprs: Vec<u8, Alloc<'static>> = Vec::new_in(alloc);
-        for r in 19u8..=30u8 {
-            if (gpr_mask & (1u32 << u32::from(r))) != 0 {
-                save_gprs.push(r);
-            }
-        }
-        let mut save_fps: Vec<u8, Alloc<'static>> = Vec::new_in(alloc);
-        for v in 8u8..=15u8 {
-            if (out.used_callee_saved_fps & (1u32 << u32::from(v))) != 0 {
-                save_fps.push(v);
-            }
-        }
-        let saved_bytes = u32::try_from(save_gprs.len() + save_fps.len())
-            .expect("saved regs fit u32")
-            .saturating_mul(8);
-        let frame_bytes = out.spill_bytes.saturating_add(saved_bytes).saturating_add(15) & !15u32;
-
-        let mut wrapped = MFunc::new(MFuncOpts {
-            os: func.os,
-            is_ssa: false,
-            ret_live_gprs: func.ret_live_gprs,
-            alloc,
-        });
-        for &align in func.block_align16.iter() {
-            wrapped.new_block(align);
-        }
-        for (ord_pos, &blk) in func.block_order.iter().enumerate() {
-            wrapped.begin_block(blk);
-            if ord_pos == 0 && frame_bytes > 0 {
-                let (ops, len) = super::super::super::frame_off_ops(
-                    MReg::SP,
-                    MReg::SP,
-                    frame_bytes,
-                    MReg::p(PReg::X16),
-                    true,
-                );
-                for &op in ops.iter().take(len) {
-                    wrapped.push_inst(op, MInstFlags::NONE);
-                }
-                let mut cur_off = i32::try_from(out.spill_bytes).expect("spill_bytes fits i32");
-                for &r in save_gprs.iter() {
-                    wrapped.push_inst(
-                        MOp::Str {
-                            src: MReg::gpr(r),
-                            addr: AddrMode::BaseOff { base: MReg::SP, off: cur_off },
-                            size: MemSize::X64,
-                        },
-                        MInstFlags::MEM_WRITE,
-                    );
-                    cur_off += 8;
-                }
-                for &v in save_fps.iter() {
-                    wrapped.push_inst(
-                        MOp::Str {
-                            src: MReg::vec(v),
-                            addr: AddrMode::BaseOff { base: MReg::SP, off: cur_off },
-                            size: MemSize::D64,
-                        },
-                        MInstFlags::MEM_WRITE,
-                    );
-                    cur_off += 8;
-                }
-            }
-            for i in func.block_inst_range(blk) {
-                if matches!(func.ops[i], MOp::Ret) && frame_bytes > 0 {
-                    let mut cur_off = i32::try_from(out.spill_bytes).expect("spill_bytes fits i32");
-                    for &r in save_gprs.iter() {
-                        wrapped.push_inst(
-                            MOp::Ldr {
-                                dst: MReg::gpr(r),
-                                addr: AddrMode::BaseOff { base: MReg::SP, off: cur_off },
-                                size: MemSize::X64,
-                                signed: false,
-                            },
-                            MInstFlags::MEM_READ,
-                        );
-                        cur_off += 8;
-                    }
-                    for &v in save_fps.iter() {
-                        wrapped.push_inst(
-                            MOp::Ldr {
-                                dst: MReg::vec(v),
-                                addr: AddrMode::BaseOff { base: MReg::SP, off: cur_off },
-                                size: MemSize::D64,
-                                signed: false,
-                            },
-                            MInstFlags::MEM_READ,
-                        );
-                        cur_off += 8;
-                    }
-                    let (ops, len) = super::super::super::frame_off_ops(
-                        MReg::SP,
-                        MReg::SP,
-                        frame_bytes,
-                        MReg::p(PReg::X16),
-                        false,
-                    );
-                    for &op in ops.iter().take(len) {
-                        wrapped.push_inst(op, MInstFlags::NONE);
-                    }
-                }
-                let inst = wrapped.push_inst(func.ops[i], func.flags[i]);
-                if func.vflag_def[i] != NO_VFLAG {
-                    wrapped.set_vflag_def(inst, func.vflag_def[i]);
-                }
-                if func.vflag_use[i] != NO_VFLAG {
-                    wrapped.set_vflag_use(inst, func.vflag_use[i]);
-                }
-            }
-            wrapped.end_block(blk);
-        }
-        wrapped.rebuild_cfg(alloc);
-        assert_eq!(mverify(&wrapped), Ok(()), "framed post-RA MFunc must verify");
-        let enc = mencode(&wrapped, alloc).expect("mencode must succeed");
-        let mut bytes: Vec<u8, Alloc<'static>> = Vec::with_capacity_in(enc.words.len() * 4, alloc);
-        for &w in enc.words.iter() {
-            for b in w.to_le_bytes() {
-                bytes.push(b);
-            }
-        }
-        blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("W^X exec mapping must succeed")
-    }
-
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
     fn make_clobber_callee(alloc: Alloc<'static>) -> blaze_launch_rt::exec::Executable {
         let mut f = MFunc::new(MFuncOpts {
             os: Os::MacOs,
@@ -2926,7 +2795,7 @@ mod tests {
             spill_bytes: 0,
             stats: super::super::MRaStats::default(),
         };
-        compile_framed_exec(&f, &leaf, false, alloc)
+        compile_executable(&f, &leaf, alloc)
     }
 
     /// Builds a rich multi-block SSA function combining:
@@ -3206,8 +3075,8 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let callee = make_clobber_callee(alloc);
-            let ex_fast = compile_framed_exec(&f_fast, &out_fast, true, alloc);
-            let ex_opt = compile_framed_exec(&f_opt, &out_opt, true, alloc);
+            let ex_fast = compile_executable(&f_fast, &out_fast, alloc);
+            let ex_opt = compile_executable(&f_opt, &out_opt, alloc);
             // SAFETY: both functions are verified AAPCS64 `(n: u64, callee: u64) -> u64`.
             let fn_fast: extern "C" fn(u64, u64) -> u64 = unsafe { ex_fast.as_fn() };
             let fn_opt: extern "C" fn(u64, u64) -> u64 = unsafe { ex_opt.as_fn() };
@@ -3235,8 +3104,8 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let callee = make_clobber_callee(alloc);
-            let forward_exec = compile_framed_exec(&forward, &out, true, alloc);
-            let legacy_exec = compile_framed_exec(&legacy, &legacy_out, true, alloc);
+            let forward_exec = compile_executable(&forward, &out, alloc);
+            let legacy_exec = compile_executable(&legacy, &legacy_out, alloc);
             // SAFETY: Both functions use the verified fixture's AAPCS64 signature.
             let forward_fn: extern "C" fn(u64, u64) -> u64 = unsafe { forward_exec.as_fn() };
             let legacy_fn: extern "C" fn(u64, u64) -> u64 = unsafe { legacy_exec.as_fn() };
@@ -3281,7 +3150,7 @@ mod tests {
         assert_eq!(out.stats.spill_slots_used, 1, "only the multi-def tied value needs a home");
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let exec = compile_framed_exec(&f, &out, false, alloc);
+            let exec = compile_executable(&f, &out, alloc);
             // SAFETY: The verified function takes and returns one AAPCS64 integer.
             let run: extern "C" fn(u64) -> u64 = unsafe { exec.as_fn() };
             for x in [0u64, 0x33, 0x3141, u64::MAX] {
@@ -3419,8 +3288,10 @@ mod tests {
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let ex_fast = compile_framed_exec(&f_fast, &out_fast, false, alloc);
-            let ex_opt = compile_framed_exec(&f_opt, &out_opt, false, alloc);
+            let ex_fast = compile_executable(&f_fast, &out_fast, alloc);
+            let ex_opt = compile_executable(&f_opt, &out_opt, alloc);
+            // SAFETY: Both framed leaves take and return X0. The mappings
+            // outlive every call in this loop.
             let fn_fast: extern "C" fn(u64) -> u64 = unsafe { ex_fast.as_fn() };
             let fn_opt: extern "C" fn(u64) -> u64 = unsafe { ex_opt.as_fn() };
             for x in [0u64, 1, 7, 100, 1024] {

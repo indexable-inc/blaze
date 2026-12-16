@@ -5771,7 +5771,8 @@ mod tests {
             // Case A: Aliased buffers (`other == ptr`): `[ptr+8]` changes from 100 to 7!
             // Expected: x3(7) + x4(7) + x5(100) + x6(100) + x7(7) + x9(7) = 228.
             let mut aliased = [1u64, 100u64];
-            let res_alias = f(aliased.as_mut_ptr(), aliased.as_mut_ptr(), 7);
+            let base = aliased.as_mut_ptr();
+            let res_alias = f(base, base, 7);
             assert_eq!(res_alias, 228, "aliasing store via x1 must invalidate [x0, #8]");
             assert_eq!(aliased, [7, 7]);
 
@@ -10771,8 +10772,7 @@ mod tests {
             let fill = [0x1122_3344_5566_7788u64, 0x99aa_bbcc_ddee_ff00u64];
             let mut dst = [0u64; 8];
             let end_ptr = f_pos(dst.as_mut_ptr(), fill.as_ptr(), 2);
-            // SAFETY: `dst` has length 8, so `.add(8)` is the exact one-past-end pointer.
-            assert_eq!(end_ptr, unsafe { dst.as_mut_ptr().add(8) });
+            assert_eq!(end_ptr, dst.as_mut_ptr_range().end);
             assert_eq!(dst, [fill[0], fill[1], fill[0], fill[1], fill[0], fill[1], fill[0], fill[1]]);
         }
         let _ = pos_enc;

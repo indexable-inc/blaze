@@ -156,8 +156,9 @@ fn an_f128_add_calls_addtf3_in_q_registers() {
     use core::arch::{asm, naked_asm};
 
     /// The stand-in: `q0 = q0 - q1`, each 64-bit lane apart.
+    // SAFETY: the naked body consumes q0 and q1, returns q0 and preserves all callee saves.
     #[unsafe(naked)]
-    extern "C" fn stand_in() {
+    extern "C" fn stand_in(_a: f128, _b: f128) -> f128 {
         naked_asm!("sub v0.2d, v0.2d, v1.2d", "ret")
     }
 
@@ -213,13 +214,30 @@ fn an_f128_add_calls_addtf3_in_q_registers() {
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn f16_moves_and_converts_in_h_registers() {
-    let call = |func: &Func<Global>, x: f32| -> f32 {
+    let call = |func: &Func<Global>, bits: u32, half_result: bool| -> u32 {
         let code = crate::tests::emitted(func.view(), &[]).unwrap_or_else(|why| panic!("{why:?}"));
         let exec = crate::tests::run::place(&code, |_| unreachable!("no literal word"));
-        // SAFETY: the code is an emitted C function of one float parameter and one float
-        // result, both in v0 (AAPCS64 C.1), mapped executable while `exec` lives.
-        let f = unsafe { std::mem::transmute::<usize, extern "C" fn(f32) -> f32>(exec.code_address() as usize) };
-        f(x)
+        let result: u32;
+        // SAFETY: the live executable consumes h0 or s0 and returns s0 or h0 respectively.
+        // Use the register ABI directly to seed the unspecified high half of a half argument.
+        // Read only the defined bits of each result. The C call may clobber caller saves.
+        unsafe {
+            core::arch::asm!(
+                "fmov s0, {input:w}",
+                "blr {entry}",
+                "cbz w20, 2f",
+                "umov w9, v0.h[0]",
+                "b 3f",
+                "2: fmov w9, s0",
+                "3:",
+                input = in(reg) bits,
+                entry = in(reg) exec.code_address(),
+                in("x20") u64::from(half_result),
+                out("x9") result,
+                clobber_abi("C"),
+            );
+        }
+        result
     };
     let ext = convert(Op::Fpext, Ty::F16, Ty::F32);
     for (half, want) in [
@@ -228,8 +246,8 @@ fn f16_moves_and_converts_in_h_registers() {
         (0xfe55, f32::from_bits(0xffca_a000)),
     ] {
         // Garbage above the 16 bits: AAPCS64 leaves them unspecified.
-        let got = call(&ext, f32::from_bits(half | 0x5a5a_0000));
-        assert_eq!(got.to_bits(), want.to_bits(), "fpext {half:#06x}");
+        let got = call(&ext, half | 0x5a5a_0000, false);
+        assert_eq!(got, want.to_bits(), "fpext {half:#06x}");
     }
     let trunc = convert(Op::Fptrunc, Ty::F32, Ty::F16);
     for (x, want) in [
@@ -238,7 +256,7 @@ fn f16_moves_and_converts_in_h_registers() {
         (f32::from_bits(0x3f80_3000), 0x3c02),
         (f32::from_bits(0xffca_a000), 0xfe55),
     ] {
-        let got = call(&trunc, x).to_bits() & 0xffff;
+        let got = call(&trunc, x.to_bits(), true);
         assert_eq!(got, want, "fptrunc {x}");
     }
 }

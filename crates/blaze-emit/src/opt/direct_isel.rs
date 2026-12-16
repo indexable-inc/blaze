@@ -4694,6 +4694,9 @@ mod tests {
         bytes: &'a Cell<usize>,
     }
 
+    // SAFETY: copies share the same allocator and counters. Counting requests never changes
+    // the returned block or its layout. Default allocate_zeroed and shrink count through
+    // allocate and preserve the trait's zeroing and failure semantics.
     #[expect(unsafe_code, reason = "test-only Allocator wrapper counting allocations for Rule 23 proof")]
     unsafe impl Allocator for CountingAlloc<'_> {
         fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
@@ -4703,6 +4706,7 @@ mod tests {
         }
 
         unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+            // SAFETY: the caller returns a live inner block with a fitting layout exactly once.
             unsafe { self.inner.deallocate(ptr, layout) }
         }
 
@@ -4714,6 +4718,8 @@ mod tests {
         ) -> Result<NonNull<[u8]>, AllocError> {
             self.allocs.set(self.allocs.get() + 1);
             self.bytes.set(self.bytes.get() + new_layout.size());
+            // SAFETY: forward the caller's live block and valid growth layouts unchanged.
+            // On failure the inner allocator leaves the caller's block intact.
             unsafe { self.inner.grow(ptr, old_layout, new_layout) }
         }
 
@@ -4725,6 +4731,7 @@ mod tests {
         ) -> Result<NonNull<[u8]>, AllocError> {
             self.allocs.set(self.allocs.get() + 1);
             self.bytes.set(self.bytes.get() + new_layout.size());
+            // SAFETY: same growth preconditions, with zeroing delegated to grow_zeroed.
             unsafe { self.inner.grow_zeroed(ptr, old_layout, new_layout) }
         }
     }
@@ -5087,9 +5094,12 @@ mod tests {
                 } else {
                     link_one_a64_target(&caller.emitted, &callee.emitted.code)
                 };
-                let run: extern "C" fn(*mut u64, *const u8) = caller_exec.as_fn();
+                // SAFETY: both mappings outlive the call. The callee takes five
+                // register/stack pairs and the caller stores one pair in result.
+                type Wide = extern "C" fn(u128, u128, u128, u128, u128) -> u128;
+                let run: extern "C" fn(*mut u64, Wide) = caller_exec.as_fn();
                 let mut result = [0u64; 2];
-                run(result.as_mut_ptr(), callee_exec.code_address() as *const u8);
+                run(result.as_mut_ptr(), callee_exec.as_fn::<Wide>());
                 assert_eq!(result, [1, 17]);
             }
         }
@@ -5146,8 +5156,10 @@ mod tests {
                 } else {
                     link_one_a64_target(&caller.emitted, &callee.emitted.code)
                 };
-                let run: extern "C" fn(*const u8, u64, f64) -> u64 = caller_exec.as_fn();
-                assert_eq!(run(callee_exec.code_address() as *const u8, 41, -2.0), 41 ^ (-2.0f64).to_bits());
+                // SAFETY: caller forwards the integer and double to the live C-ABI callee.
+                type Tail = extern "C" fn(u64, f64) -> u64;
+                let run: extern "C" fn(Tail, u64, f64) -> u64 = caller_exec.as_fn();
+                assert_eq!(run(callee_exec.as_fn::<Tail>(), 41, -2.0), 41 ^ (-2.0f64).to_bits());
             }
         }
         assert!(callee.stats.mverify_runs >= 1);
@@ -5208,10 +5220,13 @@ mod tests {
                 } else {
                     link_one_a64_target(&caller.emitted, &callee.emitted.code)
                 };
-                let run: extern "C" fn(*mut u64, *const u8) -> u64 = caller_exec.as_fn();
-                let mut src = [1u64, 2, 3, 4, 5];
-                assert_eq!(run(src.as_mut_ptr(), callee_exec.code_address() as *const u8), 5);
-                assert_eq!(src, [1, 2, 3, 4, 5]);
+                // SAFETY: the caller copies 40 bytes from a 16-byte aligned source,
+                // then passes a pointer to that copy after eight AAPCS64 integer arguments.
+                type Byval = extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, *mut u64) -> u64;
+                let run: extern "C" fn(*mut u64, Byval) -> u64 = caller_exec.as_fn();
+                let mut src = crate::opt::tests::Aligned16([1u64, 2, 3, 4, 5]);
+                assert_eq!(run(src.0.as_mut_ptr(), callee_exec.as_fn::<Byval>()), 5);
+                assert_eq!(src.0, [1, 2, 3, 4, 5]);
             }
         }
         assert!(callee.stats.mverify_runs >= 1);
@@ -6363,12 +6378,11 @@ mod tests {
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             #[expect(unsafe_code, reason = "execute verified AArch64 code on aligned guarded buffers")]
             unsafe {
-                #[repr(align(16))]
-                struct Buffer([u8; 65_600]);
+                use crate::opt::tests::Aligned16;
                 let exec = blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map I128 memory");
                 let run: extern "C" fn(*const u8, *mut u8) -> u64 = exec.as_fn();
-                let mut src = Buffer([0; 65_600]);
-                let mut dst = Buffer([0xa5; 65_600]);
+                let mut src = Aligned16([0; 65_600]);
+                let mut dst = Aligned16([0xa5; 65_600]);
                 let at = usize::try_from(off).expect("positive offset");
                 let value = (0x1234_5678_9abc_def0u128 << 64) | u128::from(u64::MAX);
                 let sum = value.wrapping_add((0xfedc_ba98_7654_3210u128 << 64) | 9);
@@ -6665,8 +6679,12 @@ mod tests {
                     ref_buf[i] = (i as u8).wrapping_mul(7).wrapping_add(3);
                     dir_buf[i] = ref_buf[i];
                 }
-                f_ref(ref_buf.as_mut_ptr().add(dst_off), ref_buf.as_ptr().add(src_off));
-                f_dir(dir_buf.as_mut_ptr().add(dst_off), dir_buf.as_ptr().add(src_off));
+                // SAFETY: each pair shares one mutable base, with both 37-byte ranges
+                // inside the 64-byte array (offsets <= 16). Memmove permits overlap.
+                let ref_base = ref_buf.as_mut_ptr();
+                let dir_base = dir_buf.as_mut_ptr();
+                f_ref(ref_base.add(dst_off), ref_base.add(src_off));
+                f_dir(dir_base.add(dst_off), dir_base.add(src_off));
                 assert_eq!(dir_buf, ref_buf, "inline memmove overlap ({dst_off}, {src_off}) mismatch");
             }
 

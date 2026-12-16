@@ -1443,7 +1443,10 @@ mod slot_escape_tests {
         // the old 512 MiB conflict matrix from the heap.
         struct BudgetAlloc(Cell<usize>);
 
-        // SAFETY: Every allocation and deallocation uses the same static test heap.
+        // SAFETY: Every grant comes unchanged from the same static heap, even if this
+        // counter moves. Keep Allocator's defaults: allocate_zeroed, grow, grow_zeroed
+        // and shrink all charge the new request through allocate, with zeroing as needed.
+        // Resizes release the old block only after a successful allocation and copy.
         unsafe impl Allocator for BudgetAlloc {
             fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
                 let left = self.0.get().checked_sub(layout.size()).expect("slot layout exceeded budget");
@@ -1452,7 +1455,8 @@ mod slot_escape_tests {
             }
 
             unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-                // SAFETY: Pass the original pointer and layout back to the allocating heap.
+                // SAFETY: The caller supplies a live grant and a fitting layout. Both
+                // remain valid for the heap since allocate forwards its exact grant.
                 unsafe { blaze_own::testing::heap().alloc().deallocate(ptr, layout) }
             }
         }
