@@ -574,19 +574,19 @@ impl GpuBackend for MetalGpuBackend {
 
     fn release_unified_slice(&self, id: GpuBufId) {
         let mut state = self.state.lock();
-        if let Ok(index) = state.buffer_index(id)
-            && let Some(slot) = &mut state.buffers[index]
-        {
-            slot.buffer.release_unified_slice();
+        if let Ok(index) = state.buffer_index(id) {
+            if let Some(slot) = &mut state.buffers[index] {
+                slot.buffer.release_unified_slice();
+            }
         }
     }
 
     fn release_unified_slice_mut(&self, id: GpuBufId) {
         let mut state = self.state.lock();
-        if let Ok(index) = state.buffer_index(id)
-            && let Some(slot) = &mut state.buffers[index]
-        {
-            slot.buffer.release_unified_slice_mut();
+        if let Ok(index) = state.buffer_index(id) {
+            if let Some(slot) = &mut state.buffers[index] {
+                slot.buffer.release_unified_slice_mut();
+            }
         }
     }
 }

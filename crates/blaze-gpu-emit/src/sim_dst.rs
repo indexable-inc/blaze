@@ -404,20 +404,22 @@ fn draw_shape(tape: &Tape) -> [u32; 3] {
     [m, k, n]
 }
 
-fn check_mil_abi(graph: &ComputeGraph) using alloc: Alloc<'_> {
+fn check_mil_abi(graph: &ComputeGraph, workload: Workload, m: u32, k: u32) using alloc: Alloc<'_> {
     let proof = check_npu_eligible(graph, u64::MAX).unwrap();
     assert!(proof.graph_id() == graph.content_id());
     let required = proof.required_sram_bytes();
-    let expected_sram: u64 = graph
-        .nodes()
-        .iter()
-        .zip(graph.dead_flags())
-        .filter(|&(_, &dead)| !dead)
-        .map(|(node, _)| {
-            let rows = if node.shape.rank == 2 { node.shape.dims[0] } else { 1 };
-            u64::from(rows * 64)
-        })
-        .sum();
+    // All generated rows fit one 64-byte stride. Include the mapped matrix
+    // and explicit attention scores even after graph fusion. The fixed scale
+    // 0.5 selects native noncausal attention only for head dimension four.
+    let rows = match workload {
+        Workload::MatMul => 2 * m + k,
+        Workload::MapReduce => 2 * m + 1,
+        Workload::Softmax { .. } => 2 * m,
+        Workload::Attention { causal: false } if k == 4 => 4 * m,
+        Workload::Attention { causal: false } => 7 * m,
+        Workload::Attention { causal: true } => 12 * m,
+    };
+    let expected_sram = u64::from(rows) * 64;
     assert_eq!(required, expected_sram);
     assert_eq!(
         check_npu_eligible(graph, required - 1),
@@ -459,9 +461,7 @@ fn check_mil_abi(graph: &ComputeGraph) using alloc: Alloc<'_> {
         };
     let mut name = String::new();
     for (node, &dead) in graph.nodes().iter().zip(graph.dead_flags()) {
-        if let ComputeOp::Input { slot, .. } = node.op
-            && !dead
-        {
+        if let (ComputeOp::Input { slot, .. }, false) = (node.op, dead) {
             let abi = ane_input_abi(graph, &proof, slot).unwrap();
             assert_eq!(abi.slot, slot);
             assert_eq!(abi, ane_tensor_abi_for(node.shape).with_slot(slot));
@@ -591,10 +591,12 @@ fn dst_compute_graph_egraph_ane_abi_and_oracle() {
             let mut values = [[0.0; 64]; 3];
             let mut inputs: [&[f32]; 3] = [&[]; 3];
             for (slot, (data, input)) in values.iter_mut().zip(&mut inputs).enumerate() {
-                let len = crate::numeric::u32_to_usize(match (slot, workload) {
-                    (0, _) | (_, Workload::Attention { .. }) => m * k,
-                    (1, Workload::MatMul) => k * n,
-                    _ => 0,
+                let len = crate::numeric::u32_to_usize(match workload {
+                    Workload::Attention { .. } => m * k,
+                    Workload::MatMul | Workload::MapReduce | Workload::Softmax { .. }
+                        if slot == 0 => m * k,
+                    Workload::MatMul if slot == 1 => k * n,
+                    Workload::MatMul | Workload::MapReduce | Workload::Softmax { .. } => 0,
                 });
                 let data = &mut data[..len];
                 for value in &mut *data {
@@ -632,7 +634,7 @@ fn dst_compute_graph_egraph_ane_abi_and_oracle() {
             }
             optimized.free();
             reference.free();
-            check_mil_abi(&graph);
+            check_mil_abi(&graph, workload, m, k);
             let mut shader = String::new();
             emit_compute_msl_for_target(
                 &graph,

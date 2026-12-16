@@ -1146,13 +1146,11 @@ pub fn parse_int_literal(bytes: &[u8]) -> Option<(u64, bool)> {
     let suffix = &bytes[i..];
     let mut unsigned = false;
     let mut j = 0;
-    let mut seen_u = false;
     let mut seen_l = false;
     let mut seen_wb = false;
     while j < suffix.len() {
         match suffix[j] {
-            b'u' | b'U' if !seen_u => {
-                seen_u = true;
+            b'u' | b'U' if !unsigned => {
                 unsigned = true;
                 j += 1;
             }
@@ -1177,8 +1175,12 @@ pub fn parse_int_literal(bytes: &[u8]) -> Option<(u64, bool)> {
         }
     }
 
-    // In C `#if`, hex/octal/binary values without `U` that exceed `i64::MAX` are unsigned.
-    if !unsigned && radix != 10 && value > i64::MAX as u64 {
+    // Only ordinary non-decimal constants can select an unsigned candidate
+    // without U. A wider signed value cannot be represented by this decoder.
+    if !unsigned && value > i64::MAX as u64 {
+        if radix == 10 || seen_wb {
+            return None;
+        }
         unsigned = true;
     }
 
@@ -1187,14 +1189,31 @@ pub fn parse_int_literal(bytes: &[u8]) -> Option<(u64, bool)> {
 
 /// Evaluates a C character literal token (e.g. `'a'`, `'\n'`, `'\x41'`, `L'x'`) to its integer value.
 pub fn parse_char_literal(bytes: &[u8]) -> Option<i64> {
+    parse_target_char_literal(bytes, false)
+}
+
+pub(crate) fn parse_target_char_literal(bytes: &[u8], char_signed: bool) -> Option<i64> {
     let start_quote = bytes.iter().position(|&b| b == b'\'')?;
+    let escape_max = match &bytes[..start_quote] {
+        b"" | b"u8" => u8::MAX as u32,
+        b"u" => u16::MAX as u32,
+        b"U" | b"L" => u32::MAX,
+        _ => return None,
+    };
+    if bytes.last() != Some(&b'\'') {
+        return None;
+    }
     let body = bytes.get(start_quote + 1..bytes.len().checked_sub(1)?)?;
     if body.is_empty() {
         return None;
     }
     let mut i = 0;
-    let mut acc: u64 = 0;
+    let mut acc: u32 = 0;
     while i < body.len() {
+        let first = i == 0;
+        if !first && start_quote != 0 {
+            return None;
+        }
         let ch: u32 = if body[i] == b'\\' {
             i += 1;
             if i >= body.len() {
@@ -1223,6 +1242,9 @@ pub fn parse_char_literal(bytes: &[u8]) -> Option<i64> {
                         i += 1;
                         count += 1;
                     }
+                    if val > escape_max {
+                        return None;
+                    }
                     val
                 }
                 b'x' => {
@@ -1230,11 +1252,11 @@ pub fn parse_char_literal(bytes: &[u8]) -> Option<i64> {
                     let mut saw = false;
                     while i < body.len() {
                         let Some(d) = hex_digit(body[i]) else { break };
-                        val = val.wrapping_mul(16).wrapping_add(d);
+                        val = val.checked_mul(16)?.checked_add(d)?;
                         i += 1;
                         saw = true;
                     }
-                    if !saw {
+                    if !saw || val > escape_max {
                         return None;
                     }
                     val
@@ -1250,18 +1272,79 @@ pub fn parse_char_literal(bytes: &[u8]) -> Option<i64> {
                         val = (val << 4) | d;
                         i += 1;
                     }
+                    let scalar = char::from_u32(val)?;
+                    if start_quote == 0 && !scalar.is_ascii() {
+                        // Pack the same execution bytes as the UTF-8 source spelling.
+                        let mut encoded = [0; 4];
+                        for &byte in scalar.encode_utf8(&mut encoded).as_bytes() {
+                            acc = (acc << 8) | u32::from(byte);
+                        }
+                        continue;
+                    }
+                    if val > escape_max || (start_quote == 2 && !scalar.is_ascii()) {
+                        return None;
+                    }
                     val
                 }
                 other => other as u32,
             }
+        } else if start_quote != 0 && !body[i].is_ascii() {
+            let Ok(text) = core::str::from_utf8(&body[i..]) else { return None };
+            let scalar = text.chars().next()?;
+            if start_quote == 2 || scalar as u32 > escape_max {
+                return None;
+            }
+            i += scalar.len_utf8();
+            scalar as u32
         } else {
+            if matches!(body[i], b'\'' | b'\n' | b'\r') {
+                return None;
+            }
             let v = body[i] as u32;
             i += 1;
             v
         };
-        acc = (acc << 8) | (ch as u64 & 0xFFFF_FFFF);
+        // Ordinary single-byte constants are promoted through plain char.
+        // Multicharacter constants instead pack the original byte values.
+        if first && i == body.len() && start_quote == 0 && char_signed && ch <= u8::MAX as u32 {
+            return Some(ch as i8 as i64);
+        }
+        acc = (acc << 8) | ch;
     }
-    Some(acc as i64)
+    // An ordinary multicharacter constant has type int, even in #if.
+    Some(if start_quote == 0 { acc as i32 as i64 } else { i64::from(acc) })
+}
+
+#[test]
+fn integer_signed_range_depends_on_radix_and_suffix() {
+    assert_eq!(parse_int_literal(b"9223372036854775807LL"), Some((i64::MAX as u64, false)));
+    assert_eq!(parse_int_literal(b"9223372036854775808"), None);
+    assert_eq!(parse_int_literal(b"9223372036854775808L"), None);
+    assert_eq!(parse_int_literal(b"18446744073709551615ULL"), Some((u64::MAX, true)));
+    assert_eq!(parse_int_literal(b"0xffffffffffffffffLL"), Some((u64::MAX, true)));
+    assert_eq!(parse_int_literal(b"0xffffffffffffffffwb"), None);
+    assert_eq!(parse_int_literal(b"0xffffffffffffffffuwb"), Some((u64::MAX, true)));
+}
+
+#[test]
+fn character_escape_width_and_plain_char_promotion() {
+    assert_eq!(parse_target_char_literal(br"'\377'", true), Some(-1));
+    assert_eq!(parse_target_char_literal(br"'\xff'", false), Some(255));
+    assert_eq!(parse_target_char_literal(br"u8'\xff'", true), Some(255));
+    assert_eq!(parse_target_char_literal(br"'a\xff'", true), Some(0x61ff));
+    assert_eq!(parse_char_literal(br"'\400'"), None);
+    assert_eq!(parse_char_literal(br"'\x100'"), None);
+    assert_eq!(parse_char_literal(br"u'\x100'"), Some(256));
+    assert_eq!(parse_char_literal(br"u'\x10000'"), None);
+    assert_eq!(parse_char_literal(br"U'\x100000041'"), None);
+    assert_eq!(parse_char_literal(br"'\xffABC'"), None);
+    assert_eq!(parse_char_literal(br"'\377ABC'"), Some(0xff414243u32 as i32 as i64));
+    assert_eq!(parse_char_literal(br"u8'ab'"), None);
+    assert_eq!(parse_char_literal(br"u8'\u00e9'"), None);
+    assert_eq!(parse_char_literal(br"u'\U0001f600'"), None);
+    assert_eq!(parse_char_literal(br"U'\ud800'"), None);
+    assert_eq!(parse_char_literal("U'é'".as_bytes()), Some(0xe9));
+    assert_eq!(parse_char_literal(br"'\u00e9'"), parse_char_literal("'é'".as_bytes()));
 }
 
 #[inline]

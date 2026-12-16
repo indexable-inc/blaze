@@ -190,7 +190,10 @@ impl<'a, T, S: MemorySpace> TileView<'a, T, S> {
     /// Creates a typed tile view if `data` is large enough to cover `layout.span_elems()`.
     #[inline]
     pub const fn new(data: &'a [T], layout: CuteLayout) -> Option<Self> {
-        if data.len() < layout.span_elems() {
+        let Some(span) = layout.checked_span_elems() else {
+            return None;
+        };
+        if data.len() < span {
             return None;
         }
         Some(Self { data, layout, _space: PhantomData })
@@ -291,7 +294,7 @@ pub fn start_async_copy<'a, T: Copy>(
     layout: CuteLayout,
     stage: u8,
 ) -> Option<AsyncCopyToken<'a, T>> {
-    let span = layout.span_elems();
+    let span = layout.checked_span_elems()?;
     if src.len() < span || dst.len() < span {
         return None;
     }
@@ -407,11 +410,11 @@ fn coalesce_slice(modes: &[Mode]) -> ([Mode; MAX_MODES], u8) {
         }
         if len > 0 {
             let prev = out[len - 1];
-            if prev.shape.checked_mul(prev.stride) == Some(m.stride)
-                && let Some(merged_shape) = prev.shape.checked_mul(m.shape)
-            {
-                out[len - 1] = Mode { shape: merged_shape, stride: prev.stride };
-                continue;
+            if prev.shape.checked_mul(prev.stride) == Some(m.stride) {
+                if let Some(merged_shape) = prev.shape.checked_mul(m.shape) {
+                    out[len - 1] = Mode { shape: merged_shape, stride: prev.stride };
+                    continue;
+                }
             }
         }
         if len < MAX_MODES {
@@ -567,25 +570,17 @@ impl CuteLayout {
             return Err(LayoutAlgebraError::TooManyModes);
         }
         let mut arr = [Mode::UNIT; MAX_MODES];
-        let mut total_size = 1u32;
-        let mut max_off = 0u32;
-        for (i, &m) in modes.iter().enumerate() {
-            if m.shape == 0 {
-                return Err(LayoutAlgebraError::ZeroShape);
-            }
-            total_size = total_size.checked_mul(m.shape).ok_or(LayoutAlgebraError::Overflow)?;
-            let span = (m.shape - 1).checked_mul(m.stride).ok_or(LayoutAlgebraError::Overflow)?;
-            max_off = max_off.checked_add(span).ok_or(LayoutAlgebraError::Overflow)?;
-            arr[i] = m;
-        }
-        let _ = total_size;
-        let _ = max_off.checked_add(1).ok_or(LayoutAlgebraError::Overflow)?;
-        Ok(Self {
+        arr[..modes.len()].copy_from_slice(modes);
+        let layout = Self {
             modes: arr,
             rank: modes.len() as u8,
             swizzle: Swizzle::NONE,
             group_split: 0,
-        })
+        };
+        if layout.checked_span_elems().ok_or(LayoutAlgebraError::Overflow)? == 0 {
+            return Err(LayoutAlgebraError::ZeroShape);
+        }
+        Ok(layout)
     }
 
     /// Returns a copy of this layout with `swizzle` attached.
@@ -647,19 +642,58 @@ impl CuteLayout {
         max_off.saturating_add(1)
     }
 
-    /// Minimum backing buffer length in elements covering all coordinates including swizzling.
+    /// Backing length including swizzle padding, or `usize::MAX` for an unrepresentable layout.
     #[inline]
     pub const fn span_elems(&self) -> usize {
-        let base_span = self.cosize() as usize;
-        if base_span == 0 || self.swizzle.is_none() {
-            return base_span;
+        match self.checked_span_elems() {
+            Some(span) => span,
+            None => usize::MAX,
+        }
+    }
+
+    // Public fields and infallible 2D constructors bypass new(). Saturated size/cosize
+    // cannot establish either complete iteration or sufficient backing storage.
+    const fn checked_span_elems(&self) -> Option<usize> {
+        if self.rank as usize > MAX_MODES {
+            return None;
+        }
+        let mut count = 1u32;
+        let mut extent = 1u32;
+        let mut i = 0;
+        while i < self.rank as usize {
+            let mode = self.modes[i];
+            if mode.shape == 0 {
+                return Some(0);
+            }
+            let Some(next) = count.checked_mul(mode.shape) else {
+                return None;
+            };
+            count = next;
+            let Some(delta) = (mode.shape - 1).checked_mul(mode.stride) else {
+                return None;
+            };
+            let Some(end) = extent.checked_add(delta) else {
+                return None;
+            };
+            extent = end;
+            i += 1;
+        }
+        let base_span = extent as usize;
+        if self.swizzle.is_none() {
+            return Some(base_span);
         }
         let width = (self.swizzle.base as u32).saturating_add(self.swizzle.bits as u32);
         if width < usize::BITS {
             let block = 1usize << width;
-            base_span.div_ceil(block).saturating_mul(block)
+            base_span.div_ceil(block).checked_mul(block)
+        } else if self.swizzle.bits as u32 >= usize::BITS
+            || self.swizzle.base as u32 + self.swizzle.shift as u32 >= usize::BITS
+        {
+            // apply() leaves offsets unchanged for an unrepresentable mask or source shift.
+            Some(base_span)
         } else {
-            base_span
+            // XOR with right-shifted bits cannot raise the highest occupied bit.
+            base_span.checked_next_power_of_two()
         }
     }
 
@@ -1390,8 +1424,6 @@ impl CuteLayout {
         let mut offsets = [0usize; 64];
         let mut coords = [0u32; MAX_MODES];
         let total_size = self.size();
-        let bank_cap = cfg.banks.saturating_mul(4);
-        let cap = if bank_cap > 1 { bank_cap } else { 1 };
 
         let mut axis_idx = 0usize;
         while axis_idx < rank {
@@ -1401,8 +1433,8 @@ impl CuteLayout {
                 continue;
             }
             let axis_tag = if axis_idx == 0 { AccessAxis::Col } else { AccessAxis::Row };
-            let raw_outer = total_size / dim;
-            let outer_total = if raw_outer < cap { raw_outer } else { cap };
+            // A high swizzle source bit can change banks beyond the first few warps.
+            let outer_total = total_size / dim;
 
             let mut outer = 0u32;
             while outer < outer_total {
@@ -1672,7 +1704,11 @@ fn validate_node_layout(
     if layout.size() == 0 {
         return Err(LayoutInferError::Algebra { node: node_idx, err: LayoutAlgebraError::ZeroShape });
     }
-    let required = (layout.span_elems() as u64).saturating_mul(u64::from(node.elem_bytes));
+    let span = layout.checked_span_elems().ok_or(LayoutInferError::Algebra {
+        node: node_idx,
+        err: LayoutAlgebraError::Overflow,
+    })?;
+    let required = (span as u64).saturating_mul(u64::from(node.elem_bytes));
     match node.space {
         SpaceKind::Shared => {
             if required > u64::from(target.shared_mem_bytes) {
@@ -1725,11 +1761,20 @@ fn synthesize_free_layout(
     if target.banks > 0 {
         let cfg = target.bank_config();
         let plain = CuteLayout::row_major(node.rows, node.cols);
+        let candidate = |layout: CuteLayout| {
+            let proof = validate_node_layout(node_idx, node, &layout, target)?;
+            if node.space == SpaceKind::Shared {
+                return Ok((layout, proof));
+            }
+            layout.check_bank_conflicts(node.elem_bytes, cfg)
+                .map(|proof| (layout, proof))
+                .map_err(|conflict| LayoutInferError::BankConflict { node: node_idx, conflict })
+        };
         // 1. Zero-overhead unswizzled fast path when already conflict-free.
-        if let Ok(proof) = plain.check_bank_conflicts(node.elem_bytes, cfg)
-            && validate_node_layout(node_idx, node, &plain, target).is_ok()
-        {
-            return Ok((plain, proof));
+        match candidate(plain) {
+            Ok(result) => return Ok(result),
+            Err(LayoutInferError::BankConflict { .. }) => {}
+            Err(err) => return Err(err),
         }
 
         // 2. Search bijective XOR swizzles (`shift >= bits`) that preserve exact SRAM footprint.
@@ -1743,10 +1788,8 @@ fn synthesize_free_layout(
             while bits >= 1 {
                 for shift in bits..=10u8 {
                     let cand = plain.with_swizzle(Swizzle::xor(bits, base, shift));
-                    if let Ok(proof) = cand.check_bank_conflicts(node.elem_bytes, cfg)
-                        && validate_node_layout(node_idx, node, &cand, target).is_ok()
-                    {
-                        return Ok((cand, proof));
+                    if let Ok(result) = candidate(cand) {
+                        return Ok(result);
                     }
                 }
                 bits -= 1;
@@ -1760,10 +1803,8 @@ fn synthesize_free_layout(
                 break;
             };
             let padded = CuteLayout::strided_2d(node.rows, node.cols, row_stride, 1);
-            if let Ok(proof) = padded.check_bank_conflicts(node.elem_bytes, cfg)
-                && validate_node_layout(node_idx, node, &padded, target).is_ok()
-            {
-                return Ok((padded, proof));
+            if let Ok(result) = candidate(padded) {
+                return Ok(result);
             }
         }
 
@@ -1927,6 +1968,9 @@ pub fn infer_tile_layouts(
         if node.rows == 0 || node.cols == 0 || node.elem_bytes == 0 {
             return Err(LayoutInferError::InvalidNodeShape { node: i as u8 });
         }
+        if node.rows.checked_mul(node.cols).is_none() {
+            return Err(LayoutInferError::Algebra { node: i as u8, err: LayoutAlgebraError::Overflow });
+        }
         if let LayoutConstraintKind::Strict(layout) = node.constraint {
             validate_node_layout(i as u8, node, &layout, target)?;
             resolved[i] = Some(layout);
@@ -1996,6 +2040,52 @@ mod cute_tests {
     use super::*;
     use crate::schedule::TargetModel;
     use blaze_sim::Config;
+
+    #[test]
+    fn unchecked_tile_extents_cannot_authorize_copies_or_inference() {
+        // A broadcast fits in one element but its logical iteration count wraps u32.
+        let broadcast = CuteLayout::strided_2d(65536, 65536, 0, 0);
+        let mut dst = [7u8];
+        assert!(start_async_copy(&[1], &mut dst, broadcast, 0).is_none());
+        assert_eq!(dst, [7]);
+        assert!(TileView::<u8, Shared>::new(&dst, broadcast).is_none());
+
+        let last = CuteLayout::strided_2d(2, 1, u32::MAX - 1, 1);
+        assert_eq!(last.checked_span_elems(), Some(u32::MAX as usize));
+        let past = CuteLayout::strided_2d(2, 1, u32::MAX, 1);
+        assert_eq!(past.checked_span_elems(), None);
+        let mut graph = LayoutGraph::new();
+        let node = graph.add_node(LayoutNode {
+            rows: 65536,
+            cols: 65536,
+            elem_bytes: 1,
+            space: SpaceKind::Shared,
+            constraint: LayoutConstraintKind::Free,
+        }).expect("free tile");
+        assert_eq!(
+            infer_tile_layouts(&graph, &TargetModel::NVIDIA_SM90),
+            Err(LayoutInferError::Algebra { node, err: LayoutAlgebraError::Overflow })
+        );
+    }
+
+    #[test]
+    fn swizzle_covering_the_address_width_reserves_the_partial_block() {
+        let layout = CuteLayout::row_major(1, 9)
+            .with_swizzle(Swizzle::xor((usize::BITS - 1) as u8, 1, 1));
+        assert_eq!(layout.offset(0, 8), Some(12));
+        assert!(TileView::<u8, Shared>::new(&[0; 9], layout).is_none());
+        let mut dst = [0; 16];
+        let tile = start_async_copy(&[1; 16], &mut dst, layout, 0).expect("copy").wait();
+        assert_eq!(tile.get(0, 8), Some(&1));
+        for identity in [
+            Swizzle::xor(usize::BITS as u8, 0, 1),
+            Swizzle::xor(1, (usize::BITS - 1) as u8, 1),
+        ] {
+            let unchanged = layout.with_swizzle(identity);
+            assert_eq!(unchanged.span_elems(), 9);
+            assert_eq!(unchanged.offset(0, 8), Some(8));
+        }
+    }
 
     #[test]
     fn cute_2d_constructors_idx2crd_offset_and_transpose() {

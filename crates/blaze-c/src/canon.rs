@@ -323,7 +323,7 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, plant: impl Planted<CanonPlant>) -> 
             let (parent, name) = (opt(&ns_map, row.parent), name_map[at(row.name)]);
             let new = match namespaces.last() {
                 Some(last) if last.parent == parent && last.name == name => count(namespaces.len() - 1, "namespaces")?,
-                _ => {
+                Some(_) | None => {
                     namespaces.push(NamespaceRow { name, parent });
                     count(namespaces.len() - 1, "namespaces")?
                 }
@@ -487,16 +487,16 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, plant: impl Planted<CanonPlant>) -> 
             c.record(row.owner)?;
         }
         c.drain()?;
-        if let (Some(&prev), Some(&prev_ty)) = (fn_kept.last(), fn_types.last())
-            && fn_keys[at(prev)] == fn_keys[at(*old)]
-        {
-            let first = model.fns[at(prev)];
-            let agree = prev_ty == ty && first.linkage == row.linkage && first.method == row.method && first.owner == row.owner;
-            // Sorted definition first: a second body is a second row with `body` 1.
-            if !agree || row.body == 1 {
-                return Err(ModelError::Redeclared { name: Name(row.name) });
+        if let (Some(&prev), Some(&prev_ty)) = (fn_kept.last(), fn_types.last()) {
+            if fn_keys[at(prev)] == fn_keys[at(*old)] {
+                let first = model.fns[at(prev)];
+                let agree = prev_ty == ty && first.linkage == row.linkage && first.method == row.method && first.owner == row.owner;
+                // Sorted definition first: a second body is a second row with `body` 1.
+                if !agree || row.body == 1 {
+                    return Err(ModelError::Redeclared { name: Name(row.name) });
+                }
+                continue;
             }
-            continue;
         }
         fn_kept.push(*old);
         fn_types.push(ty);

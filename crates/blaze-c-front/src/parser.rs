@@ -13,7 +13,7 @@ use crate::ast::{
     Ast, AstError, BinaryOp, BuiltinTyKind, DeclFlags, MOST_DEPTH, NodeId, NodeKind, NodeRange,
     UnaryOp,
 };
-use crate::lex::{Keyword as K, TokenKind as T, parse_char_literal, parse_int_literal};
+use crate::lex::{Keyword as K, TokenKind as T, parse_int_literal, parse_target_char_literal};
 use crate::pp::{PpError, PpToken, Preprocessor, Sym};
 use crate::source::Span;
 
@@ -77,7 +77,13 @@ pub fn parse_tokens(
         CompactVec::new(),
         |v: CompactVec<Binding>| v.drop_with(alloc),
     );
-    let mut parser = Parser { pp, ast, bindings: &mut bindings, packed_record: None, pos: 0 };
+    let mut visible = LinearGuard::new(
+        CompactVec::new(),
+        |v: CompactVec<Option<bool>>| v.drop_with(alloc),
+    );
+    let mut parser = Parser {
+        pp, ast, bindings: &mut bindings, visible: &mut visible, packed_record: None, pos: 0,
+    };
     let result = parser.translation_unit();
     if result.is_err() {
         ast.rollback(checkpoint);
@@ -88,12 +94,15 @@ pub fn parse_tokens(
 #[derive(Clone, Copy)]
 struct Binding {
     name: Sym,
-    is_typedef: bool,
+    previous: Option<bool>,
 }
 
 struct Parser<'a> {
     pp: &'a Preprocessor,
     ast: &'a mut Ast,
+    // Dense symbol lookup with an undo log for nested scopes. None leaves
+    // implicit standard typedefs visible, Some(false) shadows them.
+    visible: &'a mut CompactVec<Option<bool>>,
     bindings: &'a mut CompactVec<Binding>,
     packed_record: Option<(u32, Span)>,
     pos: usize,
@@ -102,9 +111,9 @@ struct Parser<'a> {
 const QUALIFIERS: u16 = DeclFlags::CONST | DeclFlags::VOLATILE | DeclFlags::RESTRICT;
 const COMMA: u8 = 1;
 const ASSIGNMENT: u8 = 2;
-const CONDITIONAL: u8 = 3;
+pub(crate) const CONDITIONAL: u8 = 3;
 
-fn infix(kind: T) -> Option<(BinaryOp, u8)> {
+pub(crate) fn infix(kind: T) -> Option<(BinaryOp, u8)> {
     use BinaryOp as B;
     Some(match kind {
         T::Comma => (B::Comma, COMMA),
@@ -137,7 +146,14 @@ fn infix(kind: T) -> Option<(BinaryOp, u8)> {
         T::Star => (B::Mul, 13),
         T::Slash => (B::Div, 13),
         T::Percent => (B::Rem, 13),
-        _ => return None,
+        T::Eof | T::Newline | T::Ident | T::Number | T::StrLit | T::U8StrLit
+        | T::U16StrLit | T::U32StrLit | T::WideStrLit | T::CharLit | T::U8CharLit
+        | T::U16CharLit | T::U32CharLit | T::WideCharLit | T::HeaderNameAngle
+        | T::HeaderNameQuote | T::LParen | T::RParen | T::LBracket | T::RBracket
+        | T::LBrace | T::RBrace | T::Dot | T::Ellipsis | T::Arrow | T::Semi
+        | T::Colon | T::Question | T::Tilde | T::Bang | T::PlusPlus | T::MinusMinus
+        | T::Hash | T::HashHash | T::ColonColon | T::ArrowStar | T::DotStar
+        | T::Spaceship | T::Invalid => return None,
     })
 }
 
@@ -319,8 +335,8 @@ impl Parser<'_> {
         let Some(token) = self.token(offset).filter(|token| token.kind == T::Ident) else {
             return false;
         };
-        if let Some(binding) = self.bindings.iter().rev().find(|binding| binding.name == token.sym) {
-            return binding.is_typedef;
+        if let Some(&Some(is_typedef)) = self.visible.get(token.sym.0 as usize) {
+            return is_typedef;
         }
         matches!(self.bytes(token), b"int8_t" | b"uint8_t" | b"int16_t" | b"uint16_t"
             | b"int32_t" | b"uint32_t" | b"int64_t" | b"uint64_t" | b"size_t" | b"ssize_t"
@@ -344,9 +360,21 @@ impl Parser<'_> {
         is_typedef: bool,
     ) -> Result<(), ParseError> using alloc: Alloc<'_> {
         if !name.is_none() {
-            self.bindings.try_push(Binding { name, is_typedef })?;
+            let index = name.0 as usize;
+            while self.visible.len() <= index {
+                self.visible.try_push(None)?;
+            }
+            self.bindings.try_push(Binding { name, previous: self.visible[index] })?;
+            self.visible[index] = Some(is_typedef);
         }
         Ok(())
+    }
+
+    fn leave_scope(&mut self, scope: usize) {
+        while self.bindings.len() > scope {
+            let binding = self.bindings.pop().expect("binding above scope");
+            self.visible[binding.name.0 as usize] = binding.previous;
+        }
     }
 
     fn translation_unit(&mut self) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
@@ -513,10 +541,8 @@ impl Parser<'_> {
             let range = self.ast.push_list(fields.as_slice())?;
             let span = self.through_previous(start);
             decl = self.ast.push_record_decl(is_union, tag, range, span)?;
-            if self.packed_record.is_none()
-                && let Some(pack) = self.record_pack(start_pos)
-            {
-                self.packed_record = Some((pack, span));
+            if self.packed_record.is_none() {
+                self.packed_record = self.record_pack(start_pos).map(|pack| (pack, span));
             }
         } else if tag.is_none() {
             return Err(self.expected("record tag or definition"));
@@ -692,7 +718,7 @@ impl Parser<'_> {
             }
         };
         self.expect(T::RParen)?;
-        self.bindings.truncate(scope);
+        self.leave_scope(scope);
         Ok((self.ast.push_list(params.as_slice())?, variadic))
     }
 
@@ -738,8 +764,8 @@ impl Parser<'_> {
             let mut safety = spec.safety;
             self.safety_attribute(&mut safety)?;
             self.bind(name, spec.is_typedef)?;
-            if !spec.is_typedef
-                && let [Derived::Function { params, .. }, ret_ops @ ..] = ops.as_slice()
+            if let (false, [Derived::Function { params, .. }, ret_ops @ ..]) =
+                (spec.is_typedef, ops.as_slice())
             {
                 let ret = self.apply_declarator(spec.ty, ret_ops, DeclaratorMode::Named)?;
                 let body = if self.kind(0) == T::LBrace {
@@ -795,7 +821,7 @@ impl Parser<'_> {
             self.bind(Sym(row.lhs), false)?;
         }
         let body = self.compound(depth)?;
-        self.bindings.truncate(scope);
+        self.leave_scope(scope);
         Ok(body)
     }
 
@@ -838,7 +864,7 @@ impl Parser<'_> {
                 statements.try_push(statement)?;
             }
         }
-        self.bindings.truncate(scope);
+        self.leave_scope(scope);
         let list = self.ast.push_list(statements.as_slice())?;
         Ok(self.ast.push_compound_stmt(list, self.through_previous(start))?)
     }
@@ -900,7 +926,7 @@ impl Parser<'_> {
         let cond = self.optional_expression(T::Semi, depth)?;
         let step = self.optional_expression(T::RParen, depth)?;
         let body = self.statement(depth)?;
-        self.bindings.truncate(scope);
+        self.leave_scope(scope);
         Ok(self.ast.push_for_stmt(init, cond, step, body, self.through_previous(start))?)
     }
 
@@ -1125,39 +1151,41 @@ impl Parser<'_> {
         if token.kind == T::LParen {
             return self.parenthesized_expression(depth + 1);
         }
-        let expr = match token.kind {
-            T::Number => {
-                let spelling = self.bytes(token);
-                let (bits, unsigned) = parse_int_literal(spelling)
-                    .ok_or_else(|| self.expected("integer literal"))?;
-                let explicit_long = spelling.iter().any(|b| matches!(b, b'l' | b'L'));
-                let non_decimal = spelling.first() == Some(&b'0');
-                if spelling.iter().any(|b| matches!(b, b'w' | b'W'))
-                    || (!unsigned && !non_decimal && bits > i64::MAX as u64)
-                {
-                    return Err(self.expected("representable C integer literal"));
-                }
-                let unsigned = unsigned || (!explicit_long && non_decimal
-                    && (i32::MAX as u64 + 1..=u32::MAX as u64).contains(&bits));
-                let max_narrow = if unsigned { u32::MAX as u64 } else { i32::MAX as u64 };
-                let wide = explicit_long || bits > max_narrow;
-                // Bit zero remains the sign flag read by Ast::int_lit_value.
-                let flags = u16::from(unsigned) | (u16::from(wide) << 1);
-                self.ast.push_node(NodeKind::ExprIntLit, flags, bits as u32, (bits >> 32) as u32, span)?
+        let expr = if token.kind == T::Number {
+            let spelling = self.bytes(token);
+            let (bits, unsigned) = parse_int_literal(spelling)
+                .ok_or_else(|| self.expected("integer literal"))?;
+            let longs = spelling.iter().filter(|&&b| matches!(b, b'l' | b'L')).count();
+            // A single L still admits unsigned long at 32 bits on ILP32 and LLP64.
+            let wide_suffix = longs == 2 || (longs == 1 && self.pp.long_is_64);
+            let non_decimal = spelling.first() == Some(&b'0');
+            if spelling.iter().any(|b| matches!(b, b'w' | b'W')) {
+                return Err(self.expected("representable C integer literal"));
             }
-            kind if kind.is_char_lit() => {
-                let value = parse_char_literal(self.bytes(token))
-                    .ok_or_else(|| self.expected("character literal"))?;
-                self.ast.push_char_lit(value as u32, span)?
+            let unsigned = unsigned || (!wide_suffix && non_decimal
+                && (i32::MAX as u64 + 1..=u32::MAX as u64).contains(&bits));
+            let max_narrow = if unsigned { u32::MAX as u64 } else { i32::MAX as u64 };
+            let wide = wide_suffix || bits > max_narrow;
+            // Bit zero remains the sign flag read by Ast::int_lit_value.
+            let flags = u16::from(unsigned) | (u16::from(wide) << 1);
+            self.ast.push_node(NodeKind::ExprIntLit, flags, bits as u32, (bits >> 32) as u32, span)?
+        } else if token.kind.is_char_lit() {
+            let value = parse_target_char_literal(self.bytes(token), self.pp.char_signed)
+                .ok_or_else(|| self.expected("character literal"))?;
+            self.ast.push_char_lit(value as u32, span)?
+        } else if token.kind == T::Ident {
+            let keyword = self.keyword(0);
+            if matches!(keyword, Some(K::True | K::False)) {
+                self.ast.push_bool_lit(keyword == Some(K::True), span)?
+            } else if keyword == Some(K::Nullptr) {
+                self.ast.push_nullptr(span)?
+            } else if keyword.is_none() {
+                self.ast.push_ident(token.sym, span)?
+            } else {
+                return Err(self.expected("expression"));
             }
-            T::Ident => match self.keyword(0) {
-                Some(K::True) => self.ast.push_bool_lit(true, span)?,
-                Some(K::False) => self.ast.push_bool_lit(false, span)?,
-                Some(K::Nullptr) => self.ast.push_nullptr(span)?,
-                None => self.ast.push_ident(token.sym, span)?,
-                _ => return Err(self.expected("expression")),
-            },
-            _ => return Err(self.expected("expression")),
+        } else {
+            return Err(self.expected("expression"));
         };
         self.pos += 1;
         Ok(expr)

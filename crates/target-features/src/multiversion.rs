@@ -36,7 +36,23 @@ pub const KEY_DOMAIN: &str = "blaze v2 multiversion plan 1";
 pub fn default_levels(arch: TargetArch) -> &'static [&'static str] {
     match arch {
         TargetArch::X86 => &["x86-64-v2", "x86-64-v3", "x86-64-v4"],
-        _ => &[],
+        TargetArch::Arm
+        | TargetArch::AArch64
+        | TargetArch::Hexagon
+        | TargetArch::PowerPC
+        | TargetArch::Mips
+        | TargetArch::Nvptx
+        | TargetArch::RiscV
+        | TargetArch::Wasm
+        | TargetArch::Bpf
+        | TargetArch::Xtensa
+        | TargetArch::Csky
+        | TargetArch::LoongArch
+        | TargetArch::IbmZ
+        | TargetArch::Sparc
+        | TargetArch::M68k
+        | TargetArch::Avr
+        | TargetArch::Other => &[],
     }
 }
 
@@ -254,11 +270,19 @@ fn level_features<'a>(
     if name.is_empty() {
         return Err(Refusal::Empty { at });
     }
-    let unknown = |feature: &'a str| Refusal::Unknown { level: name, name: feature, triple };
+    let resolve = |feature: &'a str| {
+        TargetFeature::from_name(feature)
+            .filter(|&it| arch.entry_of(it).is_some())
+            .ok_or(Refusal::Unknown { level: name, name: feature, triple })
+    };
     let mut set = TargetFeatureSet::EMPTY;
     if let Some(cpu) = cpus::of(triple).and_then(|it| it.features(name)) {
         for &feature in cpu {
-            set.insert(TargetFeature::from_name(feature).ok_or_else(|| unknown(feature))?);
+            // rustc's cfg output also records static CRT linkage on targets such as musl.
+            // It is fixed for the program and cannot be dispatched on.
+            if feature != "crt-static" {
+                set.insert(resolve(feature)?);
+            }
         }
         return Ok(set);
     }
@@ -266,9 +290,7 @@ fn level_features<'a>(
         if feature.is_empty() {
             return Err(Refusal::Empty { at });
         }
-        let of_arch = arch.rustc_table().any(|(it, _)| it == feature);
-        let found = TargetFeature::from_name(feature).filter(|_| of_arch);
-        set.insert(found.ok_or_else(|| unknown(feature))?);
+        set.insert(resolve(feature)?);
     }
     Ok(set)
 }
@@ -351,7 +373,7 @@ mod tests {
                         clone.name,
                         plan.clones()[best].name
                     )),
-                    _ => Ok(()),
+                    Some(_) | None => Ok(()),
                 }
             }
             Selected::Baseline => match best {
@@ -553,6 +575,20 @@ mod tests {
         assert!(arm.expect("no levels").clones().is_empty());
         let other = Plan::new_in("avr-none", TargetArch::Avr, &TargetFeatureSet::EMPTY, &[], a());
         assert!(other.expect("no levels").clones().is_empty());
+    }
+
+    #[test]
+    fn cpu_levels_require_arch_features_but_ignore_crt_linkage() {
+        let musl = "x86_64-unknown-linux-musl";
+        let defaults = Plan::new_in(musl, TargetArch::X86, &baseline(), &[], a()).unwrap();
+        assert_eq!(defaults, plan_of(&baseline(), &[]));
+        for name in ["crt-static", "avx2,crt-static"] {
+            let result = Plan::new_in(musl, TargetArch::X86, &baseline(), &[name], a());
+            assert!(matches!(result, Err(Refusal::Unknown { name: "crt-static", .. })));
+        }
+        let wrong_arch =
+            Plan::new_in(LINUX, TargetArch::AArch64, &TargetFeatureSet::EMPTY, &["x86-64-v3"], a());
+        assert!(matches!(wrong_arch, Err(Refusal::Unknown { .. })));
     }
 
     #[test]

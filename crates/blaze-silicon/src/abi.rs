@@ -344,12 +344,12 @@ impl<'frame> GpuFrameAlloc<'frame> {
             return Err(FrameAllocError::OutOfMemory { requested: total, available });
         }
 
+        // Checking the aligned start alone misses roots spanning the end of GPU VA space.
+        let last = u64::try_from(size.saturating_sub(1))
+            .map_err(|_| FrameAllocError::AddressOverflow)?;
+        aligned_gpu.checked_add(last).ok_or(FrameAllocError::AddressOverflow)?;
         let start = self.cursor + pad;
-        if pad > 0
-            && let Some(pad_slice) = self.storage.get_mut(self.cursor..start)
-        {
-            pad_slice.fill(0);
-        }
+        self.storage[self.cursor..start].fill(0);
         let dst = self
             .storage
             .get_mut(start..end)
@@ -521,7 +521,9 @@ impl<'a> DescriptorHeap<'a> {
             return None;
         }
         let byte_offset = u64::from(id.0).checked_mul(TexDesc256::SIZE_U64)?;
-        self.gpu_base.checked_add(byte_offset)
+        let start = self.gpu_base.checked_add(byte_offset)?;
+        start.checked_add(TexDesc256::SIZE_U64 - 1)?;
+        Some(start)
     }
 
     /// Views all slots in the heap as a read-only slice.
@@ -529,6 +531,21 @@ impl<'a> DescriptorHeap<'a> {
     pub fn as_slice(&self) -> &[TexDesc256] {
         self.slots
     }
+}
+
+#[test]
+fn gpu_allocations_require_addressable_last_byte() {
+    let mut storage = [0xa5; 4];
+    let mut frame = GpuFrameAlloc::new(&mut storage, GpuAddr::new(u64::MAX - 2));
+    assert!(matches!(
+        frame.alloc_with_align(1, &[0u8; 4]),
+        Err(FrameAllocError::AddressOverflow)
+    ));
+    assert_eq!(frame.used(), 0);
+    assert!(frame.alloc_with_align(1, &[0u8; 3]).is_ok());
+    let mut slots = [TexDesc256::ZERO];
+    let heap = DescriptorHeap::new(&mut slots, GpuAddr::new(u64::MAX - 30));
+    assert!(heap.gpu_addr_of(TexId::new(0)).is_none());
 }
 
 // ---------------------------------------------------------------------------

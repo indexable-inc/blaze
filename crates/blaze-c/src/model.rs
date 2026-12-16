@@ -1793,7 +1793,7 @@ impl<'a> DeclsBuilder<'a> {
             (Linkage::Inline, _) | (Linkage::Internal, VarInit::Absent) => {
                 return Err(ModelError::BadLinkage { name: v.name });
             }
-            _ => {}
+            (Linkage::External, _) | (Linkage::Internal, VarInit::Zero | VarInit::Int(_) | VarInit::Other) => {}
         }
         let (init, init_bits) = match v.init {
             VarInit::Absent => (init::ABSENT, 0),

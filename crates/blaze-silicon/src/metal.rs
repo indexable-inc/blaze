@@ -27,14 +27,14 @@ const MTL_RESOURCE_STORAGE_MODE_SHARED: u64 = 0;
 const MTL_RESOURCE_USAGE_READ_WRITE: usize = 1 | 2;
 
 /// `MTLCommandBufferStatusCompleted`.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 const MTL_COMMAND_BUFFER_STATUS_COMPLETED: usize = 4;
 
 /// `MTLPipelineOptionFailOnBinaryArchiveMiss` from `<Metal/MTLDevice.h>`.
 pub const MTL_PIPELINE_OPTION_FAIL_ON_BINARY_ARCHIVE_MISS: usize = 1 << 2;
 
-#[cfg(target_os = "macos")]
-const METAL_COMPUTE_BUFFER_SLOTS: usize = 31;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const METAL_COMPUTE_BUFFER_SLOTS: usize = 31;
 
 #[cfg(target_os = "macos")]
 const METAL_INLINE_BYTES_LIMIT: usize = 4096;
@@ -554,7 +554,7 @@ impl MetalDevice {
         let working_set: u64 = unsafe { msg0(self.device, sel(c"recommendedMaxWorkingSetSize")) };
         // SAFETY: `-maxThreadgroupMemoryLength` returns `NSUInteger` (`usize`) on `id<MTLDevice>`.
         let tg_mem: usize = unsafe { msg0(self.device, sel(c"maxThreadgroupMemoryLength")) };
-        // SAFETY: `-maxThreadsPerThreadgroup` returns `MTLSize` by indirect arm64 `x8` struct return.
+        // SAFETY: `-maxThreadsPerThreadgroup` returns `MTLSize` as a 24-byte aggregate.
         let max_tg: MtlSize = unsafe { msg0(self.device, sel(c"maxThreadsPerThreadgroup")) };
 
         MetalDeviceInfo {
@@ -581,9 +581,9 @@ impl MetalDevice {
     /// Allocates a zero-initialized `MTLResourceStorageModeShared` buffer of `len_bytes` bytes.
     #[cfg(target_os = "macos")]
     pub fn new_buffer_shared(&self, len_bytes: usize) -> Result<MetalBuffer, SiliconError> {
-        if len_bytes == 0 {
+        if len_bytes == 0 || len_bytes > isize::MAX as usize {
             return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
-                "new_buffer_shared requires len_bytes > 0",
+                "new_buffer_shared requires 1..=isize::MAX bytes",
             )));
         }
         let _pool = AutoreleasePool::new();
@@ -682,7 +682,10 @@ impl MetalDevice {
             )));
         }
         let mut buf = self.new_typed_buffer::<T>(data.len())?;
-        buf.as_mut_slice().copy_from_slice(data);
+        // A freshly allocated buffer contains zeros, which need not be valid T values.
+        for (dst, &value) in buf.initialization_slots().iter_mut().zip(data) {
+            dst.write(value);
+        }
         Ok(buf)
     }
 
@@ -1188,6 +1191,7 @@ impl MetalDevice {
         threadgroups: [usize; 3],
         threads_per_tg: [usize; 3],
     ) -> Result<MetalDispatchTiming, SiliconError> {
+        validate_buffer_count(buffers.len())?;
         self.dispatch_internal(kernel, ComputeBinding::Buffers(buffers), threadgroups, threads_per_tg)
     }
 
@@ -1285,26 +1289,7 @@ impl MetalDevice {
         threadgroups: [usize; 3],
         threads_per_tg: [usize; 3],
     ) -> Result<MetalInFlightCmd, SiliconError> {
-        if threadgroups[0] == 0
-            || threadgroups[1] == 0
-            || threadgroups[2] == 0
-            || threads_per_tg[0] == 0
-            || threads_per_tg[1] == 0
-            || threads_per_tg[2] == 0
-        {
-            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
-                "Metal dispatch requires all threadgroup and thread dimensions > 0",
-            )));
-        }
-        let total_tg = threads_per_tg[0]
-            .saturating_mul(threads_per_tg[1])
-            .saturating_mul(threads_per_tg[2]);
-        if total_tg > kernel.max_total_threads_per_tg {
-            return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
-                "threads_per_tg ({total_tg}) exceeds pipeline max ({})",
-                kernel.max_total_threads_per_tg
-            ))));
-        }
+        validate_dispatch(threadgroups, threads_per_tg, kernel.max_total_threads_per_tg)?;
 
         let _pool = AutoreleasePool::new();
         let host_start_ns = objc::monotonic_ns();
@@ -1416,18 +1401,133 @@ impl MetalDevice {
 
         // SAFETY: Finalizes encoding on `enc` before committing `cmd`.
         unsafe { msg0::<()>(enc, sel(c"endEncoding")) };
-        // SAFETY: Retains the live autoreleased command before the pool drains.
-        let command = OwnedId(unsafe { objc::retain(cmd) });
-        // SAFETY: Submits `cmd` to `self.queue`.
-        unsafe { msg0::<()>(cmd, sel(c"commit")) };
-        Ok(MetalInFlightCmd { command: Some(command), host_start_ns })
+        // SAFETY: The command is live and encoding has ended. This is its only commit.
+        Ok(unsafe { commit_command(cmd, host_start_ns) })
+    }
+}
+
+/// # Safety
+/// `cmd` must be a live, uncommitted MTLCommandBuffer with all encoders ended.
+#[cfg(target_os = "macos")]
+pub(crate) unsafe fn commit_command(cmd: Id, host_start_ns: u64) -> MetalInFlightCmd {
+    // SAFETY: Retain the live command before its autorelease pool drains.
+    let command = OwnedId(unsafe { objc::retain(cmd) });
+    // SAFETY: The caller has finished encoding this uncommitted command.
+    unsafe { msg0::<()>(cmd, sel(c"commit")) };
+    MetalInFlightCmd { command: Some(command), host_start_ns }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn validate_buffer_count(count: usize) -> Result<(), SiliconError> {
+    if count > METAL_COMPUTE_BUFFER_SLOTS {
+        return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+            "Metal compute buffer indices must be in 0..31",
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_dispatch(
+    threadgroups: [usize; 3],
+    threads_per_tg: [usize; 3],
+    max: usize,
+) -> Result<(), SiliconError> {
+    let mut total = 1usize;
+    for axis in 0..3 {
+        let threads = threads_per_tg[axis];
+        let grid = threadgroups[axis].checked_mul(threads);
+        // MSL exposes threads_per_grid as uint3 even though MTLSize uses NSUInteger.
+        if !matches!(grid, Some(n) if n > 0 && u32::try_from(n).is_ok()) {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
+                "Metal thread grid axis {axis} must fit a nonzero u32"
+            ))));
+        }
+        total = total.checked_mul(threads).filter(|&n| n <= max).ok_or_else(|| {
+            SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
+                "threads_per_tg {threads_per_tg:?} exceeds pipeline max ({max})"
+            )))
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn metal_dispatch_rejects_out_of_range_bindings_and_grid_overflow() {
+    assert!(validate_buffer_count(31).is_ok());
+    assert!(validate_buffer_count(32).is_err());
+    assert!(validate_dispatch([1; 3], [32, 32, 1], 1024).is_ok());
+    assert!(validate_dispatch([1; 3], [32, 32, 2], 1024).is_err());
+    assert!(validate_dispatch([1, 0, 1], [1; 3], 1024).is_err());
+    assert!(validate_dispatch([1; 3], [1, 1, 0], 1024).is_err());
+    assert!(validate_dispatch([u32::MAX as usize, 1, 1], [2, 1, 1], 1024).is_err());
+    assert!(validate_dispatch([1, usize::MAX, 1], [1, 2, 1], 1024).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn live_metal_limits_and_oversized_shared_buffer() {
+    let Ok(device) = MetalDevice::system_default() else {
+        // Device discovery can be blocked by the sandbox.
+        return;
+    };
+    assert!(device.info().max_threads_per_threadgroup > 0);
+    assert!(matches!(
+        device.new_buffer_shared(usize::MAX),
+        Err(SiliconError::InvalidArgument(_))
+    ));
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn require_completed(status: usize, failure: impl FnOnce() -> ErrorMsg) -> Result<(), SiliconError> {
+    if status == MTL_COMMAND_BUFFER_STATUS_COMPLETED {
+        return Ok(());
+    }
+    Err(SiliconError::MetalExecutionFailed(ErrorMsg::from_fmt(format_args!(
+        "status={status}: {}", failure()
+    ))))
+}
+
+#[test]
+fn only_completed_commands_can_report_timing() {
+    assert!(require_completed(4, || panic!("unexpected error query")).is_ok());
+    for status in [0, 1, 2, 3, 5] {
+        assert!(matches!(
+            require_completed(status, || ErrorMsg::from_str_trunc("GPU fault")),
+            Err(SiliconError::MetalExecutionFailed(msg)) if msg.as_str().ends_with("GPU fault")
+        ));
     }
 }
 
 impl MetalInFlightCmd {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn wait_until_completed(&self) {
+        if let Some(command) = &self.command {
+            let _pool = AutoreleasePool::new();
+            command.wait_until_completed();
+        }
+    }
+
     /// Waits for the submitted command and reads its GPU timestamps.
     #[cfg(target_os = "macos")]
-    pub fn wait_and_finish(mut self) -> Result<MetalDispatchTiming, SiliconError> {
+    pub fn wait_and_finish(self) -> Result<MetalDispatchTiming, SiliconError> {
+        let (host_elapsed_ns, elapsed) = self.wait_for_timestamps()?;
+        let gpu_elapsed_ns = elapsed.ok_or_else(|| {
+            SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc(
+                "Metal command buffer completed without valid GPU timestamps",
+            ))
+        })?;
+        Ok(MetalDispatchTiming { gpu_elapsed_ns, host_elapsed_ns })
+    }
+
+    /// Presentation and unified dispatch report zero for unavailable timing on success.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn wait_and_finish_optional_timing(self) -> Result<MetalDispatchTiming, SiliconError> {
+        let (host_elapsed_ns, elapsed) = self.wait_for_timestamps()?;
+        Ok(MetalDispatchTiming { gpu_elapsed_ns: elapsed.unwrap_or(0), host_elapsed_ns })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn wait_for_timestamps(mut self) -> Result<(u64, Option<u64>), SiliconError> {
         let _pool = AutoreleasePool::new();
         let command = self.command.take().expect("committed Metal command");
         command.wait_until_completed();
@@ -1437,27 +1537,23 @@ impl MetalInFlightCmd {
 
         // SAFETY: `cmd` has completed; `-status` returns `MTLCommandBufferStatus` (`usize`).
         let status: usize = unsafe { msg0(cmd, sel(c"status")) };
-        if status != MTL_COMMAND_BUFFER_STATUS_COMPLETED {
+        require_completed(status, || {
             // SAFETY: `-error` returns an autoreleased `NSError*` or null.
             let err_obj: Id = unsafe { msg0(cmd, sel(c"error")) };
             // SAFETY: `err_obj` is null or a valid `NSError*`.
-            let desc = unsafe { error_description(err_obj, "Metal command buffer did not complete") };
-            let full = ErrorMsg::from_fmt(format_args!("status={status}: {desc}"));
-            return Err(SiliconError::MetalExecutionFailed(full));
-        }
+            unsafe { error_description(err_obj, "Metal command buffer did not complete") }
+        })?;
 
         // SAFETY: `-GPUStartTime` returns `CFTimeInterval` (`f64` in `d0`).
         let gpu_start: f64 = unsafe { msg0(cmd, sel(c"GPUStartTime")) };
         // SAFETY: `-GPUEndTime` returns `CFTimeInterval` (`f64` in `d0`).
         let gpu_end: f64 = unsafe { msg0(cmd, sel(c"GPUEndTime")) };
         if !gpu_start.is_finite() || !gpu_end.is_finite() || gpu_start <= 0.0 || gpu_end < gpu_start {
-            return Err(SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc(
-                "Metal command buffer completed without valid GPU timestamps",
-            )));
+            return Ok((host_elapsed_ns, None));
         }
         let gpu_elapsed_ns = ((gpu_end - gpu_start) * 1_000_000_000.0) as u64;
 
-        Ok(MetalDispatchTiming { gpu_elapsed_ns, host_elapsed_ns })
+        Ok((host_elapsed_ns, Some(gpu_elapsed_ns)))
     }
 
     /// Refuses cleanly on non-macOS hosts.
@@ -1480,10 +1576,7 @@ impl OwnedId {
 #[cfg(target_os = "macos")]
 impl Drop for MetalInFlightCmd {
     fn drop(&mut self) {
-        if let Some(command) = &self.command {
-            let _pool = AutoreleasePool::new();
-            command.wait_until_completed();
-        }
+        self.wait_until_completed();
     }
 }
 
@@ -1742,6 +1835,11 @@ impl Drop for SharedMetalBuf {
 }
 
 impl<T: Copy> MetalBuf<T> {
+    /// Initialize without forming references to potentially invalid zero values.
+    pub(crate) fn initialization_slots(&mut self) -> &mut [core::mem::MaybeUninit<T>] {
+        self.inner.as_mut_slice::<core::mem::MaybeUninit<T>>()
+    }
+
     /// Views the typed shared buffer contents as an immutable slice of `T`.
     #[inline]
     pub fn as_slice(&self) -> &[T] {

@@ -29,7 +29,7 @@ use crate::error::{ErrorMsg, SiliconError};
 use crate::metal::{MetalBuffer, MetalDevice, MetalDispatchTiming, MetalKernel};
 
 #[cfg(target_os = "macos")]
-use crate::objc::{self, AutoreleasePool, Id, MtlSize, error_description, msg0, msg1, msg2, msg3, release, sel};
+use crate::objc::{self, AutoreleasePool, Id, MtlSize, msg0, msg1, msg2, msg3, release, sel};
 
 /// `MTLBarrierScopeBuffers` (`1 << 0`) from `<Metal/MTLCommandEncoder.h>`.
 pub const MTL_BARRIER_SCOPE_BUFFERS: usize = 1 << 0;
@@ -47,10 +47,6 @@ pub const MAX_TIMELINE_COUNTERS: usize = 16;
 /// `MTLResourceUsageRead | MTLResourceUsageWrite` (`1 | 2`).
 #[cfg(target_os = "macos")]
 const MTL_RESOURCE_USAGE_READ_WRITE: usize = 1 | 2;
-
-/// `MTLCommandBufferStatusCompleted`.
-#[cfg(target_os = "macos")]
-const MTL_COMMAND_BUFFER_STATUS_COMPLETED: usize = 4;
 
 #[cfg(target_os = "macos")]
 #[derive(Clone, Copy)]
@@ -143,30 +139,12 @@ fn u64_to_usize_checked(v: u64) -> Option<usize> {
     }
 }
 
-#[cfg(target_os = "macos")]
 #[inline]
 fn u32_to_usize(v: u32) -> usize {
     let [b0, b1, b2, b3] = v.to_le_bytes();
     let lo = usize::from(u16::from_le_bytes([b0, b1]));
     let hi = usize::from(u16::from_le_bytes([b2, b3]));
     lo | (hi << 16)
-}
-
-#[cfg(target_os = "macos")]
-#[inline]
-fn f64_nonneg_to_u64(val: f64) -> u64 {
-    let bits = val.to_bits();
-    let sign = bits >> 63;
-    let exp_bits = (bits >> 52) & 0x7FF;
-    if sign != 0 || exp_bits < 1023 {
-        return 0;
-    }
-    let exp = exp_bits - 1023;
-    if exp >= 64 {
-        return u64::MAX;
-    }
-    let mant = (bits & ((1u64 << 52) - 1)) | (1u64 << 52);
-    if exp >= 52 { mant << (exp - 52) } else { mant >> (52 - exp) }
 }
 
 /// Per-frame unified-memory GPU bump arena backed by a live `StorageModeShared` [`MetalBuffer`].
@@ -488,6 +466,13 @@ pub fn resolve_root_offset(
             "frame buffer requires non-null GPU base address and length > 0",
         )));
     }
+    if u64::try_from(frame_len_bytes - 1)
+        .map_or(true, |last| frame_base.checked_add(last).is_none())
+    {
+        return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+            "frame buffer exceeds GPU address space",
+        )));
+    }
     if root.is_null() {
         return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
             "UnifiedCmd root GpuAddr is null",
@@ -562,42 +547,12 @@ pub fn validate_unified_plan(
 fn validate_pipeline_threads(
     meta: &UnifiedPipelineMeta,
     groups: [u32; 3],
-    label: &str,
 ) -> Result<(), SiliconError> {
-    if groups[0] == 0 || groups[1] == 0 || groups[2] == 0 {
-        let mut msg = ErrorMsg::from_str_trunc(label);
-        msg.push_str(" requires non-zero workgroup grid (got [");
-        msg.push_u64(u64::from(groups[0]));
-        msg.push_str(", ");
-        msg.push_u64(u64::from(groups[1]));
-        msg.push_str(", ");
-        msg.push_u64(u64::from(groups[2]));
-        msg.push_str("])");
-        return Err(SiliconError::InvalidArgument(msg));
-    }
-    let tg = meta.threads_per_tg;
-    if tg[0] == 0 || tg[1] == 0 || tg[2] == 0 {
-        let mut msg = ErrorMsg::from_str_trunc(label);
-        msg.push_str(" requires non-zero threads_per_tg (got [");
-        msg.push_usize(tg[0]);
-        msg.push_str(", ");
-        msg.push_usize(tg[1]);
-        msg.push_str(", ");
-        msg.push_usize(tg[2]);
-        msg.push_str("])");
-        return Err(SiliconError::InvalidArgument(msg));
-    }
-    let total_tg = tg[0].saturating_mul(tg[1]).saturating_mul(tg[2]);
-    if meta.max_threads_per_tg == 0 || total_tg > meta.max_threads_per_tg {
-        let mut msg = ErrorMsg::from_str_trunc(label);
-        msg.push_str(" threads_per_tg (");
-        msg.push_usize(total_tg);
-        msg.push_str(") exceeds pipeline max (");
-        msg.push_usize(meta.max_threads_per_tg);
-        msg.push_str(")");
-        return Err(SiliconError::InvalidArgument(msg));
-    }
-    Ok(())
+    crate::metal::validate_dispatch(
+        groups.map(u32_to_usize),
+        meta.threads_per_tg,
+        meta.max_threads_per_tg,
+    )
 }
 
 fn validate_unified_cmds_with<F>(
@@ -615,11 +570,8 @@ where
             "execute_unified_cmds requires at least one command",
         )));
     }
-    if frame_base.is_null() || frame_len_bytes == 0 {
-        return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
-            "execute_unified_cmds requires non-null frame buffer base and length > 0",
-        )));
-    }
+    // A signal-only plan has no dispatch root to trigger frame validation.
+    resolve_root_offset(frame_base, frame_base, frame_len_bytes)?;
 
     let mut summary = UnifiedPlanSummary::default();
     let mut timeline_state: [Option<(GpuAddr, u64)>; MAX_TIMELINE_COUNTERS] =
@@ -635,7 +587,7 @@ where
                     msg.push_hex_u64(pipeline_id.raw());
                     SiliconError::InvalidArgument(msg)
                 })?;
-                validate_pipeline_threads(&meta, groups, "Dispatch")?;
+                validate_pipeline_threads(&meta, groups)?;
                 let _offset = resolve_root_offset(root, frame_base, frame_len_bytes)?;
                 if !encoder_open {
                     summary.encoders_needed += 1;
@@ -656,7 +608,7 @@ where
                     msg.push_hex_u64(kernel_id.raw());
                     SiliconError::InvalidArgument(msg)
                 })?;
-                validate_pipeline_threads(&meta, meta.wave_groups, "SpawnWave")?;
+                validate_pipeline_threads(&meta, meta.wave_groups)?;
                 let _offset = resolve_root_offset(root, frame_base, frame_len_bytes)?;
                 if !encoder_open {
                     summary.encoders_needed += 1;
@@ -732,11 +684,14 @@ where
                 let signaled = timeline_state
                     .iter()
                     .take(timeline_count)
-                    .find_map(|entry| match *entry {
-                        Some((addr, tok)) if addr == sig.counter_addr => Some(tok),
-                        _ => None,
-                    })
-                    .unwrap_or(0);
+                    .flatten()
+                    .find_map(|&(addr, tok)| (addr == sig.counter_addr).then_some(tok))
+                    .ok_or_else(|| {
+                        SiliconError::InvalidArgument(cmd_err_msg(
+                            idx,
+                            "WaitBefore has no prior SignalAfter for this counter",
+                        ))
+                    })?;
                 if sig.token > signaled {
                     let mut msg = cmd_err_msg(idx, "WaitBefore token ");
                     msg.push_u64(sig.token);
@@ -1071,10 +1026,8 @@ impl MetalDevice {
                                             MAX_TIMELINE_COUNTERS],
                                    event_count: &mut usize|
          -> Result<Id, SiliconError> {
-            for slot in shared_events.iter().take(*event_count) {
-                if let Some((addr, ev)) = slot
-                    && *addr == counter_addr
-                {
+            for (addr, ev) in shared_events.iter().take(*event_count).flatten() {
+                if *addr == counter_addr {
                     return Ok(ev.0);
                 }
             }
@@ -1199,9 +1152,7 @@ impl MetalDevice {
                 }
                 UnifiedCmd::Barrier(barrier) => {
                     let scope = barrier_metal_scope(barrier);
-                    if scope != 0
-                        && let Some(enc) = active_enc
-                    {
+                    if let Some(enc) = active_enc.filter(|_| scope != 0) {
                         // SAFETY: `enc` is an active `MTLComputeCommandEncoder` and `scope` is
                         // `MTLBarrierScopeBuffers | MTLBarrierScopeTextures` (valid in compute).
                         unsafe {
@@ -1257,38 +1208,9 @@ impl MetalDevice {
 
         close_encoder(&mut active_enc);
 
-        // SAFETY: All encoders on `cmd_buf` are ended; commit and wait synchronously.
-        unsafe {
-            msg0::<()>(cmd_buf, sel(c"commit"));
-            msg0::<()>(cmd_buf, sel(c"waitUntilCompleted"));
-        }
-
-        let host_elapsed_ns = objc::monotonic_ns().saturating_sub(host_start);
-
-        // SAFETY: `cmd_buf` has completed; `-status` returns `MTLCommandBufferStatus` (`usize`).
-        let status: usize = unsafe { msg0(cmd_buf, sel(c"status")) };
-        if status != MTL_COMMAND_BUFFER_STATUS_COMPLETED {
-            // SAFETY: `-error` returns an autoreleased `NSError*` or nil.
-            let err_obj: Id = unsafe { msg0(cmd_buf, sel(c"error")) };
-            // SAFETY: `err_obj` is nil or a valid `NSError*`.
-            let desc = unsafe {
-                error_description(err_obj, "UnifiedCmdBuf Metal command buffer did not complete")
-            };
-            let mut full = ErrorMsg::from_str_trunc("status=");
-            full.push_usize(status);
-            full.push_str(": ");
-            full.push_str(desc.as_str());
-            return Err(SiliconError::MetalExecutionFailed(full));
-        }
-
-        // SAFETY: `-GPUStartTime` and `-GPUEndTime` return `CFTimeInterval` (`f64` in `d0`).
-        let gpu_start: f64 = unsafe { msg0(cmd_buf, sel(c"GPUStartTime")) };
-        let gpu_end: f64 = unsafe { msg0(cmd_buf, sel(c"GPUEndTime")) };
-        let gpu_elapsed_ns = if gpu_end > gpu_start && gpu_start > 0.0 {
-            f64_nonneg_to_u64((gpu_end - gpu_start) * 1_000_000_000.0)
-        } else {
-            0
-        };
+        // SAFETY: All encoders have ended and cmd_buf has not yet been committed.
+        let command = unsafe { crate::metal::commit_command(cmd_buf, host_start) };
+        let timing = command.wait_and_finish_optional_timing()?;
 
         let mut last_signaled_token = 0u64;
         for slot in shared_events.iter().take(event_count) {
@@ -1309,7 +1231,33 @@ impl MetalDevice {
             timeline_waits,
             last_signaled_token,
             encoders_opened,
-            timing: MetalDispatchTiming { gpu_elapsed_ns, host_elapsed_ns },
+            timing,
         })
     }
+}
+
+#[test]
+fn unified_plan_rejects_wrapped_frame_grid_and_untracked_wait() {
+    use crate::abi::{StageFlags, TimelineSignal};
+
+    let base = GpuAddr::new(u64::MAX - 15);
+    assert!(resolve_root_offset(base, base, 16).is_ok());
+    assert!(resolve_root_offset(base, base, 17).is_err());
+
+    let key = PipelineKey::for_compute(1);
+    let pipelines = [UnifiedPipelineMeta::compute(key, [2, 1, 1], 64)];
+    let config = UnifiedExecConfig::DEFAULT;
+    let signal = UnifiedCmd::SignalAfter(TimelineSignal::signal_after(StageFlags::COMPUTE, base, 1));
+    assert!(validate_unified_plan(&[signal], base, 16, &pipelines, config).is_ok());
+    assert!(validate_unified_plan(&[signal], base, 17, &pipelines, config).is_err());
+    let dispatch = UnifiedCmd::Dispatch {
+        pipeline_id: key,
+        root: base,
+        groups: [u32::MAX, 1, 1],
+    };
+    assert!(validate_unified_plan(&[dispatch], base, 16, &pipelines, config).is_err());
+
+    // Even a zero-valued wait would allocate a live event missing from the plan.
+    let wait = UnifiedCmd::WaitBefore(TimelineSignal::wait_before(StageFlags::COMPUTE, base, 0));
+    assert!(validate_unified_plan(&[wait], base, 16, &pipelines, config).is_err());
 }

@@ -220,7 +220,8 @@ impl<F: TexFormatMarker> PingPongTex2d<F> {
 /// For pipelined live frames, GPU pass `frame_idx` writes into slot `frame_idx % N`, while the
 /// CPU reads completed results from slot `(frame_idx - in_flight_depth) % N` only once
 /// `frame_idx >= in_flight_depth`. With `N >= FRAME_RING_LEN + 1` (e.g. `N = 4` for triple
-/// buffering with `in_flight_depth = 3`), the read slot never aliases any in-flight GPU write.
+/// buffering with `in_flight_depth = 3`), the read slot differs from the current write slot.
+/// The caller must still synchronize with the earlier GPU write before reading.
 pub struct ReadbackRing<T: Copy + Default, const N: usize> {
     slots: [MetalBuf<T>; N],
     elems_per_slot: usize,
@@ -234,18 +235,17 @@ impl<T: Copy + Default, const N: usize> ReadbackRing<T, N> {
         (frame_idx % (N as u64)) as usize
     }
 
-    /// Returns the ring slot index guaranteed completed for CPU readback at `frame_idx` with
-    /// `in_flight_depth` pipelined frames, or `None` during warmup (`frame_idx < in_flight_depth`)
-    /// or if `in_flight_depth >= N` (which would alias an in-flight write slot).
+    /// Returns the previous slot for a pipeline depth in `1..N`, or `None` during
+    /// warmup or for an invalid depth. Zero would select the current write slot.
     #[inline]
     pub const fn read_slot_index(frame_idx: u64, in_flight_depth: u64) -> Option<usize> {
-        if N == 0 || in_flight_depth >= (N as u64) || frame_idx < in_flight_depth {
+        if in_flight_depth == 0 || in_flight_depth >= (N as u64) || frame_idx < in_flight_depth {
             return None;
         }
         Some(((frame_idx - in_flight_depth) % (N as u64)) as usize)
     }
 
-    /// Allocates `N` zero-initialized (`T::default()`) shared readback buffers of `elems_per_slot`
+    /// Allocates `N` default-initialized (`T::default()`) shared readback buffers of `elems_per_slot`
     /// elements each.
     ///
     /// Rejects `N < FRAME_RING_LEN + 1` (triple-buffered live windows require at least 4 slots)
@@ -265,7 +265,7 @@ impl<T: Copy + Default, const N: usize> ReadbackRing<T, N> {
         let mut init_slots: [Option<MetalBuf<T>>; N] = core::array::from_fn(|_| None);
         for slot in &mut init_slots {
             let mut buf = metal.new_typed_buffer::<T>(elems_per_slot)?;
-            buf.as_mut_slice().fill(T::default());
+            buf.initialization_slots().fill(MaybeUninit::new(T::default()));
             *slot = Some(buf);
         }
         let slots = init_slots.map(|opt| match opt {
@@ -295,8 +295,9 @@ impl<T: Copy + Default, const N: usize> ReadbackRing<T, N> {
 
     /// Reads the completed GPU→CPU readback slice from `(frame_idx - in_flight_depth) % N`.
     ///
-    /// Returns `Some(&[T])` ONLY once `frame_idx >= in_flight_depth` (and `in_flight_depth < N`),
-    /// proving zero CPU/GPU read-write hazard during pipelined live presentation.
+    /// The caller must first wait for the corresponding submission (for example,
+    /// acquire the live window's ring slot at depth three). Frame arithmetic
+    /// alone cannot establish GPU completion. Use `read_latest_sync` for depth zero.
     #[inline]
     pub fn read_completed(&self, frame_idx: u64, in_flight_depth: u64) -> Option<&[T]> {
         let slot = Self::read_slot_index(frame_idx, in_flight_depth)?;

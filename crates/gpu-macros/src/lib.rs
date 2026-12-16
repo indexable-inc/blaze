@@ -201,14 +201,10 @@ fn is_ellipsis(tokens: &[TokenTree]) -> bool {
 fn skip_outer_attrs<'a>(tokens: &'a [TokenTree], pos: &mut usize) -> Vec<Group> {
     let mut attrs = Vec::new();
     while *pos + 1 < tokens.len() && is_punct(&tokens[*pos], '#') {
-        if let TokenTree::Group(g) = &tokens[*pos + 1]
-            && g.delimiter() == Delimiter::Bracket
-        {
-            attrs.push(g.clone());
-            *pos += 2;
-            continue;
-        }
-        break;
+        let TokenTree::Group(g) = &tokens[*pos + 1] else { break };
+        if g.delimiter() != Delimiter::Bracket { break; }
+        attrs.push(g.clone());
+        *pos += 2;
     }
     attrs
 }
@@ -220,10 +216,7 @@ fn parse_visibility(tokens: &[TokenTree], pos: &mut usize) -> Vec<TokenTree> {
     if *pos < tokens.len() && is_ident(&tokens[*pos], "pub") {
         vis.push(tokens[*pos].clone());
         *pos += 1;
-        if *pos < tokens.len()
-            && let TokenTree::Group(g) = &tokens[*pos]
-            && g.delimiter() == Delimiter::Parenthesis
-        {
+        if matches!(tokens.get(*pos), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis) {
             vis.push(tokens[*pos].clone());
             *pos += 1;
         }
@@ -565,7 +558,7 @@ fn parse_fn(item: TokenStream, attr: &str) -> Result<ParsedFn, Error> {
     // Ensure there is a function body `{ ... }`.
     let body_stream = match tokens.get(pos) {
         Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace => g.stream(),
-        _ => {
+        Some(TokenTree::Group(_) | TokenTree::Punct(_) | TokenTree::Ident(_) | TokenTree::Literal(_)) | None => {
             let sp = tokens.get(pos).map_or_else(|| name.span(), TokenTree::span);
             return Err(Error::new(sp, format!("{what}: expected function body")));
         }
@@ -615,25 +608,6 @@ fn emit_entry(
     // #[doc = "..."]
     let doc = format!("`{name_s}`'s binding table, from its signature (`gpu::layout`).");
     push_doc_attr(&mut out, &doc, span);
-
-    // #[allow(non_upper_case_globals, non_snake_case, unused_imports, unreachable_pub, reason = "...")]
-    push_punct(&mut out, '#', Spacing::Alone, span);
-    let mut allow_inner = TokenStream::new();
-    push_ident(&mut allow_inner, "allow", span);
-    let mut allow_args = TokenStream::new();
-    push_ident(&mut allow_args, "non_upper_case_globals", span);
-    push_punct(&mut allow_args, ',', Spacing::Alone, span);
-    push_ident(&mut allow_args, "non_snake_case", span);
-    push_punct(&mut allow_args, ',', Spacing::Alone, span);
-    push_ident(&mut allow_args, "unused_imports", span);
-    push_punct(&mut allow_args, ',', Spacing::Alone, span);
-    push_ident(&mut allow_args, "unreachable_pub", span);
-    push_punct(&mut allow_args, ',', Spacing::Alone, span);
-    push_ident(&mut allow_args, "reason", span);
-    push_punct(&mut allow_args, '=', Spacing::Alone, span);
-    push_lit_str(&mut allow_args, "generated GPU entry descriptor module", span);
-    push_group(&mut allow_inner, Delimiter::Parenthesis, allow_args, span);
-    push_group(&mut out, Delimiter::Bracket, allow_inner, span);
 
     // <vis> mod <name> { ... }
     push_tokens(&mut out, &f.vis);
@@ -1155,15 +1129,12 @@ fn push_varyings_fields_expr(out: &mut TokenStream, name: &Ident, span: Span) {
 fn has_repr_c_or_transparent(attrs: &[Group]) -> bool {
     for attr in attrs {
         let tokens: Vec<TokenTree> = attr.stream().into_iter().collect();
-        if tokens.len() == 2
-            && is_ident(&tokens[0], "repr")
-            && let TokenTree::Group(args) = &tokens[1]
-            && args.delimiter() == Delimiter::Parenthesis
+        let [key, TokenTree::Group(args)] = tokens.as_slice() else { continue };
+        if is_ident(key, "repr") && args.delimiter() == Delimiter::Parenthesis
         {
             let inner: Vec<TokenTree> = args.stream().into_iter().collect();
             for part in split_top_level_commas(&inner) {
-                if let Some(first) = part.first()
-                    && (is_ident(first, "C") || is_ident(first, "transparent"))
+                if part.first().is_some_and(|first| is_ident(first, "C") || is_ident(first, "transparent"))
                 {
                     return true;
                 }

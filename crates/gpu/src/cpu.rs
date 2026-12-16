@@ -13,6 +13,12 @@ use crate::schedule::{BoundKernel, FlattenVersion, ScheduleError};
 use crate::vec::{Vec2, Vec3, Vec4, uvec3, vec3, vec4};
 use crate::worklist::{Monoid, reduce_seq, reduce_tree};
 
+fn validate_coordinates(grid: Grid) {
+    // Validate global axes and the linear local index before any kernel side effects.
+    let _ = grid.total_threads();
+    assert!(grid.workgroup_size() <= u32::MAX as u64, "workgroup size exceeds u32");
+}
+
 /// Executes `kernel` deterministically for every thread in `grid`, in workgroup order
 /// (`z`, `y`, `x`) and local thread order (`z`, `y`, `x`).
 ///
@@ -21,6 +27,7 @@ use crate::worklist::{Monoid, reduce_seq, reduce_tree};
 /// gpu::cpu::dispatch_compute(grid, |t| my_kernel(t, &uniforms, out));
 /// ```
 pub fn dispatch_compute(grid: Grid, mut kernel: impl FnMut(Thread)) {
+    validate_coordinates(grid);
     for gz in 0..grid.groups.z {
         for gy in 0..grid.groups.y {
             for gx in 0..grid.groups.x {
@@ -34,7 +41,7 @@ pub fn dispatch_compute(grid: Grid, mut kernel: impl FnMut(Thread)) {
                                 gy * grid.threads.y + ly,
                                 gz * grid.threads.z + lz,
                             );
-                            kernel(Thread::new(global, local, group));
+                            kernel(Thread::new(global, local, group, grid.threads));
                         }
                     }
                 }
@@ -52,11 +59,12 @@ pub fn dispatch_workgroup_2phase<T: Copy, const N: usize>(
     mut write_phase: impl FnMut(&Thread, &SharedWrite<'_, T, N>),
     mut read_phase: impl FnMut(&Thread, &SharedRead<'_, T, N>),
 ) {
+    validate_coordinates(grid);
     for gz in 0..grid.groups.z {
         for gy in 0..grid.groups.y {
             for gx in 0..grid.groups.x {
                 let group = uvec3(gx, gy, gz);
-                let writer = shared.begin_write();
+                let writer = shared.begin_workgroup();
                 for lz in 0..grid.threads.z {
                     for ly in 0..grid.threads.y {
                         for lx in 0..grid.threads.x {
@@ -66,7 +74,7 @@ pub fn dispatch_workgroup_2phase<T: Copy, const N: usize>(
                                 gy * grid.threads.y + ly,
                                 gz * grid.threads.z + lz,
                             );
-                            let t = Thread::new(global, local, group);
+                            let t = Thread::new(global, local, group, grid.threads);
                             write_phase(&t, &writer);
                         }
                     }
@@ -81,7 +89,7 @@ pub fn dispatch_workgroup_2phase<T: Copy, const N: usize>(
                                 gy * grid.threads.y + ly,
                                 gz * grid.threads.z + lz,
                             );
-                            let t = Thread::new(global, local, group);
+                            let t = Thread::new(global, local, group, grid.threads);
                             read_phase(&t, &reader);
                         }
                     }
@@ -89,6 +97,50 @@ pub fn dispatch_workgroup_2phase<T: Copy, const N: usize>(
             }
         }
     }
+}
+
+#[test]
+#[should_panic(expected = "grid width exceeds u32")]
+fn dispatch_rejects_wrapped_coordinates_before_running_kernel() {
+    let grid = Grid::new(uvec3(1 << 31, 1, 1), uvec3(2, 1, 1));
+    dispatch_compute(grid, |_| panic!("kernel ran"));
+}
+
+#[test]
+#[should_panic(expected = "workgroup size exceeds u32")]
+fn phased_dispatch_rejects_wrapped_local_indices_before_writes() {
+    let grid = Grid::new(uvec3(1, 1, 1), uvec3(65536, 65536, 1));
+    dispatch_workgroup_2phase(grid, &SharedMem::<u32, 1>::new(0), |_, _| panic!("writer ran"), |_, _| {});
+}
+
+#[test]
+fn subgroup_ids_span_rows_and_planes_and_restart_per_group() {
+    let grid = Grid::new(uvec3(2, 1, 1), uvec3(8, 8, 2));
+    let mut lane = 0u32;
+    dispatch_compute(grid, |t| {
+        assert_eq!(t.subgroup_id_uniform().into_inner(), (lane % 128) / 32);
+        lane += 1;
+    });
+    assert_eq!(lane, 256);
+}
+
+#[test]
+fn partial_writes_do_not_leak_across_workgroups() {
+    let shared = SharedMem::<u32, 2>::new(17);
+    let grid = Grid::new(uvec3(2, 1, 1), uvec3(2, 1, 1));
+    dispatch_workgroup_2phase(
+        grid,
+        &shared,
+        |t, w| {
+            if t.group().x == t.local().x {
+                w.write_own(t, t.global().x);
+            }
+        },
+        |t, r| {
+            let expected = if t.group().x == 0 { [0, 17] } else { [17, 3] };
+            assert_eq!([r.read(0), r.read(1)], expected);
+        },
+    );
 }
 
 /// Types that support screen-space finite-difference derivatives (`dpdx`, `dpdy`, `fwidth`) across

@@ -71,7 +71,8 @@ impl RootFieldTy {
     const fn msl_comment(self) -> Option<&'static str> {
         match self {
             Self::TexId => Some("TexId"),
-            _ => None,
+            Self::F32 | Self::U32 | Self::Vec4 | Self::GpuPtrF32Const
+            | Self::GpuPtrF32Mut | Self::GpuPtrU32Const => None,
         }
     }
 
@@ -340,11 +341,14 @@ pub fn emit_unified_wgsl<W: Write>(desc: &UnifiedKernelDesc<'_>, out: &mut W) ->
     )?;
 
     writeln!(out, "struct {} {{", desc.root_struct_name)?;
-    for field in desc.root_fields {
-        match field.ty.wgsl_comment() {
-            Some(comment) => writeln!(out, "    {}: {}, // {comment}", field.name, field.ty.wgsl_type())?,
-            None => writeln!(out, "    {}: {},", field.name, field.ty.wgsl_type())?,
+    for (index, field) in desc.root_fields.iter().enumerate() {
+        // Match Metal's alignas(16), including tail padding for scalar/pointer-only roots.
+        let align = if index == 0 { "@align(16) " } else { "" };
+        write!(out, "    {align}{}: {},", field.name, field.ty.wgsl_type())?;
+        if let Some(comment) = field.ty.wgsl_comment() {
+            write!(out, " // {comment}")?;
         }
+        writeln!(out)?;
     }
     writeln!(out, "}}")?;
     writeln!(out)?;
@@ -460,6 +464,8 @@ mod tests {
         let wgsl_src = wgsl.as_str();
 
         assert!(wgsl_src.contains("struct SaxpyRoot"));
+        assert!(wgsl_src.contains("@align(16) src: vec2<u32>,"));
+        assert_eq!(wgsl_src.matches("@align(16)").count(), 1);
         assert!(wgsl_src.contains("@group(0) @binding(0) var<storage, read> root: SaxpyRoot;"));
         assert!(!wgsl_src.contains("@binding(1)"));
         assert!(wgsl_src.contains("@compute @workgroup_size(64, 1, 1)"));

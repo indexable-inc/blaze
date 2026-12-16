@@ -6,7 +6,7 @@
 
 use crate::entry::{EntryDesc, MAX_THREADS, Pod, RawOut, Stage, Thread};
 use crate::vec::{UVec2, UVec3, uvec2, uvec3};
-use core::cell::UnsafeCell;
+use core::cell::Cell;
 use core::marker::PhantomData;
 use core::ops::Range;
 
@@ -51,23 +51,27 @@ impl Grid {
     #[inline]
     pub const fn total_threads(self) -> UVec3 {
         uvec3(
-            self.groups.x * self.threads.x,
-            self.groups.y * self.threads.y,
-            self.groups.z * self.threads.z,
+            self.groups.x.checked_mul(self.threads.x).expect("grid width exceeds u32"),
+            self.groups.y.checked_mul(self.threads.y).expect("grid height exceeds u32"),
+            self.groups.z.checked_mul(self.threads.z).expect("grid depth exceeds u32"),
         )
     }
 
     /// Total threads per workgroup (`threads.x * threads.y * threads.z`).
     #[inline]
     pub const fn workgroup_size(self) -> u64 {
-        (self.threads.x as u64) * (self.threads.y as u64) * (self.threads.z as u64)
+        ((self.threads.x as u64) * (self.threads.y as u64))
+            .checked_mul(self.threads.z as u64)
+            .expect("workgroup size exceeds u64")
     }
 
     /// Total number of invocations across the entire grid.
     #[inline]
     pub const fn thread_count(self) -> u64 {
         let tot = self.total_threads();
-        (tot.x as u64) * (tot.y as u64) * (tot.z as u64)
+        ((tot.x as u64) * (tot.y as u64))
+            .checked_mul(tot.z as u64)
+            .expect("grid volume exceeds u64")
     }
 }
 
@@ -85,14 +89,14 @@ impl<const N: usize> Chunks<N> {
     /// The disjoint element index range owned by `t`.
     #[inline]
     pub const fn range_for(&self, t: &Thread) -> Range<usize> {
-        let start = (t.global().x as usize) * N;
-        start..start + N
+        let start = (t.global().x as usize).checked_mul(N).expect("chunk start exceeds usize");
+        start..start.checked_add(N).expect("chunk end exceeds usize")
     }
 
     /// Minimum output buffer length required so every thread in `grid` stays in bounds.
     #[inline]
     pub const fn required_len(&self, grid: Grid) -> usize {
-        (grid.total_threads().x as usize) * N
+        (grid.total_threads().x as usize).checked_mul(N).expect("chunk length exceeds usize")
     }
 }
 
@@ -112,7 +116,10 @@ impl<const W: u32, const H: u32> Tiles<W, H> {
     #[inline]
     pub const fn origin_for(&self, t: &Thread) -> UVec2 {
         let g = t.global();
-        uvec2(g.x * W, g.y * H)
+        uvec2(
+            g.x.checked_mul(W).expect("tile x exceeds u32"),
+            g.y.checked_mul(H).expect("tile y exceeds u32"),
+        )
     }
 
     /// Row-major buffer index for local tile offset `(lx, ly)` in an image of `width × height`.
@@ -122,20 +129,29 @@ impl<const W: u32, const H: u32> Tiles<W, H> {
         if lx >= W || ly >= H {
             return None;
         }
-        let o = self.origin_for(t);
-        let px = o.x + lx;
-        let py = o.y + ly;
-        if px >= width || py >= height {
-            return None;
-        }
-        Some((py as usize) * (width as usize) + (px as usize))
+        let g = t.global();
+        let px = g.x as u64 * W as u64 + lx as u64;
+        let py = g.y as u64 * H as u64 + ly as u64;
+        pixel_index(px, py, width, height)
     }
 
     /// Minimum output buffer length required for a `width × height` image.
     #[inline]
     pub const fn required_len(&self, width: u32, height: u32) -> usize {
-        (width as usize) * (height as usize)
+        (width as usize).checked_mul(height as usize).expect("image length exceeds usize")
     }
+}
+
+#[inline]
+const fn pixel_index(x: u64, y: u64, width: u32, height: u32) -> Option<usize> {
+    if x >= width as u64 || y >= height as u64 {
+        return None;
+    }
+    let index = y * width as u64 + x;
+    if index > usize::MAX as u64 {
+        return None;
+    }
+    Some(index as usize)
 }
 
 /// Reasons a compute launch failed pre-dispatch verification.
@@ -146,6 +162,7 @@ pub enum LaunchError {
     TooManyThreadsPerGroup { got: u64, max: u32 },
     WorkgroupMismatch { expected: [u32; 3], got: [u32; 3] },
     GridTooSmall { required: usize, actual: u64 },
+    /// `required` saturates at `usize::MAX` when the full grid exceeds host addressability.
     OutputTooSmall { required: usize, actual: usize },
 }
 
@@ -186,6 +203,22 @@ impl LaunchProof {
     pub const fn is_tail_guarded(&self) -> bool {
         (self.item_count as u64) < self.grid.thread_count()
     }
+
+    // Construction checked the full volume in u64. Narrow only active indices,
+    // since even a 32-bit host can guard a tail beyond usize::MAX.
+    #[inline]
+    fn active_index(&self, t: &Thread) -> Option<usize> {
+        let tot = self.grid.total_threads();
+        let g = t.global();
+        assert!(g.x < tot.x && g.y < tot.y && g.z < tot.z, "thread outside proven grid");
+        let row = g.z as u64 * tot.y as u64 + g.y as u64;
+        let idx = row * tot.x as u64 + g.x as u64;
+        if idx < self.item_count as u64 {
+            Some(idx as usize)
+        } else {
+            None
+        }
+    }
 }
 
 const fn check_entry_workgroup(entry: &EntryDesc, grid: Grid) -> Result<(), LaunchError> {
@@ -204,7 +237,8 @@ const fn check_grid_shape(grid: Grid) -> Result<(), LaunchError> {
     if grid.threads.x == 0 || grid.threads.y == 0 || grid.threads.z == 0 {
         return Err(LaunchError::ZeroWorkgroupAxis);
     }
-    let wg = grid.workgroup_size();
+    // Even an invalid workgroup with a volume above u64::MAX must be rejected.
+    let wg = (grid.threads.x as u64 * grid.threads.y as u64).saturating_mul(grid.threads.z as u64);
     if wg > MAX_THREADS as u64 {
         return Err(LaunchError::TooManyThreadsPerGroup { got: wg, max: MAX_THREADS });
     }
@@ -228,7 +262,8 @@ pub const fn check_launch_grid(grid: Grid, output_len: usize) -> Result<LaunchPr
     }
     let required = grid.thread_count();
     if (output_len as u64) < required {
-        return Err(LaunchError::OutputTooSmall { required: required as usize, actual: output_len });
+        let required = if required > usize::MAX as u64 { usize::MAX } else { required as usize };
+        return Err(LaunchError::OutputTooSmall { required, actual: output_len });
     }
     Ok(LaunchProof { grid, item_count: required as usize, output_len })
 }
@@ -336,10 +371,9 @@ impl<'a, T: Pod> Out<'a, T> {
     #[inline]
     pub fn write_2d(&self, t: &Thread, width: u32, height: u32, value: T) -> bool {
         let g = t.global();
-        if g.x >= width || g.y >= height {
+        let Some(idx) = pixel_index(g.x as u64, g.y as u64, width, height) else {
             return false;
-        }
-        let idx = (g.y as usize) * (width as usize) + (g.x as usize);
+        };
         if idx >= self.raw.len() {
             return false;
         }
@@ -384,15 +418,7 @@ impl<'a, T: Pod> Out<'a, T> {
     /// Writes `value` at the linear index guaranteed by a [`LaunchProof`].
     #[inline]
     pub fn write_proven(&self, t: &Thread, proof: &LaunchProof, value: T) {
-        let tot = proof.grid.total_threads();
-        let g = t.global();
-        let idx = ((g.z * tot.y + g.y) * tot.x + g.x) as usize;
-        assert!(
-            idx < proof.item_count && idx < proof.output_len && idx < self.raw.len(),
-            "LaunchProof output mismatch"
-        );
-        // SAFETY: Every thread's 3D global coordinate maps injectively to `idx`.
-        unsafe { self.raw.write(idx, value) };
+        assert!(self.try_write_proven(t, proof, value), "inactive thread in Out::write_proven");
     }
 
     /// Writes `value` at the linear index guaranteed by a [`LaunchProof`] when the thread is an
@@ -400,12 +426,9 @@ impl<'a, T: Pod> Out<'a, T> {
     /// [`check_launch_covered`] / [`Grid::cover`].
     #[inline]
     pub fn try_write_proven(&self, t: &Thread, proof: &LaunchProof, value: T) -> bool {
-        let tot = proof.grid.total_threads();
-        let g = t.global();
-        let idx = ((g.z * tot.y + g.y) * tot.x + g.x) as usize;
-        if idx >= proof.item_count {
+        let Some(idx) = proof.active_index(t) else {
             return false;
-        }
+        };
         assert!(idx < proof.output_len && idx < self.raw.len(), "LaunchProof output mismatch");
         // SAFETY: Every thread's 3D global coordinate maps injectively to `idx`, and
         // `idx < proof.item_count <= proof.output_len` is checked above.
@@ -414,21 +437,99 @@ impl<'a, T: Pod> Out<'a, T> {
     }
 }
 
-/// Workgroup-shared memory array of `N` elements of `T`, accessed through phased typestates
-/// ([`SharedWrite`] → `.barrier()` → [`SharedRead`]) so read-before-barrier and write-after-barrier
-/// are impossible at compile time.
+#[test]
+#[should_panic(expected = "chunk end exceeds usize")]
+fn overflowing_chunk_end_cannot_alias_an_earlier_chunk() {
+    let pos = uvec3(1, 0, 0);
+    let t = Thread::new_for_tests(pos, pos, uvec3(0, 0, 0));
+    let _ = Chunks::<{ usize::MAX }>::new().range_for(&t);
+}
+
+#[test]
+fn overflowing_tile_coordinates_stay_outside_the_image() {
+    let pos = uvec3(1 << 31, 0, 0);
+    let t = Thread::new_for_tests(pos, uvec3(0, 0, 0), pos);
+    assert_eq!(Tiles::<2, 1>::new().index_for(&t, 0, 0, 1, 1), None);
+    let pos = uvec3(u32::MAX / 3, 0, 0);
+    let t = Thread::new_for_tests(pos, uvec3(0, 0, 0), pos);
+    assert_eq!(Tiles::<3, 1>::new().index_for(&t, 1, 0, 1, 1), None);
+}
+
+#[test]
+fn large_image_row_cannot_alias_pixel_zero() {
+    let pos = uvec3(0, 65536, 0);
+    let t = Thread::new_for_tests(pos, uvec3(0, 0, 0), pos);
+    let mut output = [7u32];
+    assert!(!Out::from_slice(&mut output).write_2d(&t, 65536, 65537, 42));
+    assert_eq!(output, [7]);
+}
+
+#[test]
+#[cfg(target_pointer_width = "32")]
+fn full_grid_larger_than_usize_cannot_report_zero_required() {
+    let grid = Grid::new(uvec3(65536, 65536, 1), uvec3(1, 1, 1));
+    assert_eq!(
+        check_launch_grid(grid, 0),
+        Err(LaunchError::OutputTooSmall { required: usize::MAX, actual: 0 })
+    );
+}
+
+#[test]
+fn proven_tail_beyond_u32_cannot_overwrite_the_first_item() {
+    let grid = Grid::new(uvec3(65536, 65536, 2), uvec3(1, 1, 1));
+    let proof = check_launch_covered(grid, 1, 1).unwrap();
+    let pos = uvec3(0, 0, 1);
+    let t = Thread::new_for_tests(pos, uvec3(0, 0, 0), pos);
+    let mut output = [7u32];
+    assert!(!Out::from_slice(&mut output).try_write_proven(&t, &proof, 42));
+    assert_eq!(output, [7]);
+}
+
+#[test]
+fn oversized_workgroup_cannot_wrap_to_zero() {
+    let grid = Grid::new(uvec3(1, 1, 1), uvec3(1 << 24, 1 << 24, 1 << 16));
+    assert_eq!(
+        check_launch_grid(grid, 0),
+        Err(LaunchError::TooManyThreadsPerGroup { got: u64::MAX, max: MAX_THREADS })
+    );
+}
+
+#[test]
+#[should_panic(expected = "grid width exceeds u32")]
+fn wrapped_axis_cannot_prove_an_empty_grid() {
+    let _ = check_launch_grid(Grid::new(uvec3(1 << 31, 1, 1), uvec3(2, 1, 1)), 0);
+}
+
+#[test]
+#[should_panic(expected = "grid volume exceeds u64")]
+fn wrapped_volume_cannot_prove_an_empty_grid() {
+    let _ = check_launch_grid(Grid::new(uvec3(1 << 24, 1 << 24, 1 << 16), uvec3(1, 1, 1)), 0);
+}
+
+/// Workgroup-shared memory array of `N` elements of `T`. Each handle permits only its
+/// current phase's operations. The CPU dispatcher orders the phases across all lanes.
 pub struct SharedMem<T, const N: usize> {
-    slots: [UnsafeCell<T>; N],
+    slots: [Cell<T>; N],
+    init: T,
 }
 
 impl<T: Copy, const N: usize> SharedMem<T, N> {
     /// Allocates stack/workgroup shared memory initialized to `init` (zero heap allocations).
     #[inline]
     pub fn new(init: T) -> Self {
-        Self { slots: core::array::from_fn(|_| UnsafeCell::new(init)) }
+        Self { slots: core::array::from_fn(|_| Cell::new(init)), init }
     }
 
-    /// Enters the write phase for this workgroup.
+    /// The CPU dispatcher reuses storage, but each workgroup starts with fresh slots.
+    pub(crate) fn begin_workgroup(&self) -> SharedWrite<'_, T, N> {
+        for slot in &self.slots {
+            slot.set(self.init);
+        }
+        self.begin_write()
+    }
+
+    /// Opens a write handle without resetting slots. Callers managing phases manually
+    /// must finish using earlier handles before starting a new phase.
     #[inline]
     pub fn begin_write(&self) -> SharedWrite<'_, T, N> {
         SharedWrite { mem: self }
@@ -459,10 +560,7 @@ impl<'a, T: Copy, const N: usize> SharedWrite<'a, T, N> {
     pub fn write_own(&self, t: &Thread, val: T) {
         let i = t.local().x as usize;
         assert!(i < N, "SharedWrite::write_own index {i} out of bounds for N={N}");
-        let ptr = self.mem.slots[i].get();
-        // SAFETY: Each thread in the workgroup has a unique `t.local().x` and no reads are
-        // permitted while in the `SharedWrite` typestate.
-        unsafe { *ptr = val; }
+        self.mem.slots[i].set(val);
     }
 
     /// Writes `val` to this thread's own multi-dimensional local slot within `threads`.
@@ -470,10 +568,7 @@ impl<'a, T: Copy, const N: usize> SharedWrite<'a, T, N> {
     pub fn write_own_nd(&self, t: &Thread, threads: UVec3, val: T) {
         let i = t.local_index(threads);
         assert!(i < N, "SharedWrite::write_own_nd index {i} out of bounds for N={N}");
-        let ptr = self.mem.slots[i].get();
-        // SAFETY: Each thread in the workgroup has a unique linear local index and no reads are
-        // permitted while in the `SharedWrite` typestate.
-        unsafe { *ptr = val; }
+        self.mem.slots[i].set(val);
     }
 
     /// Workgroup barrier: consumes write access and transitions to [`SharedRead`].
@@ -495,10 +590,7 @@ impl<'a, T: Copy, const N: usize> SharedRead<'a, T, N> {
     #[inline]
     pub fn read(&self, idx: usize) -> T {
         assert!(idx < N, "SharedRead::read index {idx} out of bounds for N={N}");
-        let ptr = self.mem.slots[idx].get();
-        // SAFETY: All writes completed before the barrier and no writes are permitted while in
-        // `SharedRead`.
-        unsafe { *ptr }
+        self.mem.slots[idx].get()
     }
 
     /// Bounds-checked read returning `None` if `idx >= N`.

@@ -144,10 +144,10 @@ impl Types {
     }
 
     fn scalar(&mut self, b: &mut DeclsBuilder<'_>, which: u8) -> Result<TypeId, ModelError> {
-        if !self.fresh
-            && let Some((_, id)) = self.cache.iter().find(|(w, _)| *w == which)
-        {
-            return Ok(*id);
+        if !self.fresh {
+            if let Some((_, id)) = self.cache.iter().find(|(w, _)| *w == which) {
+                return Ok(*id);
+            }
         }
         let int = |kind: IntKind, size: u32, signed: bool, quals: Quals| CType::Int { kind, size, align: size, signed, quals };
         let ty = match which {
@@ -470,6 +470,52 @@ fn bitfields_render_as_a_unit_and_accessors() {
 }
 
 #[test]
+fn anonymous_record_names_start_after_the_named_prefix() {
+    let mut b = builder();
+    let mut t = Types::new(false);
+    let int = t.int(&mut b).unwrap();
+    let x = b.name("x").unwrap();
+    let o = origin(&mut b, 0).unwrap();
+    let inner = b.declare_record(RecordKind::Struct, None, NsId::GLOBAL, o).unwrap();
+    b.define_record(inner, body(4, 4, None, &[field(Some(x), int, 0)], &[])).unwrap();
+    let ty = b.ty(CType::Record { record: inner, quals: Quals::NONE }).unwrap();
+    record(&mut b, "outer", body(4, 4, None, &[field(Some(x), ty, 0)], &[])).unwrap();
+    let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
+    assert_has(&rust, "pub struct __anon_0 {");
+    assert_has(&rust, "pub x: __anon_0,");
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn zero_width_barrier_has_no_storage_and_union_reads_are_not_safe() {
+    let mut b = builder();
+    let mut t = Types::new(false);
+    let uint = t.uint(&mut b).unwrap();
+    let name = b.name("word").unwrap();
+    let barrier = Field {
+        bitfield: Some(Bitfield { width: 0, unit: 0 }),
+        ..field(None, uint, 0)
+    };
+    let fields = [barrier, field(Some(name), uint, 0)];
+    record(&mut b, "aligned", body(4, 4, None, &fields, &[(0, 4)])).unwrap();
+
+    let tag = b.name("overlay").unwrap();
+    let o = origin(&mut b, 0).unwrap();
+    let id = b.declare_record(RecordKind::Union, Some(tag), NsId::GLOBAL, o).unwrap();
+    let bits = Field {
+        bitfield: Some(Bitfield { width: 3, unit: 0 }),
+        ..field(Some(name), uint, 0)
+    };
+    b.define_record(id, body(4, 4, None, &[bits], &[(0, 4)])).unwrap();
+    let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
+    assert_has(&rust, "pub struct aligned {\n    pub word: ::core::ffi::c_uint,\n}");
+    assert_has(&rust, "pub union overlay {\n    pub __bitfield_0: ::core::primitive::u32,\n}");
+    assert!(!rust.contains("impl overlay"));
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0].cause, Unexpressed::Bitfield);
+}
+
+#[test]
 fn an_enum_renders_as_a_newtype_with_constants() {
     let mut b = builder();
     let mut t = Types::new(false);
@@ -666,6 +712,20 @@ fn cpp_parts_are_findings_not_skips() {
     assert_eq!(cause_of("may_throw"), [Unexpressed::CppMayThrow]);
     assert_eq!(cause_of("CHECK"), [Unexpressed::FunctionLikeMacro]);
     assert!(!rust.contains("extern"), "{rust}");
+}
+
+#[test]
+fn field_extent_must_fit_before_adding_its_offset() {
+    let mut b = builder();
+    let mut t = Types::new(false);
+    let ch = t.char(&mut b).unwrap();
+    let huge = b.ty(CType::Array { elem: ch, len: Some(u64::MAX), quals: Quals::NONE }).unwrap();
+    let name = b.name("data").unwrap();
+    record(&mut b, "too_big", body(4, 1, None, &[field(Some(name), huge, 8)], &[])).unwrap();
+    let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
+    assert_has(&rust, "pub struct too_big {\n    __bytes: [::core::primitive::u8; 4],\n}");
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0].cause, Unexpressed::LayoutNotReproduced);
 }
 
 #[test]
@@ -1017,6 +1077,11 @@ fn each_macro_fn_refusal_names_the_ask() {
     let o = origin(&mut b, 0).unwrap();
     let n = b.name("Py_Is").unwrap();
     b.unexpressed(n, NsId::GLOBAL, DeclKind::Macro, Unexpressed::FunctionLikeMacro, o).unwrap();
+    let state = b.name("state").unwrap();
+    b.declare_enum(Some(state), NsId::GLOBAL, o).unwrap();
+    let odd = record(&mut b, "odd", body(8, 4, None, &[field(Some(n), int, 16)], &[])).unwrap();
+    let alias = b.name("OddAlias").unwrap();
+    b.typedef(alias, NsId::GLOBAL, odd, o).unwrap();
     let unit = Some(test_unit());
     let fault = |args: &'static str, unit: Option<UnitKey>| match render_error(&b, args, unit) {
         RenderError::MacroFn { index: 0, fault } => fault,
@@ -1024,6 +1089,12 @@ fn each_macro_fn_refusal_names_the_ask() {
     };
     let ok = r#"mod m; header "api.h"; macro_fn PyArray_ISCONTIGUOUS(m: *mut PyArrayObject) -> c_int;"#;
     assert_eq!(fault(ok, None), MacroFnFault::NoUnit);
+    for args in [
+        r#"mod m; header "api.h"; macro_fn PyArray_ISCONTIGUOUS(m: state) -> c_int;"#,
+        r#"mod m; header "api.h"; macro_fn PyArray_ISCONTIGUOUS(m: OddAlias) -> c_int;"#,
+    ] {
+        assert_eq!(fault(args, unit), MacroFnFault::UnknownType { part: 0 });
+    }
     assert_eq!(fault(r#"mod m; header "api.h"; macro_fn Nope();"#, unit), MacroFnFault::NoSuchMacro);
     assert_eq!(
         fault(r#"mod m; header "api.h"; macro_fn Py_RETURN_NONE();"#, unit),
@@ -1099,6 +1170,9 @@ fn the_grammar_normalizes() {
 
 #[test]
 fn grammar_errors_name_the_argument_and_range() {
+    for path in ["C:", "c:local.h", "Z:/absolute.h"] {
+        assert_eq!(RelPath::new(path), Err(PlaceError::Absolute));
+    }
     let e = parse_error(r#"mod m; mod n; header "a.h";"#);
     assert_eq!((e.arg, e.fault, e.at, e.len), (Some(Arg::Mod), GrammarFault::Repeated, 7, 3));
     let e = parse_error(r#"mod m; header "/a.h";"#);
@@ -1244,7 +1318,7 @@ fn the_read_list_is_sorted_one_a_place_and_holds_misses() {
     let same = |p: Place<'_>| match (p.root, p.path.as_str()) {
         (Root::Package, "a.h") => Some(content_digest(b"int a;")),
         (Root::Shelf, "stddef.h") => Some(content_digest(b"typedef unsigned long size_t;")),
-        _ => None,
+        (Root::Package | Root::Shelf, _) => None,
     };
     assert_eq!(view.first_change(same), None);
     // The miss appearing is a change: a header earlier in the search now answers.
@@ -1294,6 +1368,8 @@ const INCLUDES: [ModelInclude<'static>; 1] = [ModelInclude { name: "stddef.h", a
 
 #[test]
 fn an_import_reads_renders_and_keys_by_its_reads() {
+    let long = "x".repeat(RelPath::MOST);
+    let includes = [ModelInclude { name: long.as_str(), angled: true }];
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
     let alloc = erased.handle();
@@ -1334,6 +1410,19 @@ fn an_import_reads_renders_and_keys_by_its_reads() {
         let missing = run(StdVec::new());
         let error = missing.as_ref().err();
         assert!(matches!(error, Some(ImportError::Front { fault: FrontFault::NotFound, .. })), "{error:?}");
+        // Both paths fit alone, but the first joined probe exceeds the limit.
+        let opts = ImportOpts {
+            front: ModelFrontEnd::new(&includes, rocksdb, alloc),
+            request: &request,
+            target: TARGET,
+            dialect: CDialect::Gnu17,
+            toolchain: ContentId([1; 32]),
+            now: 0,
+            alloc,
+        };
+        let result = import(opts, &mut MapFiles { files: files(), clock: 0 }, 1000);
+        let error = result.as_ref().err();
+        assert!(matches!(error, Some(ImportError::Front { fault: FrontFault::Path(PlaceError::TooLong), .. })), "{error:?}");
     }
     counting.assert_empty();
 }
@@ -1432,4 +1521,82 @@ fn a_record_and_its_rebuild_do_not_differ() {
     let (ra, rb) = (encoded(&a), encoded(&b));
     let (va, vb) = (DeclsView::open(ra.as_slice()).unwrap(), DeclsView::open(rb.as_slice()).unwrap());
     assert_eq!(first_difference(&va, &vb, NoPlant), None);
+}
+
+#[test]
+fn inexact_array_elements_prevent_outer_by_value_calls() {
+    let mut b = builder();
+    let int = Types::new(false).int(&mut b).unwrap();
+    let x = b.name("x").unwrap();
+    let inner = record(&mut b, "inner", body(8, 4, None, &[field(Some(x), int, 16)], &[])).unwrap();
+    let pair = b.ty(CType::Array { elem: inner, len: Some(2), quals: Quals::NONE }).unwrap();
+    let outer = record(&mut b, "outer", body(16, 4, None, &[field(Some(x), pair, 0)], &[])).unwrap();
+    let by_value = func(&mut b, outer, &[]).unwrap();
+    function(&mut b, "get_value", by_value, &[], 0).unwrap();
+    let pointer = ptr(&mut b, outer).unwrap();
+    let by_ptr = func(&mut b, pointer, &[]).unwrap();
+    function(&mut b, "get_ptr", by_ptr, &[], 0).unwrap();
+    let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
+    assert_has(&rust, "pub x: [inner; 2]");
+    assert_has(&rust, "fn get_ptr() -> *mut outer");
+    assert!(!rust.contains("fn get_value("));
+    assert_eq!(named_causes(&b, &findings), [("get_value", Unexpressed::ByValueNotExact), ("inner", Unexpressed::LayoutNotReproduced)]);
+}
+
+#[test]
+fn incomplete_enum_can_only_cross_calls_by_pointer() {
+    let mut b = builder();
+    let name = b.name("state").unwrap();
+    let o = origin(&mut b, 0).unwrap();
+    let decl = b.declare_enum(Some(name), NsId::GLOBAL, o).unwrap();
+    let ty = b.ty(CType::Enum { decl, quals: Quals::NONE }).unwrap();
+    let alias_name = b.name("StateAlias").unwrap();
+    let alias = b.typedef(alias_name, NsId::GLOBAL, ty, o).unwrap();
+    let alias_ty = b.ty(CType::Typedef { decl: alias, quals: Quals::NONE }).unwrap();
+    let pointer = ptr(&mut b, alias_ty).unwrap();
+    let by_ptr = func(&mut b, pointer, &[]).unwrap();
+    function(&mut b, "state_ptr", by_ptr, &[], 0).unwrap();
+    let by_value = func(&mut b, ty, &[]).unwrap();
+    function(&mut b, "state_value", by_value, &[], 0).unwrap();
+    let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
+    assert_has(&rust, "pub type StateAlias = state;");
+    assert_has(&rust, "fn state_ptr() -> *mut StateAlias");
+    assert!(!rust.contains("fn state_value("));
+    assert_eq!(named_causes(&b, &findings), [("state_value", Unexpressed::IncompleteByValue)]);
+}
+
+#[test]
+fn enum_bitfield_uses_constructor_through_a_typedef() {
+    let mut b = builder();
+    let uint = Types::new(false).uint(&mut b).unwrap();
+    let name = b.name("mode").unwrap();
+    let o = origin(&mut b, 0).unwrap();
+    let decl = b.declare_enum(Some(name), NsId::GLOBAL, o).unwrap();
+    b.define_enum(decl, uint, &[], true, false).unwrap();
+    let ty = b.ty(CType::Enum { decl, quals: Quals::NONE }).unwrap();
+    let alias = b.name("ModeAlias").unwrap();
+    let decl = b.typedef(alias, NsId::GLOBAL, ty, o).unwrap();
+    let ty = b.ty(CType::Typedef { decl, quals: Quals::NONE }).unwrap();
+    let mut bits = field(Some(b.name("bits").unwrap()), ty, 0);
+    bits.bitfield = Some(Bitfield { width: 3, unit: 0 });
+    record(&mut b, "settings", body(4, 4, None, &[bits], &[(0, 4)])).unwrap();
+    let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
+    assert_has(&rust, "pub fn bits(&self) -> ModeAlias {\n        mode(");
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn packed_bitfield_at_byte_one_keeps_its_integer_unit() {
+    let mut b = builder();
+    let mut t = Types::new(false);
+    let ch = t.char(&mut b).unwrap();
+    let uint = t.uint(&mut b).unwrap();
+    let prefix = field(Some(b.name("prefix").unwrap()), ch, 0);
+    let mut bits = field(Some(b.name("bits").unwrap()), uint, 8);
+    bits.bitfield = Some(Bitfield { width: 32, unit: 0 });
+    record(&mut b, "packet", body(5, 1, Some(1), &[prefix, bits], &[(1, 4)])).unwrap();
+    let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
+    assert_has(&rust, "pub __bitfield_0: ::core::primitive::u32");
+    assert_has(&rust, "((self.__bitfield_0 >> 0) & 0xffffffff)");
+    assert!(findings.is_empty(), "{findings:?}");
 }

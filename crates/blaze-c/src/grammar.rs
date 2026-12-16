@@ -485,7 +485,7 @@ pub fn parse<'r>(toks: &[Tok<'r>], end: u32) -> Result<Request<'r>, GrammarError
                             (other, _) => return Err(c.error(Some(arg), other, GrammarFault::Expected(Expected::Value))),
                         }
                     }
-                    _ => None,
+                    Some(_) | None => None,
                 };
                 if !seen.insert((arg, name)) {
                     return Err(c.error(Some(arg), Some(tok), GrammarFault::DefinedTwice));

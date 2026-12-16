@@ -455,11 +455,11 @@ fn splice_phase_1_2(
             return Ok(());
         }
         *removed = removed.saturating_add(delta);
-        if let Some(last) = splices.last_mut()
-            && last.logical_pos == logical_pos
-        {
-            last.cumulative_removed = *removed;
-            return Ok(());
+        if let Some(last) = splices.last_mut() {
+            if last.logical_pos == logical_pos {
+                last.cumulative_removed = *removed;
+                return Ok(());
+            }
         }
         splices
             .try_push(SpliceEntry { logical_pos, cumulative_removed: *removed })

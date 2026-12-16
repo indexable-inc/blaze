@@ -227,9 +227,8 @@ impl<T: Copy, const CAP: usize> Worklist<T, CAP> {
         let mut write = 0usize;
         let mut read = 0usize;
         while read < self.len {
-            if let Some(item) = self.items[read]
-                && keep(item)
-            {
+            let item = self.items[read].expect("active worklist slot is empty");
+            if keep(item) {
                 self.items[write] = Some(item);
                 write += 1;
             }
@@ -267,8 +266,12 @@ pub fn run_worklist<T: Copy, const CAP: usize, F>(initial: &[T], max_waves: u32,
 where
     F: FnMut(T, &mut dyn FnMut(T) -> bool),
 {
-    let mut current = Worklist::<T, CAP>::new();
-    let mut next = Worklist::<T, CAP>::new();
+    // Swap references between waves. Moving both arrays would cost O(CAP)
+    // per wave even for a single active item.
+    let mut first = Worklist::<T, CAP>::new();
+    let mut second = Worklist::<T, CAP>::new();
+    let mut current = &mut first;
+    let mut next = &mut second;
     let mut stats = WorklistStats::default();
 
     for &item in initial {
@@ -302,6 +305,21 @@ where
     }
 
     stats
+}
+
+#[test]
+fn sparse_waves_reuse_both_buffers_without_replaying_items() {
+    let mut expected = 0;
+    let stats = run_worklist::<u32, 256, _>(&[0], 256, |item, spawn| {
+        assert_eq!(item, expected);
+        expected += 1;
+        if item < 254 {
+            assert!(spawn(item + 1));
+        }
+    });
+    assert_eq!(stats.waves, 255);
+    assert_eq!(stats.processed, 255);
+    assert_eq!(stats.spawned, 254);
 }
 
 /// Validation errors for [`naive_attention_f32`] and [`flash_attention_f32`].
