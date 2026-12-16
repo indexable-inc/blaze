@@ -181,8 +181,15 @@ impl<'q, 'a, 's, 'm> EngineAnswer<'q, 'a, 's, 'm> {
 
 impl Today for EngineAnswer<'_, '_, '_, '_> {
     /// The row's `out`.
-    fn out(&self, name: Name) -> Option<ContentId> {
-        self.answer.row_facts(name).ok().flatten().map(|row| row.out)
+    fn out(&self, name: Name) -> Result<Option<ContentId>, LastError> {
+        match self.answer.row_facts(name) {
+            Ok(Some(row)) => Ok(Some(row.out)),
+            Ok(None) => match LastAnswer::refusal(self.answer) {
+                Some(why) => Err(why),
+                None => Ok(None),
+            },
+            Err(why) => Err(why),
+        }
     }
 
     /// The row's `defines` entry for `cell`: its digest today. `None`: no row, or it defines no
@@ -326,7 +333,9 @@ impl Answer for EngineAnswer<'_, '_, '_, '_> {
         for (of, cell, saw) in rows {
             h.part(of.kind.name().as_bytes()).id(&of.subject).update(&cell.0).id(&saw);
             if of.kind == blaze_drive::Kind::FileItems {
-                let whole = self.out(of).unwrap_or(blaze_drive::key::ABSENT);
+                let whole = self.out(of)
+                    .map_err(|why| RunIdsError::EngineAnswer { name: of, why })?
+                    .unwrap_or(blaze_drive::key::ABSENT);
                 let data = self.cell(of, crate::engine_tasks::DATA).unwrap_or(blaze_drive::key::ABSENT);
                 h.id(&whole).id(&data);
             }

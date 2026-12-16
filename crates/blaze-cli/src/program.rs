@@ -95,6 +95,7 @@ pub(crate) fn run<'h>(
     root: &'h Dir<ReadWrite>,
     launch: &Launch<'_>,
     picked: &crate::run_package::Program<'_>,
+    program_unit: blaze_id::CrateItemKey,
     units: blaze_drive::Key,
     native: Option<crate::engine_native::NativeSend<'_>>,
     builder: blaze_ladder::code_records::Builder,
@@ -134,7 +135,6 @@ pub(crate) fn run<'h>(
     frame: &Frame,
 ) -> Result<u8, CliError> {
     let cx = cx.span("blaze run: the program");
-    let package = picked.package;
     let run_verified_id = blaze_ids::ContentId::of(RUN_VERIFIED_DOMAIN, &pgo_keys.start_list().id().0);
     let mut verified = crate::test_cache::VerifiedCache::new(heap.alloc());
     if let Err(why) = verified.load_split(lent, run_verified_id, *today.certificate.bytes(), closed_crates_digest) {
@@ -164,7 +164,8 @@ pub(crate) fn run<'h>(
     crate::own_process::run_own(
         &cx,
         launch,
-        package,
+        picked,
+        program_unit,
         builder,
         front,
         procs,

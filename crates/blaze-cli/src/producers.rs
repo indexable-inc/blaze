@@ -692,7 +692,7 @@ mod tests {
         for (driver, root) in [
             ("crates/blaze-cli/src/program.rs", Row::CodeBuilder),
             ("crates/blaze-cli/src/engine_check/demand.rs", Row::BodyChecker),
-            ("crates/blaze-cli/src/lazy_demand.rs", Row::Heads),
+            ("crates/blaze-lazy-demand/src/lib.rs", Row::Heads),
         ] {
             inputs.drivers.insert(driver, [2; 32]);
             let changed = table_for(&inputs);

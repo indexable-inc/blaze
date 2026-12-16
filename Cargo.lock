@@ -499,6 +499,7 @@ dependencies = [
  "blaze-ladder",
  "blaze-launch",
  "blaze-launch-rt",
+ "blaze-lazy-demand",
  "blaze-lex",
  "blaze-lint",
  "blaze-lir",
@@ -1284,6 +1285,21 @@ dependencies = [
  "blaze-sys",
  "blaze-text",
  "blaze-tier",
+]
+
+[[package]]
+name = "blaze-lazy-demand"
+version = "0.0.0"
+dependencies = [
+ "blaze-drive",
+ "blaze-engine",
+ "blaze-ids",
+ "blaze-lex",
+ "blaze-own",
+ "blaze-std",
+ "blaze-surface",
+ "blaze-zir",
+ "edition",
 ]
 
 [[package]]

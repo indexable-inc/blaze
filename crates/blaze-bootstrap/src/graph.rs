@@ -10,24 +10,12 @@ use blaze_own::{Alloc, Bump, DropWith, LinearGuard, Vec, cap};
 use crate::guarded::{Buffer, Text};
 use blaze_scope::units::{Member, Origin, UnitCrates, unit_crates};
 use blaze_toolchain::{Role, ToolchainView};
-use blaze_toolchain::record::{self, CrateIn, TargetIn, UnitIn};
-use blaze_unit_graph::{Ask, Scratch, Unit, UnitGraph, UnitId, UnitKind, implicit};
-use edition::{BlazeEdition, PackageEdition};
+use blaze_unit_graph::{Ask, Scratch, Unit, UnitGraph, UnitId, UnitKind};
 
 use crate::error::{BootstrapError, fmt_msg};
 
-fn syntax_year(edition: edition::Edition) -> &'static str {
-    match edition {
-        edition::Edition::Edition2015 => "2015",
-        edition::Edition::Edition2018 => "2018",
-        edition::Edition::Edition2021 => "2021",
-        edition::Edition::Edition2024 => "2024",
-    }
-}
-
-/// Scope's toolchain reader takes only Rust syntax years, even for a Blaze package.
-/// Give it the syntax of each verified row, then attach the package's actual prelude
-/// and language defaults before resolution. Keep the pinned view for all pack reads.
+/// Scope derives syntax and implicit dependencies from the full pinned package edition.
+/// Only bootstrap-specific library cfgs and their keys need adjustment here.
 pub fn bootstrap_crates<'a>(
     graph: &'a UnitGraph<'_>,
     lock: &'a Lock<'_>,
@@ -37,10 +25,8 @@ pub fn bootstrap_crates<'a>(
     bump: Bump<'a>,
 ) -> Result<UnitCrates<'a>, BootstrapError<'a>> {
     let alloc = bump.alloc();
-    let syntax = with alloc = alloc { syntax_view(pinned, triple, bump) }?;
-    let mut result = unit_crates(graph, lock, members, syntax, triple, alloc)
+    let mut result = unit_crates(graph, lock, members, pinned, triple, alloc)
         .map_err(|err| BootstrapError::Units(fmt_msg(format_args!("{err}"), alloc)))?;
-    // Macro-side toolchain dependencies always receive Rust std, as do proc macros.
     for c in &mut result.crates[..result.toolchain] {
         if let Origin::Toolchain { krate, .. } = c.origin {
             let row = pinned.krate(krate);
@@ -65,71 +51,45 @@ pub fn bootstrap_crates<'a>(
                 key.update(triple.as_bytes());
                 c.key = blaze_id::CrateItemKey(key.finish());
             }
-            let edition = PackageEdition::of_manifest(row.edition).map_err(|err| {
-                BootstrapError::Toolchain(fmt_msg(
-                    format_args!("crate `{}` edition `{}`: {err}", row.lib, row.edition),
-                    alloc,
-                ))
-            })?;
-            if edition.is_blaze() && !c.implicit.proc_macro {
-                c.implicit = implicit(edition, &UnitKind::Lib);
-            }
         }
     }
     Ok(result)
 }
 
-/// Re-encode with the typed record API so indices, cfgs, implicit edges and pack
-/// identities stay intact. This in-memory view is never published to the shelf.
-fn syntax_view<'a>(
-    pinned: ToolchainView<'a>,
-    target: &str,
-    bump: Bump<'a>,
-) -> Result<ToolchainView<'a>, BootstrapError<'a>> using alloc: Alloc<'a> {
-    if !pinned.crates().any(|c| matches!(BlazeEdition::of_manifest(c.edition), Ok(Some(_)))) {
-        return Ok(pinned);
-    }
-    let mut crates = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with(alloc));
-    for c in pinned.crates() {
-        // Preserve unknown spellings so scope rejects them exactly when reached.
-        // The shelf may also contain crates exclusive to unrelated targets.
-        let edition = match BlazeEdition::of_manifest(c.edition) {
-            Ok(Some(blaze)) => syntax_year(blaze.rust()),
-            Ok(None) | Err(_) => c.edition,
-        };
-        crates.push(CrateIn {
-            name: c.name, version: c.version, edition,
-            lib: c.lib, root: c.root,
-            dir: c.dir, role: c.role, pack_kind: c.pack_kind, pack_len: c.pack_len, pack: c.pack,
-        });
-    }
-    let mut targets = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with(alloc));
-    for triple in pinned.triples() {
-        if triple != target && triple != blaze_toolchain::MACRO_TRIPLE {
+/// A manifest without a version can identify a path package only by a unique name.
+pub fn find_path_lock_id<'a>(
+    lock: &Lock<'_>,
+    name: &str,
+    version: Option<&str>,
+    alloc: Alloc<'a>,
+) -> Result<LockId, BootstrapError<'a>> {
+    let mut matched: Option<LockId> = None;
+    for id in lock.named(name) {
+        let package = lock.package(id);
+        if !matches!(package.source, LockSource::Path) {
             continue;
         }
-        let mut units: Vec<UnitIn<'_>, Bump<'_>> = Vec::new_in(bump);
-        for row in pinned.units(triple).expect("verified target has a unit range") {
-            let mut features: Vec<&str, Bump<'_>> = Vec::new_in(bump);
-            features.extend(row.features());
-            let mut deps: Vec<(&str, u32), Bump<'_>> = Vec::new_in(bump);
-            deps.extend(row.deps());
-            units.push(UnitIn {
-                krate: row.krate, kind: row.kind, for_host: row.for_host, root: row.root,
-                features: features.into_bump_slice(), deps: deps.into_bump_slice(), sysroot: row.sysroot,
-            });
+        if let Some(want) = version {
+            let written = fmt_msg(format_args!("{}", package.version), alloc);
+            if written.as_str() != want {
+                continue;
+            }
         }
-        let mut cfg: Vec<(&str, Option<&str>), Bump<'_>> = Vec::new_in(bump);
-        cfg.extend(pinned.cfg(triple).expect("verified target has a cfg range"));
-        targets.push(TargetIn { triple, units: units.into_bump_slice(), cfg: cfg.into_bump_slice() });
+        if let Some(first) = matched {
+            return Err(BootstrapError::Lock(fmt_msg(
+                format_args!(
+                    "ambiguous path package `{name}` in Cargo.lock at lines {} and {}",
+                    lock.package(first).line, package.line,
+                ),
+                alloc,
+            )));
+        }
+        matched = Some(id);
     }
-    let refused = |err: record::RecordRefused| BootstrapError::Toolchain(fmt_msg(
-        format_args!("toolchain syntax view: {err}"), alloc,
-    ));
-    // The record and its owner live in the same bump as the returned view.
-    let encoded = record::write(crates.as_slice(), targets.as_slice(), bump.alloc()).map_err(refused)?;
-    let bytes = bump.alloc_val(Buffer::from_cap(encoded, bump.alloc())).as_slice();
-    ToolchainView::open(bytes, ToolchainView::id_of_bytes(bytes)).map_err(refused)
+    matched.ok_or_else(|| BootstrapError::Lock(match version {
+        Some(want) => fmt_msg(format_args!("no path package `{name} {want}` in Cargo.lock"), alloc),
+        None => fmt_msg(format_args!("no path package `{name}` in Cargo.lock"), alloc),
+    }))
 }
 
 /// Builds the [`Ask`] selecting root packages for `blaze-unit-graph::Resolution`.
@@ -147,19 +107,9 @@ pub fn build_ask<'a>(
         if package.is_some_and(|wanted| m.name.as_str() != wanted) {
             continue;
         }
-        let Some(id) = lock
-            .named(m.name.as_str())
-            .find(|id| matches!(lock.package(*id).source, LockSource::Path))
-        else {
-            return Err(BootstrapError::Lock(fmt_msg(
-                format_args!(
-                    "workspace member `{}` is not listed as a path package in Cargo.lock",
-                    m.name.as_str()
-                ),
-                alloc,
-            )));
-        };
-        roots.push(id);
+        roots.push(find_path_lock_id(
+            lock, m.name.as_str(), m.version.as_ref().map(|v| v.as_str()), alloc,
+        )?);
     }
     if roots.is_empty() {
         return Err(match package {
@@ -374,21 +324,20 @@ pub fn format_closure<'a>(
         let marker = if selected_bin == Some(id) { "*" } else { " " };
         let side = if unit.for_host { "host" } else { "target" };
         let kind = unit_kind_label(unit);
-        let edition = match unit.edition.blaze {
-            Some(blaze) => blaze.manifest(),
-            None => syntax_year(unit.edition.syntax),
-        };
         write!(
             out,
-            "{marker} [{pos:>3}] u{:03} {kind:<12} {side:<6} {} {} (crate={}, edition={}, root={})",
+            "{marker} [{pos:>3}] u{:03} {kind:<12} {side:<6} {} {} (crate={}, edition=",
             id.0,
             unit.name.as_str(),
             unit.version.as_str(),
             unit.crate_name.as_str(),
-            edition,
-            unit.root.as_str(),
         )
         .expect("formatting into Text cannot fail");
+        match unit.edition.blaze {
+            Some(blaze) => out.push_str(blaze.manifest()),
+            None => write!(out, "{}", unit.edition.syntax).expect("formatting into Text cannot fail"),
+        }
+        write!(out, ", root={})", unit.root.as_str()).expect("formatting into Text cannot fail");
         if !unit.deps.is_empty() {
             out.push_str(" -> [");
             for (di, dep) in unit.deps.iter().enumerate() {
@@ -601,7 +550,7 @@ pub const SPECS: &[StageSpec] = &[
             "crates/blaze-cli/src/signature.rs",
             "crates/blaze-cli/src/engine_seeds.rs",
             "crates/blaze-cli/src/engine_check/global.rs",
-            "crates/blaze-cli/src/lazy_demand.rs",
+            "crates/blaze-lazy-demand/src/lib.rs",
         ],
     },
     StageSpec {
@@ -1253,6 +1202,41 @@ impl StageHasher {
         }
         Digest(digest)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn path_lock_selection_requires_one_matching_version() {
+    let arena = blaze_own::HeapArena::new();
+    let alloc = arena.alloc();
+    let lock = Lock::read(br#"
+version = 4
+[[package]]
+name = "demo"
+version = "1.0.0"
+[[package]]
+name = "demo"
+version = "2.0.0"
+source = "registry+https://example.com/index"
+[[package]]
+name = "demo"
+version = "2.0.0"
+[[package]]
+name = "only"
+version = "1.0.0"
+[[package]]
+name = "duplicate"
+version = "1.0.0"
+[[package]]
+name = "duplicate"
+version = "1.0.0"
+"#, alloc).unwrap();
+    assert_eq!(find_path_lock_id(&lock, "demo", Some("2.0.0"), alloc).unwrap(), LockId(2));
+    assert_eq!(find_path_lock_id(&lock, "only", None, alloc).unwrap(), LockId(3));
+    assert!(find_path_lock_id(&lock, "demo", None, alloc).is_err());
+    assert!(find_path_lock_id(&lock, "duplicate", Some("1.0.0"), alloc).is_err());
+    assert!(find_path_lock_id(&lock, "only", Some("2.0.0"), alloc).is_err());
+    assert!(find_path_lock_id(&lock, "missing", None, alloc).is_err());
 }
 
 #[cfg(test)]

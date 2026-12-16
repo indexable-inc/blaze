@@ -427,6 +427,7 @@ blaze-ladder = { path = "crates/blaze-ladder" }
 blaze-launch = { path = "crates/blaze-launch" }
 blaze-launch-rt = { path = "crates/blaze-launch-rt" }
 blaze-launcher = { path = "crates/blaze-launcher" }
+blaze-lazy-demand = { path = "crates/blaze-lazy-demand" }
 blaze-leb128 = { path = "crates/blaze-leb128" }
 blaze-lex = { path = "crates/blaze-lex" }
 blaze-lint = { path = "crates/blaze-lint" }

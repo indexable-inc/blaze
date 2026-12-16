@@ -4112,6 +4112,11 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         self.front.site_shown(maker, item, site)
     }
 
+    /// Live patches and ordinary demand answers share one delivery history per child.
+    pub(crate) fn folder_mut(&mut self) -> &mut D {
+        &mut self.folder
+    }
+
     /// Seeds the folder's pure `(CodeKey -> RecordId)` memo to skip redundant BLAKE3 hashing on
     /// CAS hits.
     pub(crate) fn seed_key_record(&mut self, key: CodeKey, record: RecordId) {

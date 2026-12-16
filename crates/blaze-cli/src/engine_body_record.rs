@@ -874,8 +874,8 @@ pub(crate) mod tests {
     struct EmptyAnswer;
 
     impl crate::run_ids::Today for EmptyAnswer {
-        fn out(&self, _name: Name) -> Option<blaze_ids::ContentId> {
-            None
+        fn out(&self, _name: Name) -> Result<Option<blaze_ids::ContentId>, blaze_engine::last::LastError> {
+            Ok(None)
         }
         fn cell(&self, _name: Name, _cell: blaze_drive::Cell) -> Option<blaze_ids::ContentId> {
             None

@@ -401,6 +401,18 @@ impl<'r, 'a> Chosen<'r, 'a> {
             Delivery::Inline => Chosen::Inline(RunBytes::new(alloc)),
         }
     }
+
+    /// A patch is a new wire answer. Discard untaken speculation before consulting
+    /// the child's record history, just as a demand publication does.
+    pub(crate) fn begin_patch(&mut self) -> Result<&mut RunBytes<'a>, &'static str> {
+        match self {
+            Chosen::Files(_) => Err("live patching requires inline record delivery"),
+            Chosen::Inline(inline) => {
+                inline.begin();
+                Ok(inline)
+            }
+        }
+    }
 }
 
 impl Folder for Chosen<'_, '_> {
@@ -514,6 +526,17 @@ impl<'a> RunBytes<'a> {
             taken: 0,
             codes: guard(Map::with_hasher(BuildKeyHasher::default()), alloc),
             by_key: guard(Map::with_hasher(BuildKeyHasher::default()), alloc),
+        }
+    }
+
+    pub(crate) fn was_sent(&self, record: RecordId) -> bool {
+        self.sent.0.contains(&record.0)
+    }
+
+    /// Bytes precede the patch request on the wire and survive a slot refusal.
+    pub(crate) fn note_patch_record(&mut self, record: RecordId) {
+        with alloc = self.sent.1 {
+            self.sent.0.insert(record.0);
         }
     }
 

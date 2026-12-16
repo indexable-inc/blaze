@@ -1518,7 +1518,7 @@ pub(crate) fn probe_direct_mmap_for_start<D: Driver>(
     Ok((decision == CheckpointDelta::Unchanged).then_some(meta.closed_crates_digest))
 }
 
-/// Runs the root package `package` in a process of its own under the lazy parent: the
+/// Runs the selected program `picked` in a process of its own under the lazy parent: the
 /// program's status. See the module's doc. `builder` is what its records are made for
 /// (run_parent.rs `builder_for`: the edition, the profile's overflow checks and panic strategy,
 /// the code builder's identity). `front` makes the front end on demand (run_parent.rs
@@ -1536,7 +1536,8 @@ pub(crate) fn probe_direct_mmap_for_start<D: Driver>(
 pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'h>>>(
     cx: &Cx,
     launch: &Launch<'_>,
-    package: &str,
+    picked: &crate::run_package::Program<'_>,
+    program_unit: blaze_id::CrateItemKey,
     mut builder: Builder,
     mut front: F,
     procs: crate::job_texts::Procs<'_>,
@@ -1556,6 +1557,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     heap: &'static blaze_own::Heap,
     frame: &Frame,
 ) -> Result<u8, OwnError> {
+    let package = picked.package;
     let env = launch.env.ok_or_else(|| OwnError::Missing(bstd::io::Missing { capability: "env" }))?;
     let fs = launch.fs;
     let host = launch.host;
@@ -1655,7 +1657,8 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         let producer_id = crate::producers::lto_producer_id(&builder);
         let image_key = |key| checked_opt_image_key(producer_id, machine.features, key);
         let tier_arena = Arena::new(bstd::mem::Tag::Other);
-        let front = TierUpFront::new(front, lent, builder.isa, machine, producer_id, alloc);
+        let mut front = TierUpFront::new(front, lent, builder.isa, machine, producer_id, alloc);
+        front.live = launch.live;
         let mut codes = HomeCodeStore::new(lent);
         // THE SEAM LINE: how the records reach the program (run_bytes.rs `Delivery`; `Inline` sends
         // them over descriptor 3 and files none).
@@ -2451,7 +2454,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     let arg0 = overrides.arg0.unwrap_or(package);
     let started = run_loop::Launch { launcher: launcher_path, arg0, args: launch.args, env: &vars, dir: WORKING_DIR };
     // 5. The loop, in the span that names its one exempt wait; today's list placed first.
-    // Non-comptime runs opt into background opt tier-up (`TierUpDown::Enable` appended after
+    // Non-live, non-comptime runs opt into background tier-up (`TierUpDown::Enable` appended after
     // any `Down::Native`, `Down::Personality`, and start-list pre-placements).
     let mut opt_cas_keys = Covariant::new(CapVec::new(), alloc);
     let mut blzlir_cas_keys = Covariant::new(CapVec::new(), alloc);
@@ -2479,11 +2482,16 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             // end is already started (`!lazy.is_cold()`) and lazily on first miss during a 100%
             // warm `Held::Today` boot-image hit so warm runs keep their zero-worker floor.
             lazy.make_by(run_parent::Codes::Pooled);
-            let max_inflight = u32::try_from(MAX_INFLIGHT_TIERUP).unwrap_or(u32::MAX);
-            let enable_msg = TierUpDown::Enable { threshold: TIER_UP_CALL_THRESHOLD, max_inflight };
-            enable_msg.encode_into(0, &mut ahead).map_err(|why| OwnError::Parent(ParentError::Wire(why)))?;
+            // Tier and OSR requests use startup keys. A late response could overwrite
+            // an acknowledged patch or reinstall one of its invalidated inliners.
+            if !launch.live {
+                let max_inflight = u32::try_from(MAX_INFLIGHT_TIERUP).unwrap_or(u32::MAX);
+                let enable_msg = TierUpDown::Enable { threshold: TIER_UP_CALL_THRESHOLD, max_inflight };
+                enable_msg.encode_into(0, &mut ahead).map_err(|why| OwnError::Parent(ParentError::Wire(why)))?;
+            }
             let mut live_session = if launch.live {
-                match crate::hot_reload::LiveReloadSession::open(std::path::Path::new("."), heap) {
+                let checkout = std::path::Path::new(overrides.workspace_root.unwrap_or(WORKING_DIR));
+                match crate::hot_reload::LiveReloadSession::open(checkout, heap) {
                     Ok(session) => {
                         launch.err.line(
                             &cx,
@@ -2492,7 +2500,8 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                 session.watched_count()
                             ),
                         ).map_err(OwnError::Out)?;
-                        Some(session)
+                        let shelf = home_root.format_subpath(blaze_paths::home::names::TOOLCHAIN, frame);
+                        Some((session, shelf))
                     }
                     Err(why) => {
                         launch.err.line(&cx, format_args!("{why}")).map_err(OwnError::Out)?;
@@ -2548,7 +2557,15 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 pending_typed_batches: &mut pending_typed_batches,
                 pending_dep_air: &mut pending_dep_air,
                 hit_program_air: &mut hit_program_air,
-                live_reload: live_session.as_mut(),
+                live_reload: live_session.as_mut().map(|(session, shelf)| LiveDriver {
+                    session,
+                    cx: &cx,
+                    err: launch.err,
+                    picked,
+                    program_unit,
+                    builder,
+                    shelf: shelf.as_str(),
+                }),
                 alloc,
             };
             let ran = run_program_tiered(
@@ -3522,6 +3539,8 @@ const MAX_TIER1_CALLEE_PROBES: usize = 32;
 ///    with zero front-end work.
 pub(crate) struct TierUpFront<'a, 'l, F, D: Driver> {
     inner: F,
+    /// Only a fixed source snapshot may publish optimized records from startup keys.
+    live: bool,
     lent: &'l Lent<D, StoreAlloc>,
     isa: Isa,
     machine: ExportLtoMachine,
@@ -3549,6 +3568,7 @@ impl<'a, 'l, F, D: Driver> TierUpFront<'a, 'l, F, D> {
     ) -> TierUpFront<'a, 'l, F, D> {
         TierUpFront {
             inner,
+            live: false,
             lent,
             isa,
             machine,
@@ -3788,6 +3808,9 @@ impl<F: Front, D: Driver> Front for TierUpFront<'_, '_, F, D> {
     where
         Self: 'b,
     {
+        if self.live {
+            return Ok(None);
+        }
         let Some(proof) = self.cached_opt(symbol.0, base_key, baseline, None, &mut self.loaded_opt_keys.borrow_mut())? else {
             return Ok(None);
         };
@@ -5674,6 +5697,24 @@ mod in_process_jit {
     }
 }
 
+/// Recompile edits for the same selected target and settings as the running child.
+struct LiveDriver<'s> {
+    session: &'s mut crate::hot_reload::LiveReloadSession,
+    cx: &'s Cx,
+    err: &'s bstd::out::Out,
+    picked: &'s crate::run_package::Program<'s>,
+    program_unit: blaze_id::CrateItemKey,
+    builder: Builder,
+    shelf: &'s str,
+}
+
+impl Drop for LiveDriver<'_> {
+    fn drop(&mut self) {
+        // A child exit or transport error can end the loop before the reply arrives.
+        self.session.defer_pending();
+    }
+}
+
 /// Both launch routes hand the same run state to the child driver.
 struct TieredRun<'s, 'r, 'a, 'm, 't, 'b, 'n, 'id, F: Front> {
     cx: &'s Cx,
@@ -5698,7 +5739,7 @@ struct TieredRun<'s, 'r, 'a, 'm, 't, 'b, 'n, 'id, F: Front> {
     pending_typed_batches: &'s mut Vec<WorkerTypedBatch, SharedAlloc<'static>>,
     pending_dep_air: &'s mut Vec<DepBodyIrRecord, SharedAlloc<'static>>,
     hit_program_air: &'s mut Scratch<'a, CasKey>,
-    live_reload: Option<&'s mut crate::hot_reload::LiveReloadSession>,
+    live_reload: Option<LiveDriver<'s>>,
     alloc: Alloc<'a>,
 }
 
@@ -5923,7 +5964,7 @@ where
                     brand_alloc,
                     opt_cas_keys,
                     blzlir_cas_keys,
-                    live_reload.map(|s| (s, cx, err_stream)),
+                    live_reload,
                     alloc,
                 );
                 // The driver has reaped the guest (or failed). Stop both producers
@@ -6148,6 +6189,12 @@ where
             (Some(slot), priority, policy, None)
         }
     };
+    if lazy.image_sources().0.live {
+        if let Some(slot) = requested {
+            append_tier_up_skip(tier_up_seq, slot, sym, alloc, out)?;
+        }
+        return Ok(());
+    }
     let known = sched.is_tier_up_known(TIERED_RUN_ID, RunSymbol(sym));
     let mut enqueue = |slot: Slot| {
         sched
@@ -6776,7 +6823,7 @@ fn drive_tiered_with_live<'r, 'a, 'm, 't, 'id, C, S, F, StoreD, P, D>(
     brand_alloc: &BrandedAlloc<'id, Alloc<'_>>,
     opt_cas_keys: &mut Covariant<'a, CapVec<(CasKey, CasKey)>>,
     blzlir_cas_keys: &mut Covariant<'a, CapVec<CasKey>>,
-    mut live_reload: Option<(&mut crate::hot_reload::LiveReloadSession, &Cx, &bstd::out::Out)>,
+    mut live_reload: Option<LiveDriver<'_>>,
     alloc: Alloc<'a>,
 ) -> Result<Ran, LoopError>
 where
@@ -6928,7 +6975,8 @@ where
 
     // A verified Today image already accounts for all other slots. Recheck
     // only the bounded delta. Evicted hints cannot trigger speculative LIR.
-    if let Some(overlay) = tier_table.overlay {
+    let promote = !lazy.image_sources().0.live;
+    if let Some(overlay) = tier_table.overlay.filter(|_| promote) {
         let mut accepted = BootOverlay::default();
         for &sym in overlay.entries() {
             request_tier_up(
@@ -6939,7 +6987,7 @@ where
             )?;
         }
         tier_table.overlay = Some(accepted);
-    } else if tier_table.has_pgo_weights() {
+    } else if promote && tier_table.has_pgo_weights() {
         let mut raw = Covariant::new(CapVec::new(), alloc);
         tier_table.for_each(&mut |sym, weight| {
             with alloc = alloc { raw.push((sym, weight)); }
@@ -7080,35 +7128,72 @@ where
             .step(JitEvent::Tick { now: now_ns }, &mut effects)
             .map_err(|err| jit_sched_error([0; 32], err, shared))?;
         drain_effects!(now_ns);
-        if let Some((live, live_cx, live_err)) = live_reload.as_mut() {
+        if let Some(driver) = live_reload.as_mut() {
+            let live = &mut *driver.session;
+            let live_cx = driver.cx;
+            let live_err = driver.err;
             if open {
                 out_flush.compact(out);
                 live.sync_published_slots(needs, out, &mut tier_up_seq)
                     .map_err(|why| tiered_jit_error([0; 32], why, shared))?;
+            } else {
+                live.defer_pending();
             }
             match live.poll_ready_batch(now_ns.0) {
                 Ok(Some(batch)) if !batch.paths.is_empty() => {
                     match live.inspect_batch_changes(&batch) {
-                        Ok(changed_fns) => {
-                            for (path, fn_name, sig_changed) in changed_fns.iter() {
-                                let fn_name = fn_name.as_str();
-                                if *sig_changed {
-                                    live_err.line(
-                                        live_cx,
-                                        format_args!(
-                                            "[blaze live] hot-reload refused ({fn_name} in {}): signature changed — live process untouched",
-                                            path.display()
-                                        ),
-                                    ).map_err(|why| tiered_jit_error([0; 32], why, shared))?;
-                                } else {
-                                    live_err.line(
-                                        live_cx,
-                                        format_args!(
-                                            "[blaze live] change detected in {} ({fn_name}) [gen #{}]",
-                                            path.display(),
-                                            live.generation()
-                                        ),
-                                    ).map_err(|why| tiered_jit_error([0; 32], why, shared))?;
+                        Ok(edit) if edit.changed_fns.is_empty() => live.commit_unchanged(edit),
+                        Ok(edit) if !open => live.defer_edit(edit),
+                        Ok(edit) => {
+                            use crate::hot_reload::DiffOutcome;
+                            let candidates = if let Some((path, name, _)) = edit.changed_fns.iter().find(|f| f.2) {
+                                Err(std::format!("signature changed for {} in {}", name.as_str(), path.display()))
+                            } else {
+                                live.compile_candidates(
+                                    &edit, needs, driver.picked, driver.builder,
+                                    driver.shelf, driver.program_unit, shared.local(),
+                                )
+                            };
+                            let prepared = match candidates {
+                                Err(why) => Err(why),
+                                Ok(candidates) => lazy.folder_mut().begin_patch()
+                                    .map(|delivery| (candidates, delivery))
+                                    .map_err(std::string::String::from),
+                            };
+                            match prepared {
+                                Err(why) => {
+                                    live.defer_edit(edit);
+                                    live_err.line(live_cx, format_args!("[blaze live] hot-reload refused: {why}"))
+                                        .map_err(|error| tiered_jit_error([0; 32], error, shared))?;
+                                }
+                                Ok((candidates, delivery)) => {
+                                    for candidate in &candidates {
+                                        if delivery.was_sent(candidate.record_id) {
+                                            live.note_sent_record(candidate.record_id);
+                                        }
+                                    }
+                                    match live.diff_and_emit_patch(
+                                        edit, &candidates, out, &mut tier_up_seq, now_ns.0, alloc,
+                                    ).map_err(|why| tiered_jit_error([0; 32], why, shared))? {
+                                        DiffOutcome::Unchanged => {}
+                                        DiffOutcome::Deferred => {
+                                            live_err.line(live_cx, format_args!(
+                                                "[blaze live] edit deferred until all changed functions have new live records [gen #{}]",
+                                                live.generation()
+                                            )).map_err(|why| tiered_jit_error([0; 32], why, shared))?;
+                                        }
+                                        DiffOutcome::Dispatched { .. } => {
+                                            for candidate in &candidates {
+                                                if live.has_inline_record(candidate.record_id) {
+                                                    delivery.note_patch_record(candidate.record_id);
+                                                }
+                                            }
+                                            if let FlushAct::Deadline(at) = out_flush.flush(&mut child, out, bounds, &mut open, false)? {
+                                                let killed = child.kill().map_err(LoopError::Child)?;
+                                                return Err(LoopError::Deadline { at, killed: killed.exit });
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -7187,7 +7272,7 @@ where
         };
         let live_dl = live_reload
             .as_ref()
-            .and_then(|(live, _, _)| live.next_deadline_ns())
+            .and_then(|driver| driver.session.next_deadline_ns())
             .map_or(Deadline::NEVER, |dl_ns| {
                 let cur_ns = nanos_of(now);
                 Deadline::after(now, Duration::from_nanos(dl_ns.saturating_sub(cur_ns.0)))
@@ -7314,9 +7399,9 @@ where
                             } else if blaze_launch::wire::run::is_hot_patch_frame(item) {
                                 let (_, reply) = blaze_launch::wire::run::HotPatchUp::decode(item)
                                     .map_err(|why| LoopError::Parent(ParentError::Wire(why)))?;
-                                if let Some((live, live_cx, live_err)) = live_reload.as_mut() {
-                                    let status_line = live.on_child_reply(reply, msg_now_ns.0);
-                                    live_err.line(live_cx, format_args!("[blaze live] {status_line}"))
+                                if let Some(driver) = live_reload.as_mut() {
+                                    let status_line = driver.session.on_child_reply(reply, msg_now_ns.0);
+                                    driver.err.line(driver.cx, format_args!("[blaze live] {status_line}"))
                                         .map_err(|why| tiered_jit_error([0; 32], why, shared))?;
                                 }
                                 served = served.saturating_add(1);
@@ -7533,6 +7618,27 @@ mod tests {
 
     use super::*;
     use super::test_support::{EmptyForm, SimFront, SimIo, SimPool, SimWork, finish_tier_up, make_entry, name_of, sym_of};
+
+    #[test]
+    fn patch_and_demand_share_only_records_taken_by_the_wire_writer() {
+        use crate::run_parent::Folder;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut folder = Chosen::Inline(crate::run_bytes::RunBytes::new(alloc));
+        let baseline = folder.file(b"baseline").expect("queue the demand answer");
+        assert_eq!(folder.take().each().count(), 1);
+        let edited = folder.file(b"edited").expect("queue an unfinished answer");
+
+        let delivery = folder.begin_patch().expect("inline delivery");
+        assert!(delivery.was_sent(baseline));
+        assert!(!delivery.was_sent(edited));
+        delivery.note_patch_record(edited);
+
+        // The patch may be refused, but its bytes are still in the child's cache.
+        folder.begin();
+        assert_eq!(folder.file(b"edited").expect("demand the same record"), edited);
+        assert_eq!(folder.take().each().count(), 0);
+    }
 
     fn sim_store(seed: u64, nonce: u64, settings: &StoreSettings, alloc: StoreAlloc)
         -> Result<Lent<Sim, StoreAlloc>, crate::store::PlaceError>

@@ -54,7 +54,6 @@ mod home;
 mod jit_exec;
 mod job_texts;
 mod launcher_stub;
-mod lazy_demand;
 mod lints;
 use blaze_tool_rt::monitor as live_slot;
 mod macro_files;

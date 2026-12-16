@@ -2755,7 +2755,8 @@ fn run_program_with(
     // unit graph is not read again here (pure-Rust programs hit the CAS memo with zero store reads).
     let closure = program_found.closure_in(alloc);
     let workspace_id = workspace_anchor_id(list, alloc);
-    let pgo_shape = overrides.pgo_shape.unwrap_or_else(|| crate::build::build_program_shape(picked, workspace_id, list.key(at)));
+    let program_unit = list.key(at);
+    let pgo_shape = overrides.pgo_shape.unwrap_or_else(|| crate::build::build_program_shape(picked, workspace_id, program_unit));
     let home_root = standing.place.home_root();
     let pgo_profile = launch.pgo_profile;
     let launch_fs = launch.fs;
@@ -3100,7 +3101,7 @@ fn run_program_with(
             }
         }
         drop(air);
-        program::run(cx, root, launch, picked, units, native.send, builder, closed_crates_digest, lent, today, &pgo_keys, overrides, &mut names, &mut ids, typed, procs, backing_heads, impl_shelf, &mut phases.code_records, &mut phases.top_compile, watch, heap, frame)
+        program::run(cx, root, launch, picked, program_unit, units, native.send, builder, closed_crates_digest, lent, today, &pgo_keys, overrides, &mut names, &mut ids, typed, procs, backing_heads, impl_shelf, &mut phases.code_records, &mut phases.top_compile, watch, heap, frame)
     })();
     drop(names);
     drop(ids);

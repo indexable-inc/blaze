@@ -244,7 +244,7 @@ fn is_implicit_trait(name: &str) -> bool {
 
 // A custom derive or attribute can register a callback just like a linker attribute.
 // Use the same conservative classification as module demand.
-pub(super) use crate::lazy_demand::attr_requires_eager_pull as is_soundness_root_attr;
+pub(super) use blaze_lazy_demand::attr_requires_eager_pull as is_soundness_root_attr;
 
 #[inline]
 fn is_ident_start_char(c: char) -> bool {

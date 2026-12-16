@@ -6271,7 +6271,7 @@ struct CheckedSetup<'f, 'h> {
     scoped: Option<ScopedUnits>,
     eager_bodies: Option<ScopedUnits>,
     body_plan: Option<DemandPlan<'h>>,
-    lazy_demand: crate::lazy_demand::LazyDemandCounts,
+    lazy_demand: blaze_lazy_demand::LazyDemandCounts,
     lint_texts: SVec<'h, InHandLintText>,
     resplit_sidecars: SVec<'h, ResplitSidecarEntry<'h>>,
 }
@@ -8717,6 +8717,13 @@ fn checking<'f, 's: 'f>(
     } else { None };
     let job_frame = jobs.as_ref().unwrap_or(frame);
     let job_alloc = blaze_own::Erased::new(job_frame);
+    let mut streaming = blaze_lazy_demand::LiveStreamingSession::from_planned(planned, heap.alloc())
+        .map_err(|why| CliError::Text {
+            what: match why {
+                blaze_lazy_demand::LivePlanError::TooManyUnits => "streaming plan exceeds the work unit ID space",
+                blaze_lazy_demand::LivePlanError::Cycle(_) => "cycle in the streaming work graph",
+            },
+        })?;
     // The queues share the requested worker limit. Keep the physical scope
     // threaded even when a request admits only one job at a time.
     let scope = cx.scope();
@@ -8780,7 +8787,6 @@ fn checking<'f, 's: 'f>(
         upstream: &mut upstream,
         resplit_sidecars: resplit_sidecars.as_slice(),
     });
-    let mut streaming = crate::lazy_demand::LiveStreamingSession::from_planned(rq.planned, heap.alloc());
     let drove = match driving.parts() {
         Ok((mut engine, why)) => {
             if opts.status.every.is_none() && live.is_none() {
@@ -9416,9 +9422,9 @@ fn checking<'f, 's: 'f>(
                 .fold(0u64, |acc, phase_time| acc.saturating_add(phase_time.cpu))
                 .max(streaming.recorded_cpu_ns());
             let profile_overlap_ratio_milli =
-                crate::lazy_demand::pipeline_overlap_ratio_milli(sum_phase_cpu_ns, phases.in_main());
+                blaze_lazy_demand::pipeline_overlap_ratio_milli(sum_phase_cpu_ns, phases.in_main());
             let profile_lazy_demand = serving.lazy_demand.get().unwrap_or(lazy_demand);
-            crate::lazy_demand::format_profile_line(
+            blaze_lazy_demand::format_profile_line(
                 profile_lazy_demand,
                 profile_overlap_ratio_milli,
                 streaming.stage_overlap_ratio_milli(),
@@ -10375,7 +10381,7 @@ struct ServeFound<'d, 'r> {
     eager_bodies: Option<&'d ScopedUnits>,
     body_plan: Option<&'d DemandPlan<'r>>,
     /// Updated Zig-style lazy demand counts recorded if `serve_found` re-prunes heads.
-    lazy_demand: core::cell::Cell<Option<crate::lazy_demand::LazyDemandCounts>>,
+    lazy_demand: core::cell::Cell<Option<blaze_lazy_demand::LazyDemandCounts>>,
     /// Set once, by [`serve_found`], only when what the names said moves the plan.
     served: core::cell::OnceCell<Served<'r>>,
 }
@@ -10478,7 +10484,7 @@ fn plan_demand<'a>(
     eager_bodies: Option<&ScopedUnits>,
     frame: &Frame,
     heap: &'static blaze_own::Heap,
-) -> (Option<DemandPlan<'a>>, crate::lazy_demand::LazyDemandCounts) {
+) -> (Option<DemandPlan<'a>>, blaze_lazy_demand::LazyDemandCounts) {
     if unsafe_policy.forbids_non_blessed() {
         for task in planned.iter_mut().filter(|task| task.name.kind == Kind::BodyCheck) {
             task.source = crate::engine_bodies::source_with_unsafe_policy(task.source, unsafe_policy);
@@ -10488,7 +10494,7 @@ fn plan_demand<'a>(
     // Method selection and vtables can need signatures in modules whose
     // names never occur in the entry file. Keep the program's heads intact.
     let counts = if ctx.program && matches!(scope, CheckScope::Bin { .. }) {
-        crate::lazy_demand::LazyDemandCounts::default()
+        blaze_lazy_demand::LazyDemandCounts::default()
     } else {
         prune_lazy_demand_heads(ctx, planned)
     };
@@ -10593,7 +10599,7 @@ fn demand_source<'o, 's>(cx: &Cx, root: &Dir<ReadWrite>, one: &'o Outlined<'_>, 
 
 /// Zig-style demand-driven module + head pruning under [`CheckDemand::ReachableFromEntry`]
 /// (Track U66): delegates module/glob/re-export/soundness resolution to the pure `#![blaze::sans_io]`
-/// [`crate::lazy_demand::analyze_outlined_modules`] core (backed by [`crate::lazy_demand::LazyModuleGraph`]),
+/// [`blaze_lazy_demand::analyze_outlined_modules`] core (backed by [`blaze_lazy_demand::LazyModuleGraph`]),
 /// then removes unreferenced non-entry `Kind::Signature` tasks via
 /// [`crate::engine_heads::prune_skipped_heads`] while preserving 100% byte-identical store keys
 /// for every retained task (Rule 21). `Kind::ImplBucket` tasks stay planned for every crate in
@@ -10601,25 +10607,25 @@ fn demand_source<'o, 's>(cx: &Cx, root: &Dir<ReadWrite>, one: &'o Outlined<'_>, 
 fn prune_lazy_demand_heads(
     ctx: &DemandContext<'_>,
     planned: &mut SVec<'_, Planned>,
-) -> crate::lazy_demand::LazyDemandCounts {
+) -> blaze_lazy_demand::LazyDemandCounts {
     let CheckDemand::ReachableFromEntry { entry_crate, entry_root, entry_items } = ctx.demand else {
-        return crate::lazy_demand::LazyDemandCounts::default();
+        return blaze_lazy_demand::LazyDemandCounts::default();
     };
     let Some(list) = ctx.list else {
-        return crate::lazy_demand::LazyDemandCounts::default();
+        return blaze_lazy_demand::LazyDemandCounts::default();
     };
     let scratch = match Frame::new(bstd::mem::Tag::Query) {
         Ok(frame) => frame,
         Err(error) => {
             bstd::error::ignored(error, Ignore::DemandEvidence);
-            return crate::lazy_demand::LazyDemandCounts::default();
+            return blaze_lazy_demand::LazyDemandCounts::default();
         }
     };
 
     let crate_count = blaze_world::crate_list::CrateGraph::len(list);
     let outlined_count = ctx.outlined.len();
     if crate_count == 0 || outlined_count == 0 {
-        return crate::lazy_demand::LazyDemandCounts::default();
+        return blaze_lazy_demand::LazyDemandCounts::default();
     }
 
     // Collect every Rust dependency alias name referencing each crate (`deps_named` captures
@@ -10682,7 +10688,7 @@ fn prune_lazy_demand_heads(
                 || list.package(previous) != list.package(r)
                 || crate_aliases[previous] != crate_aliases[r]
             {
-                return crate::lazy_demand::LazyDemandCounts::default();
+                return blaze_lazy_demand::LazyDemandCounts::default();
             }
             continue;
         }
@@ -10702,7 +10708,7 @@ fn prune_lazy_demand_heads(
                         if ctx.outlined[child_idx].edition != edition
                             || owner_crate[child_idx].is_some_and(|owner| owner != r)
                         {
-                            return crate::lazy_demand::LazyDemandCounts::default();
+                            return blaze_lazy_demand::LazyDemandCounts::default();
                         }
                         if owner_crate[child_idx].is_none() {
                             owner_crate[child_idx] = Some(r);
@@ -10715,7 +10721,7 @@ fn prune_lazy_demand_heads(
     }
 
     let entry_file_name = Name::file(entry_root.as_bytes());
-    let mut inputs: blaze_own::Vec<crate::lazy_demand::OutlinedModuleInput<'_>, &Frame> =
+    let mut inputs: blaze_own::Vec<blaze_lazy_demand::OutlinedModuleInput<'_>, &Frame> =
         blaze_own::Vec::with_capacity_in(outlined_count, &scratch);
     let mut input_to_outlined: blaze_own::Vec<usize, &Frame> =
         blaze_own::Vec::with_capacity_in(outlined_count, &scratch);
@@ -10734,16 +10740,16 @@ fn prune_lazy_demand_heads(
         };
         let Ok(c_u32) = u32::try_from(c) else { continue };
         let Ok(path_str) = core::str::from_utf8(one.path.as_slice()) else {
-            return crate::lazy_demand::LazyDemandCounts::default();
+            return blaze_lazy_demand::LazyDemandCounts::default();
         };
         let Ok(record) = &one.made else {
-            return crate::lazy_demand::LazyDemandCounts::default();
+            return blaze_lazy_demand::LazyDemandCounts::default();
         };
         let view = match crate::engine_tasks::outline_items(record) {
             Ok(view) => view,
             Err(error) => {
                 bstd::error::ignored(error, Ignore::DemandEvidence);
-                return crate::lazy_demand::LazyDemandCounts::default();
+                return blaze_lazy_demand::LazyDemandCounts::default();
             }
         };
         tmp_children.clear();
@@ -10762,10 +10768,10 @@ fn prune_lazy_demand_heads(
         }
         let child_slice: &[Name] = scratch.alloc_slice_copy(tmp_children.as_slice());
         let is_entry_file = list.package(c) == entry_crate && (one.name == entry_file_name || path_str == entry_root);
-        inputs.push(crate::lazy_demand::OutlinedModuleInput {
+        inputs.push(blaze_lazy_demand::OutlinedModuleInput {
             file_name: one.name,
             path: path_str,
-            crate_id: crate::lazy_demand::CrateId(c_u32),
+            crate_id: blaze_lazy_demand::CrateId(c_u32),
             crate_name: list.package(c),
             crate_aliases: crate_aliases[c],
             is_entry_file,
@@ -10777,10 +10783,10 @@ fn prune_lazy_demand_heads(
         input_to_outlined.push(idx);
     }
 
-    let Some(plan) = crate::lazy_demand::analyze_outlined_modules(
+    let Some(plan) = blaze_lazy_demand::analyze_outlined_modules(
         inputs.as_slice(),
         entry_items,
-        crate::lazy_demand::DemandMode::ReachableFromEntry,
+        blaze_lazy_demand::DemandMode::ReachableFromEntry,
         |in_idx| {
             let out_idx = *input_to_outlined.get(in_idx)?;
             let one = ctx.outlined.get(out_idx)?;
@@ -10788,7 +10794,7 @@ fn prune_lazy_demand_heads(
         },
         &scratch,
     ) else {
-        return crate::lazy_demand::LazyDemandCounts::default();
+        return blaze_lazy_demand::LazyDemandCounts::default();
     };
 
     let actual_heads_skipped = crate::engine_heads::prune_skipped_heads(
@@ -11708,7 +11714,7 @@ fn drive<'d, 'f: 'm, 'r, 's, 'w, 'm>(
     last_lines: Option<&crate::engine_lines::Last<'_, '_>>,
     stored: Option<&crate::engine_answer::Stored<'_>>,
     files: &[(Name, &[Planned])],
-    streaming: &mut crate::lazy_demand::LiveStreamingSession<blaze_own::Alloc<'static>>,
+    streaming: &mut blaze_lazy_demand::LiveStreamingSession<blaze_own::Alloc<'static>>,
 ) -> Result<(), CliError>
 where
     'r: 's,
@@ -11984,7 +11990,7 @@ fn one_phase<'d, 'f: 'm, 'r, 's, 'w, 'm, 'l>(
     heads_once: &mut Option<crate::engine_heads_once::HeadsOnce>,
     consumers: &mut Option<(ScopeIndex, schedule::Schedule)>,
     upstream_sealed: &mut bool,
-    streaming: &mut crate::lazy_demand::LiveStreamingSession<blaze_own::Alloc<'static>>,
+    streaming: &mut blaze_lazy_demand::LiveStreamingSession<blaze_own::Alloc<'static>>,
 ) -> Result<bool, CliError>
 where
     'd: 'l,
