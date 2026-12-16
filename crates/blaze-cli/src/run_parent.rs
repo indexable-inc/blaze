@@ -5451,9 +5451,77 @@ struct SpecGroup<'a> {
     named: Covariant<'a, CapVec<Symbol>>,
 }
 
+pub(crate) const DEMAND_LIMIT: usize = 20_000;
+
+/// Instance symbols hash the item and ground arguments, not its current body.
+/// Only the live walk can supply a row, proof and CodeKey. Index each appended
+/// row once, including descendants exposed by later worker completions.
+pub(crate) struct DemandReplay<'a> {
+    ranks: ByHash<[u8; 32], usize, Alloc<'a>>,
+    scanned: usize,
+    ready: blaze_own::Heap4<(usize, usize), Alloc<'a>>,
+}
+
+impl<'a> DemandReplay<'a> {
+    pub(crate) fn new(symbols: &[[u8; 32]], alloc: Alloc<'a>) -> Self {
+        let mut ranks = ByHash::new_in(alloc);
+        for (rank, &symbol) in symbols.iter().take(DEMAND_LIMIT).enumerate() {
+            ranks.entry(symbol).or_insert(rank);
+        }
+        Self { ranks, scanned: 0, ready: blaze_own::Heap4::new_in(alloc) }
+    }
+
+    pub(crate) fn pending<F: Front, D: Folder>(&self, lazy: &Lazy<'_, '_, F, D>) -> bool {
+        !self.ready.is_empty() || (!self.ranks.is_empty()
+            && lazy.started.as_ref().is_some_and(|s| self.scanned < s.walk.len()))
+    }
+
+    pub(crate) fn next<F: Front, D: Folder>(
+        &mut self,
+        lazy: &mut Lazy<'_, '_, F, D>,
+        needs: &Needs<'_>,
+        limit: usize,
+        shared: blaze_own::SharedAlloc<'static>,
+        cached: &mut Covariant<'_, CapVec<[u8; 32]>>,
+    ) -> Option<PooledJob> {
+        if !lazy.can_prefetch_wave(limit) {
+            return None;
+        }
+        let walk = &lazy.started.as_ref()?.walk;
+        while self.scanned < walk.len() && !self.ranks.is_empty() {
+            let row = self.scanned;
+            self.scanned += 1;
+            let symbol = walk.symbol(row).0;
+            if let Some(rank) = self.ranks.remove(&symbol) {
+                if !needs.is_settled(&Symbol(symbol)) {
+                    self.ready.push((rank, row));
+                }
+            }
+        }
+        while let Some((_, row)) = self.ready.pop() {
+            let symbol = lazy.started.as_ref()?.walk.symbol(row).0;
+            if needs.is_settled(&Symbol(symbol)) {
+                continue;
+            }
+            match lazy.try_begin_speculative(row, 1, limit, limit, shared) {
+                SpeculativeBegin::Begun(job) => return Some(job),
+                SpeculativeBegin::CachedReady => {
+                    with alloc = cached.get().1 { cached.push(symbol) };
+                    return None;
+                }
+                SpeculativeBegin::Skipped => {}
+            }
+        }
+        None
+    }
+}
+
 /// The parent's slot bookkeeping (the module's doc): every symbol met, the slots numbered, the
 /// pairs not yet told, and the first-answer order the next start list is.
 pub(crate) struct Needs<'a> {
+    pub(crate) replay: Option<DemandReplay<'a>>,
+    demand_order: Vec<[u8; 32], Alloc<'a>>,
+    demand_seen: ByHash<[u8; 32], (), Alloc<'a>>,
     /// Each symbol met, by its bytes; at most [`MOST_SLOTS`] (rule 18, checked at each insert).
     met: ByHash<[u8; 32], Met, Alloc<'a>>,
     /// Each declared slot's symbol, by slot: slots are dense, in the order they were numbered.
@@ -5526,8 +5594,27 @@ enum Stands<'n> {
 }
 
 impl<'a> Needs<'a> {
+    pub(crate) fn observe_demand(&mut self, symbol: Symbol) {
+        if self.demand_order.len() < DEMAND_LIMIT && self.demand_seen.insert(symbol.0, ()).is_none() {
+            self.demand_order.push(symbol.0);
+        }
+    }
+
+    /// Traps arrive before workers finish. Filter failed probes at exit and
+    /// fill any remaining space with inherited startup rows in list order.
+    /// A large closed prefix must never crowd out this run's actual demands.
+    pub(crate) fn confirmed_demand(&self) -> Vec<[u8; 32], Alloc<'a>> {
+        let executed = self.demand_order.iter().filter(|s| self.is_executed(s)).copied();
+        let inherited = self.first.groups().take(self.placed).map(|g| g.code.symbol.0)
+            .filter(|s| !self.demand_seen.contains_key(s));
+        Vec::from_iter_in(executed.chain(inherited).take(DEMAND_LIMIT), self.alloc)
+    }
+
     pub(crate) fn new(alloc: Alloc<'a>) -> Needs<'a> {
         Needs {
+            replay: None,
+            demand_order: Vec::new_in(alloc),
+            demand_seen: ByHash::new_in(alloc),
             met: ByHash::new_in(alloc),
             slots: Covariant::new(CapVec::new(), alloc),
             pairs: Covariant::new(CapVec::new(), alloc),
@@ -5725,6 +5812,9 @@ impl<'a> Needs<'a> {
     /// `sym` was promoted from the speculative set, `Ok(false)` if it was already recorded or
     /// not speculated.
     pub(crate) fn mark_executed(&mut self, sym: ExecutedSym) -> Result<bool, ParentError> {
+        if self.published_record(&sym.0.0).is_some() {
+            self.observe_demand(sym.0);
+        }
         let Some(group) = self.speculated.remove(&sym.0.0) else {
             return Ok(false);
         };
@@ -6601,6 +6691,24 @@ pub(crate) fn compile_osr_variant_in<'a>(
 #[cfg(test)]
 #[path = "run_parent_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn demand_frontier_caps_unique_traps_in_arrival_order() {
+    let mut needs = Needs::new(blaze_own::testing::heap().alloc());
+    let symbol = |id: usize| {
+        let mut bytes = [0; 32];
+        bytes[..8].copy_from_slice(&(id as u64).to_le_bytes());
+        Symbol(bytes)
+    };
+    for id in (0..=DEMAND_LIMIT).rev() {
+        needs.observe_demand(symbol(id));
+        needs.observe_demand(symbol(id));
+    }
+    assert_eq!(needs.demand_order.len(), DEMAND_LIMIT);
+    assert_eq!(needs.demand_seen.len(), DEMAND_LIMIT);
+    assert!(needs.demand_order.iter().enumerate().all(|(i, s)| *s == symbol(DEMAND_LIMIT - i).0));
+}
 
 #[cfg(test)]
 #[test]
