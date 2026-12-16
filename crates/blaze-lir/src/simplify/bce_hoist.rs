@@ -1579,7 +1579,7 @@ fn find_version_plan<A: Allocator + Copy>(
         bb.cmp(&ba).then_with(|| ha.cmp(&hb))
     });
 
-    for &cand_idx in order.iter() {
+    'candidates: for &cand_idx in order.iter() {
         let Some(outer) = counted.get(cand_idx) else {
             continue;
         };
@@ -1782,6 +1782,7 @@ fn find_version_plan<A: Allocator + Copy>(
         for &bb in &outer.loop_blocks {
             let term = view.terminator(Block(bb));
             let folded = folded_checks.get(&term).copied();
+            let mut remaining_trap = false;
             each(view, term, |item| {
                 if let Item::Edge(edge) = item {
                     if at(&outer.in_loop, to_idx(edge.block)) {
@@ -1793,9 +1794,17 @@ fn find_version_plan<A: Allocator + Copy>(
                     });
                     if !is_folded_trap {
                         set_at(&mut fast_reaches_outside, to_idx(edge.block), true);
+                        if is_panic_sink_block(view, edge.block, &outer.in_loop) {
+                            remaining_trap = true;
+                        }
                     }
                 }
             });
+            // A surviving panic branch still blocks vectorization. Inspect actual fast
+            // edges so unsupported conditions and checks past max_checks count too.
+            if remaining_trap {
+                continue 'candidates;
+            }
         }
 
         let mut slow_only_sinks = filled(blocks, false, &alloc);
@@ -2572,6 +2581,67 @@ mod tests {
                 assert_eq!(actual, Outcome::<TestHeap>::Trapped(Trap::Code(42)));
             } else {
                 assert!(matches!(actual, Outcome::Returned(_)));
+            }
+        }
+    }
+
+    #[test]
+    fn versioning_requires_every_trap_branch_to_be_eliminated() {
+        // Both checks share a sink. Eliminating the first edge must not hide the second.
+        for (pred, varying_len, budget, versioned) in [
+            (Some(IntCond::Ult), true, 2, false),
+            (Some(IntCond::Ne), false, 2, false),
+            (None, false, 2, false),
+            (Some(IntCond::Ult), false, 1, false),
+            (Some(IntCond::Ult), false, 2, true),
+        ] {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let sig = b.sig(
+                Conv::C, Variadic::No,
+                &[Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::I64)], &[],
+            );
+            b.set_signature(sig);
+            let [entry, header, first, second, latch, trap, exit] = [(); 7].map(|_| b.create_block(BlockKind::Normal));
+            b.begin(entry);
+            let n = b.param(Ty::I64);
+            let a = b.param(Ty::I64);
+            let b_len = b.param(Ty::I64);
+            let zero = b.iconst(Ty::I64, 0);
+            let one = b.iconst(Ty::I64, 1);
+            b.jump((header, &[zero]));
+            b.begin(header);
+            let i = b.param(Ty::I64);
+            let stay = b.icmp(IntCond::Ult, i, n);
+            b.br(Flags::NONE, stay, (first, &[]), (exit, &[]));
+            b.begin(first);
+            let ok_a = b.icmp(IntCond::Ult, i, a);
+            b.br(Flags::NONE, ok_a, (second, &[]), (trap, &[]));
+            b.begin(second);
+            if let Some(cond) = pred {
+                let len = if varying_len { b.binary(Op::Xor, Flags::NONE, b_len, i) } else { b_len };
+                let ok_b = b.icmp(cond, i, len);
+                b.br(Flags::NONE, ok_b, (latch, &[]), (trap, &[]));
+            } else {
+                b.switch(i, (latch, &[]), &[(2, (trap, &[]))]);
+            }
+            b.begin(latch);
+            let next = b.binary(Op::Add, Flags::NONE, i, one);
+            b.jump((header, &[next]));
+            b.begin(trap);
+            b.trap(42);
+            b.begin(exit);
+            b.ret(&[]);
+            let orig = b.finish_checked().unwrap();
+            let opts = BceHoistOpts { max_checks: budget, ..BceHoistOpts::default_opt() };
+            let out = hoist_loop_bounds_checks(orig.view(), opts, TestHeap).unwrap();
+            verify::verify_in(out.func.view(), TestHeap).unwrap();
+            assert_eq!(out.stats.loops_versioned, u32::from(versioned));
+            assert_eq!(out.stats.checks_hoisted, if versioned { 2 } else { 0 });
+            for (n, a, len) in [(0, 0, 0), (4, 4, 4), (4, 3, 4), (4, 4, 3)] {
+                let args = [Val::Int(n), Val::Int(a), Val::Int(len)];
+                let expected = eval::run_in(orig.view(), &args, 1000, TestHeap).unwrap();
+                let actual = eval::run_in(out.func.view(), &args, 1000, TestHeap).unwrap();
+                assert_eq!(actual, expected);
             }
         }
     }

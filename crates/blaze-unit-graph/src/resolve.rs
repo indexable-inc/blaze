@@ -418,11 +418,10 @@ impl<'l, 'a> Resolution<'l, 'a> {
 
     /// The locked package dependency entry `e` of `id` names.
     ///
-    /// - A non-local (registry/git) package can NEVER resolve a [`DepSource::OutsideAnchor`]
-    ///   path dependency to a local (`LockSource::Path`) or unanswered package (sandbox boundary).
-    /// - A local package's [`DepSource::OutsideAnchor`] resolves cleanly when answered via
-    ///   [`Resolution::package`], and refuses with [`UnitError::PathOutsideAnchor`] when still
-    ///   unanswered.
+    /// - A published manifest may retain a sibling path alongside a version. A non-local
+    ///   lock entry is fetched by its locked source without following that path.
+    /// - An outside path can reach a local lock entry only from a local package and only
+    ///   when the layout has already answered that entry.
     /// - An unanswered `LockSource::Path` entry named by a root `[patch.*]` outside the anchor
     ///   refuses with [`UnitError::PathOutsideAnchor`] instead of falling through to the store.
     fn locked(&self, id: LockId, package: &Package<'a>, e: usize) -> Result<LockId, UnitError<'a>> {
@@ -433,7 +432,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         if let DepSource::OutsideAnchor { path } = &dep.source {
             let parent_is_local = matches!(self.lock.package(id).source, LockSource::Path);
             let child_is_local = matches!(locked_child.source, LockSource::Path);
-            if child_pending || (!parent_is_local && child_is_local) {
+            if child_is_local && (child_pending || !parent_is_local) {
                 return Err(UnitError::PathOutsideAnchor {
                     package: own(package.name.as_str(), self.alloc),
                     dep: own(dep.key.as_str(), self.alloc),
@@ -1275,4 +1274,65 @@ struct Tmp<'s, 'a> {
     target: Target<'s, 'a>,
     deps: Scratch<'a, (Text<'a>, u32)>,
     build_script: Option<u32>,
+}
+
+#[test]
+fn published_sibling_path_uses_the_locked_registry_source() {
+    use blaze_manifest::layout::{Entry, Layout, Pass as LayoutPass};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let package = |manifest: &str| {
+        let mut layout = Layout::new("", alloc).expect("package layout");
+        layout.manifest("Cargo.toml", Some(manifest)).expect("manifest");
+        layout.listing("", Some(&[Entry { name: "Cargo.toml", is_dir: false }, Entry { name: "src", is_dir: true }]));
+        layout.listing("src", Some(&[Entry { name: "lib.rs", is_dir: false }]));
+        layout.listing("src/bin", None);
+        let LayoutPass::Done(units) = layout.pass().expect("layout") else {
+            panic!("incomplete single-library fixture");
+        };
+        Package::from_member(&units.members[0], alloc)
+    };
+    const SERIAL: &str = r#"[package]
+name = "serial"
+version = "0.4.0"
+[dependencies]
+serial-unix = { version = "=0.4.0", path = "../serial-unix" }
+"#;
+    let target = TargetDesc::new("aarch64-apple-darwin", [CfgAtom::flag("unix", alloc)], alloc);
+    for local in [false, true] {
+        let source = if local {
+            ""
+        } else {
+            r#"source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa""#
+        };
+        let text = blaze_own::format_in!(alloc, r#"version = 4
+[[package]]
+name = "serial"
+version = "0.4.0"
+{source}
+dependencies = ["serial-unix"]
+[[package]]
+name = "serial-unix"
+version = "0.4.0"
+{source}
+"#);
+        let lock = Lock::read(text.as_bytes(), alloc).expect("lock");
+        let parent = lock.named("serial").next().expect("serial");
+        let child = lock.named("serial-unix").next().expect("serial-unix");
+        let mut roots = scratch(alloc);
+        roots.push(parent);
+        let ask = Ask { roots, features: scratch(alloc), all_features: false, no_default_features: false, tests: false };
+        let mut res = Resolution::new(&lock, &target, &target, &ask, Resolver::V2, alloc);
+        if local {
+            res.member(parent, package(SERIAL)).expect("local serial");
+            assert!(matches!(res.pass(), Err(UnitError::PathOutsideAnchor { path, .. }) if path.as_str() == "../serial-unix"));
+        } else {
+            res.package(parent, Some(package(SERIAL))).expect("published serial");
+            assert!(matches!(res.pass(), Ok(Pass::Need(ids)) if ids.as_slice() == &[child]));
+            let unix = package("[package]\nname = \"serial-unix\"\nversion = \"0.4.0\"\n");
+            res.package(child, Some(unix)).expect("published serial-unix");
+            assert!(matches!(res.pass(), Ok(Pass::Done(graph)) if graph.units.len() == 2));
+        }
+    }
 }

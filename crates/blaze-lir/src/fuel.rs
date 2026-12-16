@@ -59,11 +59,13 @@ impl OpCost {
     pub const MEM: u64 = 3;
     /// Integer/float multiplication, division, remainder, sqrt, and FMA operations.
     pub const MUL_DIV: u64 = 4;
-    /// Function calls, invokes, tail calls, and target intrinsics.
+    /// Calls, invokes, tail calls, opaque target intrinsics, and inline assembly.
     pub const CALL: u64 = 5;
 }
 
 /// Returns the deterministic static fuel weight ([`OpCost`]) of a single LIR instruction `(op, ty)`.
+/// Without the intrinsic identity, this conservatively charges the full call cost.
+/// [`block_weighted_cost`] resolves names to charge register-only intrinsics less.
 pub fn op_cost(op: Op, ty: Ty) -> u64 {
     match op {
         Op::Param | Op::SlotLive | Op::SlotDead | Op::Assume => OpCost::ZERO,
@@ -74,6 +76,8 @@ pub fn op_cost(op: Op, ty: Ty) -> u64 {
         | Op::InvokeIndirect
         | Op::TailCall
         | Op::TailCallIndirect
+        | Op::Asm
+        | Op::AsmBr
         | Op::TargetIntrinsic => OpCost::CALL,
 
         Op::Mul
@@ -128,7 +132,103 @@ pub fn op_cost(op: Op, ty: Ty) -> u64 {
         | Op::ReduceFmax
         | Op::Bitmask => OpCost::SIMD,
 
-        _ => {
+        Op::Iconst
+        | Op::IconstWide
+        | Op::Fconst
+        | Op::FconstWide
+        | Op::Vconst
+        | Op::Null
+        | Op::Uninit
+        | Op::Add
+        | Op::Sub
+        | Op::Neg
+        | Op::And
+        | Op::Or
+        | Op::Xor
+        | Op::Not
+        | Op::Shl
+        | Op::Lshr
+        | Op::Ashr
+        | Op::Rotl
+        | Op::Rotr
+        | Op::UaddSat
+        | Op::SaddSat
+        | Op::UsubSat
+        | Op::SsubSat
+        | Op::Umin
+        | Op::Umax
+        | Op::Smin
+        | Op::Smax
+        | Op::UaddOverflow
+        | Op::SaddOverflow
+        | Op::UsubOverflow
+        | Op::SsubOverflow
+        | Op::Clz
+        | Op::Ctz
+        | Op::Popcnt
+        | Op::Bswap
+        | Op::Bitrev
+        | Op::Icmp
+        | Op::Fcmp
+        | Op::Select
+        | Op::Zext
+        | Op::Sext
+        | Op::Trunc
+        | Op::Fpext
+        | Op::Fptrunc
+        | Op::FptoUi
+        | Op::FptoSi
+        | Op::UitoFp
+        | Op::SitoFp
+        | Op::Bitcast
+        | Op::Fadd
+        | Op::Fsub
+        | Op::FminNum
+        | Op::FmaxNum
+        | Op::Fminimum
+        | Op::Fmaximum
+        | Op::Fcopysign
+        | Op::Fneg
+        | Op::Fabs
+        | Op::Floor
+        | Op::Ceil
+        | Op::Ftrunc
+        | Op::Nearest
+        | Op::Fround
+        | Op::Freeze
+        | Op::PtrAdd
+        | Op::PtrAddr
+        | Op::Expose
+        | Op::FromExposed
+        | Op::PtrWithAddr
+        | Op::FuncAddr
+        | Op::DataAddr
+        | Op::TlsAddr
+        | Op::SlotAddr
+        | Op::Project
+        | Op::FrameAddress
+        | Op::ReturnAddress
+        | Op::StackPointer
+        | Op::Jump
+        | Op::Br
+        | Op::Switch
+        | Op::Return
+        | Op::Unreachable
+        | Op::Trap
+        | Op::Resume
+        | Op::Suspend
+        | Op::Cancelled
+        | Op::AddrSpaceCast
+        | Op::GpuBarrier
+        | Op::SubgroupOp
+        | Op::GpuBuiltin
+        | Op::GpuDiscard
+        | Op::GpuDeriv
+        | Op::TexSample
+        | Op::RayQuery
+        | Op::DynAlloca
+        | Op::StackSave
+        | Op::StackRestore => {
             if ty.lanes() > 1 {
                 OpCost::SIMD
             } else {
@@ -144,8 +244,12 @@ pub fn block_weighted_cost(view: &View<'_>, block: u32) -> u64 {
     let mut total = 0u64;
     for inst in view.block(Block(block)) {
         let op = view.op(inst);
-        let ty = Ty(view.tys[inst]);
-        total = total.saturating_add(op_cost(op, ty));
+        let cost = if op == Op::TargetIntrinsic && view.is_pure_target_intrinsic(inst) {
+            OpCost::SIMD
+        } else {
+            op_cost(op, Ty(view.tys[inst]))
+        };
+        total = total.saturating_add(cost);
     }
     total.max(1)
 }
@@ -1756,6 +1860,34 @@ mod tests {
         assert_eq!(v.params(Block(0)).len(), 2);
         assert_eq!(v.ty(Value(1)), Ty::PTR);
         verify::verify_in(v, alloc).expect("verified hidden param + hook");
+    }
+
+    #[test]
+    fn weighted_cost_distinguishes_register_intrinsics_from_opaque_operations() {
+        assert_eq!(op_cost(Op::TargetIntrinsic, Ty::I32), OpCost::CALL);
+        assert_eq!(op_cost(Op::Asm, Ty::NONE), OpCost::CALL);
+        for (name, expected) in [
+            ("blaze.a64.crc32b", OpCost::SIMD),
+            ("unknown.intrinsic", OpCost::CALL),
+        ] {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::I32), Param::of(Ty::I32)],
+                &[Param::of(Ty::I32)],
+            );
+            let intrinsic = b.intrinsic(name, sig);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let crc = b.param(Ty::I32);
+            let byte = b.param(Ty::I32);
+            let result = b.target_intrinsic(intrinsic, &[crc, byte]);
+            b.ret(&[result]);
+            let func = b.finish_checked().expect("valid intrinsic LIR");
+            assert_eq!(block_weighted_cost(&func.view(), 0), expected + OpCost::ALU, "{name}");
+        }
     }
 
     #[test]

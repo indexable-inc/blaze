@@ -486,10 +486,10 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
                     continue;
                 }
                 let op = view.op(inst);
-                let pure_call = is_value_only_pure_call(&view, inst);
-                if !pure_call
-                    && (op == Op::Param || !inst_flags_zero(&view, inst) || !LoopPass::Licm.is_pure(op))
-                {
+                // Intrinsic purity depends on the declaration, unlike opcode-only loop transforms.
+                let pure = LoopPass::Licm.is_pure(op)
+                    || (op == Op::TargetIntrinsic && view.is_pure_target_intrinsic(inst));
+                if !is_value_only_pure_call(&view, inst) && (!pure || !inst_flags_zero(&view, inst)) {
                     continue;
                 }
                 // Step 2 already hoisted expensive 3-4-chunk 64-bit `IconstWide` constants out of
@@ -508,8 +508,7 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
                     continue;
                 }
                 let mut all_ok = true;
-                // "Are all operands invariant": `LoopPass::Licm.is_pure` admits no terminator, so
-                // `inst` has no edge args.
+                // Check every operand, including the full argument list of calls and intrinsics.
                 for_each_operand_use(&view, inst, |v| {
                     let vi = u32_ix(v);
                     let def_b = get_u32(&inst_block, vi).unwrap_or(NONE);
@@ -599,6 +598,54 @@ mod tests {
         func::Conv,
         verify,
     };
+
+    #[test]
+    fn licm_hoists_only_invariant_pure_intrinsics() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let word = Param::of(Ty::I64);
+        let sig = b.sig(Conv::C, Variadic::No, &[word, word], &[word]);
+        b.set_signature(sig);
+        let crc = b.intrinsic("llvm.x86.sse42.crc32.64.64", sig);
+        let timer_sig = b.sig(Conv::C, Variadic::No, &[], &[word]);
+        let timer = b.intrinsic("llvm.x86.rdtsc", timer_sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let header = b.create_block(BlockKind::Normal);
+        let exit = b.create_block(BlockKind::Normal);
+
+        b.begin(entry);
+        let seed = b.param(Ty::I64);
+        let limit = b.param(Ty::I64);
+        let zero = b.iconst(Ty::I64, 0);
+        let one = b.iconst(Ty::I64, 1);
+        b.jump((header, &[zero]));
+
+        b.begin(header);
+        let i = b.param(Ty::I64);
+        let fixed = b.target_intrinsic(crc, &[seed, limit]);
+        let varying = b.target_intrinsic(crc, &[fixed, i]);
+        let ticks = b.target_intrinsic(timer, &[]);
+        let result = b.binary(Op::Xor, Flags::NONE, varying, ticks);
+        let next = b.binary(Op::Add, Flags::NONE, i, one);
+        let again = b.icmp(IntCond::Ult, next, limit);
+        b.br(Flags::NONE, again, (header, &[next]), (exit, &[result]));
+
+        b.begin(exit);
+        let out = b.param(Ty::I64);
+        b.ret(&[out]);
+        let func = b.finish_checked().expect("intrinsic loop");
+        let (hoisted, count) = hoist_loop_invariants(func.view(), TestHeap).expect("LICM");
+        let view = hoisted.view();
+        verify::verify_in(view, TestHeap).expect("valid hoisted loop");
+        assert_eq!(count, 1);
+        let occurrences = |block, id| {
+            view.block(block)
+                .filter(|&inst| view.op(inst) == Op::TargetIntrinsic && view.operands(inst).intrinsic() == id)
+                .count()
+        };
+        assert_eq!(occurrences(entry, crc), 1);
+        assert_eq!(occurrences(header, crc), 1);
+        assert_eq!(occurrences(header, timer), 1);
+    }
 
     #[test]
     fn licm_hoists_uitofp_out_of_loop() {

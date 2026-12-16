@@ -86,6 +86,17 @@ impl ScalarReduction {
     fn is_single_acc(self) -> bool {
         matches!(self.kind, RedKind::StrictFadd | RedKind::Serial)
     }
+
+    /// The unrolled loop and its reduction block receive the same accumulator layout.
+    fn emit_params<A: Allocator>(self, func: &mut Func<A>) -> [u32; UNROLL_FACTOR] {
+        let mut lanes = [push_raw_inst(func, Op::Param, Flags::NONE, self.ty, 0); UNROLL_FACTOR];
+        if !self.is_single_acc() {
+            for lane in lanes.iter_mut().skip(1) {
+                *lane = push_raw_inst(func, Op::Param, Flags::NONE, self.ty, 0);
+            }
+        }
+        lanes
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -949,20 +960,9 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
             } else {
                 push_raw_inst(&mut func, Op::Param, Flags::NONE, plan.iv_ty, 0)
             };
-            let mut acc_params = blaze_own::LinearGuard::new(
-                with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.reductions.len()) },
-                move |v: blaze_own::cap::Vec<[u32; UNROLL_FACTOR]>| with alloc = wave_alloc { v.free() },
-            );
+            let mut acc_params = Vec::with_capacity_in(plan.reductions.len(), alloc);
             for red in &plan.reductions {
-                let a0 = push_raw_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
-                if red.is_single_acc() {
-                    with alloc = wave_alloc { acc_params.push([a0, a0, a0, a0]) };
-                } else {
-                    let a1 = push_raw_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
-                    let a2 = push_raw_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
-                    let a3 = push_raw_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
-                    with alloc = wave_alloc { acc_params.push([a0, a1, a2, a3]) };
-                }
+                acc_params.push(red.emit_params(&mut func));
             }
 
             let mut u_next_accs = blaze_own::LinearGuard::new(
@@ -1243,15 +1243,14 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                 with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.reductions.len()) },
                 move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
             );
-            for red in &plan.reductions {
+            // Reuse the loop's lane table. Every Param must precede the first combine.
+            for (red, row) in plan.reductions.iter().zip(acc_params.iter_mut()) {
+                *row = red.emit_params(&mut func);
+            }
+            for (red, &[d0, d1, d2, d3]) in plan.reductions.iter().zip(acc_params.iter()) {
                 if red.is_single_acc() {
-                    let d0 = push_raw_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
                     with alloc = wave_alloc { reduced_vals.push(d0) };
                 } else {
-                    let d0 = push_raw_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
-                    let d1 = push_raw_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
-                    let d2 = push_raw_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
-                    let d3 = push_raw_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
                     let c01 = push_bin(&mut func, red.op, Flags::NONE, red.ty, d0, d1);
                     let c23 = push_bin(&mut func, red.op, Flags::NONE, red.ty, d2, d3);
                     with alloc = wave_alloc { reduced_vals.push(push_bin(&mut func, red.op, Flags::NONE, red.ty, c01, c23)) };
@@ -2248,6 +2247,42 @@ mod tests {
         eval::{self, Outcome, Val},
         func::{Conv, SlotKind},
     };
+
+    #[test]
+    fn scalar_unroll_emits_all_reduction_params_before_combining_lanes() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let [entry, body, exit] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let n = b.param(Ty::I64);
+        let zero = b.iconst(Ty::I64, 0);
+        let one = b.iconst(Ty::I64, 1);
+        b.jump((body, &[zero, zero, one]));
+        b.begin(body);
+        let i = b.param(Ty::I64);
+        let sum = b.param(Ty::I64);
+        let bits = b.param(Ty::I64);
+        let square = b.binary(Op::Mul, Flags::NONE, i, i);
+        let sum_next = b.binary(Op::Add, Flags::NONE, sum, square);
+        let bits_next = b.binary(Op::Xor, Flags::NONE, bits, i);
+        let next = b.binary(Op::Add, Flags::NONE, i, one);
+        let keep = b.icmp(IntCond::Ult, next, n);
+        b.br(Flags::NONE, keep, (body, &[next, sum_next, bits_next]), (exit, &[sum_next, bits_next]));
+        b.begin(exit);
+        let total = b.param(Ty::I64);
+        let mask = b.param(Ty::I64);
+        let result = b.binary(Op::Sub, Flags::NONE, total, mask);
+        b.ret(&[result]);
+        let func = b.finish_checked().unwrap();
+        let plan = find_unrollable_loop(&func.view(), TestHeap).unwrap();
+        assert_eq!(plan.reductions.len(), 2);
+        assert!(plan.reductions.iter().all(|red| red.kind == RedKind::AssocInt));
+        let out = unroll_scalar_loops(func.view(), TestHeap).unwrap();
+        assert_eq!(out.stats.loops_unrolled, 1);
+        verify::verify_in(out.func.view(), TestHeap).unwrap();
+        agree_on(&func, &out.func, &[1, 3, 4, 5, 8, 9, 17], "multi-reduction unroll");
+    }
 
     #[test]
     fn scalar_unroll_4x_matches_evaluator_on_udiv10_loop() {
