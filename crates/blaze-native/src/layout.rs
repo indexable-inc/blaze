@@ -44,7 +44,8 @@ use crate::unwind::{self, Row, UnwindInfoError};
 /// boundary symbols (including 0-element empty synthesis) and contiguous `(segment, name)`
 /// section grouping across objects.
 /// 5: ELF initializer sections follow numeric priority across objects.
-pub const LAYOUT_VERSION: u32 = 5;
+/// 6: invalidate images that accepted misaligned branches or truncated unwind records.
+pub const LAYOUT_VERSION: u32 = 6;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Layout { pub page: u64, pub header_reserve: u64 } // macOS arm64: 0x4000; Linux arm64: 0x10000; Linux x86-64: 0x1000
@@ -892,14 +893,12 @@ impl<'p, 'a> Lay<'p, 'a> {
                             at = end;
                             continue;
                         }
-                        let width = match r.kind {
-                            RelocKind::Delta32 { .. } | RelocKind::Rel32 => 4,
-                            RelocKind::Delta64 { .. } | RelocKind::Rel64 | RelocKind::Abs64 => 8,
-                            _ => return Err(fail("an FDE's pc_begin relocation is not a 32- or 64-bit pointer")),
-                        };
-                        let range = match width {
-                            4 => rd32(b, at + 12).map(u64::from),
-                            _ => rd64(b, at + 16),
+                        let range = if matches!(r.kind, RelocKind::Delta32 { .. } | RelocKind::Rel32) {
+                            rd32(record, 12).map(u64::from)
+                        } else if matches!(r.kind, RelocKind::Delta64 { .. } | RelocKind::Rel64 | RelocKind::Abs64) {
+                            rd64(record, 16)
+                        } else {
+                            return Err(fail("an FDE's pc_begin relocation is not a 32- or 64-bit pointer"));
                         };
                         let range = range.and_then(|v| u32::try_from(v).ok()).ok_or(fail("an FDE's pc_range is past its record or over 4 GiB"))?;
                         let out = self.eh.len() as u32;
@@ -1294,9 +1293,9 @@ impl<'p, 'a> Lay<'p, 'a> {
 
     /// Where a branch to `t` lands before any veneer: a stub for a word or an import, else
     /// the place (code only: a branch into data is refused).
-    fn branch_dest(&self, o: u32, s: u32, r: &Reloc) -> Result<u64, LayoutError<'a>> {
+    fn branch_dest(&self, o: u32, s: u32, r: &Reloc, place: u64) -> Result<u64, LayoutError<'a>> {
         let (t, name) = self.target(o, r.to, r.addend)?;
-        match t {
+        let to = match t {
             Target::Rust { .. } | Target::Import { .. } => self.stub(t).ok_or_else(|| self.far(o, s, r, Reach::NoCell)),
             Target::Place { object, section, .. } if self.sec(object, section).map(|x| x.class) == Some(Class::Lay(Region::Text)) => {
                 self.address(t, o, name)
@@ -1304,7 +1303,12 @@ impl<'p, 'a> Lay<'p, 'a> {
             Target::Nonshared { .. } => self.address(t, o, name),
             Target::Absolute(value) => Err(self.far(o, s, r, Reach::Absolute(value))),
             Target::Place { .. } | Target::Common { .. } | Target::Linker { .. } => Err(self.far(o, s, r, Reach::NotCode)),
+        }?;
+        // A veneer extends reach, but its final BR still requires an aligned address.
+        if (place | to) & 3 != 0 {
+            return Err(self.far(o, s, r, Reach::Distance { place, to }));
         }
+        Ok(to)
     }
 
     fn site(&self, o: u32, s: u32, r: &Reloc) -> Result<u64, LayoutError<'a>> {
@@ -1322,7 +1326,7 @@ impl<'p, 'a> Lay<'p, 'a> {
         self.each_reloc(|me, o, s, _, r| {
             if r.kind == RelocKind::Branch26 {
                 let place = me.site(o, s, r)?;
-                let dest = me.branch_dest(o, s, r)?;
+                let dest = me.branch_dest(o, s, r, place)?;
                 if branch(0x9400_0000, place, dest, 26, 0).is_none() {
                     push(&mut far, dest)?;
                 }
@@ -1623,7 +1627,7 @@ impl<'p, 'a> Lay<'p, 'a> {
                 }
             }
             RelocKind::Branch26 | RelocKind::CondBranch19 | RelocKind::TestBranch14 => {
-                let dest = self.branch_dest(o, s, r)?;
+                let dest = self.branch_dest(o, s, r, place)?;
                 let (bits, shift) = match r.kind {
                     RelocKind::Branch26 => (26, 0),
                     RelocKind::CondBranch19 => (19, 5),
@@ -2376,6 +2380,38 @@ mod x86_64_tests {
                 push_shdr(&mut out, rela_name, 4, 0, rela_off, 24, 7, target, 8, 24);
             }
             out
+        }
+    }
+
+    #[test]
+    fn arm64_branch_alignment_precedes_veneer_selection() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for (offset, target) in [(0usize, 2), (2, 6), (0, 4)] {
+            let mut b = ElfObjBuilder::new(EM_AARCH64);
+            b.text.resize(12, 0);
+            b.text[offset..offset + 4].copy_from_slice(&0x9400_0000u32.to_le_bytes());
+            let callee = b.sym("callee", 1, 2, 1, target, 4);
+            b.text_relas.push((u64::try_from(offset).expect("site"), callee, 283, 0)); // R_AARCH64_CALL26
+            let bytes = b.build();
+            let inputs = [Input { from: Origin { package: "test", file: "branch.o" }, kind: InputKind::Object, bytes: &bytes }];
+            let wanted = crate::resolve::Wanted { roots: &[], rust: &[], libraries: &[] };
+            let resolved = plan(Platform::LinuxArm64, &inputs, wanted, FixedState, alloc).expect("resolve");
+            let resolved = LinearGuard::new(resolved, |value| value.drop_with(alloc));
+            let result = lay(&resolved, &inputs, Layout::LINUX_ARM64, alloc);
+            match result {
+                Ok(image) => {
+                    image.drop_with(alloc);
+                    assert_eq!(target, 4, "misaligned branch must fail");
+                }
+                Err(err) => {
+                    assert_ne!(target, 4, "aligned branch failed: {err:?}");
+                    assert!(matches!(err, LayoutError::OutOfRange(Far {
+                        kind: RelocKind::Branch26,
+                        reach: Reach::Distance { .. },
+                        ..
+                    })));
+                }
+            }
         }
     }
 

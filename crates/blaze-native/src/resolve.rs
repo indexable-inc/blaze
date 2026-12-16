@@ -118,7 +118,7 @@ pub struct Plan<'a> {
     pub words: Vec<&'a [u8]>,
     /// The names the image imports, sorted.
     pub imports: Vec<&'a [u8]>,
-    /// (object, section) of the losing COMDAT groups, in pull order.
+    /// (object, section) of the losing COMDAT groups, in pull order then section order.
     pub dropped: Vec<(u32, u32)>,
     /// The libraries, in the order declared.
     pub libraries: Vec<Linked<'a>>,
@@ -208,7 +208,6 @@ pub fn plan<'a>(
     }, |plan| plan.drop_with(alloc));
     let mut slots = LinearGuard::new(Vec::<Slot<'a>>::new(), |v| v.drop_with_alloc_elems(alloc));
     let mut queue = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
-    let mut here = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
     let resolver = Resolver {
         platform,
         inputs,
@@ -218,7 +217,6 @@ pub fn plan<'a>(
         names: Map::new(MapOpts { hasher: seed, alloc: alloc, capacity: None }),
         groups: Map::new(MapOpts { hasher: seed, alloc: alloc, capacity: None }),
         queue: &mut queue,
-        here: &mut here,
         plan: &mut plan,
     };
     with alloc = alloc { resolver.resolve(wanted) }?;
@@ -291,8 +289,14 @@ struct Resolver<'i, 'a> {
     groups: Table<'a, ()>,
     queue: &'i mut Vec<&'a [u8]>,
     plan: &'i mut Plan<'a>,
-    /// The sections of the object being pulled that a losing group dropped (scratch).
-    here: &'i mut Vec<u32>,
+}
+
+/// Objects are appended in pull order. Sort only this object's new entries so both
+/// the local run and the complete plan support binary search without a second index.
+fn index_dropped(dropped: &mut [(u32, u32)], start: usize) -> &[(u32, u32)] {
+    let here = &mut dropped[start..];
+    here.sort_unstable();
+    here
 }
 
 fn name_state<'m, 'a>(names: &'m mut Table<'a, NameState<'a>>, name: &'a [u8]) -> Result<&'m mut NameState<'a>, ResolveError<'a>> {
@@ -421,7 +425,7 @@ impl<'i, 'a> Resolver<'i, 'a> {
     /// Pulls one slot (nothing when it is pulled already): its COMDAT groups first, then its
     /// global definitions, then its undefined references onto the worklist.
     fn pull(&mut self, slot: u32) -> Result<(), ResolveError<'a>> using alloc: Alloc<'_> {
-        let Resolver { platform, inputs, slots, rust, names, groups, queue, plan, here, .. } = self;
+        let Resolver { platform, inputs, slots, rust, names, groups, queue, plan, .. } = self;
         let Plan { objects, dropped, .. } = plan;
         // `slot` came from `add_slot` (the lazy table or the eager list): always in range.
         let entry = &mut slots[slot as usize];
@@ -441,7 +445,7 @@ impl<'i, 'a> Resolver<'i, 'a> {
         })?;
         let object = &objects[index as usize].object;
 
-        here.clear();
+        let start = dropped.len();
         for group in object.groups.iter() {
             let mut fresh = false;
             groups
@@ -453,16 +457,16 @@ impl<'i, 'a> Resolver<'i, 'a> {
             if !fresh {
                 for &section in group.sections.iter() {
                     dropped.try_push((index, section)).map_err(|_| ResolveError::Alloc)?;
-                    here.try_push(section).map_err(|_| ResolveError::Alloc)?;
                 }
             }
         }
 
+        let here = index_dropped(dropped, start);
         for (position, symbol) in object.symbols.iter().enumerate() {
             if symbol.bind == Bind::Local {
                 continue;
             }
-            if matches!(symbol.def, Def::In { section, .. } if here.contains(&section)) {
+            if matches!(symbol.def, Def::In { section, .. } if here.binary_search(&(index, section)).is_ok()) {
                 continue;
             }
             let name = symbol.name;
@@ -607,7 +611,7 @@ impl<'i, 'a> Resolver<'i, 'a> {
                         let o_u32 = u32::try_from(o).unwrap_or(u32::MAX);
                         pulled.object.sections.iter().enumerate().any(|(s, sec)| {
                             let s_u32 = u32::try_from(s).unwrap_or(u32::MAX);
-                            sec.segment == segment && sec.name == section && !dropped.contains(&(o_u32, s_u32))
+                            sec.segment == segment && sec.name == section && dropped.binary_search(&(o_u32, s_u32)).is_err()
                         })
                     });
                     if !has_section {
@@ -660,5 +664,23 @@ impl<'i, 'a> Resolver<'i, 'a> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::index_dropped;
+
+    #[test]
+    fn comdat_index_is_local_to_each_pull() {
+        let mut dropped = [(0, 9), (0, 3), (2, 7), (2, 1), (2, 5)];
+        let first = index_dropped(&mut dropped[..2], 0);
+        assert_eq!(first, &[(0, 3), (0, 9)]);
+        assert!(index_dropped(&mut dropped[..2], 2).is_empty());
+        let here = index_dropped(&mut dropped, 2);
+        assert_eq!(here, &[(2, 1), (2, 5), (2, 7)]);
+        assert!(here.binary_search(&(2, 3)).is_err());
+        assert_eq!(dropped.binary_search(&(0, 3)), Ok(0));
+        assert_eq!(dropped.binary_search(&(2, 5)), Ok(3));
     }
 }
