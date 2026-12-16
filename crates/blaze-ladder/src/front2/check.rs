@@ -198,6 +198,19 @@ pub struct Records<'r, 'n, S = &'n Names<'n>> {
 }
 
 impl<'r, 'n, S> Records<'r, 'n, S> {
+    /// The effect and private-receiver walks can check the same method in
+    /// one store. Give both the same fresh inference facts and goal-sharing
+    /// policy. The caller's stretch may contain replay rows from other bodies.
+    /// Keep the store's read digests live across both checks.
+    pub(super) fn with_callee_facts<T>(&mut self, check: impl FnOnce(&mut Self) -> T) -> T {
+        let saved_facts = self.store.stretch_facts.take();
+        let saved_crate = self.store.stretch_facts_crate.take();
+        let result = check(self);
+        self.store.stretch_facts = saved_facts;
+        self.store.stretch_facts_crate = saved_crate;
+        result
+    }
+
     /// Prepared macros available for lowering a defining body (e.g. an `impl Trait` auto-trait
     /// reveal or `_`-returning fn inference), even while `&mut Consts` is borrowed by an active
     /// constant evaluation.

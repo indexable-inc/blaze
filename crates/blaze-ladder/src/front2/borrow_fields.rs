@@ -1708,21 +1708,21 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
         self.unread
     }
 
-    /// Evaluates whether the body type `ty` (in `body_tys`) needs drop glue under `owner`'s
+    /// Evaluates whether the body type `ty` (in `body`) needs drop glue under `owner`'s
     /// `where` clauses (including elaborated supertraits and associated type bounds).
     pub(super) fn eval_body_ty<'n, S: NamesSource<'n>>(
         &mut self,
         r: &mut Records<'_, 'n, S>,
         langs: super::BorrowLangs,
         owner: tc::ItemKey,
-        body_tys: tc::PTys<'_>,
+        body: &tc::Checked<'_>,
         ty: tc::PTy,
     ) -> Option<bool> {
         self.strict_outlives = false;
         self.ensure_owner_clauses(r, owner);
         let mut budget = MOST_INST_DROP_STEPS;
-        let root = self.copy_from_table(body_tys, ty, None, 0, &mut budget)?;
-        self.eval_inst_ty(r, langs, root, 0, &mut budget)
+        let root = self.copy_from_table(body.types.view(), ty, None, 0, &mut budget)?;
+        self.eval_inst_ty(r, langs, body, root, 0, &mut budget)
     }
 
     /// Evaluates whether the instantiated body type `ty` (in `body_tys`) implements `Copy`,
@@ -2489,6 +2489,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
         &mut self,
         r: &mut Records<'_, 'n, S>,
         langs: super::BorrowLangs,
+        body: &tc::Checked<'_>,
         ty: tc::PTy,
         depth: u32,
         budget: &mut u32,
@@ -2506,7 +2507,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
         with alloc = self.alloc {
             self.active.push(ty);
         }
-        let res = self.eval_inst_ty_inner(r, langs, ty, depth, budget);
+        let res = self.eval_inst_ty_inner(r, langs, body, ty, depth, budget);
         self.active.pop();
         if res.is_some() {
             with alloc = self.alloc {
@@ -2520,6 +2521,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
         &mut self,
         r: &mut Records<'_, 'n, S>,
         langs: super::BorrowLangs,
+        body: &tc::Checked<'_>,
         ty: tc::PTy,
         depth: u32,
         budget: &mut u32,
@@ -2540,7 +2542,19 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
             | tc::PNode::ConstValue { .. }
             | tc::PNode::ConstParam(_) => Some(false),
             tc::PNode::Array(elem, _) | tc::PNode::Pat(elem, _) | tc::PNode::Slice(elem) => {
-                self.eval_inst_ty(r, langs, elem, depth + 1, budget)
+                self.eval_inst_ty(r, langs, body, elem, depth + 1, budget)
+            }
+            tc::PNode::Closure { owner, ordinal, args } => {
+                // The checked environment tuple stores references for borrowed places
+                // and the exact projected type for each owned capture. A closure from
+                // another owner cannot be indexed in this body's capture table.
+                if self.owner_loaded != Some(owner) {
+                    return None;
+                }
+                let captures = (*body.closures.column::<3>().get(ordinal as usize)?)?;
+                let subst = self.copy_own_list(args)?;
+                let env = self.copy_from_table(body.types.view(), captures, Some(&subst), 0, budget)?;
+                self.eval_inst_ty(r, langs, body, env, depth + 1, budget)
             }
             tc::PNode::Dynamic(_) => Some(true),
             tc::PNode::Param(_) => {
@@ -2559,7 +2573,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                 let elems = self.copy_own_list(l)?;
                 let mut any_unknown = false;
                 for &el in elems.iter() {
-                    match self.eval_inst_ty(r, langs, el, depth + 1, budget) {
+                    match self.eval_inst_ty(r, langs, body, el, depth + 1, budget) {
                         Some(true) => return Some(true),
                         Some(false) => {}
                         None => any_unknown = true,
@@ -2571,7 +2585,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                 if let Some(norm) = self.normalize_alias(r, langs, ty, 0, budget)
                     && norm != ty
                 {
-                    return self.eval_inst_ty(r, langs, norm, depth + 1, budget);
+                    return self.eval_inst_ty(r, langs, body, norm, depth + 1, budget);
                 }
                 if *budget == 0 || self.unread.is_some() || self.owner_clauses_incomplete {
                     return None;
@@ -2633,7 +2647,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                         any_unknown = true;
                         continue;
                     };
-                    match self.eval_inst_ty(r, langs, fty, depth + 1, budget) {
+                    match self.eval_inst_ty(r, langs, body, fty, depth + 1, budget) {
                         Some(true) => return Some(true),
                         Some(false) => {}
                         None => any_unknown = true,
@@ -3038,6 +3052,54 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
         }
     }
 
+    /// The header need not bind every parameter. For example, the only occurrence
+    /// constraining `T` in `Iterator for Copied<I>` is `I: Iterator<Item = &'a T>`.
+    /// Solve projections over known parameters and match their values against the
+    /// RHS patterns. These are candidate substitutions only: selection still proves
+    /// every impl predicate, including the equalities used here.
+    fn bind_projection_params<'n, S: NamesSource<'n>>(
+        &mut self,
+        r: &mut Records<'_, 'n, S>,
+        langs: super::BorrowLangs,
+        imp: tc::ItemKey,
+        subst: &mut [Option<tc::PTy>],
+        norm_depth: u32,
+        budget: &mut u32,
+    ) -> Option<()> {
+        let count = r.store.preds.get(&imp)?.clauses.len();
+        loop {
+            let bound = subst.iter().filter(|slot| slot.is_some()).count();
+            'clauses: for nth in 0..count {
+                *budget = budget.checked_sub(1)?;
+                let tc::PClause::Projection { trait_, args, name, term } = r.store.preds.get(&imp)?.clauses[nth] else {
+                    continue;
+                };
+                let stys = r.store.tys.view();
+                let inputs = tabled(&mut self.unread, "a projection binding an impl parameter", stys.list(args))?;
+                let mut actual = Covariant::new(Vec::new(), self.alloc);
+                for &arg in inputs {
+                    let tc::PNode::Param(p) = tabled(&mut self.unread, "a projection input", stys.node(arg))? else {
+                        continue 'clauses;
+                    };
+                    let Some(t) = *subst.get(p as usize)? else { continue 'clauses };
+                    with alloc = self.alloc { actual.push(t) }
+                }
+                let args = tabled(&mut self.unread, "a projection's known arguments", self.tys.intern_list(&actual))?;
+                let alias = tabled(&mut self.unread, "a parameter-binding projection", self.tys.intern(tc::PNode::Alias { trait_, name, args }))?;
+                let Some(value) = self.normalize_alias(r, langs, alias, norm_depth + 1, budget) else { continue };
+                if !match_pattern(r.store.tys.view(), term, self.tys.view(), value, subst, 0) {
+                    return None;
+                }
+                if subst.iter().all(Option::is_some) {
+                    return Some(());
+                }
+            }
+            if subst.iter().filter(|slot| slot.is_some()).count() == bound {
+                return None;
+            }
+        }
+    }
+
     fn select_impl<'n, S: NamesSource<'n>>(
         &mut self,
         r: &mut Records<'_, 'n, S>,
@@ -3128,7 +3190,8 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                 }
             }
             self.record_impl_header_read(r, imp);
-            let (generics, polarity, header_ok, trait_arg_count, subst_opt) = {
+            let mut subst_buf = [None; 64];
+            let (generics, trait_arg_count) = {
                 let Some(head) = r.store.impls.get(&imp) else {
                     saw_unknown = true;
                     continue;
@@ -3149,7 +3212,6 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                     continue;
                 }
                 let g_usize = head.generics as usize;
-                let mut subst_buf = [None; 64];
                 let mut ok = match_pattern(stys, head.self_ty, self.tys.view(), self_ty, &mut subst_buf[..g_usize], 0);
                 if ok {
                     for (&pat_a, &val_a) in head_ta.iter().zip(after_self.iter()) {
@@ -3162,28 +3224,20 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                 if !ok {
                     continue;
                 }
-                let all_bound = subst_buf[..g_usize].iter().all(Option::is_some);
-                let subst_opt = if all_bound {
-                    let mut v = Covariant::new(with alloc = self.alloc { Vec::with_capacity(g_usize) }, self.alloc);
-                    for s in &subst_buf[..g_usize] {
-                        if let Some(t) = *s {
-                            with alloc = self.alloc {
-                                v.push(t);
-                            }
-                        }
-                    }
-                    Some(v)
-                } else {
-                    None
-                };
-                (head.generics, head.polarity, true, head_ta.len(), subst_opt)
-            };
-            let _ = (generics, polarity, header_ok);
-            let Some(subst) = subst_opt else {
-                saw_unknown = true;
-                continue;
+                (g_usize, head_ta.len())
             };
             self.record_impl_read(r, imp);
+            let slots = &mut subst_buf[..generics];
+            if slots.iter().any(Option::is_none)
+                && (self.strict_outlives || self.bind_projection_params(r, langs, imp, slots, norm_depth, budget).is_none())
+            {
+                saw_unknown = true;
+                continue;
+            }
+            let mut subst = Covariant::new(with alloc = self.alloc { Vec::with_capacity(generics) }, self.alloc);
+            for &slot in slots.iter() {
+                with alloc = self.alloc { subst.push(slot.expect("all impl parameters bound")) }
+            }
             // When checking a trait goal under `strict_outlives`, verify the candidate impl's
             // header regions. For a top-level `Copy` impl (`norm_depth == 1`, `req_regs == Some(&[])`),
             // map every slot of `self_col` (both top-level ADT lifetimes and lifetimes nested

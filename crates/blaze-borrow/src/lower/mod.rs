@@ -931,7 +931,7 @@ struct PInfo {
 /// literal (a tuple, a struct, an array), or `format_args!`'s arguments.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UnsizeDone {
-    /// Exact closure-to-`dyn Fn*` unsizing that equated every owner signature slot onto the object.
+    /// Owner signature slots tied by the object's signature or its selected impl's clauses.
     ClosureSigTied,
     /// Exact object unsizing that did not equate a closure's owner signature slots.
     Handled,
@@ -7234,7 +7234,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 }
             }
         }
-        if zero_trait_lt {
+        // Even an object with no type or lifetime arguments can use a closure through
+        // an impl bound, e.g. `Rows<Map<I, F>>: Debug` requires `F: FnMut(I::Item)`.
+        // Outlives alone cannot prove that bound. Let the clause solver below prove it.
+        if zero_trait_lt && !self.needs_closure_sig_tie(from_inner, e)? {
             relate_wrappers(self);
             let q = self.origs[(d.start + ref_skip) as usize];
             self.emit_outlives_origins(from_inner, s.start + ref_skip, s_inner_len, q, false, e)?;

@@ -845,13 +845,13 @@ mod dictionary_tests {
     use blaze_drive::Kind;
     use blaze_sim::{Broke, Config, Tape};
 
-    fn bytes_of<'b>(write: &'b Write<'_>) -> &'b [u8] {
+    fn bytes_of<'b>(write: &'b Write) -> &'b [u8] {
         match write {
             Write::Segment { bytes, .. } | Write::Root { bytes } => bytes.as_slice(),
         }
     }
 
-    fn segment<'b>(writes: &'b [Write<'_>], one: &SegmentRef) -> Option<&'b [u8]> {
+    fn segment<'b>(writes: &'b [Write], one: &SegmentRef) -> Option<&'b [u8]> {
         writes.iter().find_map(|write| match write {
             Write::Segment { at, bytes } if at == one => Some(bytes.as_slice()),
             _ => None,

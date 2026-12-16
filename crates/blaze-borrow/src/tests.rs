@@ -1773,6 +1773,73 @@ fn assoc_item_bounds_prove_alias_trait_clauses() {
     assert!(matches!(res, Err(Refused::Unselected { trait_: T_SEARCH, .. })), "CONTROL: without assoc_clauses, refused Unselected: {res:?}");
 }
 
+/// A projection returning an impl parameter must find the bounds on the parameter's
+/// actual type. Requiring a longer lifetime than the one in that bound must fail.
+#[test]
+fn blanket_projection_preserves_opaque_and_gat_bound_regions() {
+    use blaze_typeck::region_facts::{ClauseView, ColView};
+
+    const INTO: ItemKey = ItemKey(0x0701);
+    const ITER: ItemKey = ItemKey(0x0702);
+    const LAST: ItemKey = ItemKey(0x0703);
+    const INTO_ITER: Name = Name::of("IntoIter");
+    const READS: Name = Name::of("Reads");
+    struct Bounds<'s> {
+        head: ImplHead<'s>,
+        value: ImplValue<'s>,
+        opaque: [ClauseView<'s>; 1],
+        gat: [ClauseView<'s>; 1],
+    }
+    impl Selected for Bounds<'_> {
+        fn select(&self, ask: Ask) -> Selection<'_> {
+            if ask.trait_ == INTO && ask.name == Some(INTO_ITER) {
+                Selection::Impl { head: self.head, value: Some(self.value) }
+            } else {
+                Selection::Not(NotSelected::Unanswered)
+            }
+        }
+        fn opaque_clauses(&self, key: ItemKey) -> crate::inst::Clauses<'_> {
+            clauses_if(key == K_OPAQUE, 1, &self.opaque)
+        }
+        fn assoc_clauses(&self, key: ItemKey, name: Name) -> crate::inst::Clauses<'_> {
+            clauses_if(key == LAST && name == READS, 1, &self.gat)
+        }
+        absent!(trait_clauses, rpitit_target);
+    }
+    let mut t = Tys::new();
+    let unit = t.unit();
+    let i = t.param(0);
+    let header = t.extrait(INTO, &[i]);
+    let projection = t.alias(INTO, INTO_ITER, &[i]);
+    let goal = t.extrait(ITER, &[projection]);
+    let opaque = t.opaque(K_OPAQUE, &[]);
+    let gat = t.alias(LAST, READS, &[i]);
+    let opaque_bound = t.extrait(ITER, &[opaque]);
+    let gat_bound = t.extrait(ITER, &[gat]);
+    let facts = Facts::default().trait_(INTO, 0).trait_(ITER, 1).trait_(LAST, 0)
+        .alias(INTO, INTO_ITER, 0).alias(LAST, READS, 1).opaque(K_OPAQUE, 1);
+    let cols = Columns::new(t.t.view(), &facts, &facts);
+    let op = regions::RegionCol::lay(&t.t.view(), opaque_bound, &facts, P00, alloc()).unwrap();
+    let assoc = regions::RegionCol::lay(&t.t.view(), gat_bound, &facts, P00, alloc()).unwrap();
+    let sel = Bounds {
+        head: ImplHead { imp: IMP, lifetimes: 0, types: 1, trait_ref: ty(header, NONE) },
+        value: ImplValue { value: ty(i, NONE), gat_lifetimes: 0 },
+        opaque: [ClauseView { nth: 0, binders: 0, col: ColView::of(&op), outlives: None }],
+        gat: [ClauseView { nth: 0, binders: 0, col: ColView::of(&assoc), outlives: None }],
+    };
+    let p = params(1, &[]);
+    let clauses = [ClauseIn::TraitOf { trait_ref: ty(goal, P0), binders: 0 }];
+    let sig = Sig { item: METHOD, params: ParamsView::of(&p), inputs: &[], output: ty(unit, NONE), clauses: &clauses };
+    for actual in [opaque, gat] {
+        let types = [arg(actual, 1, 1)];
+        let generic = GenericArgs { lifetimes: range(0, 1), types: &types };
+        let (res, rec) = run(&cols, &sel, &Own::default(), 2, Callee::Fn(sig), generic, &[], arg(unit, 2, 0));
+        assert_eq!(res, Ok(()), "subject {actual:?}");
+        assert!(!rejects(&rec, &[0, 1], &[]));
+        assert!(rejects(&rec, &[1], &[0]), "a local iterator cannot satisfy a universal bound");
+    }
+}
+
 /// Higher-ranked clause instantiation (`BinderCtx::Clause`):
 /// - Positive: a caller with `T: for<'a> Tr<&'a u8>` proves a callee's `T: Tr<&'x u8>` by
 ///   instantiating the caller's `for<'a>` binder with a fresh existential tied to `'x`.
@@ -3909,6 +3976,13 @@ fn hrtb_fn_trait_equates_covariant_arg_and_discharges_implied_bound() {
 
     let closure_ty = t.n(PNode::Closure { owner: OWNER, ordinal: 0, args: List::EMPTY });
     let closure_sig_ty = t.fnptr(&[r_cov, r_u8]);
+    let writer = t.n(PNode::Ref(Mutbl::Mut, cov));
+    let writer_sig = t.fnptr(&[writer, writer]);
+    let writer_arg = t.n(PNode::Ref(Mutbl::Mut, p0));
+    let writer_args = t.list(&[writer_arg]);
+    let writer_tuple = t.n(PNode::Tuple(writer_args));
+    let writer_clause = t.extrait(T_FN_ONCE, &[p2, writer_tuple]);
+    let writer_proj = t.exproj(T_FN_ONCE, OUTPUT, &[p2, writer_tuple], writer_arg);
 
     let facts = Facts::default()
         .trait_(T_FN_ONCE, 0)
@@ -3917,14 +3991,15 @@ fn hrtb_fn_trait_equates_covariant_arg_and_discharges_implied_bound() {
     struct BodyCols<'a> {
         inner: Columns<'a>,
         closure_ty: PTy,
+        slots: u32,
     }
     impl RegionTypes for BodyCols<'_> {
         fn count(&self, t: PTy) -> Result<SlotCount, Unknown> {
-            if t == self.closure_ty { Ok(SlotCount::new(1)) } else { self.inner.count(t) }
+            if t == self.closure_ty { Ok(SlotCount::new(self.slots)) } else { self.inner.count(t) }
         }
         fn node(&self, t: PTy) -> Result<PNode, Unknown> { self.inner.node(t) }
         fn own(&self, t: PTy) -> Result<SlotCount, Unknown> {
-            if t == self.closure_ty { Ok(SlotCount::new(1)) } else { self.inner.own(t) }
+            if t == self.closure_ty { Ok(SlotCount::new(self.slots)) } else { self.inner.own(t) }
         }
         fn kids(&self, t: PTy) -> Result<Kids<'_>, Unknown> {
             if t == self.closure_ty { Ok(Kids::None) } else { self.inner.kids(t) }
@@ -3936,7 +4011,7 @@ fn hrtb_fn_trait_equates_covariant_arg_and_discharges_implied_bound() {
             self.inner.adt_variances(adt)
         }
     }
-    let cols = BodyCols { inner: Columns::new(t.t.view(), &facts, &facts), closure_ty };
+    let cols = BodyCols { inner: Columns::new(t.t.view(), &facts, &facts), closure_ty, slots: 1 };
 
     struct FnSel;
     impl Selected for FnSel {
@@ -3953,6 +4028,8 @@ fn hrtb_fn_trait_equates_covariant_arg_and_discharges_implied_bound() {
     ];
     struct CloOwn {
         sig_ty: PTy,
+        col: &'static [Region],
+        nsig: u32,
     }
     impl Owner for CloOwn {
         fn item(&self) -> ItemKey { OWNER }
@@ -3961,7 +4038,7 @@ fn hrtb_fn_trait_equates_covariant_arg_and_discharges_implied_bound() {
         fn bound(&self, _: u32, _: ItemKey) -> Option<Typed<'_>> { None }
         fn body_params(&self, _: PTy) -> Option<&[u32]> { Some(&[]) }
         fn closure_sig(&self, ordinal: u32) -> Option<crate::ClosureSig<'_>> {
-            (ordinal == 0).then_some(crate::ClosureSig { sig_ty: self.sig_ty, ncap: 0, nsig: 1, col: CSIG_COL })
+            (ordinal == 0).then_some(crate::ClosureSig { sig_ty: self.sig_ty, ncap: 0, nsig: self.nsig, col: self.col })
         }
     }
 
@@ -3981,7 +4058,7 @@ fn hrtb_fn_trait_equates_covariant_arg_and_discharges_implied_bound() {
     // `'c: '?e` must be discharged by `'c == 'T -> '!s == '?e`, so Origin(0) must NOT reach any placeholder.
     let origins = [Origin(0), Origin(1), Origin(2)];
     let mut rec = Rec { subsets: SVec::new_in(alloc()), statics: SVec::new_in(alloc()), placeholders: SVec::new_in(alloc()), next: 100 };
-    let own = CloOwn { sig_ty: closure_sig_ty };
+    let own = CloOwn { sig_ty: closure_sig_ty, col: CSIG_COL, nsig: 1 };
     let res = {
         let mut cx = Cx { types: &cols, sig_types: &cols, selected: &FnSel, owner: &own, origins: &origins, out: &mut rec };
         call(
@@ -4008,6 +4085,29 @@ fn hrtb_fn_trait_equates_covariant_arg_and_discharges_implied_bound() {
         "NEGATIVE: passing Cov<'0> with callable expecting Cov<'1> must require '0: '1: subsets={:?}",
         rec.subsets,
     );
+
+    // text_in: the input and output occurrences of T have distinct owner slots.
+    // Even the trait-only proof (without the Output equation) must use the
+    // input's implied bound, retaining the obligation on the output slot.
+    let cols = BodyCols { slots: 2, ..cols };
+    const LATE: Region = Region::Late { binder: 0, var: 0 };
+    let own = CloOwn { sig_ty: writer_sig, col: &[LATE, Region::Param(0), LATE, Region::Param(1)], nsig: 2 };
+    let both = [
+        ClauseIn::TraitOf { trait_ref: ty(writer_clause, TRAIT_COL), binders: 1 },
+        ClauseIn::ProjOf { proj: ty(writer_proj, PROJ_COL), binders: 1 },
+    ];
+    for clauses in [&both[..1], &both[..]] {
+        let sig = Sig { item: F_TAKE, params: ParamsView::of(&take_params), inputs: &take_inputs, output: ty(unit, NONE), clauses };
+        let (res, rec) = run(
+            &cols, &FnSel, &own, 4, Callee::Fn(sig),
+            GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(cov, 3, 1), arg(u8_, 0, 0), arg(closure_ty, 1, 2)] },
+            &[arg(cov, 0, 1), arg(closure_ty, 1, 2)], arg(unit, 0, 0),
+        );
+        assert_eq!(res, Ok(()));
+        assert!(!rec.placeholders.is_empty());
+        assert!(!rejects(&rec, &[0, 1, 2, 3], &rec.placeholders), "{:?}", rec.subsets);
+        assert!(rejects(&rec, &[2], &[1]), "the output region must outlive the input: {:?}", rec.subsets);
+    }
 }
 
 /// Adversarial lifetime-laundering exploit: passing `fn(&'static str)` where `for<'r> fn(&'r str)`

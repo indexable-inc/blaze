@@ -4714,6 +4714,15 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
     /// other type's, whose signature may bind a region per call that no owner region stands
     /// for (`Form::ClosureSigErased`). A bounded walk of `t`'s parts.
     pub(crate) fn closure_sig_kept(&self, t: PTy, e: ExprId) -> Result<(), Refusal> {
+        if self.needs_closure_sig_tie(t, e)? {
+            return self.refuse(Form::ClosureSigErased, e);
+        }
+        Ok(())
+    }
+
+    /// A wrapper can hide a closure whose owner regions are needed by its body.
+    /// Such a wrapper needs the selected impl's clauses at an object coercion.
+    pub(crate) fn needs_closure_sig_tie(&self, t: PTy, e: ExprId) -> Result<bool, Refusal> {
         let mut stack: Vec<PTy, A> = Vec::new_in(self.alloc);
         stack.push(t);
         let mut steps = 0u32;
@@ -4725,7 +4734,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
             match self.node(t, e)? {
                 PNode::Closure { owner, ordinal, .. } if owner == self.body.owner => {
                     if self.sig_needs(to_usize(ordinal), e)? {
-                        return self.refuse(Form::ClosureSigErased, e);
+                        return Ok(true);
                     }
                 }
                 PNode::Ref(_, i) | PNode::Ptr(_, i) | PNode::Slice(i) | PNode::Pat(i, _) | PNode::Array(i, _) => stack.push(i),
@@ -4738,7 +4747,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 | PNode::Foreign(..) => {}
             }
         }
-        Ok(())
+        Ok(false)
     }
 }
 

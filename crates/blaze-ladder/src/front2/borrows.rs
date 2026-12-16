@@ -2489,7 +2489,8 @@ fn local_view<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Method
     with alloc = r.store.method_views.active.get().1 { r.store.method_views.active.push(key); }
     // A transitive edge can come from another worker's probe. Its local
     // signatures and member key origins do not travel with the summary.
-    let result = ensure_method(r, method).and_then(|()| {
+    let result = r.with_callee_facts(|r| {
+        ensure_method(r, method)?;
         r.store.read_const_body(r.names, r.keys, key)
             .map_err(|_| FactUnread::Malformed { item: key, what: "private receiver's defining text" })?;
         direct_view(r, method, alloc, scratch)
@@ -3478,7 +3479,7 @@ fn gather_inst_drop_and_copy<'n, 'a, S: NamesSource<'n>>(
         let Ok(pty_id) = u32::try_from(idx) else { continue };
         if af.needs_drop && !af.drop_impl {
             let ev = eval.get_or_insert_with(|| fields::InstDropEval::new_in(adt_facts, alloc));
-            if let Some(needs) = ev.eval_body_ty(r, langs, owner, body_tys, tc::PTy(pty_id)) {
+            if let Some(needs) = ev.eval_body_ty(r, langs, owner, c, tc::PTy(pty_id)) {
                 g.inst_drop.push((pty_id, needs));
             }
         }
@@ -6128,6 +6129,26 @@ mod nested_late_outlives_tests {
     use crate::refusal::SourceFile;
 
     const SOURCE: &str = r#"
+struct Bag<A>(A);
+fn text_in<A>(a: A, f: impl for<'o> FnOnce(&'o mut Bag<A>) -> &'o mut Bag<A>) -> Bag<A> {
+    let mut bag = Bag(a);
+    f(&mut bag);
+    bag
+}
+fn nested_writer_ok(frame: &u8, result: Result<(), u8>) -> Result<(), Bag<&u8>> {
+    result.map_err(|error| text_in(frame, |out| { let _ = error; out }))
+}
+fn nested_writer_escape(result: Result<(), u8>) -> Result<(), Bag<&'static u8>> {
+    let frame = 1u8;
+    result.map_err(|error| text_in(&frame, |out| { let _ = error; out }))
+}
+fn nested_find_ok(line: &str) -> Option<&str> {
+    line.split("by rule:").nth(1).and_then(|rules| rules.split(',').map(str::trim).find(|one| one.starts_with("recursion ")))
+}
+fn nested_find_escape(line: &str) -> Option<&'static str> {
+    line.split("by rule:").nth(1).and_then(|rules| rules.split(',').map(str::trim).find(|one| one.starts_with("recursion ")))
+}
+
 fn scope_mut_capture_ok(xs: &mut [u8], tag: &u8) {
     std::thread::scope(|scope| {
         for chunk in xs.chunks_mut(2) {
@@ -6254,10 +6275,16 @@ fn main() {}
                 .unwrap_or_else(|| panic!("missing fixture body {name}"))
         };
 
-        for name in ["scope_mut_capture_ok", "scope_generic_param_ok", "unbounded_late_static_capture_ok"] {
+        for name in ["nested_writer_ok", "nested_find_ok", "scope_mut_capture_ok", "scope_generic_param_ok", "unbounded_late_static_capture_ok"] {
             let (types, borrows) = world.check_borrows(body(name), alloc);
             assert!(types.is_clean(), "{name} types: {types:?}");
             assert!(borrows.is_clean(), "{name} borrows: {borrows:?}");
+        }
+
+        for name in ["nested_writer_escape", "nested_find_escape"] {
+            let (types, borrows) = world.check_borrows(body(name), alloc);
+            assert!(types.is_clean(), "{name} types: {types:?}");
+            assert!(borrows.refused.is_none() && !borrows.findings.is_empty(), "{name} borrows: {borrows:?}");
         }
 
         // CONTROL (rule 23): without closure requirements, `scope_mut_capture_ok` falls back to `NestedOutlives`.
@@ -6763,6 +6790,41 @@ use core::marker::PhantomData;
 
 // --- 1. Instantiated PNode::Alias structural drop-glue (`inst_needs_drop`) ---
 
+pub fn peekable_copied_ok(controls: &mut [(usize, &str)]) {
+    let mut escapes = controls.iter().copied().peekable();
+    while let Some(&(offset, _)) = escapes.peek() {
+        if offset == 0 { break; }
+        let _ = escapes.next();
+    }
+    controls[0].0 = 1;
+}
+
+pub struct Bucket {
+    endpoint: Option<u32>,
+    public_url: Option<u32>,
+}
+
+pub fn flat_map_chain_ok(bucket: &mut Option<Bucket>) {
+    let mut urls = bucket.iter().flat_map(|it| it.endpoint.iter().chain(it.public_url.iter()));
+    let _ = urls.next();
+    *bucket = None;
+}
+
+pub fn flat_map_capture_bad(bucket: &Option<Bucket>, x: &mut u32) {
+    let guard = DropGuard { slot: x };
+    let urls = bucket.iter().flat_map(move |it| {
+        let _ = &guard;
+        it.endpoint.iter().chain(it.public_url.iter())
+    });
+    *x = 1;
+}
+
+pub fn peekable_stored_drop_bad(x: &mut u32) {
+    let mut guards = Some(DropGuard { slot: x }).into_iter().peekable();
+    let _ = guards.peek();
+    *x = 1;
+}
+
 pub fn split_str_no_drop_ok(inbox: &mut Vec<u8>) -> usize {
     let head = core::str::from_utf8(&inbox[..]).unwrap_or("");
     let mut lines = head.split("\r\n");
@@ -7062,6 +7124,8 @@ fn main() {}
 
         // 1. inst_needs_drop positives
         for name in [
+            "peekable_copied_ok",
+            "flat_map_chain_ok",
             "split_str_no_drop_ok",
             "split_whitespace_no_drop_ok",
             "flatten_take_option_ref_no_drop_ok",
@@ -7074,6 +7138,8 @@ fn main() {}
 
         // 1. inst_needs_drop negatives (MUST reject!)
         for name in [
+            "flat_map_capture_bad",
+            "peekable_stored_drop_bad",
             "flatten_dropping_inner_bad",
             "flatten_vec_drop_bad",
             "custom_pat_drop_bad",
@@ -8051,6 +8117,64 @@ fn crc_for_loop_ok() -> u32 {
     }
 
     #[test]
+    fn private_receiver_after_effect_check_preserves_borrows() {
+        use super::opaque_output_free_regions_tests::with_single_file_world;
+        const APP: &str = r#"
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+struct Cancel { set: AtomicBool }
+struct LocalCancel(Arc<Cancel>);
+impl LocalCancel {
+    fn arc(&self) -> &Arc<Cancel> { &self.0 }
+}
+struct Cx { cancel: Option<LocalCancel>, span: &'static str }
+impl Cx {
+    fn cancellation(&self) -> &Arc<Cancel> {
+        match &self.cancel {
+            Some(cancel) => cancel.arc(),
+            None => panic!("cancelled outside a scope: {}", self.span),
+        }
+    }
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    fn cancel(&self) {
+        self.cancellation().set.store(true, Ordering::Release);
+    }
+    fn conflict(&mut self) {
+        let held = self.cancellation();
+        self.cancel = None;
+        held.set.store(true, Ordering::Release);
+    }
+}
+fn main() {}
+"#;
+        with_single_file_world("receiver", "/receiver/", "/receiver/src/main.rs", APP, |names, world, alloc| {
+            let bodies = world.bodies(alloc);
+            let member = |method: &str| bodies.iter().find_map(|&(body, _)| {
+                let BodyRef::Member { name, .. } = body else { return None };
+                (name == method).then_some(body)
+            }).expect("method");
+            let cancel = member("cancel");
+            let BodyRef::Member { container, .. } = cancel else { unreachable!() };
+            world.store.stretch_facts_crate = Some(names.crate_of(container).expect("fixture crate"));
+            world.store.stretch_facts = Some(blaze_typeck::infer::FactCache::new_in(alloc));
+            let effects = world.check_then(cancel, super::Stalls::Decide, alloc, |_, _, _| {});
+            assert!(effects.is_clean(), "{effects:?}");
+            let key = world.body_key(member("cancellation")).expect("callee");
+            let digest = world.store.reads.get(key).expect("effect check must visit cancellation");
+            assert_eq!(world.store.method_views.checks, 0);
+            let (types, borrows) = world.check_borrows(cancel, alloc);
+            assert!(types.is_clean(), "{types:?}");
+            assert!(borrows.is_clean(), "{borrows:?}");
+            assert_eq!(world.store.reads.get(key), Some(digest));
+            assert!(world.store.method_views.checks > 0);
+            assert!(world.store.stretch_facts.is_some());
+            let (types, bad) = world.check_borrows(member("conflict"), alloc);
+            assert!(types.is_clean(), "{types:?}");
+            assert!(bad.refused.is_none() && !bad.findings.is_empty(), "{bad:?}");
+        });
+    }
+
+    #[test]
     fn twenty_callers_read_declared_views_and_share_private_receiver_checks() {
         use core::fmt::Write;
         let alloc = blaze_own::testing::heap().alloc();
@@ -8592,6 +8716,62 @@ fn main() {}
             }
         });
     }
+}
+
+#[cfg(test)]
+#[test]
+fn write_lifetime_arguments_follow_the_enum_declaration() {
+    use super::head_record::Unlaid;
+    use super::project::BodyRef;
+    use opaque_output_free_regions_tests::with_single_file_world;
+
+    const SOURCE: &str = r#"
+pub struct SegmentRef(pub u8);
+pub enum Write {
+    Segment { at: SegmentRef, bytes: Vec<u8> },
+    Root { bytes: Vec<u8> },
+}
+pub fn bytes_of<'b>(write: &'b Write) -> &'b [u8] {
+    match write {
+        Write::Segment { bytes, .. } | Write::Root { bytes } => bytes.as_slice(),
+    }
+}
+pub fn segment<'b>(writes: &'b [Write], one: &SegmentRef) -> Option<&'b [u8]> {
+    writes.iter().find_map(|write| match write {
+        Write::Segment { at, bytes } if at.0 == one.0 => Some(bytes.as_slice()),
+        Write::Segment { .. } | Write::Root { .. } => None,
+    })
+}
+pub fn same_writes<'b>(writes: &'b [Write], one: &SegmentRef) -> Option<&'b [u8]> {
+    segment(writes, one)
+}
+pub struct Borrowed<'a>(pub &'a [u8]);
+pub fn borrowed<'b>(write: &'b Borrowed<'_>) -> &'b [u8] { write.0 }
+pub fn escape<'b>(writes: &[Write], one: &'b SegmentRef) -> Option<&'b [u8]> {
+    segment(writes, one)
+}
+pub fn stale<'b>(write: &'b Write<'_>) -> &'b [u8] { bytes_of(write) }
+fn main() {}
+"#;
+    with_single_file_world("write_args", "/write_args/", "/write_args/src/main.rs", SOURCE, |names, world, alloc| {
+        let bodies = world.bodies(alloc);
+        let item = |name: &str| {
+            bodies.iter().find_map(|&(body, _)| {
+                let BodyRef::Free(key) = body else { return None };
+                (names.item_text(key).and_then(|item| item.name) == Some(name)).then_some(body)
+            }).unwrap_or_else(|| panic!("missing fixture fn {name}"))
+        };
+        for name in ["bytes_of", "segment", "same_writes", "borrowed"] {
+            let (types, borrows) = world.check_borrows(item(name), alloc);
+            assert!(types.is_clean(), "{name} types: {types:?}");
+            assert!(borrows.is_clean(), "{name} borrows: {borrows:?}");
+        }
+        let (types, bad) = world.check_borrows(item("escape"), alloc);
+        assert!(types.is_clean(), "{types:?}");
+        assert!(bad.refused.is_none() && !bad.findings.is_empty(), "the result borrows writes, not one: {bad:?}");
+        let (_, stale) = world.check_borrows(item("stale"), alloc);
+        assert!(matches!(stale.refused, Some(BorrowRefused::RegionsUnread { unlaid: Some(Unlaid::LifetimeArgs), .. })), "{stale:?}");
+    });
 }
 
 #[cfg(test)]
