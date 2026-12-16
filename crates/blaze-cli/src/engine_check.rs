@@ -8785,6 +8785,7 @@ fn checking<'f, 's: 'f>(
         },
     };
     // The drive's last read: its borrows of this frame's stages end here.
+    let drain_span = cx.span("engine: drain pipeline and join workers");
     let mut puts = rq.puts;
     let drained = pipeline.drain(cx);
     drop(pipeline);
@@ -8811,6 +8812,7 @@ fn checking<'f, 's: 'f>(
     };
     drop(job_alloc);
     drop(jobs);
+    drop(drain_span);
     // The ready driver runs no names task (engine_ready_edit.rs `admit`), so nothing is found
     // on it; the found files of the last answer it plans from their places as any file. A find
     // after its drive is its own inconsistency ([`EngineCheckError::FoundOnReady`]).
@@ -8898,6 +8900,8 @@ fn checking<'f, 's: 'f>(
 
         // Final publication starts here. The line writer also consumes semantic
         // dependency parts, so all their payloads must be visible before lines_of.
+        let world_op = board.enter_coordinator(CoordinatorOp::Finish, board.now(clock));
+        let world_span = cx.span("engine: publish Names and Heads");
         if let Some(stage) = names.as_mut() {
             for shard in stage.take_global_records() {
                 store.put_local(cx, shard.key, shard.buffer.as_bytes())?;
@@ -8911,14 +8915,16 @@ fn checking<'f, 's: 'f>(
         let read_world = bstd::mem::format_in!(frame, "{aux_read_root}.world");
         let prior_world = pointer.as_ref().filter(|_| !invalid_heads).map(|p| p.root);
         let (previous, verified_frames) = publish::reopen(cx, &mut store, read_world.as_str(), prior_world, alloc)?;
+        // Both drivers fold paged answers into the same Work overlay. A script
+        // wake can force Phases without changing a single Names or Heads row.
         let carry = !fresh && !own_whole && !own_scoped && !did_project
-            && base != crate::engine_ready_edit::StoredBase::OtherCheckout
-            && matches!(chosen, crate::engine_ready_edit::Chosen::Wake { .. })
+            && base == crate::engine_ready_edit::StoredBase::Own
             && stored.is_some()
             && publish::unchanged(&finished.answer, &records, &previous, alloc)?;
         let (frames, relocated) = if carry {
             (verified_frames, SVec::new_in(alloc))
         } else {
+            let _rebuild = world_span.span("engine: rebuild Names and Heads partition");
             let image = upstream.world.finish()?;
             let (frames, moved, written) = publish::publish(
                 cx, &mut store, &mut records, &finished.answer, &image.view(), &previous, alloc,
@@ -8928,6 +8934,8 @@ fn checking<'f, 's: 'f>(
             puts += written;
             (frames, moved)
         };
+        drop(world_span);
+        drop(world_op);
         phases.mark_cx(cx, "world published", frame);
 
         // 3. Print: the whole answer's lines (engine_lines.rs), each entered task's block made from
@@ -8946,8 +8954,9 @@ fn checking<'f, 's: 'f>(
             || followed_kept.as_ref().is_none_or(|f| f.layout_moved)
             || serving.served.get().is_some();
         let made = {
+            let lines_span = cx.span("engine: assemble diagnostics");
             let _lines_op = board.enter_coordinator(CoordinatorOp::MakeLines, board.now(clock));
-            lines_of(cx, root, &mut store, laid_now, topology_changed, &finished, &records, &name_results, last_lines.as_ref(), (names.as_ref(), &*scripts, &mut *bodies, &*heads, &*lints), (outlined, unread_notes.as_slice()), discovered, rows, skipped, scoped, eager_bodies, heap, alloc, frame)?
+            lines_of(&lines_span, root, &mut store, laid_now, topology_changed, &finished, &records, &name_results, last_lines.as_ref(), (names.as_ref(), &*scripts, &mut *bodies, &*heads, &*lints), (outlined, unread_notes.as_slice()), discovered, rows, skipped, scoped, eager_bodies, heap, alloc, frame)?
         };
         phases.mark_cx(cx, "lines made", frame);
         let heap_lines_made = crate::engine_phase_mem::heap_now();
@@ -8961,6 +8970,7 @@ fn checking<'f, 's: 'f>(
         // (`*printed_out = true`), catching any mid-run concurrent compaction that swept a base
         // segment after a phase `flush_puts_par(cx)` adopted a newer manifest so `StoredRecovery` can
         // still retry cleanly before any output is emitted.
+        let verify_span = cx.span("engine: verify carried scopes");
         if !restored_scopes.is_empty() {
             let mut scope_check_buf: Vec<blaze_cas::Key, _> = Vec::new_in(heap.alloc());
             for &(name, rec) in &restored_scopes {
@@ -8978,8 +8988,10 @@ fn checking<'f, 's: 'f>(
         {
             prev_stored.verify_dirty_scope_records(&opened.lent, work.rows.keys().copied(), |name| records.changes.contains_key(&name), alloc)?;
         }
+        drop(verify_span);
         *printed_out = true;
         let printed = {
+            let _print_span = cx.span("engine: print diagnostics");
             let _print_op = board.enter_coordinator(CoordinatorOp::PrintAnswer, board.now(clock));
             print_answer(cx, root, &view_slot, &mut store, &made, rows, (names.as_ref(), &*bodies), &finished, (outlined, files_checked), unreadable.as_ref(), names_oracle, &*phases, shown, frame, out)?
         };
@@ -8988,6 +9000,7 @@ fn checking<'f, 's: 'f>(
         phases.mark_cx(cx, "answer printed", frame);
         let heap_printed = crate::engine_phase_mem::heap_now();
         // The answer stored, its pointer written last, all in the store's one commit after it.
+        let prepare_span = cx.span("engine: prepare answer delta");
         let _save_op = board.enter_coordinator(CoordinatorOp::SaveAnswer, board.now(clock));
         let report = finished.report;
         let request_gen = finished.answer.serial.0;
@@ -9181,6 +9194,7 @@ fn checking<'f, 's: 'f>(
         ).is_some();
         crate::check_cancelled()?;
         cx.bound().check().map_err(EngineCheckError::FrontendStopped)?;
+        drop(prepare_span);
         let save = if rejected {
             bodies.early_jit = None;
             bodies.ready = None;
@@ -9881,6 +9895,7 @@ fn lines_of<'a, 'f>(
                 skipped_roots.push(path);
             }
         }
+        let _span = cx.span("engine: collect unused dependencies");
         let ran = crate::unused_deps::collect(cx, root, store, laid, names, finished, records, outlined, &skipped_roots, scoped, eager_bodies, last_lines, &mut lines, &mut unused_dep_keys, frame)?;
         if !ran {
             carry_standing_unused = scoped.is_none() || !topology_changed;
@@ -11985,6 +12000,7 @@ where
     // The coordinator's stretches (engine_times.rs `Coordinator`): from here to the phase's
     // dispatch it plans the next round.
     let planning = clock.now();
+    let planning_span = cx.span("engine: select next phase");
     let planning_op = board.enter_coordinator(CoordinatorOp::Planning, board.now(clock));
     stop_point(rq)?;
     let mut prior = engine.next_phase_in(Stage::Units, &mut |_, _| true)?;
@@ -12098,6 +12114,7 @@ where
     let began = clock.now();
     rq.times.coordinator(Coordinator::Planning, ns(planning.since_start()), ns(began.since_start()));
     drop(planning_op);
+    drop(planning_span);
     // The Bodies phase's run facts, in this phase's arena: made by `run_phase`, copied into the
     // put below, dropped with the phase's other buffers.
     let began_ns = ns(began.since_start());
@@ -12129,6 +12146,7 @@ where
     drop(reachable);
     drop(dispatch);
     let ended_ns = ns(clock.now().since_start());
+    let completion_span = cx.span("engine: account for wave and admit bodies");
     streaming.note_wave_ended(entered.as_slice(), ended_ns.saturating_sub(began_ns), ended_ns);
     // Advance the lazy scope on the next Heads wave, retaining verified slots.
     if phase.stage == Stage::Names && heads_lazy.is_some() {
@@ -12174,10 +12192,13 @@ where
             }
         }
     }
+    drop(completion_span);
     let merging = clock.now();
+    let merge_span = cx.span("engine: merge phase results");
     let merge_op = board.enter_coordinator(CoordinatorOp::Merge, board.now(clock));
     if mixed.is_some() { engine.merge_tasks(phase, &mut *rq.buffers)?; } else { engine.merge(&mut *rq.buffers)?; }
     drop(merge_op);
+    drop(merge_span);
     let merge = clock.now().since(merging).map_or(0, ns);
     let merged_from = ns(merging.since_start());
     rq.times.coordinator(Coordinator::Merge, merged_from, merged_from.saturating_add(merge));
@@ -12187,6 +12208,7 @@ where
     rq.ran.push((phase, 0, count));
     // The phase's records to the store, sorted by key, before the next phase reads them.
     let putting = clock.now();
+    let put_span = cx.span("engine: publish phase and checkpoint");
     let put_op = board.enter_coordinator(CoordinatorOp::PutPhase, board.now(clock));
     let wave = Publication::Wave { engine, reads: read.counts(), heads_once: heads_once.as_mut() };
     put_phase(rq, store, records, phase.stage, &entered, phase_facts.as_ref(), &mem, wave)?;
@@ -12198,6 +12220,8 @@ where
     rq.times.coordinator(Coordinator::Put, ns(putting.since_start()), ns(folding.since_start()));
     rq.phase_times.push(rq.times.fold(phase, ns(began.since_start()), ns(merging.since_start()), merge, folding.since(putting).map_or(0, ns)));
     drop(put_op);
+    drop(put_span);
+    let _release_span = cx.span("engine: release phase arena");
     // The phase's records are committed: its arena ends here. A value over `at_phase` still
     // alive at `end` is a borrow across its move, refused at compile time (engine_phase_mem.rs's
     // doc).
@@ -12845,7 +12869,9 @@ where
         // PHASE-MEM-DEBT(Lints): `LintsStage::made` on the process heap, kept to the command's
         // end for the put and the print; to take `at_phase`.
         (None, Stage::Lints) => {
+            let prior_span = cx.span("engine: load lint priors");
             lint_priors(cx, store, records, rq.fresh, rq.workers, entered, rq.lints)?;
+            drop(prior_span);
             rq.lints.run_phase(cx, rq.root, rq.outlined, rq.workers, clock, &entered[..], &mut rq.buffers[0], &mut *rq.times, alloc)?
         }
     }
@@ -13231,6 +13257,7 @@ fn bodies_phase<'r, 'm, 'p>(
     );
     rq.bodies.set_pipelined_partial(false);
     let facts = facts?;
+    let _span = cx.span("engine: seal body dependencies");
     if let Some(stored) = lazy_stored {
         if let Some(error) = StoredPages::refusal(stored) {
             return Err(crate::engine_answer::page_error(error));
@@ -13253,6 +13280,8 @@ fn bodies_phase<'r, 'm, 'p>(
     } else {
         rq.seed_counts.bodies = rq.bodies.seeds;
     }
+    drop(request_heads);
+    drop(stored_shelf);
     Ok(facts)
 }
 
@@ -19564,6 +19593,39 @@ mod r4_tests {
             "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
         );
         write_file_in(io, dir, "app/src/main.rs", "fn main() { dep::value(); }\n");
+    }
+
+    #[test]
+    fn phases_reuses_the_world_for_a_body_edit_but_rebuilds_after_signature_removal() {
+        let io = Io::simulated(SimWorld::new(249, Limits { trace_most: 1 << 20, ..Limits::USUAL }));
+        let toolchain = install_test_shelf(&io);
+        seed_binary_dependency(&io, "ws", "pub fn value() -> u32 { 7 }\n");
+        let scope = CheckScope::Bin { package: "app", root: "app/src/main.rs" };
+        let check = |source: &str, rebuild: bool| {
+            io.with_sim(|sim| sim.advance(core::time::Duration::from_secs(2))).expect("advance simulated clock");
+            write_file(&io, "app/src/main.rs", source);
+            let mark = io.trace(|trace| trace.records().len());
+            let (errors, checked) = run_check_opts(
+                &io, toolchain, scope, true, Some(crate::engine_ready_edit::Driver::Phases),
+            );
+            assert_eq!((errors, checked.failures), (0, 0));
+            assert!(checked.stored.is_some());
+            assert!(read_profile(&io).contains("driver: phases ("));
+            io.trace(|trace| {
+                assert_eq!(trace.dropped(), 0);
+                let opened = |span: &str| trace.records()[mark..].iter().any(|record| {
+                    matches!(record.kind, bstd::trace::RecordKind::Opened { .. }) && record.span == span
+                });
+                assert!(opened("engine: publish Names and Heads"));
+                assert_eq!(opened("engine: rebuild Names and Heads partition"), rebuild);
+            });
+            checked
+        };
+        check("pub struct Spare;\nfn main() { let _ = dep::value() + 1; }\n", true);
+        let body = check("pub struct Spare;\nfn main() { let _ = dep::value() + 2; }\n", false);
+        assert!(body.bodies_checked > 0);
+        assert_eq!(body.stages[blaze_engine::Stage::Heads.index()].entered, 0);
+        check("fn main() { let _ = dep::value() + 2; }\n", true);
     }
 
     #[test]

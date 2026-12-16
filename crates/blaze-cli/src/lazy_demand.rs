@@ -1706,7 +1706,6 @@ pub(crate) struct StreamingCoordinator<A: Allocator> {
     fwd_to: Vec<u32, A>,
     ready_heap: Vec<u32, A>,
     unfinished_by_stage: [u32; 4],
-    completed_count: usize,
     first_start_ns: Option<u64>,
     last_end_ns: u64,
     metrics: StreamingMetrics,
@@ -1821,7 +1820,6 @@ impl<A: Allocator + Copy> StreamingCoordinator<A> {
             fwd_to,
             ready_heap: Vec::with_capacity_in(n, alloc),
             unfinished_by_stage,
-            completed_count: 0,
             first_start_ns: None,
             last_end_ns: 0,
             metrics: StreamingMetrics::default(),
@@ -1847,14 +1845,16 @@ impl<A: Allocator + Copy> StreamingCoordinator<A> {
     }
 
     /// Critical-path span `T_∞(G)` (maximum critical height across all units).
+    #[cfg(test)]
     pub(crate) fn critical_path_span(&self) -> u64 {
         self.critical_height.iter().copied().fold(0u64, u64::max)
     }
 
     /// Whether every scheduled work unit has completed.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn is_done(&self) -> bool {
-        self.completed_count == self.units.len()
+        self.unfinished_by_stage == [0; 4]
     }
 
     /// Returns the unit metadata for `id`.
@@ -1932,7 +1932,6 @@ impl<A: Allocator + Copy> StreamingCoordinator<A> {
             return;
         }
         self.statuses[u] = UnitStatus::Done;
-        self.completed_count = self.completed_count.saturating_add(1);
         let si = self.units[u].stage.index();
         self.unfinished_by_stage[si] = self.unfinished_by_stage[si].saturating_sub(1);
         self.metrics.sum_stage_cpu_ns[si] = self.metrics.sum_stage_cpu_ns[si].saturating_add(cpu_ns);
@@ -2162,9 +2161,6 @@ impl<A: Allocator + Copy> LiveStreamingSession<A> {
                 coord.complete(uid, per_task_cpu, now_ns, &mut self.woken_scratch);
             }
         }
-        // Drain newly woken ready units from the coordinator heap only when queried externally.
-        let _ = coord.is_done();
-        let _ = coord.critical_path_span();
     }
 
     /// Total overlapped waves (`Heads` while `Names` pending + `Bodies` while `Names`/`Heads`
