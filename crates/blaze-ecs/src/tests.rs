@@ -2708,6 +2708,8 @@ fn flecs_4_2_prefab_slots_tree_spawner_on_instantiate_and_reactive_templates() {
         let body_inst = inst.slot("body").expect("body slot");
         let header_inst = inst.slot("header").expect("header slot");
         let title_inst = inst.slot("title").expect("title slot");
+        assert_eq!(inst.slots().len(), 3);
+        assert!(inst.slots().eq([("body", body_inst), ("header", header_inst), ("title", title_inst)]));
         assert_eq!(w.slot(inst.root, "body"), Some(body_inst));
         assert_eq!(w.get::<Parent>(title_inst).expect("title parent"), Some(&Parent(header_inst)));
 
@@ -2731,6 +2733,11 @@ fn flecs_4_2_prefab_slots_tree_spawner_on_instantiate_and_reactive_templates() {
         // Prefab Variant inherits the tree structure + reactive template rule with its own default!
         let dark_inst = w.instantiate_tree(dark_panel).expect("dark instantiate_tree");
         let dark_body = dark_inst.slot("body").expect("dark body slot");
+        assert_eq!(dark_inst.slots().len(), 3);
+        for (name, child) in dark_inst.slots() {
+            assert_eq!(dark_inst.slot(name), Some(child));
+            assert_ne!(inst.slot(name), Some(child));
+        }
         assert_eq!(w.get::<Tint>(dark_body).expect("dark initial tint"), Some(&Tint(0x11_22_33)));
 
         inst.free();
