@@ -104,7 +104,7 @@ using alloc: Alloc<'_>
             Some(b'0') => Some('\0'),
             Some(b'"') => Some('"'),
             Some(b'\'') => Some('\''),
-            _ => None,
+            Some(_) | None => None,
         };
         if let Some(c) = simple {
             out.try_push(c).map_err(ParseIn::Refused)?;
@@ -132,7 +132,7 @@ using alloc: Alloc<'_>
                 out.try_push(c).map_err(ParseIn::Refused)?;
                 i += 4 + close;
             }
-            _ => return Err(bad(i)),
+            Some(_) | None => return Err(bad(i)),
         }
     }
     Ok(())

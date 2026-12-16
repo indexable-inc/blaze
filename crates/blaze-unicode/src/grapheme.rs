@@ -70,28 +70,31 @@ impl<'a> Iterator for Graphemes<'a> {
         let mut end = self.rest.len();
         for (at, c) in chars {
             let after = break_of(c);
-            let joined = match (before, after) {
-                (Break::Cr, Break::Lf) => true,
-                (Break::Control | Break::Cr | Break::Lf, _) | (_, Break::Control | Break::Cr | Break::Lf) => false,
-                // GB6, GB7, GB8 (Hangul), GB9.
-                (Break::L, Break::L | Break::V | Break::Lv | Break::Lvt)
-                | (Break::Lv | Break::V, Break::V | Break::T)
-                | (Break::Lvt | Break::T, Break::T)
-                | (_, Break::Extend | Break::Zwj) => true,
-                (Break::Zwj, Break::Pictographic) => pictographic == Some(true),
-                (Break::Regional, Break::Regional) => regionals % 2 == 1,
-                _ => false,
+            // GB3–5 take precedence over GB9, including for a leading control.
+            let joined = match before {
+                Break::Cr => after == Break::Lf,
+                Break::Control | Break::Lf => false,
+                Break::Any | Break::Extend | Break::Pictographic | Break::Zwj | Break::Regional
+                | Break::L | Break::Lv | Break::Lvt | Break::V | Break::T => match after {
+                    Break::Extend | Break::Zwj => true,
+                    Break::L | Break::Lv | Break::Lvt => before == Break::L,
+                    Break::V => matches!(before, Break::L | Break::Lv | Break::V),
+                    Break::T => matches!(before, Break::Lv | Break::V | Break::Lvt | Break::T),
+                    Break::Pictographic => pictographic == Some(true),
+                    Break::Regional => regionals % 2 == 1,
+                    Break::Any | Break::Cr | Break::Lf | Break::Control => false,
+                },
             };
             if !joined {
                 end = at;
                 break;
             }
             regionals = if after == Break::Regional { regionals + 1 } else { 0 };
-            pictographic = match (after, pictographic) {
-                (Break::Pictographic, _) => Some(false),
-                (Break::Extend, Some(false)) => Some(false),
-                (Break::Zwj, Some(false)) => Some(true),
-                _ => None,
+            pictographic = match after {
+                Break::Pictographic => Some(false),
+                Break::Extend | Break::Zwj => (pictographic == Some(false)).then_some(after == Break::Zwj),
+                Break::Any | Break::Cr | Break::Lf | Break::Control | Break::Regional
+                | Break::L | Break::V | Break::T | Break::Lv | Break::Lvt => None,
             };
             before = after;
         }

@@ -114,6 +114,8 @@ impl<'a> Tokens<'a> {
     /// and inside the table, each context in the table and each parent before its child, each
     /// origin one [`Origin`] writes, no joined bit past the last token, each group inside the
     /// tokens and in order. A buffer that fails is refused with the column and entry.
+    /// Hygiene chains, visible delimiters and invisible groups are each limited
+    /// independently to 1024 levels.
     pub fn open(buffer: &'a [u8]) -> Result<Tokens<'a>, OpenError> {
         let root = open_as::<TokensRoot>(buffer, TOKENS_SCHEMA)?;
         let padded = root.words.follow(buffer)?;
@@ -154,7 +156,7 @@ impl<'a> Tokens<'a> {
         for (k, &next) in lexeme_ends.iter().enumerate() {
             let next = at(next);
             let what = if next < end {
-                Some("a lexeme that ends before the one before it")
+                Some("a reversed lexeme")
             } else if next > lexeme_bytes.len() {
                 Some("a lexeme past the lexeme bytes")
             } else if !lexeme_bytes.is_char_boundary(next) {
@@ -187,6 +189,13 @@ impl<'a> Tokens<'a> {
             if let Some(what) = node.refused(j) {
                 return Err(OpenError::Invalid { column: Column::Nodes, row: wide(j), what });
             }
+            if !crate::form::fits_mark_depth(Ctx::from_raw(node.parent), &nodes[..j]) {
+                return Err(OpenError::Invalid {
+                    column: Column::Nodes,
+                    row: wide(j),
+                    what: "a hygiene chain exceeds 1024 marks",
+                });
+            }
         }
 
         // The next lexeme number a token may introduce: first-seen order.
@@ -215,7 +224,16 @@ impl<'a> Tokens<'a> {
                         what: "a lexeme numbered before its first use: lexemes are in first-seen order",
                     });
                 }
-                (true, index) => fresh = fresh.max(index + 1),
+                (true, index) => {
+                    if kind != SyntaxKind::ERROR && lexeme_span(lexeme_ends, at(index)).is_empty() {
+                        return Err(OpenError::Invalid {
+                            column: Column::Lexemes,
+                            row,
+                            what: "empty spelling for a non-error token",
+                        });
+                    }
+                    fresh = fresh.max(index + 1);
+                }
                 (false, NO_LEXEME) => {}
                 (false, _) => {
                     return Err(OpenError::Invalid {
@@ -240,6 +258,9 @@ impl<'a> Tokens<'a> {
                 });
             }
         }
+        crate::form::check_delimiters(&padded[..n]).map_err(|(token, what)| OpenError::Invalid {
+            column: Column::Words, row: u64::from(token), what,
+        })?;
         if fresh != lexemes {
             return Err(OpenError::Invalid {
                 column: Column::LexemeEnds,
@@ -286,6 +307,10 @@ impl<'a> Tokens<'a> {
             }
             last = Some(group);
         }
+
+        crate::form::check_groups(groups).map_err(|(row, what)| OpenError::Invalid {
+            column: Column::Groups, row: u64::from(row), what,
+        })?;
 
         Ok(Tokens {
             padded,
@@ -423,13 +448,13 @@ impl<'a> Tokens<'a> {
         Ctx::from_raw(self.ctxs[i])
     }
 
-    /// The node `ctx` names; `None` for a root.
+    /// The node `ctx` names; `None` for a root or a node outside this table.
     pub fn node(self, ctx: Ctx) -> Option<CtxNode> {
-        ctx.node().map(|index| self.nodes[at(index)].node())
+        self.nodes.get(at(ctx.node()?)).map(|row| row.node())
     }
 
     /// The record's context table, in order.
-    pub fn nodes(self) -> impl Iterator<Item = CtxNode> + use<'a> {
+    pub fn nodes(self) -> impl Iterator<Item = CtxNode> + 'a {
         self.nodes.iter().map(|row| row.node())
     }
 
@@ -455,7 +480,7 @@ impl<'a> Tokens<'a> {
     }
 
     /// The invisible groups wholly inside the view, as ranges of it, outer first.
-    pub fn groups(self) -> impl Iterator<Item = TokenRange> + use<'a> {
+    pub fn groups(self) -> impl Iterator<Item = TokenRange> + 'a {
         let start = self.offset;
         let end = self.offset + self.len;
         let first = self.groups.partition_point(|group| at(group.start) < start);

@@ -33,8 +33,6 @@ use blaze_own::cap::String as CapString;
 use blaze_own::cap::Vec as CapVec;
 
 use crate::guarded::{Scratch, format_into, format_scratch, guard};
-#[cfg(feature = "runtime")]
-use crate::guarded::Guarded;
 
 #[cfg(feature = "runtime")]
 #[derive(Clone, Copy)]
@@ -184,30 +182,23 @@ impl<'l, 'a, A: core::alloc::Allocator + Copy> LockedPackages<'l, 'a, A> {
         let alloc = self.alloc;
         let scratch = blaze_own::Erased::new(alloc);
         let seen = with alloc = scratch.handle() {
-            let mut seen = crate::guarded::Scratch::with_capacity(lock.packages.len());
-            seen.resize(lock.packages.len(), false);
-            if let Some(slot) = seen.get_mut(root.index()) {
-                *slot = true;
-            }
+            let mut seen = blaze_own::BTreeSet::new_in(self.alloc);
+            seen.insert(root);
             let mut stack = crate::guarded::Scratch::new();
             stack.push(root);
             while let Some(at) = stack.pop() {
-                for dep in lock.package(at).deps.iter() {
-                    if let Some(slot) = seen.get_mut(dep.index())
-                        && !*slot
-                    {
-                        *slot = true;
+                let Some(package) = lock.packages.get(at.index()) else {
+                    return Ok(Err(ClosureError::NotLocked { name: format!("lock index {}", at.index()), version: String::new() }));
+                };
+                for dep in package.deps.iter() {
+                    if seen.insert(*dep) {
                         stack.push(*dep);
                     }
                 }
             }
             seen
         };
-        let deps = seen
-            .iter()
-            .enumerate()
-            .filter_map(|(at, &hit)| hit.then(|| u32::try_from(at).ok().map(blaze_manifest::lock::LockId)).flatten());
-        match self.closure_of_packages(root, deps, path_pin, alloc)? {
+        match self.closure_of_packages(root, seen, path_pin, alloc)? {
             Ok(hex) => Ok(Ok(hex.as_str().to_owned())),
             Err(err) => Ok(Err(err)),
         }
@@ -228,27 +219,27 @@ impl<'l, 'a, A: core::alloc::Allocator + Copy> LockedPackages<'l, 'a, A> {
         let scratch = blaze_own::Erased::new(alloc);
         let scratch_alloc = scratch.handle();
         let digest = with alloc = scratch_alloc {
-            let mut seen = Scratch::with_capacity(lock.packages.len());
-            seen.resize(lock.packages.len(), false);
-            for dep in dep_packages {
-                if let Some(slot) = seen.get_mut(dep.index()) {
-                    *slot = true;
-                }
-            }
+            // Preserve lock order for path_pin without scanning unrelated packages.
+            let mut deps = Scratch::new();
+            deps.extend_from_iter(dep_packages);
+            deps.sort_unstable();
+            deps.dedup();
             let mut lines = Scratch::new();
             let mut version = guard(CapString::new(), scratch_alloc);
             let mut owned_path_pin = guard(CapString::new(), scratch_alloc);
-            for (at, package) in lock.packages.iter().enumerate() {
-                if !seen.get(at).copied().unwrap_or(false) || at == root.index() {
+            for &id in deps.iter() {
+                if id == root {
                     continue;
                 }
+                let Some(package) = lock.packages.get(id.index()) else {
+                    return Ok(Err(ClosureError::NotLocked { name: format!("lock index {}", id.index()), version: String::new() }));
+                };
                 // A parsed semver displays as the lock writes it.
                 version.0.clear();
                 format_into(&mut version.0, format_args!("{}", package.version));
                 let pin: &str = match (&package.checksum, &package.source) {
                     (Checksum::Sha256(sum), _) => sum.as_str(),
                     (Checksum::Absent, LockSource::Path) => {
-                        let Some(id) = u32::try_from(at).ok().map(blaze_manifest::lock::LockId) else { continue };
                         match path_pin(id)? {
                             Some(files_sha256) => {
                                 owned_path_pin.0.clear();
@@ -290,7 +281,7 @@ fn display_eq(value: &impl core::fmt::Display, expected: &str) -> bool {
     impl core::fmt::Write for EqWriter<'_> {
         fn write_str(&mut self, s: &str) -> core::fmt::Result {
             let bytes = s.as_bytes();
-            if self.ok && let Some(tail) = self.rest.strip_prefix(bytes) {
+            if let Some(tail) = self.rest.strip_prefix(bytes) {
                 self.rest = tail;
             } else {
                 self.ok = false;
@@ -597,6 +588,10 @@ pub fn deps_with_unit_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::All
 ) -> Result<blaze_own::String<A>, ClosureError> {
     let scratch = blaze_own::Erased::new(alloc);
     let scratch_alloc = scratch.handle();
+    let Some(root_pkg) = lock.packages.get(package.index()) else {
+        return Err(ClosureError::NotLocked { name: format!("lock index {}", package.index()), version: String::new() });
+    };
+    let mut path_cache = blaze_own::BTreeMap::new_in(alloc);
     let digest = with alloc = scratch_alloc {
         let mut want_feats = Scratch::with_capacity(features.len());
         want_feats.extend_from_iter(features.iter().map(|f| f.as_ref()));
@@ -630,7 +625,6 @@ pub fn deps_with_unit_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::All
             None
         };
         let missing_root = || {
-            let root_pkg = lock.package(package);
             let version = format_scratch(scratch_alloc, format_args!("{}", root_pkg.version));
             ClosureError::ProcMacroRootMissing {
                 name: root_pkg.name.as_str().to_owned(),
@@ -646,39 +640,42 @@ pub fn deps_with_unit_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::All
         let mut stack = Scratch::new();
         let push_deps = |u: &blaze_unit_graph::Unit<'_>,
                          visited: &mut [bool],
-                         stack: &mut CapVec<usize>| {
+                         stack: &mut CapVec<usize>| -> Result<(), ClosureError> {
             with alloc = scratch_alloc {
                 for dep in u.deps.iter() {
                     let didx = dep.unit.index();
-                    if unit_graph
-                        .units
-                        .get(didx)
-                        .is_some_and(|du| matches!(du.kind, blaze_unit_graph::UnitKind::Lib | blaze_unit_graph::UnitKind::ProcMacro))
-                        && let Some(slot) = visited.get_mut(didx)
-                        && !*slot
+                    let du = unit_graph.units.get(didx).ok_or_else(missing_root)?;
+                    if matches!(du.kind, blaze_unit_graph::UnitKind::Lib | blaze_unit_graph::UnitKind::ProcMacro)
+                        && !visited[didx]
                     {
-                        *slot = true;
+                        visited[didx] = true;
                         stack.push(didx);
                     }
                 }
             }
+            Ok(())
         };
         // Both matches carry an index from enumerating this same immutable graph.
         let root_u = &unit_graph.units[root_idx];
         visited[root_idx] = true;
-        let mut path_cache: Scratch<'_, Option<Guarded<'_, CapString>>> =
-            Scratch::with_capacity(lock.packages.len());
-        for _ in 0..lock.packages.len() {
-            path_cache.push(None);
-        }
         let mut rows = Scratch::new();
         // PackageEdition has two independent inputs to compilation. Preserve both even
         // when a Blaze edition shares its Rust syntax year with another edition.
-        let append_edition = |row: &mut CapString, unit: &blaze_unit_graph::Unit<'_>| {
+        let append_inputs = |row: &mut CapString, unit: &blaze_unit_graph::Unit<'_>| {
             with alloc = scratch_alloc {
                 format_into(row, format_args!("{}", unit.edition.syntax));
                 if let Some(blaze) = unit.edition.blaze {
                     format_into(row, format_args!("/{blaze}"));
+                }
+                // Graph cfg atoms are sorted. Length-prefix each name and value,
+                // distinguishing a bare flag from a key with an empty value.
+                for atom in unit.cfg.iter() {
+                    let name = atom.name.as_str();
+                    format_into(row, format_args!(" cfg:{}:{name}", name.len()));
+                    if let Some(value) = &atom.value {
+                        let value = value.as_str();
+                        format_into(row, format_args!("={}:{value}", value.len()));
+                    }
                 }
             }
         };
@@ -686,17 +683,22 @@ pub fn deps_with_unit_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::All
         // Bind its edition to every owner even when its dependencies were visited already.
         let visit_unit = |row: &mut CapString, u: &blaze_unit_graph::Unit<'_>,
                           visited: &mut [bool], stack: &mut CapVec<usize>| -> Result<(), ClosureError> {
-            append_edition(row, u);
-            push_deps(u, visited, stack);
+            append_inputs(row, u);
+            push_deps(u, visited, stack)?;
             if let Some(id) = u.build_script {
                 let script = unit_graph.units.get(id.index()).ok_or_else(missing_root)?;
                 with alloc = scratch_alloc {
                     row.push_str(" build-script-edition:");
                 }
-                append_edition(row, script);
+                append_inputs(row, script);
+                with alloc = scratch_alloc {
+                    for feature in sorted_unit_features(script).iter() {
+                        format_into(row, format_args!(" script-feature:{}:{feature}", feature.len()));
+                    }
+                }
                 if !visited[id.index()] {
                     visited[id.index()] = true;
-                    push_deps(script, visited, stack);
+                    push_deps(script, visited, stack)?;
                 }
             }
             Ok(())
@@ -716,13 +718,16 @@ pub fn deps_with_unit_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::All
             rows.push(row);
         }
         while let Some(idx) = stack.pop() {
-            let Some(u) = unit_graph.units.get(idx) else { continue };
+            let u = unit_graph.units.get(idx).ok_or_else(missing_root)?;
             let ufeats = sorted_unit_features(u);
+            use blaze_unit_graph::UnitKind;
             let kind_word = match u.kind {
-                blaze_unit_graph::UnitKind::ProcMacro => "proc-macro",
-                _ => "lib",
+                UnitKind::ProcMacro => "proc-macro",
+                UnitKind::Lib => "lib",
+                UnitKind::Bin(_) | UnitKind::BuildScript | UnitKind::Test { .. }
+                | UnitKind::IntegrationTest(_) | UnitKind::Example(_) | UnitKind::Bench(_) => return Err(missing_root()),
             };
-            let pkg = lock.package(u.package);
+            let pkg = lock.packages.get(u.package.index()).ok_or_else(missing_root)?;
             let mut row = format_scratch(scratch_alloc, format_args!("{} {} {} edition:", u.name.as_str(), u.version.as_str(), kind_word));
             visit_unit(&mut row.0, u, &mut visited, &mut stack)?;
             row.0.push(' ');
@@ -731,17 +736,10 @@ pub fn deps_with_unit_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::All
                     format_into(&mut row.0, format_args!("checksum:{} {}", sum.as_str(), pkg.source_text.as_str()));
                 }
                 (Checksum::Absent, LockSource::Path) => {
-                    let cached = match path_cache.get_mut(u.package.index()) {
-                        Some(Some(hex)) => Some(hex.0.as_str()),
-                        Some(slot @ None) => match path_files(u.package) {
-                            Some(hex) => Some(slot.insert(guard(CapString::from_str(hex.as_ref()), scratch_alloc)).0.as_str()),
-                            None => None,
-                        },
-                        None => None,
-                    };
-                    match cached {
+                    let cached = path_cache.entry(u.package).or_insert_with(|| path_files(u.package));
+                    match cached.as_ref() {
                         Some(hex) => {
-                            format_into(&mut row.0, format_args!("files:{hex}"));
+                            format_into(&mut row.0, format_args!("files:{}", hex.as_ref()));
                         }
                         None => {
                             let version = format_scratch(scratch_alloc, format_args!("{}", pkg.version));
@@ -1045,12 +1043,12 @@ pub fn read_module_by_key(store: &Path, key: String, name: &str, version: &str) 
     for line in text("macros")?.lines() {
         let bad = || ModuleError::Macros { key: key.clone(), line: line.to_owned() };
         let mut parts = line.split(' ');
-        let index = parts.next().and_then(|it| it.parse().ok()).ok_or_else(bad)?;
+        let index = parts.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
         let kind = match parts.next() {
             Some("derive") => ProcKind::Derive,
             Some("attr") => ProcKind::Attr,
             Some("bang") => ProcKind::FnLike,
-            _ => return Err(bad()),
+            Some(_) | None => return Err(bad()),
         };
         let macro_name = parts.next().filter(|it| !it.is_empty()).ok_or_else(bad)?.to_owned();
         let helpers = parts.next().unwrap_or("").split(',').filter(|it| !it.is_empty()).map(str::to_owned).collect();
@@ -1262,6 +1260,11 @@ mod header_tests {
         graph.units[1].features.push(blaze_unit_graph::Text::from_str_in("extra_feat", alloc));
         let d_on = deps_with_unit_features("same-lock-closure", &lock, &graph, LockId(0), &[] as &[&str], |_| None::<&str>, alloc).expect("d_on");
         assert_ne!(d_on.as_str(), d_off.as_str(), "proc-macro deps digest must change when a dep feature toggles");
+        graph.units[1].cfg.push(blaze_unit_graph::CfgAtom::flag("debug_assertions", alloc));
+        let changed = deps_with_unit_features("same-lock-closure", &lock, &graph, LockId(0), &[] as &[&str], |_| None::<&str>, alloc).expect("cfg");
+        assert_ne!(changed.as_str(), d_on.as_str());
+        graph.units[0].deps[0].unit = blaze_unit_graph::UnitId(u32::MAX);
+        assert!(deps_with_unit_features("same-lock-closure", &lock, &graph, LockId(0), &[] as &[&str], |_| None::<&str>, alloc).is_err());
     }
 
     #[cfg(feature = "runtime")]

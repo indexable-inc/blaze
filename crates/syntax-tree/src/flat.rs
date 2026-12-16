@@ -40,7 +40,7 @@
 //! asked for, not while the tree is built: an edit would make every ancestor's again, the
 //! root's the whole file.
 
-#[allow(unsafe_code)]
+#[expect(unsafe_code, reason = "packed columns require aligned raw storage")]
 mod block;
 mod budget;
 mod image;
@@ -51,7 +51,13 @@ use core::{
     hash::{Hash, Hasher},
     sync::atomic::{AtomicU64, Ordering},
 };
-use std::sync::{Arc, OnceLock};
+use std::{
+    boxed::Box,
+    string::String,
+    sync::{Arc, OnceLock},
+    thread_local,
+    vec::Vec,
+};
 
 use blaze_ids::{
     bits::{rank_in, BitSlice, BitSliceMut},
@@ -1151,7 +1157,7 @@ impl FlatTree {
         loop {
             match self.parent(up) {
                 Some(it) if it != parent => up = it,
-                _ => return up,
+                Some(_) | None => return up,
             }
             if at < self.end(across) {
                 return across;
@@ -1370,7 +1376,7 @@ impl FlatTree {
             match (top.cut, top.hash) {
                 (true, _) if keeps(offset - top.start, size) => kept.push((top.new, 0)),
                 (false, Some(hash)) => kept.push((top.new, hash)),
-                _ => {}
+                (true, _) | (false, None) => {}
             }
         }
 
@@ -1455,7 +1461,7 @@ impl FlatTree {
     /// start, and the rest of the root's text is as it was around it. Lazy nodes outside `at`
     /// stay lazy and those of `with` come along; the parts already parsed of either are kept,
     /// moved to `source` (their text did not change, only where it is). A tree has one
-    /// expander, so when both keep lazy nodes they must have the same `data`.
+    /// expander, so when both keep lazy nodes they must share its function and `data`.
     pub fn replace_subtree(&self, at: u32, with: &FlatTree, source: Text) -> FlatTree {
         self.splice_all(&[(at, Splice::Subtree(with))], source)
     }
@@ -1480,7 +1486,12 @@ impl FlatTree {
             "the new text, of {} bytes, is not the root's after the splices, to byte {root_end}",
             source.len(),
         );
-        debug_assert!(
+        assert!(
+            source.is_char_boundary(usize::from(self.range(0).start()))
+                && source.is_char_boundary(root_end as usize),
+            "the spliced root splits a UTF-8 character",
+        );
+        assert!(
             self.spliced_text(&buffers.splicing.placed, splices, &source),
             "the new text is not the old one with the splices given made",
         );
@@ -1738,7 +1749,7 @@ impl FlatTree {
         let (placed, far, big) = (&placed[..], &mut packer.far, &mut packer.big);
         let subtree = move |g: usize| match splices.get(g) {
             Some(&(_, Splice::Subtree(with))) => Some(with),
-            _ => None,
+            Some(&(_, Splice::Token(_))) | None => None,
         };
         let gaps = move |g: usize| self.gap_of(placed, g);
         let splices_and_gaps = move || 0..=placed.len();
@@ -1807,8 +1818,8 @@ impl FlatTree {
             let theirs =
                 subtree(g).and_then(|with| with.lazy.as_ref()).filter(|it| !it.nodes.is_empty());
             match (expander, theirs) {
-                (Some((_, data)), Some(theirs)) => assert_eq!(
-                    data, theirs.data,
+                (Some((expand, data)), Some(theirs)) => assert!(
+                    data == theirs.data && core::ptr::fn_addr_eq(expand, theirs.expand),
                     "a tree's lazy nodes and those replacing element {} have different expanders",
                     it.lo,
                 ),
@@ -1959,7 +1970,9 @@ impl FlatTree {
     fn slot(&self, at: u32) -> &OnceLock<Part> {
         let lazy = match (self.is_lazy(at), &self.lazy) {
             (true, Some(lazy)) => lazy,
-            _ => panic!("element {at} ({:?}) is not a lazy node", self.kind(at)),
+            (false, _) | (true, None) => {
+                panic!("element {at} ({:?}) is not a lazy node", self.kind(at))
+            }
         };
         lazy.slot(at)
     }
@@ -2005,9 +2018,13 @@ impl FlatTree {
              the tree's source without lazy nodes: its root is a {:?} at {root:?}",
             part.kind(0),
         );
-        if let Some((error, _)) = errors.iter().find(|it| !range.contains_range(it.0)) {
+        if let Some((error, _)) = errors.iter().find(|it| {
+            !range.contains_range(it.0)
+                || !self.source.is_char_boundary(usize::from(it.0.start()))
+                || !self.source.is_char_boundary(usize::from(it.0.end()))
+        }) {
             panic!(
-                "the part of the lazy {kind:?} at {range:?} has an error outside it, at {error:?}"
+                "the part of the lazy {kind:?} at {range:?} has an invalid error range {error:?}"
             );
         }
         // alloc: once per lazy node, when its part is first parsed; shared by its cursors
@@ -2156,7 +2173,7 @@ impl FlatTreeBuilder {
 
     pub fn token(&mut self, kind: SyntaxKind, text: &str) {
         assert!(!self.open.is_empty(), "a token outside every node");
-        let end = self.offset() + text.len();
+        let end = self.offset().checked_add(text.len()).expect("token end overflow");
         assert!(end <= u32::MAX as usize, "a text of 4 GiB or more");
         if let Some(source) = &self.source {
             // A token that is a slice of the source at the next byte is those bytes: only a
@@ -2181,9 +2198,10 @@ impl FlatTreeBuilder {
     #[inline(always)]
     pub fn token_sourced(&mut self, kind: SyntaxKind, len: u32) {
         assert!(!self.open.is_empty(), "a token outside every node");
-        debug_assert!(self.source.is_some(), "token_sourced requires a sourced builder");
-        let end = self.next + len as usize;
+        let source = self.source.as_ref().expect("token_sourced requires a sourced builder");
+        let end = self.next.checked_add(len as usize).expect("token end overflow");
         assert!(end <= self.end, "token of {len} bytes at {} runs past {}", self.next, self.end);
+        assert!(source.is_char_boundary(end), "token ends inside a UTF-8 character at {end}");
         self.push(kind, TOKEN, len);
         self.next = end;
     }
@@ -2194,7 +2212,7 @@ impl FlatTreeBuilder {
     #[inline]
     pub fn lazy(&mut self, kind: SyntaxKind, len: u32) {
         assert!(!self.open.is_empty() || self.packer.words.is_empty(), "a tree has one root");
-        let end = self.next + len as usize;
+        let end = self.next.checked_add(len as usize).expect("lazy node end overflow");
         match &self.source {
             None => panic!("a lazy {kind:?} in a tree built without a source"),
             Some(source) => assert!(
@@ -2352,13 +2370,19 @@ impl FlatTreeSink {
 #[cfg(test)]
 mod tests {
     use std::{
+        borrow::ToOwned,
+        boxed::Box,
         collections::{hash_map::DefaultHasher, BTreeMap},
+        format,
         hash::{Hash, Hasher},
         ops::Range,
+        string::{String, ToString},
         sync::{
             atomic::{AtomicU32, AtomicUsize, Ordering},
             Arc, Barrier,
         },
+        vec,
+        vec::Vec,
     };
 
     use blaze_ids::rng::SplitMix64;
@@ -2588,36 +2612,22 @@ mod tests {
         }
 
         fn first_token(&self, at: usize) -> Option<usize> {
-            match self.is_token(at) {
-                true => Some(at),
-                false => self.first_token(*self.elements[at].children.first()?),
-            }
+            (at..self.elements[at].end).find(|&it| self.is_token(it))
         }
 
         fn last_token(&self, at: usize) -> Option<usize> {
-            match self.is_token(at) {
-                true => Some(at),
-                false => self.last_token(*self.elements[at].children.last()?),
-            }
+            (at..self.elements[at].end).rev().find(|&it| self.is_token(it))
         }
 
         fn ancestors(&self, from: Option<usize>) -> impl Iterator<Item = usize> + '_ {
             core::iter::successors(from, |&it| self.elements[it].parent)
         }
 
-        /// The token after (`next`) or before a token, its first or last token of the first
-        /// sibling or token there is, its own or an ancestor's.
+        /// Adjacent tokens in preorder, ignoring any intervening empty nodes.
         fn token(&self, at: usize, next: bool) -> Option<usize> {
-            let edge = |it| match next {
-                true => self.first_token(it),
-                false => self.last_token(it),
-            };
-            match self.sibling(at, next) {
-                Some(it) => edge(it),
-                None => self
-                    .ancestors(self.elements[at].parent)
-                    .find_map(|it| self.sibling(it, next))
-                    .and_then(edge),
+            match next {
+                true => (at + 1..self.elements.len()).find(|&it| self.is_token(it)),
+                false => (0..at).rev().find(|&it| self.is_token(it)),
             }
         }
 
@@ -3271,7 +3281,7 @@ mod tests {
     fn count(shape: &Shape) -> u32 {
         match shape {
             Shape::Node(_, children, None) => 1 + children.iter().map(count).sum::<u32>(),
-            _ => 1,
+            Shape::Node(_, _, Some(_)) | Shape::Token(..) => 1,
         }
     }
 
@@ -3288,7 +3298,7 @@ mod tests {
                 let children = children.iter().map(|it| replaced(it, at, with, next)).collect();
                 Shape::Node(*kind, children, None)
             }
-            _ => shape.clone(),
+            Shape::Node(_, _, Some(_)) | Shape::Token(..) => shape.clone(),
         }
     }
 

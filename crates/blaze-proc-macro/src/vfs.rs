@@ -223,7 +223,7 @@ pub(crate) fn opened<T>(slots: &mut [Option<T>], fd: u32) -> Option<&mut T> {
 }
 
 pub(crate) fn read_bytes(bytes: &[u8], pos: &mut u64, into: &mut [u8]) -> Answer<usize> {
-    let at = (*pos as usize).min(bytes.len());
+    let at = (*pos).min(bytes.len() as u64) as usize;
     let n = into.len().min(bytes.len() - at);
     into[..n].copy_from_slice(&bytes[at..at + n]);
     *pos += n as u64;
@@ -284,15 +284,11 @@ pub(crate) use sandbox_methods;
 pub(crate) fn pack_dir_words(entries: &[(Vec<u8>, Filetype)]) -> Vec<u8> {
     let mut out = Vec::new();
     for (name, _) in entries {
-        if let Ok(text) = core::str::from_utf8(name)
-            && !text.is_empty()
-            && text != "."
-            && text != ".."
-            && !text.contains('/')
-            && !text.contains('\0')
-        {
-            out.extend_from_slice(text.as_bytes());
-            out.push(0);
+        if let Ok(text) = core::str::from_utf8(name) {
+            if !text.is_empty() && text != "." && text != ".." && !text.contains('/') && !text.contains('\0') {
+                out.extend_from_slice(text.as_bytes());
+                out.push(0);
+            }
         }
     }
     out

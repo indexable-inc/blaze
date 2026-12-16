@@ -101,13 +101,6 @@ macro_rules! rustc_attr {
     };
 }
 
-#[allow(unused_macros)]
-macro_rules! experimental {
-    ($attr:ident) => {
-        concat!("the `#[", stringify!($attr), "]` attribute is an experimental feature")
-    };
-}
-
 /// Every built-in attribute, as rustc writes its table: calls `$callback!` with the rows, each
 /// `ungated!(name, ..)`, `gated!(name, ..)`, `rustc_attr!(name, ..)` or
 /// `rustc_attr!(TEST, name, ..)`, separated by commas. [`INERT_ATTRIBUTES`] is these rows in

@@ -8,6 +8,7 @@
 //! `blaze_build_script::cx::ScriptCx` for `env!("OUT_DIR")` and `include!`.
 
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -124,7 +125,15 @@ impl UnitScriptError {
         match self {
             UnitScriptError::Lookup(_) | UnitScriptError::ReadModule { .. } => true,
             UnitScriptError::Native(err) => err.is_host_environment_failure(),
-            _ => false,
+            UnitScriptError::NotAScript { .. }
+            | UnitScriptError::ServesNothing { .. }
+            | UnitScriptError::NoModule { .. }
+            | UnitScriptError::NoFiles { .. }
+            | UnitScriptError::Script(_)
+            | UnitScriptError::Dependency { .. }
+            | UnitScriptError::LinksCycle { .. }
+            | UnitScriptError::DepView { .. }
+            | UnitScriptError::NativeOnSide { .. } => false,
         }
     }
 }
@@ -146,7 +155,7 @@ impl core::fmt::Display for UnitScriptError {
             UnitScriptError::Script(error) => write!(f, "{error}"),
             UnitScriptError::Dependency { package, dependency, links } => write!(
                 f,
-                "the build script of {package} needs the metadata of {dependency} (`links = \"{links}\"`, its DEP_* variables), whose build script gave no outputs"
+                "the build script of {package} needs the metadata of {dependency} (`links = \"{links}\"`, its DEP_* variables), whose build script gave no matching, unique record"
             ),
             UnitScriptError::LinksCycle { package } => write!(f, "the build script of {package} is in a cycle of `links` metadata"),
             UnitScriptError::Native(error) => write!(f, "{error}"),
@@ -334,19 +343,18 @@ impl<'g, 'u> ScriptClosureSource<'g, 'u> {
     }
 }
 
-fn push_unit_deps(active_graph: &UnitGraph<'_>, u: &Unit<'_>, visited: &mut [bool], stack: &mut CapVec<UnitId>) using alloc: Alloc<'_> {
+fn push_unit_deps(active_graph: &UnitGraph<'_>, u: &Unit<'_>, visited: &mut [bool], stack: &mut CapVec<(UnitId, &'static str)>) using alloc: Alloc<'_> {
     for dep in u.deps.iter() {
         let idx = dep.unit.index();
-        if !active_graph
-            .units
-            .get(idx)
-            .is_some_and(|du| matches!(du.kind, UnitKind::Lib | UnitKind::ProcMacro))
-        {
-            continue;
-        }
         if let Some(slot) = visited.get_mut(idx).filter(|slot| !**slot) {
+            let kind_word = match active_graph.units[idx].kind {
+                UnitKind::Lib => "lib",
+                UnitKind::ProcMacro => "proc-macro",
+                UnitKind::Bin(_) | UnitKind::BuildScript | UnitKind::Test { .. }
+                | UnitKind::IntegrationTest(_) | UnitKind::Example(_) | UnitKind::Bench(_) => continue,
+            };
             *slot = true;
-            stack.push(dep.unit);
+            stack.push((dep.unit, kind_word));
         }
     }
 }
@@ -513,8 +521,8 @@ fn script_deps_digest_inner<'a, S: AsRef<str>, E>(
             }
             lines.push(row);
         }
-        while let Some(uid) = stack.pop() {
-            let Some(u) = active_graph.units.get(uid.index()) else { continue };
+        while let Some((uid, kind_word)) = stack.pop() {
+            let u = &active_graph.units[uid.index()];
             let pkg = package(u.package)?;
             push_unit_deps(active_graph, u, &mut visited, &mut stack);
             if let Some(dep_bs) = u.build_script {
@@ -529,10 +537,6 @@ fn script_deps_digest_inner<'a, S: AsRef<str>, E>(
                 enqueue_package(u.package, &mut lock_seen, &mut lock_stack)?;
             }
             let feats = sorted_unit_features(u);
-            let kind_word = match u.kind {
-                UnitKind::ProcMacro => "proc-macro",
-                _ => "lib",
-            };
             let mut row = format_scratch(scratch_alloc, format_args!("{} {} {} ", u.name.as_str(), u.version.as_str(), kind_word));
             for (i, f) in feats.iter().enumerate() {
                 if i > 0 {
@@ -542,7 +546,7 @@ fn script_deps_digest_inner<'a, S: AsRef<str>, E>(
             }
             row.0.push(' ');
             match (&pkg.checksum, &pkg.source) {
-                (Checksum::Sha256(sum), _) => {
+                (Checksum::Sha256(sum), LockSource::Path | LockSource::Git { .. } | LockSource::Registry { .. }) => {
                     format_into(&mut row.0, format_args!("checksum:{} {}", sum.as_str(), pkg.source_text.as_str()));
                 }
                 (Checksum::Absent, LockSource::Path) => write_path_pin_cached(&mut path_cache, &mut path_files, &mut row.0, u.package)?,
@@ -564,7 +568,7 @@ fn script_deps_digest_inner<'a, S: AsRef<str>, E>(
             }
             let mut row = format_scratch(scratch_alloc, format_args!("lock {} {} ", pkg.name.as_str(), pkg.version));
             match (&pkg.checksum, &pkg.source) {
-                (Checksum::Sha256(sum), _) => {
+                (Checksum::Sha256(sum), LockSource::Path | LockSource::Git { .. } | LockSource::Registry { .. }) => {
                     format_into(&mut row.0, format_args!("checksum:{}", sum.as_str()));
                 }
                 // When `wasm_graph` was supplied for a wasm script but lacked an exact side-and-feature
@@ -633,13 +637,51 @@ fn script_modules(
     file: &Path,
     explicit_path_anchor: bool,
     text: &str,
-    mut visit: impl FnMut(&Path, bool) -> std::io::Result<()>,
+    mut visit: impl FnMut(&Path, Option<bool>) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let parent = file.parent().expect("a package-relative script file");
     let stem = file.file_stem().expect("a script file has a stem");
     let module_dir = if explicit_path_anchor || stem == "mod" { parent.to_owned() } else { parent.join(stem) };
     let tokens: Vec<&str> = crate::server::source_tokens(text).collect();
     let mut rest = tokens.as_slice();
+    // Includes can occur inside other macro arguments (e.g. println!).
+    // Scan them once, independently of the declaration walk below.
+    while !rest.is_empty() {
+        match rest {
+            ["stringify" | "r#stringify", "!", "(" | "[" | "{", more @ ..] => rest = script_group(more).1,
+            [kind, "!", "(" | "[" | "{", more @ ..]
+                if matches!(kind.strip_prefix("r#").unwrap_or(*kind), "include" | "include_str" | "include_bytes") =>
+            {
+                let (args, tail) = script_group(more);
+                let args = args.strip_suffix(&[","]).unwrap_or(args);
+                let unresolved = || std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("cannot resolve {kind}! path in {}", file.display()),
+                );
+                let (literal, manifest) = match args {
+                    [literal] => (*literal, false),
+                    ["concat", "!", "(", "env", "!", "(", "\"CARGO_MANIFEST_DIR\"", ")", ",", literal, ")"]
+                    | ["concat", "!", "(", "env", "!", "(", "\"CARGO_MANIFEST_DIR\"", ")", ",", literal, ",", ")"] => (*literal, true),
+                    _ => return Err(unresolved()),
+                };
+                let mut decoded = String::new();
+                if !blaze_expand::decode_str_literal(literal, |ch| decoded.push(ch)) {
+                    return Err(unresolved());
+                }
+                let path = if manifest {
+                    PathBuf::from(decoded.strip_prefix('/').ok_or_else(unresolved)?)
+                } else {
+                    parent.join(decoded)
+                };
+                // Only include! can introduce more declarations. A data file
+                // can contain arbitrary bytes, including invalid UTF-8.
+                visit(&path, matches!(*kind, "include" | "r#include").then_some(true))?;
+                rest = tail;
+            }
+            _ => rest = &rest[1..],
+        }
+    }
+    rest = tokens.as_slice();
     let mut paths = Vec::new();
     let mut use_default = true;
     let mut dirs = vec![module_dir];
@@ -684,6 +726,12 @@ fn script_modules(
             ["pub", more @ ..] => rest = more,
             ["mod", name, ";" | "{", more @ ..] => {
                 let name = name.strip_prefix("r#").unwrap_or(*name);
+                // A chain of cfg_attr(path) can double the candidate set
+                // at every level. Refuse an unbounded cross product.
+                if dirs.len().saturating_mul(paths.len() + usize::from(use_default)) > 4096 {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
+                        format!("too many conditional module paths in {}", file.display())));
+                }
                 let mut children = Vec::new();
                 for literal in paths.drain(..) {
                     let mut decoded = String::new();
@@ -695,7 +743,7 @@ fn script_modules(
                         if rest[2] == "{" {
                             children.push(base.join(&decoded));
                         } else {
-                            visit(&base.join(&decoded), true)?;
+                            visit(&base.join(&decoded), Some(true))?;
                         }
                     }
                 }
@@ -708,8 +756,8 @@ fn script_modules(
                             for base in std::iter::once(dir.as_path()).chain(sibling) {
                                 let child = base.join(name);
                                 for ext in ["rs", "bl"] {
-                                    visit(&child.with_extension(ext), false)?;
-                                    visit(&child.join("mod").with_extension(ext), false)?;
+                                    visit(&child.with_extension(ext), Some(false))?;
+                                    visit(&child.join("mod").with_extension(ext), Some(false))?;
                                 }
                             }
                         }
@@ -824,13 +872,13 @@ pub fn script_files_digest(pkg_dir: &Path, script_root: &str) -> Result<String, 
     // Only ancestors form cycles. Two aliases of one file can have different
     // child directories, as can default and explicit paths to the same file.
     enum Pending {
-        Enter { rel: String, canonical: PathBuf, explicit_path_anchor: bool },
+        Enter { rel: String, canonical: PathBuf, explicit_path_anchor: Option<bool> },
         Leave(PathBuf),
     }
     let mut visited_canonical = std::collections::BTreeSet::new();
     let mut scanned = std::collections::BTreeSet::new();
     let mut checked = std::collections::BTreeSet::new();
-    let mut pending = vec![Pending::Enter { rel: root, canonical, explicit_path_anchor: true }];
+    let mut pending = vec![Pending::Enter { rel: root, canonical, explicit_path_anchor: Some(true) }];
     while let Some(step) = pending.pop() {
         match step {
             Pending::Leave(canonical) => {
@@ -854,12 +902,13 @@ pub fn script_files_digest(pkg_dir: &Path, script_root: &str) -> Result<String, 
                     }
                 }
                 let source = seen.entry(rel.clone()).or_default();
+                let Some(explicit_path_anchor) = explicit_path_anchor else { continue };
                 if !visited_canonical.contains(&canonical) && scanned.insert((rel.clone(), explicit_path_anchor)) {
                     visited_canonical.insert(canonical.clone());
-                    pending.push(Pending::Leave(canonical));
                     if source.is_none() {
-                        *source = Some(std::fs::read_to_string(package.join(&rel))?);
+                        *source = Some(std::fs::read_to_string(&canonical)?);
                     }
+                    pending.push(Pending::Leave(canonical));
                     let text = source.as_deref().expect("script source loaded");
                     script_modules(Path::new(&rel), explicit_path_anchor, text, |candidate, explicit_path_anchor| {
                         if let Some((rel, canonical)) = script_module_file(&package, candidate)? {
@@ -876,7 +925,12 @@ pub fn script_files_digest(pkg_dir: &Path, script_root: &str) -> Result<String, 
     for (norm, source) in seen {
         let bytes = match source {
             Some(text) => text.into_bytes(),
-            None => std::fs::read(pkg_dir.join(&norm))?,
+            None => {
+                let (_, full) = script_module_file(&package, Path::new(&norm))?.ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::NotFound, format!("missing script input: {norm}"))
+                })?;
+                std::fs::read(full)?
+            }
         };
         hasher.update_file(norm.as_str(), bytes.as_slice());
     }
@@ -935,7 +989,7 @@ fn records(store: &Path) -> Result<Vec<(PathBuf, String)>, ModuleLookupError> {
         if entry.file_name().to_str().is_some_and(|n| n.starts_with('.')) {
             continue;
         }
-        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+        if !entry.file_type().map_err(|error| ModuleLookupError::List { folder: folder.clone(), error })?.is_dir() {
             continue;
         }
         let path = entry.path().join("identity");
@@ -1043,15 +1097,15 @@ fn select_module(
         {
             continue;
         }
-        if let ModuleFilter::Native(inputs) = filter {
-            for prefix in ["name ", "version ", "features ", "target ", "files ", "build-deps ", PRODUCED_ID_PREFIX] {
-                if identity.lines().filter(|line| line.starts_with(prefix)).nth(1).is_some() {
-                    return Err(ModuleLookupError::Identity {
-                        path: dir.join("identity"),
-                        error: std::io::Error::new(std::io::ErrorKind::InvalidData, format!("duplicate {prefix}line")),
-                    });
-                }
+        for prefix in ["name ", "version ", "features ", "target ", "files ", "deps ", "build-deps ", PRODUCED_ID_PREFIX] {
+            if identity.lines().filter(|line| line.starts_with(prefix)).nth(1).is_some() {
+                return Err(ModuleLookupError::Identity {
+                    path: dir.join("identity"),
+                    error: std::io::Error::new(std::io::ErrorKind::InvalidData, format!("duplicate {prefix}line")),
+                });
             }
+        }
+        if let ModuleFilter::Native(inputs) = filter {
             if !fits("build-deps ", inputs.build_deps) || !fits(PRODUCED_ID_PREFIX, Some(inputs.producer)) {
                 continue;
             }
@@ -1294,19 +1348,22 @@ pub struct ServedLinks<'g> {
 /// the `links` each serves and whether it is a direct input. A work list, no recursion; sorted
 /// by unit, each once (a script reached directly and upstream is direct).
 pub fn links_closure<'g>(graph: &'g UnitGraph<'_>, script: UnitId) -> Vec<(UnitId, &'g str, bool)> {
-    let mut found: Vec<(UnitId, &'g str, bool)> = Vec::new();
-    let mut stack: Vec<(UnitId, &'g str, bool)> = links_inputs(graph, script).into_iter().map(|(unit, links)| (unit, links, true)).collect();
+    let mut found = BTreeMap::<UnitId, (&'g str, bool)>::new();
+    let mut stack: Vec<_> = links_inputs(graph, script).into_iter().map(|(unit, links)| (unit, links, true)).collect();
+    if stack.is_empty() {
+        return Vec::new();
+    }
+    let index = served_index(graph);
     while let Some((unit, links, direct)) = stack.pop() {
-        match found.iter_mut().find(|(seen, _, _)| *seen == unit) {
-            Some(seen) => seen.2 |= direct,
+        match found.get_mut(&unit) {
+            Some(seen) => seen.1 |= direct,
             None => {
-                found.push((unit, links, direct));
-                stack.extend(links_inputs(graph, unit).into_iter().map(|(up, links)| (up, links, false)));
+                found.insert(unit, (links, direct));
+                stack.extend(inputs_of(graph, index.get(&unit).copied()).into_iter().map(|(up, links)| (up, links, false)));
             }
         }
     }
-    found.sort_unstable_by_key(|(unit, _, _)| *unit);
-    found
+    found.into_iter().map(|(id, (links, direct))| (id, links, direct)).collect()
 }
 
 /// The `links` metadata and producers build-script unit `script` is served from `given`, the
@@ -1316,33 +1373,56 @@ pub fn links_closure<'g>(graph: &'g UnitGraph<'_>, script: UnitId) -> Vec<(UnitI
 /// `given` lacks is refused naming it ([`UnitScriptError::Dependency`]): a script is never run
 /// without a `DEP_<LINKS>_*` cargo gives it (rule 3).
 pub fn served_links<'g, 'r: 'g>(graph: &UnitGraph<'_>, script: UnitId, given: &'g [GivenRun<'r>]) -> Result<ServedLinks<'g>, UnitScriptError> {
-    let unit = graph.units.get(script.index()).ok_or(UnitScriptError::NotAScript { unit: script })?;
-    for (input, links) in links_inputs(graph, script) {
-        if !given.iter().any(|run| run.script == input && run.direct) {
-            return Err(UnitScriptError::Dependency { package: package(unit), dependency: package(&graph.units[input.index()]), links: links.to_owned() });
+    let unit = build_script(graph, script)?;
+    let missing = |input: UnitId, links: &str| UnitScriptError::Dependency {
+        package: package(unit),
+        dependency: graph.units.get(input.index()).map(package).unwrap_or_else(|| format!("unit {}", input.index())),
+        links: links.to_owned(),
+    };
+    // Require one run for every reachable producer, with exactly its graph name
+    // and visibility. Otherwise even an unrelated record could inject DEP_*.
+    let mut runs = BTreeMap::new();
+    for run in given {
+        if runs.insert(run.script, run).is_some() {
+            return Err(missing(run.script, run.links));
         }
     }
-    let mut ids: Vec<UnitId> = given.iter().map(|run| run.script).collect();
-    ids.sort_unstable();
-    ids.dedup();
-    let inputs: Vec<Vec<UnitId>> = ids.iter().map(|id| links_inputs(graph, *id).into_iter().map(|(up, _)| up).collect()).collect();
+    let mut ids = Vec::new();
+    for (input, links, direct) in links_closure(graph, script) {
+        if !runs.get(&input).is_some_and(|run| run.links == links && run.direct == direct) {
+            return Err(missing(input, links));
+        }
+        ids.push(input);
+    }
+    if ids.len() != runs.len() {
+        for run in given {
+            if ids.binary_search(&run.script).is_err() {
+                return Err(missing(run.script, run.links));
+            }
+        }
+    }
+    if ids.is_empty() {
+        return Ok(ServedLinks { deps: Vec::new(), producers: Vec::new() });
+    }
+    let index = served_index(graph);
+    let inputs: Vec<Vec<UnitId>> = ids.iter().map(|id| inputs_of(graph, index.get(id).copied()).into_iter().map(|(up, _)| up).collect()).collect();
     let order = order_after(&ids, &inputs).map_err(|_| UnitScriptError::LinksCycle { package: package(unit) })?;
     let mut deps: Vec<DepMetadata<'g>> = Vec::new();
-    let mut made: Vec<(UnitId, DepProducer)> = Vec::with_capacity(order.len());
+    let mut made = BTreeMap::new();
     for id in order {
-        let Some(run) = given.iter().find(|run| run.script == id) else { continue };
+        let run = runs[&id];
         if run.direct {
             deps.extend(run.outputs.metadata().map(|(key, value)| DepMetadata { links: run.links, key, value }));
         }
         let ups: Vec<(&str, &DepProducer)> =
-            links_inputs(graph, id).into_iter().filter_map(|(up, links)| made.iter().find(|(s, _)| *s == up).map(|(_, producer)| (links, producer))).collect();
+            inputs_of(graph, index.get(&id).copied()).into_iter().map(|(up, links)| (links, &made[&up])).collect();
         let upstream = DepProducer::closure(&ups);
-        made.push((id, DepProducer::of_record(blaze_own::Share::share(&run.tree), blaze_own::Share::share(&run.root), &run.outputs).with_upstream(upstream)));
+        made.insert(id, DepProducer::of_record(blaze_own::Share::share(&run.tree), blaze_own::Share::share(&run.root), &run.outputs).with_upstream(upstream));
     }
     let producers = given
         .iter()
         .filter(|run| run.direct)
-        .filter_map(|run| made.iter().find(|(s, _)| *s == run.script).map(|(_, producer)| (run.links, producer.clone())))
+        .map(|run| (run.links, made[&run.script].clone()))
         .collect();
     Ok(ServedLinks { deps, producers })
 }
@@ -1372,7 +1452,28 @@ pub fn outputs_given<'a>(
 /// `links` (cargo: a package's `cargo::metadata` reaches the scripts of the packages that
 /// depend on it directly, as `DEP_<LINKS>_<KEY>`). Sorted by unit, each once.
 pub fn links_inputs<'g>(graph: &'g UnitGraph<'_>, script: UnitId) -> Vec<(UnitId, &'g str)> {
-    let Some(serves) = served(graph, script) else { return Vec::new() };
+    inputs_of(graph, served(graph, script))
+}
+
+// Same priority as served(), built once for a traversal of many scripts.
+fn served_index(graph: &UnitGraph<'_>) -> BTreeMap<UnitId, UnitId> {
+    let mut index = BTreeMap::new();
+    for (at, unit) in graph.units.iter().enumerate() {
+        if let Some(script) = unit.build_script {
+            let id = UnitId(u32::try_from(at).expect("unit graph ids fit in u32"));
+            let current = index.entry(script).or_insert(id);
+            if matches!(unit.kind, UnitKind::Lib | UnitKind::ProcMacro)
+                && !matches!(graph.units[current.index()].kind, UnitKind::Lib | UnitKind::ProcMacro)
+            {
+                *current = id;
+            }
+        }
+    }
+    index
+}
+
+fn inputs_of<'g>(graph: &'g UnitGraph<'_>, serves: Option<UnitId>) -> Vec<(UnitId, &'g str)> {
+    let Some(serves) = serves else { return Vec::new() };
     let mut inputs: Vec<(UnitId, &'g str)> = graph.units[serves.index()]
         .deps
         .iter()
@@ -1391,7 +1492,8 @@ pub fn links_inputs<'g>(graph: &'g UnitGraph<'_>, script: UnitId) -> Vec<(UnitId
 /// A script left over is in a cycle, refused by name.
 pub fn links_order(graph: &UnitGraph<'_>) -> Result<Vec<UnitId>, UnitScriptError> {
     let scripts: Vec<UnitId> = (0..graph.units.len() as u32).map(UnitId).filter(|id| graph.units[id.index()].kind == UnitKind::BuildScript).collect();
-    let inputs: Vec<Vec<UnitId>> = scripts.iter().map(|s| links_inputs(graph, *s).into_iter().map(|(u, _)| u).collect()).collect();
+    let index = served_index(graph);
+    let inputs: Vec<Vec<UnitId>> = scripts.iter().map(|s| inputs_of(graph, index.get(s).copied()).into_iter().map(|(u, _)| u).collect()).collect();
     order_after(&scripts, &inputs).map_err(|at| UnitScriptError::LinksCycle { package: package(&graph.units[scripts[at].index()]) })
 }
 
@@ -1465,7 +1567,7 @@ pub fn outputs_by_served<'a>(
                     deps.extend(dep_metadata(links, &done[*at].1.outputs));
                     given.push((links, producer));
                 }
-                _ => {
+                (None, Some(_) | None) | (Some(_), None) => {
                     let dependency = package(&graph.units[input.index()]);
                     missing = Some(UnitScriptError::Dependency { package: package(unit), dependency, links: links.to_owned() });
                     break;
@@ -1994,7 +2096,7 @@ mod tests {
             LockId(1) => Some("host-v1".into()),
             LockId(2) => Some("wasi-v1".into()),
             LockId(3) | LockId(4) => panic!("must never hash normal/dev path dep {id:?} when wasm_graph is present"),
-            _ => None,
+            LockId(_) => None,
         })
         .expect("frame ok")
         .expect("sib a");
@@ -2002,7 +2104,7 @@ mod tests {
             LockId(1) => Some("host-v1".into()),
             LockId(2) => Some("wasi-v2".into()),
             LockId(3) | LockId(4) => panic!("must never hash normal/dev path dep {id:?} when wasm_graph is present"),
-            _ => None,
+            LockId(_) => None,
         })
         .expect("frame ok")
         .expect("sib b");
@@ -2018,14 +2120,14 @@ mod tests {
         let no_wg_a = super::script_deps_digest(&graph_sib, None, &lock_sib, UnitId(0), |id| match id {
             LockId(1) => Some("host-v1".into()),
             LockId(3) | LockId(4) => panic!("must never hash normal/dev path dep {id:?} outside active_graph"),
-            _ => None,
+            LockId(_) => None,
         })
         .expect("frame ok")
         .expect("no_wg_a");
         let no_wg_b = super::script_deps_digest(&graph_sib, None, &lock_sib, UnitId(0), |id| match id {
             LockId(1) => Some("host-v2".into()),
             LockId(3) | LockId(4) => panic!("must never hash normal/dev path dep {id:?} outside active_graph"),
-            _ => None,
+            LockId(_) => None,
         })
         .expect("frame ok")
         .expect("no_wg_b");
@@ -2289,7 +2391,7 @@ mod tests {
                     LockId(2) => Some(d2.to_owned()),
                     LockId(3) => Some(d3_normal.to_owned()),
                     LockId(4) => Some(d4_bs.to_owned()),
-                    _ => None,
+                    LockId(_) => None,
                 }
             })
             .expect("frame ok")
@@ -2347,6 +2449,7 @@ mod tests {
                 #[cfg_attr(any(), cfg_attr(all(), path = "other.rs"))]
                 mod configured;
             }
+            include!("src/extra.rs");
             const A: &str = stringify!(#[path = "../x.rs"] mod x;);
             const B: &str = stringify![#[path = "../y.rs"] mod y;];
             const C: &str = stringify!{#[path = "../z.rs"] mod z;};
@@ -2355,6 +2458,12 @@ mod tests {
             const TEXT: &str = r#"#[path = "src/lib.rs"] mod ignored;"#;
             fn main() {}
         "##).expect("entry");
+        fs::write(dir.join("src/extra.rs"), r#"
+            fn nested() { println!("{:?}", include_bytes!("data.bin")); }
+            const MSG: &str = r#include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/msg.txt"));
+        "#).expect("include");
+        fs::write(dir.join("msg.txt"), "hello").expect("message");
+        fs::write(dir.join("src/data.bin"), [255u8]).expect("binary");
         fs::write(dir.join("helper/mod.rs"), "mod sub;").expect("helper");
         fs::write(dir.join("helper/sub.rs"), "#[path = \"../entry.rs\"] mod cycle;").expect("cycle");
         fs::write(dir.join("top.rs"), "mod leaf;").expect("top");
@@ -2370,8 +2479,12 @@ mod tests {
         let mut before = digest();
         fs::write(dir.join("src/lib.rs"), "// unrelated").expect("library edit");
         assert_eq!(before, digest());
+        fs::write(dir.join("src/data.bin"), [0u8, 255]).expect("binary edit");
+        let after_binary = digest();
+        assert_ne!(before, after_binary);
+        before = after_binary;
         for file in [
-            "helper/mod.rs", "helper/sub.rs", "top/leaf.bl", "custom/foo.rs",
+            "src/extra.rs", "msg.txt", "helper/mod.rs", "helper/sub.rs", "top/leaf.bl", "custom/foo.rs",
             "custom/inner/leaf.rs", "choices/config.rs", "choices/other.rs", "choices/configured.rs",
         ] {
             let path = dir.join(file);
@@ -2381,6 +2494,10 @@ mod tests {
             assert_ne!(before, after, "ignored change to {file}");
             before = after;
         }
+        fs::write(dir.join("src/extra.rs"), r#"r#include!(env!("DYNAMIC_PATH"));"#).expect("computed include");
+        let error = super::script_files_digest(&dir, "entry.rs").expect_err("untracked include");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("src/extra.rs"));
         fs::remove_dir_all(dir).expect("clean up");
     }
 
@@ -2541,7 +2658,7 @@ mod tests {
                 super::script_deps_digest(&host_graph, Some(wg), lock, UnitId(0), |id| match id {
                     LockId(1) => Some(host_hex.to_owned()),
                     LockId(3) => Some(wasi_hex.to_owned()),
-                    _ => None,
+                    LockId(_) => None,
                 })
                 .expect("ok")
                 .expect("mismatched wasm root must not return None")
@@ -2623,7 +2740,7 @@ mod tests {
         let lock_pin = |id| match id {
             LockId(1) => Some("h-v1".to_owned()),
             LockId(3) => Some("w-v1".to_owned()),
-            _ => None,
+            LockId(_) => None,
         };
         for (label, hg, wg) in [
             ("wrong side superset", &host_target_libc, &wg_sup_a),

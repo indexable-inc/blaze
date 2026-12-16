@@ -261,10 +261,7 @@ fn origin_byte(origin: TokenOrigin) -> u8 {
 
 fn lit_write(w: &mut Writer<'_>, kind: LitKind) {
     // DocStrRaw is record-only. The bridge sees the equivalent raw string.
-    let kind = match kind {
-        LitKind::DocStrRaw(n) => LitKind::StrRaw(n),
-        other => other,
-    };
+    let kind = kind.without_doc_provenance();
     let [tag, hashes] = record::lit_bytes(kind);
     w.u8(tag);
     if matches!(tag, 5 | 7 | 9) {
@@ -432,6 +429,16 @@ impl Server {
     /// rustc passes them, so `#[m]` gets empty arguments, never none (its client reads a
     /// handle for each); a derive or a fn-like macro gets its one input.
     pub fn new(edition: Edition, limits: ServerLimits, call: &ProcCall<'_>, scratch: Alloc<'static>, run_input: &mut Vec<u8>) -> Result<Server, ServerError> {
+        // The bridge and the produced text tables can represent only u32 offsets.
+        let limits = ServerLimits {
+            text: limits.text.min(u32::MAX as usize),
+            spans: limits.spans.min(u32::MAX as usize),
+            tokens: limits.tokens.min(u32::MAX as usize),
+            ..limits
+        };
+        if limits.spans < MIXED_SITE as usize {
+            return Err(ServerError::Limit(ProcLimit::Output));
+        }
         let empty = TokenStream::new_in(scratch);
         let input = call.input;
         let attr = match call.kind {
@@ -554,7 +561,7 @@ impl Server {
     }
 
     fn sym(&mut self, text: &str) -> Result<Sym, ServerError> {
-        if self.text.len() + text.len() > self.limits.text {
+        if text.len() > self.limits.text - self.text.len() {
             return Err(ServerError::Limit(ProcLimit::Output));
         }
         let at = self.text.len() as u32;
@@ -564,13 +571,16 @@ impl Server {
 
     fn sym_text(&self, sym: Sym) -> &str {
         // Each symbol is a whole `&str` the server pushed.
-        std::str::from_utf8(&self.text[sym.at as usize..(sym.at + sym.len) as usize]).unwrap_or("")
+        Text { at: sym.at, len: sym.len }.of(&self.text)
     }
 
     /// `stream`'s tokens as server tokens, the span of the token at `i` made by `span_of(i)`
     /// (whole groups get a span from their opening to their closing token).
     fn import(&mut self, stream: &TokenStream<'_>, span_of: impl Fn(u32) -> SpanData) -> Result<Vec<Tok, Global>, ServerError> {
         let tokens = stream.tokens();
+        if tokens.len() > self.limits.tokens - self.tokens {
+            return Err(ServerError::Limit(ProcLimit::Output));
+        }
         // Pair each opener once, including invisible groups. Searching forward
         // independently at every opener visits inner tokens once per ancestor.
         let mut closes = vec![0u32; tokens.len()];
@@ -615,6 +625,9 @@ impl Server {
                 }
                 TokenKind::Punct { char, spacing } => {
                     let ch = u8::try_from(char).map_err(|_| ServerError::BadPunct(0))?;
+                    if !is_punct(ch) {
+                        return Err(ServerError::BadPunct(ch));
+                    }
                     Tok::Punct { ch, joint: spacing == Spacing::Joint, span: self.span(span_of(i))? }
                 }
                 TokenKind::Literal { kind, suffix_len, .. } => {
@@ -632,7 +645,9 @@ impl Server {
                             }
                             (LitKind::Str, self.sym(escaped.0.as_str())?)
                         }
-                        other => (other, self.sym(body)?),
+                        LitKind::Byte | LitKind::Char | LitKind::Integer | LitKind::Float
+                        | LitKind::Str | LitKind::StrRaw(_) | LitKind::ByteStr | LitKind::ByteStrRaw(_)
+                        | LitKind::CStr | LitKind::CStrRaw(_) | LitKind::Err => (kind, self.sym(body)?),
                     };
                     let suffix = if suffix.is_empty() { None } else { Some(self.sym(suffix)?) };
                     Tok::Literal { kind, sym, suffix, span: self.span(span_of(i))? }
@@ -645,10 +660,10 @@ impl Server {
 
     /// A handle for `toks`.
     fn hold(&mut self, toks: Vec<Tok, Global>) -> Result<u32, ServerError> {
-        self.tokens += toks.len();
-        if self.tokens > self.limits.tokens || self.live >= self.limits.handles {
+        if toks.len() > self.limits.tokens - self.tokens || self.live >= self.limits.handles || self.streams.len() >= u32::MAX as usize {
             return Err(ServerError::Limit(ProcLimit::Output));
         }
+        self.tokens += toks.len();
         self.live += 1;
         self.streams.push(Some(toks));
         Ok(self.streams.len() as u32)
@@ -719,8 +734,12 @@ impl Server {
             }
             Method::TsClone => {
                 let handle = r.handle().map_err(bad)?;
-                let toks = self.get(method, handle)?.to_vec();
-                let held = self.hold(toks)?;
+                let toks = self.get(method, handle)?;
+                if toks.len() > self.limits.tokens - self.tokens || self.live >= self.limits.handles {
+                    return Err(ServerError::Limit(ProcLimit::Output));
+                }
+                let copy = toks.to_vec();
+                let held = self.hold(copy)?;
                 w.handle(held);
             }
             Method::TsIsEmpty => {
@@ -731,7 +750,7 @@ impl Server {
             Method::TsExpandExpr => {
                 // Eager expansion of an expression is not served: `Err(())`, which the client
                 // reports to the macro as rustc's own refusal of a non-literal.
-                r.handle().map_err(bad)?;
+                self.get(method, r.handle().map_err(bad)?)?;
                 w.ok(false);
             }
             Method::TsFromStr => {
@@ -833,7 +852,10 @@ impl Server {
                     (Place::DefSite, Place::DefSite) => Some(Place::DefSite),
                     // The call site and the definition are in two files: rustc's `join` of
                     // spans of two files is `None`.
-                    _ => None,
+                    (Place::Input { .. }, Place::Attr { .. } | Place::CallSite | Place::DefSite)
+                    | (Place::Attr { .. }, Place::Input { .. } | Place::CallSite | Place::DefSite)
+                    | (Place::CallSite, Place::Input { .. } | Place::Attr { .. } | Place::DefSite)
+                    | (Place::DefSite, Place::Input { .. } | Place::Attr { .. } | Place::CallSite) => None,
                 };
                 match place {
                     Some(place) => {
@@ -913,7 +935,14 @@ impl Server {
     /// One `TokenTree`, its group's stream taken, appended to `out` flat.
     fn read_tree(&mut self, r: &mut Reader<'_>, method: Method, out: &mut Vec<Tok, Global>) -> Result<(), ServerError> {
         let bad = |what| ServerError::Malformed { method: Some(method), what };
-        match r.u8().map_err(bad)? {
+        let tag = r.u8().map_err(bad)?;
+        // Moving a held group into this stream leaves the inner token count
+        // unchanged. Only the two delimiters are new.
+        let additional = if tag == 0 { 2 } else { 1 };
+        if out.len().saturating_add(additional) > self.limits.tokens - self.tokens {
+            return Err(ServerError::Limit(ProcLimit::Output));
+        }
+        match tag {
             0 => {
                 let tag = r.u8().map_err(bad)?;
                 let delim = record::delim_of(tag).ok_or_else(|| bad(Malformed::Tag("the Delimiter tag", tag)))?;
@@ -979,7 +1008,7 @@ impl Server {
             count += 1;
             match toks[i] {
                 Tok::Open { delim, open, close, entire } => {
-                    let end = close_index(toks, i);
+                    let end = close_index(toks, i)?;
                     let inner = &toks[i + 1..end];
                     let mut w = Writer { out };
                     w.u8(0);
@@ -1001,7 +1030,7 @@ impl Server {
                     i = end + 1;
                     continue;
                 }
-                Tok::Close { .. } => {}
+                Tok::Close { .. } => return Err(ServerError::UnbalancedGroup { at: i }),
                 Tok::Ident { sym, raw, span } => {
                     let mut w = Writer { out };
                     w.u8(2);
@@ -1063,6 +1092,21 @@ impl Server {
         }
         let all = stream.text_of(token);
         let (body, suffix) = all.split_at(all.len() - suffix_len as usize);
+        // The lexer drops trivia and shebangs, but Literal::from_str requires
+        // exactly the literal spelling. It also folds CRLF and drops a lone
+        // underscore suffix, both of which belong to the token.
+        let mut spelling = String::from(minus);
+        write_literal(&mut spelling, kind, body, suffix);
+        let normalized;
+        let source = if text.contains("\r\n") {
+            normalized = text.replace("\r\n", "\n");
+            normalized.as_str()
+        } else {
+            text
+        };
+        if source != spelling.as_str() && !(suffix.is_empty() && source.strip_suffix('_') == Some(spelling.as_str())) {
+            return Ok(None);
+        }
         Ok(Some((kind, format!("{minus}{body}"), (!suffix.is_empty()).then(|| suffix.to_owned()))))
     }
 
@@ -1142,7 +1186,7 @@ impl Server {
                 self.span_data(method, span)?;
                 first.get_or_insert(span);
             }
-            if self.diag_text.len() + message.len() > self.limits.text {
+            if message.len() > self.limits.text - self.diag_text.len() {
                 return Err(ServerError::Limit(ProcLimit::Output));
             }
             let at = self.diag_text.len() as u32;
@@ -1186,16 +1230,21 @@ impl Server {
         let ctx = Ctx::root(self.edition);
         let origin = |spans: &[SpanData], span: SpanId| spans[span as usize - 1].hygiene;
         let mut closes = guard(CapVec::new(), alloc);
-        for tok in toks.iter() {
+        for (at, tok) in toks.iter().enumerate() {
             match *tok {
                 Tok::Open { delim, open, close, .. } => {
                     tokens.open(delim, ctx).map_err(ProduceError::Stream)?;
                     origins.push(origin(&self.spans, open));
-                    with alloc = alloc { closes.0.push(close) };
+                    with alloc = alloc { closes.0.push((delim, close, at)) };
                 }
                 Tok::Close { delim } => {
+                    let Some((expected, close, _)) = closes.0.pop() else {
+                        return Err(ProduceError::Server(ServerError::UnbalancedGroup { at }));
+                    };
+                    if delim != expected {
+                        return Err(ProduceError::Server(ServerError::UnbalancedGroup { at }));
+                    }
                     tokens.close(delim, ctx).map_err(ProduceError::Stream)?;
-                    let close = closes.0.pop().unwrap_or(CALL_SITE);
                     origins.push(origin(&self.spans, close));
                 }
                 Tok::Ident { sym, raw, span } => {
@@ -1210,12 +1259,15 @@ impl Server {
                 }
                 Tok::Literal { kind, sym, suffix, span } => {
                     let mut body = self.sym_text(sym);
-                    if matches!(kind, LitKind::Integer | LitKind::Float)
-                        && let Some(rest) = body.strip_prefix('-')
-                    {
-                        tokens.punct('-', Spacing::Alone, ctx).map_err(ProduceError::Stream)?;
-                        origins.push(origin(&self.spans, span));
-                        body = rest;
+                    if matches!(kind, LitKind::Integer | LitKind::Float) {
+                        if let Some(rest) = body.strip_prefix('-') {
+                            if tokens.tokens().len() >= self.limits.tokens - (toks.len() - at) {
+                                return Err(ProduceError::Server(ServerError::Limit(ProcLimit::Output)));
+                            }
+                            tokens.punct('-', Spacing::Alone, ctx).map_err(ProduceError::Stream)?;
+                            origins.push(origin(&self.spans, span));
+                            body = rest;
+                        }
                     }
                     let suffix = suffix.map_or("", |it| self.sym_text(it));
                     let text = with alloc = alloc {
@@ -1229,6 +1281,9 @@ impl Server {
                 }
             }
         }
+        if let Some((_, _, at)) = closes.0.pop() {
+            return Err(ProduceError::Server(ServerError::UnbalancedGroup { at }));
+        }
         for diag in self.diags.iter() {
             let (at, len) = diag.message;
             let message = Text { at: text.len() as u32, len };
@@ -1237,6 +1292,9 @@ impl Server {
             diagnostics.push(ProcDiagnostic::Emitted { level: diag.level, message, at });
         }
         if let Some(panicked) = panicked {
+            if panicked.len() > self.limits.text - text.len() {
+                return Err(ProduceError::Server(ServerError::Limit(ProcLimit::Output)));
+            }
             let message = Text { at: text.len() as u32, len: panicked.len() as u32 };
             text.extend_from_slice(panicked.as_bytes());
             diagnostics.push(ProcDiagnostic::Panicked { message });
@@ -1259,6 +1317,30 @@ mod tests {
         let mut run_input = Vec::new();
         let server = Server::new(Edition::E2021, ServerLimits::STANDARD, &call, alloc, &mut run_input).expect("the server starts");
         (server, alloc)
+    }
+
+    #[test]
+    fn literal_parse_requires_the_whole_spelling() {
+        let (mut server, _) = start_server("", ProcKind::FnLike);
+        for src in [" 1", "1 ", "1/**/", "- 1", "-/* gap */1", "#!bin\n1"] {
+            assert!(server.literal_from_str(src).expect("bridge succeeds").is_none(), "{src}");
+        }
+        for src in ["-1i32", "1.0f64", "\"a\r\nb\"", "r#\"/* x */\"#"] {
+            assert!(server.literal_from_str(src).expect("bridge succeeds").is_some(), "{src}");
+        }
+    }
+
+    #[test]
+    fn failed_hold_keeps_the_live_count_and_expand_checks_its_borrow() {
+        use crate::protocol::Method;
+        let (mut server, _) = start_server("x", ProcKind::FnLike);
+        server.limits.tokens = 1;
+        let copy = server.input.clone();
+        assert!(server.hold(copy).is_err());
+        assert_eq!(server.tokens, 1);
+        let mut request = vec![Method::TsExpandExpr as u8];
+        crate::wire::Writer { out: &mut request }.handle(2);
+        assert!(matches!(server.dispatch(&request, &mut Vec::new()), Err(super::ServerError::NoSuchStream { handle: 2, .. })));
     }
 
     #[test]
@@ -1493,7 +1575,7 @@ pub enum ProduceError {
 }
 
 /// The index of the `Close` matching the `Open` at `open`.
-fn close_index(toks: &[Tok], open: usize) -> usize {
+fn close_index(toks: &[Tok], open: usize) -> Result<usize, ServerError> {
     let mut depth = 0usize;
     for (i, tok) in toks.iter().enumerate().skip(open) {
         match tok {
@@ -1501,11 +1583,11 @@ fn close_index(toks: &[Tok], open: usize) -> usize {
             Tok::Close { .. } => {
                 depth -= 1;
                 if depth == 0 {
-                    return i;
+                    return Ok(i);
                 }
             }
-            _ => {}
+            Tok::Ident { .. } | Tok::Punct { .. } | Tok::Literal { .. } => {}
         }
     }
-    toks.len().saturating_sub(1)
+    Err(ServerError::UnbalancedGroup { at: open })
 }

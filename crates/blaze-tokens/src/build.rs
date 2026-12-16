@@ -54,7 +54,7 @@ pub enum BuildError {
     Parent,
     /// Group `row` (in the order given): `what` says why.
     Group { row: u32, what: &'static str },
-    /// More `what` than a record's `u32` indexes reach.
+    /// A record size or nesting limit was exceeded.
     TooLarge { what: &'static str },
 }
 
@@ -71,7 +71,7 @@ impl fmt::Display for BuildError {
             }
             BuildError::Group { row, what } => write!(f, "token record, group {row}: {what}"),
             BuildError::TooLarge { what } => {
-                write!(f, "token record: more {what} than a u32 index reaches")
+                write!(f, "token record exceeds the limit for {what}")
             }
         }
     }
@@ -80,7 +80,7 @@ impl fmt::Display for BuildError {
 impl core::error::Error for BuildError {}
 
 /// The writer of one token record, every column in the arena borrowed for `'b` (passed to each
-/// method that may grow one): 11 columns of 16 bytes and a 24-byte table, 200 bytes.
+/// method that may grow one): 11 columns of 16 bytes and two 24-byte tables, 224 bytes.
 pub struct TokensBuilder<'b> {
     words: CompactVec<u32>,
     lexeme_of: CompactVec<u32>,
@@ -95,6 +95,7 @@ pub struct TokensBuilder<'b> {
     lexeme_heads: FrameMap<'b, u64, u32>,
     chain: CompactVec<u32>,
     nodes: CompactVec<NodeRow>,
+    node_indexes: FrameMap<'b, CtxNode, u32>,
     groups: CompactVec<TokenRange>,
 }
 
@@ -149,6 +150,7 @@ impl<'b> TokensBuilder<'b> {
             lexeme_heads: FrameMap::new(),
             chain: CompactVec::new(),
             nodes: CompactVec::new(),
+            node_indexes: FrameMap::new(),
             groups: CompactVec::new(),
         }
     }
@@ -160,20 +162,23 @@ impl<'b> TokensBuilder<'b> {
 
     /// The context of `node`: the one made before for an equal node, else a new one after
     /// every earlier one, so the table is a function of the order contexts are first asked
-    /// for.
+    /// for. A chain may contain at most 1024 marks above its root.
     pub fn context(&mut self, arena: Arena<'b>, node: CtxNode) -> Result<Ctx, BuildError> {
         if !Ctx::is_in(node.parent.raw(), self.nodes.len()) {
             return Err(BuildError::Parent);
         }
-        let row = NodeRow::of(node);
-        let existing = self.nodes.iter().position(|made| *made == row);
-        let index = u32::try_from(existing.unwrap_or(self.nodes.len()))
+        if let Some(&index) = self.node_indexes.get(&node) {
+            return Ok(Ctx::of_node(index));
+        }
+        if !crate::form::fits_mark_depth(node.parent, &self.nodes) {
+            return Err(BuildError::TooLarge { what: "hygiene depth (1024 marks)" });
+        }
+        let index = u32::try_from(self.nodes.len())
             .ok()
             .filter(|&index| index < MAX_TOKENS)
             .ok_or(BuildError::TooLarge { what: "contexts" })?;
-        if existing.is_none() {
-            with alloc = arena.alloc() { append_column(&mut self.nodes, &[row]) };
-        }
+        with alloc = arena.alloc() { append_column(&mut self.nodes, &[NodeRow::of(node)]) };
+        self.node_indexes.insert(&arena, node, index);
         Ok(Ctx::of_node(index))
     }
 
@@ -190,11 +195,13 @@ impl<'b> TokensBuilder<'b> {
             return Err(BuildError::Context { token: index });
         }
         let lexeme = match (needs_lexeme(kind), token.lexeme) {
-            (true, Some(text)) => self.lexeme(arena, text)?,
-            (true, None) => {
+            (true, Some(text)) if !text.is_empty() || kind == parser::SyntaxKind::ERROR => {
+                self.lexeme(arena, text)?
+            }
+            (true, None | Some(_)) => {
                 return Err(BuildError::Lexeme {
                     token: index,
-                    what: "no lexeme for a token whose kind's text is not fixed",
+                    what: "missing lexeme or empty spelling for a non-error token",
                 });
             }
             (false, None) => NO_LEXEME,
@@ -248,14 +255,20 @@ impl<'b> TokensBuilder<'b> {
 
     /// The record's bytes, in the arena for `'b`: equal tokens, contexts and groups pushed in
     /// the same order give equal bytes (rule 25). Mutable, so a test can break one field.
+    /// Visible delimiters must balance and invisible groups must not cross one another.
+    /// Each may nest up to 1024 levels independently.
     pub fn finish(mut self, arena: Arena<'b>) -> Result<&'b mut [u8], BuildError> {
         let tokens = self.len();
+        crate::form::check_delimiters(&self.words)
+            .map_err(|(token, what)| BuildError::Word { token, what })?;
         for (row, group) in self.groups.iter().enumerate() {
             if crate::form::at(group.end) > tokens {
                 let row = u32::try_from(row).map_err(|_| BuildError::TooLarge { what: "groups" })?;
                 return Err(BuildError::Group { row, what: "a group past the last token" });
             }
         }
+        crate::form::check_groups(&self.groups)
+            .map_err(|(row, what)| BuildError::Group { row, what })?;
         with alloc = arena.alloc() {
             append_column(&mut self.words, &[parser::Tokens::EOF_WORD; PAD]);
         };
@@ -274,17 +287,18 @@ impl<'b> TokensBuilder<'b> {
         let groups = Placed::push(&mut out, &self.groups);
         let at = out.next::<TokensRoot>();
         let field = |offset: usize| at + wide(offset);
+        let too_far = |_| BuildError::TooLarge { what: "bytes in a relative column offset" };
         let root = TokensRoot {
-            words: words.slice(field(offset_of!(TokensRoot, words))),
-            lexeme_of: lexeme_of.slice(field(offset_of!(TokensRoot, lexeme_of))),
-            ctxs: ctxs.slice(field(offset_of!(TokensRoot, ctxs))),
-            origin_values: origin_values.slice(field(offset_of!(TokensRoot, origin_values))),
-            origin_tags: origin_tags.slice(field(offset_of!(TokensRoot, origin_tags))),
-            joined: joined.slice(field(offset_of!(TokensRoot, joined))),
-            lexeme_ends: lexeme_ends.slice(field(offset_of!(TokensRoot, lexeme_ends))),
-            lexeme_bytes: lexeme_bytes.slice(field(offset_of!(TokensRoot, lexeme_bytes))),
-            nodes: nodes.slice(field(offset_of!(TokensRoot, nodes))),
-            groups: groups.slice(field(offset_of!(TokensRoot, groups))),
+            words: words.slice_as(field(offset_of!(TokensRoot, words))).map_err(too_far)?,
+            lexeme_of: lexeme_of.slice_as(field(offset_of!(TokensRoot, lexeme_of))).map_err(too_far)?,
+            ctxs: ctxs.slice_as(field(offset_of!(TokensRoot, ctxs))).map_err(too_far)?,
+            origin_values: origin_values.slice_as(field(offset_of!(TokensRoot, origin_values))).map_err(too_far)?,
+            origin_tags: origin_tags.slice_as(field(offset_of!(TokensRoot, origin_tags))).map_err(too_far)?,
+            joined: joined.slice_as(field(offset_of!(TokensRoot, joined))).map_err(too_far)?,
+            lexeme_ends: lexeme_ends.slice_as(field(offset_of!(TokensRoot, lexeme_ends))).map_err(too_far)?,
+            lexeme_bytes: lexeme_bytes.slice_as(field(offset_of!(TokensRoot, lexeme_bytes))).map_err(too_far)?,
+            nodes: nodes.slice_as(field(offset_of!(TokensRoot, nodes))).map_err(too_far)?,
+            groups: groups.slice_as(field(offset_of!(TokensRoot, groups))).map_err(too_far)?,
         };
         let written = out.push(&root);
         debug_assert_eq!(written, at);
@@ -332,7 +346,7 @@ impl Default for TokensBuilder<'_> {
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<TokensBuilder<'static>>() == 200);
+const _: () = assert!(size_of::<TokensBuilder<'static>>() == 224);
 
 /// Whether group `next` may follow group `last`: a later start, or the same start and an end
 /// no later (the outer group first).

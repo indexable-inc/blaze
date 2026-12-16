@@ -16,6 +16,32 @@ fn key(k: u32) -> ContentId {
     ContentId::of("blaze-proc-macro record test", &k.to_le_bytes())
 }
 
+#[test]
+fn short_reads_do_not_replace_a_valid_list() {
+    let io = Io::sim(17);
+    let dir = io.need_fs().expect("filesystem").root();
+    let store = DirStore::on(OnDir { cx: io.spawner(), boot: None, dir }, RecordPlant::None);
+    let id = key(7);
+    let original = b"first complete list";
+    store.put(Kind::List, id, original).expect("first publication");
+    let lists = blaze_core::FileName::new("list").expect("list directory");
+    io.with_sim(|sim| sim.short_reads(lists, 1)).expect("simulated world");
+    assert_eq!(store.get(Kind::List, &id).expect("get").as_deref(), Some(original.as_slice()));
+    assert!(matches!(store.put(Kind::List, id, b"other list"), Err(FilesError::OtherBytes { .. })));
+    // A second publisher saw a miss before the first one won. Its locked recheck
+    // must honor the first writer even with split reads.
+    let name = DirStore::name(Kind::List, &id);
+    let lock = super::RecordName::from_ascii(b".record-repair.lock");
+    let other = b"other list";
+    let mut whole = other.to_vec();
+    whole.extend_from_slice(&ContentId::of(super::SEAL, other).0);
+    let result = with alloc = blaze_own::testing::heap().alloc() {
+        store.files.repair_sealed(lock, &name, other, &whole, None, false)
+    };
+    assert!(matches!(result, Err(FilesError::OtherBytes { .. })));
+    assert_eq!(store.get(Kind::List, &id).expect("get again").as_deref(), Some(original.as_slice()));
+}
+
 /// The longest value: past two sectors, so a cut can tear one.
 const LONGEST: usize = 1400;
 
@@ -223,7 +249,11 @@ fn run_concurrent_repair_trial(plant: RecordPlant) -> Result<(), &'static str> {
                 let _ = std::fs::remove_dir_all(&dir_path);
                 return Err("silent overwrite: both conflicting repairers succeeded");
             }
-            _ => {
+            (Err(_), Err(_))
+            | (Ok(()), Err(FilesError::World(_) | FilesError::NoTree | FilesError::Effect(_)
+                | FilesError::Name { .. } | FilesError::Stopped { .. } | FilesError::RepairAndUnlock { .. }))
+            | (Err(FilesError::World(_) | FilesError::NoTree | FilesError::Effect(_)
+                | FilesError::Name { .. } | FilesError::Stopped { .. } | FilesError::RepairAndUnlock { .. }), Ok(())) => {
                 let _ = std::fs::remove_dir_all(&dir_path);
                 return Err("unexpected repair failure");
             }
@@ -463,7 +493,11 @@ fn run_cross_world_publish_race() -> Result<(), &'static str> {
                 let _ = std::fs::remove_dir_all(&dir_path);
                 return Err("cross-world race allowed both conflicting puts to succeed");
             }
-            _ => {
+            (Err(_), Err(_))
+            | (Ok(()), Err(FilesError::World(_) | FilesError::NoTree | FilesError::Effect(_)
+                | FilesError::Name { .. } | FilesError::Stopped { .. } | FilesError::RepairAndUnlock { .. }))
+            | (Err(FilesError::World(_) | FilesError::NoTree | FilesError::Effect(_)
+                | FilesError::Name { .. } | FilesError::Stopped { .. } | FilesError::RepairAndUnlock { .. }), Ok(())) => {
                 let _ = std::fs::remove_dir_all(&dir_path);
                 return Err("unexpected error in cross-world publish race");
             }

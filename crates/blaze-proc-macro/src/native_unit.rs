@@ -36,7 +36,7 @@ use bstd::{
 use crate::{
     guarded::{Guarded, Scratch, format_scratch, guard, join_parts},
     native_facts,
-    native_script::{ConfinedFiles, NativeScript, NativeScriptError, NativeScriptRun, listed_under, remove, run_script, walk_tree},
+    native_script::{ConfinedFiles, NativeScript, NativeScriptError, NativeScriptRun, listed_under, listed_workspace_with_dirs, remove, run_script, walk_tree},
     record::subdir_for_abs,
     script::ScriptRun,
     script_sandbox::{
@@ -294,7 +294,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn hex32(text: &str) -> Option<[u8; 32]> {
-    if text.len() != 64 {
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let mut out = [0u8; 32];
@@ -395,12 +395,23 @@ pub fn module_has_comptime_transport(module_dir: &str) -> bool {
 /// [`PublishedSafetyKind::Unknown`] (fail-closed to hermetic native OS confinement); other I/O
 /// errors are returned explicitly (Rule 3).
 pub fn read_published_safety(module_dir: &str) -> Result<PublishedSafetyKind, NativeUnitError> {
+    Ok(published_safety(module_dir)?.0)
+}
+
+// A legacy marker still describes the published classification, but cannot admit a
+// dynamically loaded library without the current producer's closure proof.
+fn published_safety(module_dir: &str) -> Result<(PublishedSafetyKind, bool), NativeUnitError> {
     let path = Path::new(module_dir).join(SAFETY_MARKER_FILE);
-    match std::fs::read_to_string(&path) {
-        Ok(text) => Ok(parse_published_safety(&text)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(PublishedSafetyKind::Unknown),
-        Err(err) => Err(NativeUnitError::Read { path: path.display().to_string(), why: err.to_string() }),
+    let failed = |why: String| NativeUnitError::Read { path: path.display().to_string(), why };
+    match symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() && meta.len() <= 1024 => {}
+        Ok(_) => return Err(failed("expected a regular safety marker of at most 1024 bytes".to_owned())),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok((PublishedSafetyKind::Unknown, false)),
+        Err(err) => return Err(failed(err.to_string())),
     }
+    let text = std::fs::read_to_string(&path).map_err(|err| failed(err.to_string()))?;
+    let kind = parse_published_safety(&text);
+    Ok((kind, kind == PublishedSafetyKind::VerifiedSafe && text.trim() != VERIFIED_SAFE_MARKER))
 }
 
 /// Returns `true` when `<module_dir>/safety` exists and contains `"verified-safe"` (with or
@@ -490,10 +501,19 @@ pub fn script_can_skip_clang_shelf(
 /// - `MemUnsafeOnly` + `comptime-traced` -> [`BuildScriptExecTier::TracedConfinedChild`] (NEVER in-process)
 /// - `NativeFfi` or no comptime transport -> [`BuildScriptExecTier::HermeticNative`]
 pub fn select_build_script_tier(module_dir: &str) -> Result<BuildScriptExecTier, NativeUnitError> {
-    let safety = read_published_safety(module_dir)?;
+    let (safety, has_proof) = published_safety(module_dir)?;
     let dir = Path::new(module_dir);
-    let has_inproc_lib = dir.join(crate::comptime_script::INPROC_SCRIPT_LIB_FILE).is_file();
-    let has_comptime_traced = dir.join(COMPTIME_TRACED_MARKER_FILE).is_file();
+    let artifact = |name: &str| {
+        let path = dir.join(name);
+        match symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => Ok(true),
+            Ok(_) => Err(NativeUnitError::Read { path: path.display().to_string(), why: "expected a regular transport artifact".to_owned() }),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(NativeUnitError::Read { path: path.display().to_string(), why: err.to_string() }),
+        }
+    };
+    let has_inproc_lib = has_proof && artifact(crate::comptime_script::INPROC_SCRIPT_LIB_FILE)?;
+    let has_comptime_traced = artifact(COMPTIME_TRACED_MARKER_FILE)?;
     Ok(match safety {
         PublishedSafetyKind::VerifiedSafe => {
             if has_inproc_lib {
@@ -805,7 +825,6 @@ pub(crate) fn create_private_cfg_dir<'a>(
 /// stages directly under `work`; when `work` contains whitespace (e.g. `/home/Build User/.blaze`),
 /// atomically creates a private mode-`0700` directory under `$XDG_RUNTIME_DIR` or
 /// `$HOME/.blaze/cfg-tmp` (never shared `/tmp`) cleaned up on drop via `work_guard`.
-#[allow(clippy::too_many_arguments)]
 fn stage_linux_clang_cfg<'a>(
     native: &NativeSetting<'_>,
     target: &str,
@@ -921,8 +940,17 @@ fn fresh_folder_on(
 ) -> Result<String, NativeUnitError> {
     let folder = format!("{work}/{rel}");
     let failed = |why: String| NativeUnitError::Files { package: package.to_owned(), folder: folder.clone(), why };
-    if Path::new(&folder).exists() {
-        remove_tree_under_on(io, root, rel, alloc);
+    bstd::path::Path::new(rel).map_err(|_| failed("invalid work folder".to_owned()))?;
+    match symlink_metadata(&folder) {
+        Ok(meta) if meta.is_dir() => {
+            remove_tree_under_on(io, root, rel, alloc);
+            if Path::new(&folder).try_exists().map_err(|e| failed(e.to_string()))? {
+                return Err(failed("previous work folder could not be removed".to_owned()));
+            }
+        }
+        Ok(_) => return Err(failed("work folder is not a direct directory".to_owned())),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(failed(e.to_string())),
     }
     let cx = io.cx(WORK_TREE_DEADLINE, TASK_FRAME).map_err(|_| failed("its world stopped".to_owned()))?;
     let marker = ".blaze-made";
@@ -945,7 +973,8 @@ fn fresh_folder_on(
         if bytes.starts_with(b"#!") {
             use std::os::unix::fs::PermissionsExt as _;
             let full = format!("{work}/{under}");
-            let _ = std::fs::set_permissions(&full, std::fs::Permissions::from_mode(0o755));
+            std::fs::set_permissions(&full, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| failed(format!("{name}: {e}")))?;
         }
     }
     if files.is_empty() {
@@ -988,19 +1017,31 @@ fn cached_mem_pkg_folder(
     let cache_hex = hex(&digest.0);
     let final_rel = format_scratch(alloc, format_args!("pkg-cache/{cache_hex}"));
     let final_dir = format!("{work}/{}", final_rel.0.as_str());
-    if Path::new(&final_dir).is_dir() {
+    let failed = |why: String| NativeUnitError::Files { package: package.to_owned(), folder: final_dir.clone(), why };
+    let present = || match symlink_metadata(&final_dir) {
+        Ok(meta) if meta.is_dir() => {
+            let real = std::fs::canonicalize(&final_dir).map_err(|e| failed(e.to_string()))?;
+            if real != Path::new(&final_dir) {
+                return Err(failed("cached package path was redirected".to_owned()));
+            }
+            Ok(true)
+        }
+        Ok(_) => Err(failed("cached package is not a direct directory".to_owned())),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(failed(err.to_string())),
+    };
+    if present()? {
         return Ok(final_dir);
     }
     let stage_rel = format_scratch(alloc, format_args!("pkg-cache/.stage-{run_key}"));
     let _ = fresh_folder_on(io, root, work, stage_rel.0.as_str(), files, package, alloc)?;
-    let failed = |why: String| NativeUnitError::Files { package: package.to_owned(), folder: final_dir.clone(), why };
     let cx = io.cx(WORK_TREE_DEADLINE, TASK_FRAME).map_err(|_| failed("its world stopped".to_owned()))?;
     let from = bstd::path::Path::new(stage_rel.0.as_str()).map_err(|_| failed("stage rel invalid".to_owned()))?;
     let to = bstd::path::Path::new(final_rel.0.as_str()).map_err(|_| failed("final rel invalid".to_owned()))?;
-    if root.rename_replacing_unsynced(&cx, &from, &to, bstd::fs::Unsynced::No).is_err() {
+    if let Err(error) = root.rename_replacing_unsynced(&cx, &from, &to, bstd::fs::Unsynced::No) {
         remove_tree_under_on(io, root, stage_rel.0.as_str(), alloc);
-        if !Path::new(&final_dir).is_dir() {
-            return Err(failed("could not publish cached package tree".to_owned()));
+        if !present()? {
+            return Err(failed(format!("could not publish cached package tree: {error}")));
         }
     }
     Ok(final_dir)
@@ -1011,7 +1052,6 @@ fn cached_mem_pkg_folder(
 /// error when no setting is given).
 /// `producers` are the runs of its `links` dependencies, each with its `links` (brief N8):
 /// `deps`' paths are resolved against them, laid read-only for the run.
-#[allow(clippy::too_many_arguments)]
 pub fn native_outputs<'a>(
     setting: &crate::script_unit::Setting<'_>,
     graph: &UnitGraph<'_>,
@@ -1160,6 +1200,9 @@ pub(crate) fn native_outputs_in<'a>(
 
     // D71: the host tools the table grants this package, each at its real path, by digest.
     let pin = |why: String| NativeUnitError::PinTable { package: pkg(), why };
+    if setting.target != setting.host && !matches!(native.sysroot, Sysroot::Pinned { .. }) {
+        return Err(pin(format!("cross target {} requires a pinned sysroot, got host {}", setting.target, setting.host)));
+    }
     let table = host_tools::host_tools(CLANG_JSON, setting.host, alloc).map_err(|e| pin(e.to_string()))?;
     let tools = host_tools::granted(&table, name, alloc);
     // Every granted program is keyed at its real path: the tool under its name, then each
@@ -1238,11 +1281,31 @@ pub(crate) fn native_outputs_in<'a>(
         }
         None => probe_table.id(),
     };
+    // A traced script can execute a different artifact and observe a different C mode.
+    // Key the exact choice used below, including the bytes of the in-process library.
+    let tier = select_build_script_tier(&module)?;
+    let mut execution = blaze_ids::Hasher::new("blaze native script execution 1");
+    execution.id(&answers);
+    let c_mode = match tier {
+        BuildScriptExecTier::InProcVerifiedSafe => {
+            let lib = read_file(native.fs_root, &module, crate::comptime_script::INPROC_SCRIPT_LIB_FILE)?;
+            execution.part(b"inproc").part(&blaze_sha256::digest(&lib));
+            setting.c_mode
+        }
+        BuildScriptExecTier::TracedConfinedChild => {
+            execution.part(b"traced");
+            setting.c_mode
+        }
+        BuildScriptExecTier::HermeticNative => {
+            execution.part(b"native");
+            CMode::Built
+        }
+    };
     let inputs = KeyInputs {
         module: module_digest,
         env: &env,
-        answers,
-        c_mode: CMode::Built,
+        answers: execution.finish(),
+        c_mode,
         limits: RunLimits::STANDARD,
         runner: runner_key(Runner::Native { because }, &parts),
     };
@@ -1255,7 +1318,7 @@ pub(crate) fn native_outputs_in<'a>(
     // - `InProcVerifiedSafe`: fast in-process traced execution (`comptime_script::run_traced_inproc`)
     // - `TracedConfinedChild`: OS-confined zero-ambient-FS FD-4 child (`comptime_script::run_traced`)
     // - `HermeticNative`: OS-confined `OUT_DIR`-only write jail (`native_script::run_script`)
-    match select_build_script_tier(&module)? {
+    match tier {
         tier @ (BuildScriptExecTier::InProcVerifiedSafe | BuildScriptExecTier::TracedConfinedChild) => {
             let area = setting.store.join(blaze_build_script::outputs::FILE_AREA);
             let dep_views = if area.exists() { viewed.views.with_file_area(area) } else { viewed.views };
@@ -1314,9 +1377,16 @@ pub(crate) fn native_outputs_in<'a>(
         // entirely when confined certification proves a smaller exact read set.
         Tree::Dir(dir) => {
             let ws_real = dir.path().to_str().ok_or_else(|| NativeUnitError::Files { package: pkg(), folder: dir.path().display().to_string(), why: "not UTF-8".to_owned() })?.to_owned();
-            let seen_str = root.seen().to_string();
-            let rel = seen_str.strip_prefix("/workspace").unwrap_or("").trim_start_matches('/');
-            let pkg_path = if rel.is_empty() { dir.path().to_path_buf() } else { std::fs::canonicalize(dir.path().join(rel)).unwrap_or_else(|_| dir.path().join(rel)) };
+            let rel = root.seen().folder();
+            let requested = dir.path().join(rel);
+            let pkg_path = std::fs::canonicalize(&requested).map_err(|e| NativeUnitError::Files {
+                package: pkg(), folder: requested.display().to_string(), why: e.to_string(),
+            })?;
+            if !pkg_path.starts_with(dir.path()) {
+                return Err(NativeUnitError::Files {
+                    package: pkg(), folder: requested.display().to_string(), why: "package resolves outside its workspace".to_owned(),
+                });
+            }
             let pkg_real = pkg_path.to_str().ok_or_else(|| NativeUnitError::Files { package: pkg(), folder: pkg_path.display().to_string(), why: "not UTF-8".to_owned() })?.to_owned();
             (pkg_real, Some(ws_real), None)
         }
@@ -1539,11 +1609,16 @@ pub(crate) fn native_outputs_in<'a>(
         // trees need a coarse read for each name when certification cannot narrow the set.
         let ws_dir = subdir_for_abs(native.fs_root, ws_real)
             .map_err(|e| NativeUnitError::Files { package: pkg(), folder: ws_real.to_owned(), why: crate::record::home_why_str(&e.why).to_owned() })?;
-        let entries = listed_under(&ws_dir, ws_real)
+        let entries = listed_workspace_with_dirs(&ws_dir, ws_real, &tree)
             .map_err(|e| NativeUnitError::Files { package: pkg(), folder: ws_real.to_owned(), why: e.to_string() })?;
-        reads.reserve(entries.len());
+        // File digests alone cannot invalidate a negative lookup when a new name appears.
+        reads.reserve(entries.len() + 1);
+        let root_listing = TreeRead::Listing.answer(&tree, "")
+            .map_err(|e| NativeUnitError::Files { package: pkg(), folder: ws_real.to_owned(), why: e.0 })?;
+        reads.push(Read { subject: "dir:".to_owned(), digest: root_listing });
         for entry in entries {
-            let subject = format!("file:{}", entry.name);
+            let kind = if entry.kind == bstd::fs::EntryKind::Dir { "dir" } else { "file" };
+            let subject = format!("{kind}:{}", entry.name);
             let digest = match answer_now(&tree, &subject) {
                 Ok(digest) => digest,
                 Err(e) => return Err(NativeUnitError::Files { package: pkg(), folder: package_dir, why: e.0 }),
@@ -1613,7 +1688,10 @@ fn resolve_rerun_path<'a>(raw: &str, ws_real: &str, pkg_rel: &str, out_dir: &str
         return RerunTarget::Escape;
     }
     if raw.starts_with('/') {
-        if strip_dir_prefix(raw, out_dir).is_some() {
+        if let Some(rest) = strip_dir_prefix(raw, out_dir) {
+            if rest.split('/').any(|part| part == "..") {
+                return RerunTarget::Escape;
+            }
             return RerunTarget::OutDir;
         }
         if let Some(rest) = strip_dir_prefix(raw, ws_real) {
@@ -1759,7 +1837,7 @@ fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<GuardedVec
             (Some(cf), Some(probes)) => {
                 Some(native_facts::ProbeRpcServer::start(cf, input.host, probes.clone(), input.run.deadline).ok()?)
             }
-            _ => None,
+            (None, None) | (None, Some(_)) | (Some(_), None) => None,
         };
         let cert_res = run_script(run, alloc);
         let cert_rpc_report = match cert_rpc {
@@ -1777,7 +1855,9 @@ fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<GuardedVec
                 return None;
             }
         }
-        if cert.headers_read != 0 || cert.headers != input.ran.headers || cert.outputs != input.ran.outputs {
+        if cert.headers_read != 0 || cert.headers != input.ran.headers || cert.outputs != input.ran.outputs
+            || cert.rerun_if_changed.as_slice() != input.ran.rerun_if_changed.as_slice()
+        {
             return None;
         }
         Some(())
@@ -2101,6 +2181,7 @@ pub(crate) mod tests {
         assert!(matches!(resolved("/repo/mainnet-network-identity.json"), super::RerunTarget::WorkspaceRel(path) if path.0.as_str() == "mainnet-network-identity.json"));
         assert!(matches!(resolved("/workspace/crates/chainspec/build.rs"), super::RerunTarget::WorkspaceRel(path) if path.0.as_str() == "crates/chainspec/build.rs"));
         assert!(matches!(resolved("/work/out/abc/gen.rs"), super::RerunTarget::OutDir));
+        assert!(matches!(resolved("/work/out/abc/../input.rs"), super::RerunTarget::Escape));
         assert!(matches!(resolved("/repo"), super::RerunTarget::WorkspaceRoot));
         assert!(matches!(resolved("../.."), super::RerunTarget::WorkspaceRoot));
         assert!(matches!(resolved("../../../outside.txt"), super::RerunTarget::Escape));

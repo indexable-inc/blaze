@@ -368,6 +368,12 @@ fn command_paths<'a>(
     with alloc = alloc {
         let shelf = text(&[home, "/", SHELF_DIR, "/", digest]);
         let work = text(&[home, "/", NATIVE_WORK_DIR, "/", command]);
+        if command.is_empty() || matches!(command, "." | "..") || command.contains('/') || command.contains('\\') {
+            return Err(NativeSettingError::Work {
+                path: GuardedString::from_str_in(work.0.as_str(), alloc),
+                error: io::Error::new(io::ErrorKind::InvalidInput, "command must be one directory name"),
+            });
+        }
         Ok((shelf, work))
     }
 }
@@ -411,12 +417,12 @@ fn open_regular(path: &str) -> io::Result<(fs::File, u64)> {
     if !meta.is_file() {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
-    let expected_len = meta.len();
     let file = fs::File::open(path)?;
-    if !file.metadata()?.is_file() {
+    let opened = file.metadata()?;
+    if !opened.is_file() || opened.len() != meta.len() {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
-    Ok((file, expected_len))
+    Ok((file, opened.len()))
 }
 
 fn read_bounded<'a>(path: &str) -> io::Result<Scratch<'a, u8>> using alloc: Alloc<'a> {
@@ -424,9 +430,11 @@ fn read_bounded<'a>(path: &str) -> io::Result<Scratch<'a, u8>> using alloc: Allo
     if expected_len > MAX_SDK_FILE_BYTES {
         return Err(io::Error::from(io::ErrorKind::InvalidData));
     }
-    let cap = usize::try_from(expected_len).unwrap_or(0);
+    let cap = usize::try_from(expected_len).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
     let mut out = Scratch::with_capacity(cap);
-    stream_file(&mut file, MAX_SDK_FILE_BYTES, |chunk| { out.extend_from_slice(chunk); })?;
+    if stream_file(&mut file, expected_len, |chunk| { out.extend_from_slice(chunk); })? != expected_len {
+        return Err(io::Error::from(io::ErrorKind::InvalidData));
+    }
     Ok(out)
 }
 
@@ -619,7 +627,7 @@ fn compare_gcc_version(a: &str, b: &str) -> core::cmp::Ordering {
             (Some(ap), Some(bp)) => {
                 let ord = match (ap.parse::<u64>(), bp.parse::<u64>()) {
                     (Ok(an), Ok(bn)) => an.cmp(&bn),
-                    _ => ap.cmp(bp),
+                    (Err(_), Err(_)) | (Ok(_), Err(_)) | (Err(_), Ok(_)) => ap.cmp(bp),
                 };
                 if ord != core::cmp::Ordering::Equal {
                     return ord;
@@ -819,7 +827,10 @@ fn resolve_linux_sysroot_inner<'a>(
     // grants match `sdk_version` 1:1 (Rule 21, Rule 25).
     let sdk_digest = {
         let mut sha = blaze_sha256::Sha256::new();
-        sha.update(b"blaze linux-host sysroot headers 2\0");
+        sha.update(b"blaze linux-host sysroot headers 3\0");
+        let arch = fhs_arch_paths(host);
+        sha.update(host.as_bytes());
+        sha.update(&[0]);
         let sdk_s = sdk.as_str();
         let extra_s = sdk_extra.as_deref();
         let hash_dir = |sha: &mut blaze_sha256::Sha256,
@@ -859,8 +870,7 @@ fn resolve_linux_sysroot_inner<'a>(
                     let full = text(&[cur_dir.0.as_str(), "/", name]);
                     if discover_loader.is_none()
                         && prefix.0.is_empty()
-                        && name.starts_with("ld-linux")
-                        && name.contains(".so")
+                        && arch.loaders.contains(&name)
                         && matches!(kind, SysrootEntryKind::File | SysrootEntryKind::Link)
                     {
                         *discover_loader = Some(guard(CapString::from_str(full.0.as_str()), alloc));
@@ -999,7 +1009,6 @@ fn resolve_linux_sysroot_inner<'a>(
             // directory (`<sdk>/lib/gcc/<triple>/<ver>`), stream-hash every present file into
             // `sdk_digest`, and grant ONLY those exact hashed files (never the unhashed remainder
             // of `/usr/lib/*`).
-            let arch = fhs_arch_paths(host);
             let sysroot_prefix = toolchain::linux_sysroot_prefix(sdk.as_str());
             let mut fhs_dirs = Scratch::new();
             let mut probe_base = |base: &str| with alloc = alloc {
@@ -1208,57 +1217,103 @@ pub fn native_setting_from_resolved_linux_no_shelf<'a>(
 
 #[derive(Clone, Copy)]
 enum PinnedSysrootProbeIgnore {
-    StatFailed,
-    MarkerHashFailed,
-    SystemVersionHashFailed,
+    TreeHashFailed,
 }
 
 impl bstd::error::Why for PinnedSysrootProbeIgnore {
     fn id(self) -> &'static str {
         match self {
-            Self::StatFailed => "pinned-sysroot-stat: candidate sysroot directory is absent or unreadable; caller reports PinnedSysrootError::Missing",
-            Self::MarkerHashFailed => "pinned-sysroot-marker: sysroot marker file is absent or unreadable; caller reports PinnedSysrootError::Missing",
-            Self::SystemVersionHashFailed => "pinned-sysroot-system-version: Darwin SystemVersion.plist is unreadable; caller reports PinnedSysrootError::Missing",
+            Self::TreeHashFailed => "pinned-sysroot-tree: incomplete sysroot digest returns no candidate",
         }
     }
+}
+
+/// Visit each physical directory once. Links inside the sysroot contribute their spelling,
+/// while their targets are already covered by the walk. No external target is keyed by name alone.
+fn hash_pinned_tree(
+    sha: &mut blaze_sha256::Sha256,
+    root: &std::path::Path,
+    dir: &str,
+    depth: usize,
+) -> io::Result<()> using alloc: Alloc<'_> {
+    if depth > MAX_DIR_DEPTH {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "pinned sysroot exceeds directory depth limit"));
+    }
+    let entries = list_sysroot_dir_unfiltered(dir)?;
+    for (name, kind) in entries.iter() {
+        let path = text(&[dir, "/", name.0.as_str()]);
+        let path = path.0.as_str();
+        sha.update(name.0.as_bytes());
+        sha.update(&[0]);
+        match kind {
+            SysrootEntryKind::File => {
+                sha.update(b"F");
+                hash_regular(sha, path)?;
+            }
+            SysrootEntryKind::Dir => {
+                sha.update(b"D");
+                hash_pinned_tree(sha, root, path, depth + 1)?;
+            }
+            SysrootEntryKind::Link => {
+                if !fs::canonicalize(path)?.starts_with(root) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "link leaves pinned sysroot"));
+                }
+                sha.update(b"L");
+                sha.update(fs::read_link(path)?.as_os_str().as_encoded_bytes());
+                sha.update(&[0]);
+            }
+            SysrootEntryKind::Other => return Err(io::Error::new(io::ErrorKind::InvalidInput, "special file in pinned sysroot")),
+        }
+    }
+    // Empty names cannot occur, so a zero byte unambiguously ends each directory.
+    sha.update(&[0]);
+    Ok(())
 }
 
 /// Validates a pinned cross-sysroot directory at `path` for `target` against its marker file
 /// (from `pins/clang.json`'s `cross_sysroots`) and computes its deterministic 32-byte content
 /// SHA-256. Returns `None` when `path` or `<path>/<marker>` does not exist.
 pub fn probe_pinned_sysroot_sha256(path: &str, marker: &str, alloc: Alloc<'_>) -> Option<[u8; 32]> {
-    let meta = match stat_meta(path) {
-        Ok(meta) => meta,
+    match pinned_digest(path, marker, alloc) {
+        Ok(digest) => Some(digest),
         Err(err) => {
-            bstd::error::ignored(err, PinnedSysrootProbeIgnore::StatFailed);
-            return None;
+            bstd::error::ignored(err, PinnedSysrootProbeIgnore::TreeHashFailed);
+            None
         }
-    };
-    if !meta.is_dir() {
-        return None;
     }
-    let marker_path = with alloc = alloc { text(&[path.trim_end_matches('/'), "/", marker]) };
+}
+
+pub(crate) fn apple_sdk_key(path: &str, alloc: Alloc<'_>) -> io::Result<[u8; blaze_apple_sdk::SdkId::KEY_LEN]> {
+    let read = |file: &str| with alloc = alloc {
+        let full = text(&[path, "/", file]);
+        read_bounded(full.0.as_str())
+    };
+    let settings = read(blaze_apple_sdk::SETTINGS)?;
+    let version = read(blaze_apple_sdk::SYSTEM_VERSION)?;
+    let invalid = |_| io::Error::from(io::ErrorKind::InvalidData);
+    let (_, id) = blaze_apple_sdk::identity_of(
+        core::str::from_utf8(&settings).map_err(invalid)?,
+        core::str::from_utf8(&version).map_err(invalid)?,
+    ).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    Ok(id.key())
+}
+
+pub(crate) fn pinned_digest(path: &str, marker: &str, alloc: Alloc<'_>) -> io::Result<[u8; 32]> {
+    let root = fs::canonicalize(path)?;
+    if marker.contains('\\') || marker.split('/').any(|part| matches!(part, "" | "." | "..")) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid sysroot marker path"));
+    }
+    let marker_path = fs::canonicalize(root.join(marker))?;
+    if !marker_path.starts_with(&root) || !fs::metadata(marker_path)?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a marker file inside the sysroot"));
+    }
+    let dir = root.to_str().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
     let mut sha = blaze_sha256::Sha256::new();
-    sha.update(b"blaze pinned sysroot marker 1\0");
+    sha.update(b"blaze pinned sysroot tree 2\0");
     sha.update(marker.as_bytes());
     sha.update(&[0]);
-    if let Err(err) = hash_regular(&mut sha, marker_path.0.as_str()) {
-        bstd::error::ignored(err, PinnedSysrootProbeIgnore::MarkerHashFailed);
-        return None;
-    }
-    // For Darwin SDK sysroots, also fold `SystemVersion.plist` so two SDK builds with the same
-    // `SDKSettings.json` Version stay distinct (Rule 21).
-    if marker == blaze_apple_sdk::SETTINGS {
-        let sys_ver = with alloc = alloc { text(&[path.trim_end_matches('/'), "/", blaze_apple_sdk::SYSTEM_VERSION]) };
-        if stat_meta(sys_ver.0.as_str()).is_ok_and(|m| m.is_file()) {
-            sha.update(b"system-version\0");
-            if let Err(err) = hash_regular(&mut sha, sys_ver.0.as_str()) {
-                bstd::error::ignored(err, PinnedSysrootProbeIgnore::SystemVersionHashFailed);
-                return None;
-            }
-        }
-    }
-    Some(sha.finish())
+    with alloc = alloc { hash_pinned_tree(&mut sha, &root, dir, 0) }?;
+    Ok(sha.finish())
 }
 
 /// Resolves and verifies a [`Sysroot::Pinned`] directory for `target` via
@@ -1278,21 +1333,30 @@ where
     let pin = toolchain::cross_sysroot_pin(CLANG_JSON, target).map_err(NativeSettingError::Pin)?;
     let (candidate, source) = toolchain::resolve_pinned_sysroot_path(target, env_override, home, alloc)
         .map_err(|err| NativeSettingError::PinnedSysrootInvalid { words: with alloc = alloc { err.format_message() } })?;
-    let Some(content_sha) = probe_pinned_sysroot_sha256(candidate.as_str(), pin.marker, alloc) else {
-        let err = toolchain::PinnedSysrootError::Missing {
-            target,
-            path: candidate.as_str(),
-            source,
-        };
-        return Err(NativeSettingError::PinnedSysrootInvalid { words: with alloc = alloc { err.format_message() } });
+    let content_sha = match pinned_digest(candidate.as_str(), pin.marker, alloc) {
+        Ok(digest) => digest,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let err = toolchain::PinnedSysrootError::Missing { target, path: candidate.as_str(), source };
+            return Err(NativeSettingError::PinnedSysrootInvalid { words: with alloc = alloc { err.format_message() } });
+        }
+        Err(error) => return Err(NativeSettingError::NoSdk { path: candidate, error }),
     };
     if let (toolchain::PinnedSysrootSource::HomeDefault, Some(expected_archive_sha)) = (source, pin.sha256) {
         let stamp_path = with alloc = alloc {
             text(&[candidate.as_str().trim_end_matches('/'), "/", crate::clang_shelf::SYSROOT_ARCHIVE_STAMP])
         };
         let stamp_path = stamp_path.0.as_str();
-        if stat_meta(stamp_path).is_ok_and(|m| m.is_file()) {
-            let stamp_bytes = fs::read(stamp_path).map_err(|error| NativeSettingError::NoSdk {
+        let has_stamp = match fs::symlink_metadata(stamp_path) {
+            Ok(meta) if meta.is_file() => true,
+            Ok(_) => return Err(NativeSettingError::NoSdk {
+                path: GuardedString::from_str_in(stamp_path, alloc),
+                error: io::Error::new(io::ErrorKind::InvalidInput, "archive stamp must be a regular file"),
+            }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(NativeSettingError::NoSdk { path: GuardedString::from_str_in(stamp_path, alloc), error }),
+        };
+        if has_stamp {
+            let stamp_bytes = (with alloc = alloc { read_bounded(stamp_path) }).map_err(|error| NativeSettingError::NoSdk {
                 path: GuardedString::from_str_in(stamp_path, alloc),
                 error,
             })?;
@@ -1423,7 +1487,13 @@ fn validate_shelf_in<'a>(
     // nm-row: every member the native runs start or load is on the shelf (a link must lead to
     // a file); a shelf unpacked before a member was added is refused naming it.
     let member_there = |member: &str| with alloc = alloc {
-        stat_meta(text(&[shelf.as_str(), "/", member]).0.as_str()).is_ok()
+        let path = text(&[shelf.as_str(), "/", member]);
+        let Ok(real) = fs::canonicalize(path.0.as_str()) else {
+            return false;
+        };
+        real.starts_with(shelf.as_str()) && fs::metadata(&real).is_ok_and(|meta| {
+            if member == "lib/clang" { meta.is_dir() } else { meta.is_file() }
+        })
     };
     if let Some(member) = toolchain::shelf_missing_for(sysroot, member_there) {
         return Err(NativeSettingError::ShelfIncomplete { shelf: GuardedString::from_str_in(shelf.as_str(), alloc), member });
@@ -1550,7 +1620,6 @@ pub fn native_setting_no_shelf<'a>(
     native_setting_with_validated_shelf(GuardedString::new_in(alloc), sysroot, sdk, LinuxLinkInputs::default(), work, host, alloc)
 }
 
-#[cfg_attr(not(test), allow(dead_code, reason = "custom pin table seam exercised by native_setting_tests"))]
 pub(crate) fn native_setting_with_link_in<'a>(
     clang_json: &'a str,
     shelf: &str,

@@ -40,7 +40,7 @@ use core::{
     ops::Range,
     ptr,
 };
-use std::sync::Arc;
+use std::{boxed::Box, sync::Arc, vec::Vec};
 
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_mem::Kept;
@@ -258,15 +258,33 @@ pub(crate) fn copy_node(builder: &mut FlatTreeBuilder, node: &SyntaxNode) {
 
 pub type SyntaxElement = NodeOrToken<SyntaxNode, SyntaxToken>;
 
-impl<N, T> NodeOrToken<N, T> {
-    /// Follow one edge of the subtree without a stack frame per node. An empty
-    /// edge ends the search, even if a sibling has tokens.
-    pub(crate) fn edge_token(mut self, child: impl Fn(N) -> Option<Self>) -> Option<T> {
+impl<N: Eq, T> NodeOrToken<N, T> {
+    /// Walk past empty subtrees, climbing only as far as the requested root.
+    /// A next/previous token search can cross every ancestor in the file.
+    pub(crate) fn edge_token(
+        mut self,
+        root: Option<&N>,
+        child: impl Fn(&N) -> Option<Self>,
+        sibling: impl Fn(&N) -> Option<Self>,
+        parent: impl Fn(&N) -> Option<N>,
+    ) -> Option<T> {
         loop {
-            match self {
-                Self::Node(node) => self = child(node)?,
+            let mut node = match self {
+                Self::Node(node) => node,
                 Self::Token(token) => return Some(token),
-            }
+            };
+            self = match child(&node) {
+                Some(first) => first,
+                None => loop {
+                    if Some(&node) == root {
+                        return None;
+                    }
+                    if let Some(next) = sibling(&node) {
+                        break next;
+                    }
+                    node = parent(&node)?;
+                },
+            };
         }
     }
 }
@@ -568,11 +586,21 @@ impl SyntaxNode {
     }
 
     pub fn first_token(&self) -> Option<SyntaxToken> {
-        self.first_child_or_token()?.edge_token(|node| node.first_child_or_token())
+        self.first_child_or_token()?.edge_token(
+            Some(self),
+            |node| node.first_child_or_token(),
+            |node| node.next_sibling_or_token(),
+            |node| node.parent(),
+        )
     }
 
     pub fn last_token(&self) -> Option<SyntaxToken> {
-        self.last_child_or_token()?.edge_token(|node| node.last_child_or_token())
+        self.last_child_or_token()?.edge_token(
+            Some(self),
+            |node| node.last_child_or_token(),
+            |node| node.prev_sibling_or_token(),
+            |node| node.parent(),
+        )
     }
 
     #[inline]
@@ -661,13 +689,23 @@ impl SyntaxToken {
     pub fn next_token(&self) -> Option<SyntaxToken> {
         self.next_sibling_or_token()
             .or_else(|| self.ancestors().find_map(|it| it.next_sibling_or_token()))?
-            .first_token()
+            .edge_token(
+                None,
+                |node| node.first_child_or_token(),
+                |node| node.next_sibling_or_token(),
+                |node| node.parent(),
+            )
     }
 
     pub fn prev_token(&self) -> Option<SyntaxToken> {
         self.prev_sibling_or_token()
             .or_else(|| self.ancestors().find_map(|it| it.prev_sibling_or_token()))?
-            .last_token()
+            .edge_token(
+                None,
+                |node| node.last_child_or_token(),
+                |node| node.prev_sibling_or_token(),
+                |node| node.parent(),
+            )
     }
 }
 
@@ -1007,7 +1045,7 @@ impl Iterator for PreorderWithTokens {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{boxed::Box, string::String, sync::Arc, vec::Vec};
 
     use super::SyntaxNode;
     use crate::{FlatTree, FlatTreeBuilder, SyntaxKind, Text, TextRange};
@@ -1016,6 +1054,34 @@ mod tests {
     const BODY: SyntaxKind = SyntaxKind(2);
     const WORD: SyntaxKind = SyntaxKind(3);
     const STATEMENT: SyntaxKind = SyntaxKind(4);
+
+    #[test]
+    fn token_walks_skip_empty_branches_but_stay_inside_the_requested_subtree() {
+        let mut builder = FlatTreeBuilder::new();
+        builder.start_node(FILE);
+        for text in ["a", "b", ""] {
+            builder.start_node(BODY);
+            builder.start_node(STATEMENT);
+            builder.finish_node();
+            builder.finish_node();
+            if !text.is_empty() {
+                builder.token(WORD, text);
+            }
+        }
+        builder.finish_node();
+        let root = SyntaxNode::new_flat_root(Arc::new(builder.finish()));
+        let first = root.first_token().unwrap();
+        let last = root.last_token().unwrap();
+        assert_eq!((first.text(), last.text()), ("a", "b"));
+        assert_eq!(first.next_token().as_ref(), Some(&last));
+        assert_eq!(last.prev_token().as_ref(), Some(&first));
+        assert!(first.prev_token().is_none());
+        assert!(last.next_token().is_none());
+        for empty in root.children() {
+            assert!(empty.first_token().is_none());
+            assert!(empty.last_token().is_none());
+        }
+    }
 
     /// A body's part: the body, one statement, its text one word.
     fn expand(

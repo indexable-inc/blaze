@@ -40,8 +40,12 @@ impl Big {
         let s = shift % 64;
         assert!(limb < LIMBS, "blaze_text::big: a shift past 1152 bits");
         out.limbs[limb] = m << s;
-        if s > 0 && limb + 1 < LIMBS {
-            out.limbs[limb + 1] = m >> (64 - s);
+        if s > 0 {
+            let high = m >> (64 - s);
+            if high != 0 {
+                assert!(limb + 1 < LIMBS, "blaze_text::big: a shift past 1152 bits");
+                out.limbs[limb + 1] = high;
+            }
         }
         out
     }

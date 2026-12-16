@@ -6,10 +6,9 @@ use core::{num::ParseIntError, ops::Range};
 use std::borrow::Cow;
 
 use parser::unescape::{
-    EscapeError, unescape_byte, unescape_byte_str, unescape_c_str, unescape_char,
+    EscapeError, unescape_byte, unescape_byte_str, unescape_char,
     unescape_str,
 };
-use crate::util::always;
 
 use crate::{
     SyntaxKind, TextRange, TextSize,
@@ -122,7 +121,7 @@ pub trait IsString<'t>: AstToken<'t> {
         self.text().starts_with(self.raw_prefix())
     }
     fn quote_offsets(&self) -> Option<QuoteOffsets> {
-        let offsets = QuoteOffsets::new(self.text(), |i| TextSize::try_from(i).ok())?;
+        let offsets = QuoteOffsets::new(self.text())?;
         Some(offsets.shifted(self.syntax().text_range().start()))
     }
     string_ranges!(&'t str);
@@ -158,10 +157,8 @@ impl<'t> IsString<'t> for ast::CString<'t> {
     fn raw_prefix(&self) -> &'static str {
         "cr"
     }
-    // NOTE: This method should only be used for highlighting ranges. The unescaped
-    // char/byte is not used. For simplicity, we return an arbitrary placeholder char.
-    fn unescape(&self, s: &str, mut callback: impl FnMut(Range<usize>, Result<char, EscapeError>)) {
-        unescape_c_str(s, |range, _res| callback(range, Ok('_')))
+    fn unescape(&self, s: &str, callback: impl FnMut(Range<usize>, Result<char, EscapeError>)) {
+        crate::c_string::unescape_c_chars(s, callback)
     }
 }
 

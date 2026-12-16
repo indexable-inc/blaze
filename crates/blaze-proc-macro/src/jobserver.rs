@@ -96,8 +96,7 @@ struct State {
     running: u32,
     /// Tokens written back by count over the command (a child kept them).
     restored: u64,
-    /// A give-back that failed in a drop (it cannot return its error): the next lend fails
-    /// naming it (rule 3).
+    /// A failed token reconciliation prevents reuse of a partially refilled fifo.
     broken: Option<std::string::String>,
 }
 
@@ -254,10 +253,19 @@ impl Jobserver {
             return Ok(Returned { kept: 0 });
         }
         let Some(file) = &state.file else { return Ok(Returned { kept: 0 }) };
-        let found = drain(file, &self.fifo)?;
+        let reconciliation = drain(file, &self.fifo).and_then(|found| {
+            fill(file, self.tokens, &self.fifo)?;
+            Ok(found)
+        });
+        let found = match reconciliation {
+            Ok(found) => found,
+            Err(error) => {
+                state.broken = Some(error.to_string());
+                return Err(error);
+            }
+        };
         // Every token blaze holds goes back: what was found, and what a child kept. More than
         // were made (a child that wrote what it never took) is cut back to the count.
-        fill(file, self.tokens, &self.fifo)?;
         // Below `tokens` (a `u32`) when anything is missing, so the narrowing is exact.
         let kept = if found >= u64::from(self.tokens) { 0 } else { self.tokens - found as u32 };
         state.restored += u64::from(kept);
@@ -266,13 +274,24 @@ impl Jobserver {
 
     /// The command is over: the descriptor closed, the fifo removed.
     pub fn end(&self) -> Result<(), JobserverError> {
-        let file = self.state()?.file.take();
-        drop(file);
-        match std::fs::remove_file(&self.fifo) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(io(&self.fifo, "removing the fifo at the command's end")(error)),
+        let mut state = self.state()?;
+        if state.file.is_none() {
+            return Ok(());
         }
+        if state.running != 0 {
+            return Err(io(&self.fifo, "ending the jobserver with outstanding leases")(
+                IoError::new(ErrorKind::WouldBlock, "native runs are still using the fifo"),
+            ));
+        }
+        // Serialize removal with lend and other end calls. Only consume the descriptor
+        // after successful removal, so an I/O error leaves teardown retryable.
+        match std::fs::remove_file(&self.fifo) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(io(&self.fifo, "removing the fifo at the command's end")(error)),
+        }
+        drop(state.file.take());
+        Ok(())
     }
 }
 
@@ -316,6 +335,6 @@ impl Drop for Lent<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "jobserver_tests.rs"]
 mod tests;

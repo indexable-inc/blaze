@@ -22,7 +22,7 @@
 
 // The tests' `String`, `Vec` and `format!`.
 #[cfg(test)]
-extern crate std;
+extern crate alloc;
 
 mod grapheme;
 mod nfd;
@@ -55,7 +55,7 @@ fn value_in(table: &[(u32, u32, u8)], c: char, default: u8) -> u8 {
     let at = table.partition_point(|&(_, last, _)| last < cp);
     match table.get(at) {
         Some(&(first, _, value)) if first <= cp => value,
-        _ => default,
+        Some(_) | None => default,
     }
 }
 

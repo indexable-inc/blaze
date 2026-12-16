@@ -24,9 +24,6 @@
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
-#[cfg(test)]
-extern crate std;
-
 mod build;
 mod form;
 mod view;

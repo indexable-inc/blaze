@@ -63,13 +63,9 @@ pub(crate) fn plan_derive_more(stream: &TokenStream<'_>, macro_name: &str) -> Re
         DeriveMoreMacro::From => match adt.kind {
             AdtKind::Struct => one_field_struct,
             AdtKind::Enum => {
-                let mut seen: Vec<&str> = Vec::new();
+                let mut seen = std::collections::BTreeSet::new();
                 adt.variants.iter().all(|v| {
-                    let fresh = v.fields.len() == 1 && !seen.contains(&v.fields[0].ty.as_str());
-                    if fresh {
-                        seen.push(v.fields[0].ty.as_str());
-                    }
-                    fresh
+                    v.fields.len() == 1 && seen.insert(v.fields[0].ty.as_str())
                 })
             }
         },
@@ -239,7 +235,7 @@ pub(crate) fn emit_derive_more(adt: &ParsedAdt, which: DeriveMoreMacro) -> Optio
                         "#[automatically_derived] impl{impl_g} ::core::fmt::Display for {name}{ty_g}{where_c} {{ fn fmt(&self, __f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {{ match *self {{\n{arms}        }} }} }}"
                     ))
                 }
-                _ => None,
+                AdtKind::Struct | AdtKind::Enum => None,
             }
         }
         DeriveMoreMacro::IsVariant => {

@@ -3,9 +3,8 @@
 //! hard cases, and read back; random decimal text against `str::parse`; parse offsets; the
 //! fixed buffer's bound; escapes; human units; the adapter.
 
-use core::fmt;
-use std::{
-    fmt::{Binary, Display, LowerHex, Octal, UpperHex},
+use core::fmt::{self, Binary, Display, LowerHex, Octal, UpperHex};
+use alloc::{
     format,
     string::{String as StdString, ToString},
     vec::Vec as StdVec,
@@ -384,11 +383,11 @@ fn decimal_text(tape: &Tape) -> StdString {
     s
 }
 
-/// The whole of `text` through the exact conversion (the oracle `Parse` no longer calls).
+/// Require the exact conversion to consume all of `text`.
 fn exact<F: Float>(text: &str) -> Option<F> {
     match crate::parse::parse_float_exact::<F>(text) {
         Ok((x, "")) => Some(x),
-        _ => None,
+        Ok((_, _)) | Err(_) => None,
     }
 }
 
@@ -433,7 +432,7 @@ fn vector_routines_equal_their_scalar_twins() {
             let got = match crate::parse::decimal_u64(window) {
                 crate::parse::Decimal64::Value(v, n) if n == run => Some(v),
                 crate::parse::Decimal64::Value(..) => return Err(Broken::Oracle(TextBroken::DecimalLength { at })),
-                _ => None,
+                crate::parse::Decimal64::Over | crate::parse::Decimal64::NoDigit => None,
             };
             if got != want {
                 return Err(Broken::Oracle(TextBroken::DecimalRead { at, got, want }));
@@ -572,7 +571,8 @@ fn combinators_compose() {
     let mut out: Vec<u32, Heap> = Vec::new_in(heap());
     match sep_by("1, x", ", ", &mut out, u32::parse) {
         Err(ParseIn::Invalid(error)) => assert_eq!(error, ParseError { at: 3, expected: "a digit" }),
-        _ => panic!("accepted"),
+        Ok(_) => panic!("accepted"),
+        Err(ParseIn::Refused(_)) => panic!("allocation refused"),
     }
     assert_eq!(tag("let x", "let "), Ok("x"));
     assert_eq!(tag("var x", "let "), Err(ParseError { at: 0, expected: "let " }));
@@ -718,10 +718,6 @@ debug_variants!(Swapped { A, B });
 
 #[test]
 fn an_enum_with_set_discriminants_is_named_right_or_not_built() {
-    // The walk reads no enum but `Option` and `Result`: any other would stop the build.
-    assert!(!const { crate::debug::walks_enum::<Swapped>() });
-    assert!(!const { crate::debug::walks_enum::<Shape>() });
-    assert!(const { crate::debug::walks_enum::<Option<Swapped>>() });    // Its own form from the one line names each variant right.
     for x in [Swapped::A, Swapped::B, Swapped::B] {
         debug_oracle(&x).unwrap_or_else(|broke| panic!("{broke:?}"));
         debug_oracle(&Some(x)).unwrap_or_else(|broke| panic!("{broke:?}"));

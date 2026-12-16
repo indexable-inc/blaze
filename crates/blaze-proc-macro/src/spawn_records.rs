@@ -33,20 +33,40 @@ impl<E: Executor> Executor for Recorded<'_, E> {
                 what: cap::String::from_str(&what),
             }
         };
-        match self.records.get_spawn(&key) {
-            Ok(Some(bytes)) => {
-                return SpawnAnswer::decode(&bytes)
-                    .map_err(|why| refused(format!("the spawn record {} is not an answer: {why:?}", Hex(&key.0))));
+        let lookup = || with alloc = alloc {
+            let bytes = self.records.get_spawn(&key)
+                .map_err(|error| refused(format!("the spawn record {}: {error}", Hex(&key.0))))?;
+            match bytes {
+                None => Ok(None),
+                Some(bytes) => SpawnAnswer::decode(&bytes)
+                    .map(|answer| Some(guard(answer, alloc)))
+                    .map_err(|why| refused(format!("the spawn record {} is not an answer: {why:?}", Hex(&key.0)))),
             }
-            Ok(None) => {}
-            Err(error) => return Err(refused(format!("the spawn record {}: {error}", Hex(&key.0)))),
+        };
+        if let Some(answer) = lookup()? {
+            return Ok(answer.dismiss().0);
         }
-        let answer = guard(self.inner.answer(request, files)?, alloc);
-        let mut encoded = Scratch::new();
-        answer.0.encode(&mut encoded);
-        self.records
-            .put_spawn(&key, encoded.as_slice())
-            .map_err(|error| refused(format!("the spawn record {}: {error}", Hex(&key.0))))?;
-        Ok(answer.dismiss().0)
+        // The winner may have published while we waited. Keep the lock through
+        // publication and retain ownership of either result until unlock succeeds.
+        let (result, unlocked) = self.records.with_spawn_lock(&key, || with alloc = alloc {
+            if let Some(answer) = lookup()? {
+                return Ok(answer);
+            }
+            let answer = guard(self.inner.answer(request, files)?, alloc);
+            let mut encoded = Scratch::new();
+            answer.0.encode(&mut encoded);
+            self.records.put_spawn(&key, encoded.as_slice())
+                .map_err(|error| refused(format!("the spawn record {}: {error}", Hex(&key.0))))?;
+            Ok(answer)
+        }).map_err(|error| refused(format!("locking spawn {}: {error}", Hex(&key.0))))?;
+        match (result, unlocked) {
+            (Ok(answer), Ok(())) => Ok(answer.dismiss().0),
+            (Err(error), Ok(())) => Err(error),
+            (Ok(_answer), Err(unlock)) => Err(refused(format!("unlocking spawn {}: {unlock}", Hex(&key.0)))),
+            (Err(error), Err(unlock)) => {
+                let error = guard(error, alloc);
+                Err(refused(format!("{}; unlocking spawn {} also failed: {unlock}", error.0, Hex(&key.0))))
+            }
+        }
     }
 }

@@ -13,7 +13,7 @@
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::{
     fs,
-    io::Write as _,
+    io::{Read as _, Write as _},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -231,7 +231,8 @@ pub(crate) fn source_run<'a>(
     };
     let mut scratch = blaze_build_script::guarded::GuardedVec::new_in(alloc);
     let base = key::base(&inputs, &mut scratch);
-    script.key = script.deps.key(ContentId::of("blaze source script output 2", &base.0));
+    // Revision 3 invalidates results from the old branch and chain evaluator.
+    script.key = script.deps.key(ContentId::of("blaze source script output 3", &base.0));
 
     // Only the immutable package case has the archive lane's guarantees
     // about sibling inputs. A workspace script still gets the pure interpreter.
@@ -684,9 +685,21 @@ impl ScriptRuntime {
                     name: rel.clone(), error: FileError::TooLarge { bytes: total, limit: file_limits.bytes },
                 }));
             }
+            if !blaze_expand::is_root_relative(rel)
+                || !Path::new(rel).components().all(|c| matches!(c, std::path::Component::Normal(_)))
+            {
+                return Err(named(ScriptWhy::File { name: rel.clone(), error: FileError::BadName }));
+            }
             let full = canon_out.join(rel);
-            let bytes = fs::read(&full).map_err(|e| io(&full, e))?;
-            if Digest(bstd::digest::blake3(&bytes)) != *digest {
+            let resolved = canonical(&full)?;
+            let meta = fs::symlink_metadata(&full).map_err(|e| io(&full, e))?;
+            if resolved != full || !meta.is_file() || meta.len() != *len {
+                return Err(named(ScriptWhy::Load(format!("{} changed after output listing", full.display()))));
+            }
+            let mut bytes = Vec::new();
+            let file = fs::File::open(&full).map_err(|e| io(&full, e))?;
+            file.take(len.saturating_add(1)).read_to_end(&mut bytes).map_err(|e| io(&full, e))?;
+            if u64::try_from(bytes.len()) != Ok(*len) || Digest(bstd::digest::blake3(&bytes)) != *digest {
                 return Err(named(ScriptWhy::Load(format!("{} changed after output listing", full.display()))));
             }
             outputs
@@ -1130,8 +1143,19 @@ pub(crate) fn answer_rustc_print<'e>(
                     return Err("repeated --target".to_owned());
                 }
             }
-            "--crate-name" => crate_name = Some(value),
-            "--crate-type" => crate_types.extend(value.split(',').filter(|s| !s.is_empty())),
+            "--crate-name" => {
+                if value.is_empty() || !value.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') || crate_name.replace(value).is_some() {
+                    return Err(format!("invalid or repeated --crate-name {value:?}"));
+                }
+            }
+            "--crate-type" => {
+                for kind in value.split(',') {
+                    if !matches!(kind, "bin" | "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro") {
+                        return Err(format!("invalid --crate-type {kind:?}"));
+                    }
+                    crate_types.push(kind);
+                }
+            }
             _ => {}
         }
     }
@@ -1159,7 +1183,12 @@ pub(crate) fn answer_rustc_print<'e>(
         }
         "crate-name" => Ok(format!("{cn}\n")),
         "sysroot" => Ok("/blaze-pinned-sysroot\n".to_owned()),
-        "target-libdir" => Ok(format!("/blaze-pinned-sysroot/lib/rustlib/{eff_target}/lib\n")),
+        "target-libdir" => {
+            if !print_targets()?.contains_key(eff_target) {
+                return Err(format!("no pinned target libdir for {eff_target}"));
+            }
+            Ok(format!("/blaze-pinned-sysroot/lib/rustlib/{eff_target}/lib\n"))
+        }
         "file-names" => {
             let pins = print_targets()?.get(eff_target)
                 .ok_or_else(|| format!("no pinned file names for {eff_target}"))?;
@@ -1217,7 +1246,7 @@ while [ "$#" -gt 0 ]; do
                     v) want_verbose=1 ;;
                     O) cfg_changed=1 ;;
                     g) ;;
-                    *) break ;;
+                    *) fail "unsupported rustc flag $arg" ;;
                 esac
             done
             ;;
@@ -1243,45 +1272,55 @@ while [ "$#" -gt 0 ]; do
             fi
             case "$req_target" in ""|-*) fail "invalid --target value" ;; esac
             ;;
-        --crate-name=*)
-            crate_name="${arg#--crate-name=}"
-            ;;
-        --crate-name)
-            if [ "$#" -gt 0 ]; then
+        --crate-name=*|--crate-name)
+            [ -z "$crate_name" ] || fail "repeated --crate-name"
+            if [ "$arg" = --crate-name ]; then
+                [ "$#" -gt 0 ] || fail "missing --crate-name value"
                 crate_name="$1"
                 shift
+            else
+                crate_name="${arg#--crate-name=}"
             fi
+            case "$crate_name" in ""|*[!a-zA-Z0-9_]*) fail "invalid crate name" ;; esac
             ;;
-        --crate-type=*)
-            val="${arg#--crate-type=}"
+        --crate-type=*|--crate-type)
+            if [ "$arg" = --crate-type ]; then
+                [ "$#" -gt 0 ] || fail "missing --crate-type value"
+                val="$1"
+                shift
+            else
+                val="${arg#--crate-type=}"
+            fi
+            case "$val" in ""|,*|*,|*,,*|*[!a-z,-]*) fail "invalid --crate-type" ;; esac
+            old_ifs="$IFS"
+            IFS=,
+            for kind in $val; do
+                case "$kind" in
+                    bin|lib|rlib|dylib|cdylib|staticlib|proc-macro) ;;
+                    *) fail "invalid --crate-type" ;;
+                esac
+            done
+            IFS="$old_ifs"
             if [ -n "$crate_types" ]; then
                 crate_types="${crate_types},${val}"
             else
                 crate_types="$val"
             fi
             ;;
-        --crate-type)
-            if [ "$#" -gt 0 ]; then
-                val="$1"
-                shift
-                if [ -n "$crate_types" ]; then
-                    crate_types="${crate_types},${val}"
-                else
-                    crate_types="$val"
-                fi
-            fi
-            ;;
-        --edition=*)
-            edition="${arg#--edition=}"
-            ;;
-        --edition)
-            if [ "$#" -gt 0 ]; then
+        --edition=*|--edition)
+            [ -z "$edition" ] || fail "repeated --edition"
+            if [ "$arg" = --edition ]; then
+                [ "$#" -gt 0 ] || fail "missing --edition value"
                 edition="$1"
                 shift
+            else
+                edition="${arg#--edition=}"
             fi
+            [ -n "$edition" ] || fail "empty --edition value"
             ;;
         --emit=*)
             val="${arg#--emit=}"
+            [ -n "$val" ] || fail "empty --emit"
             if [ -n "$emits" ]; then
                 emits="${emits},${val}"
             else
@@ -1289,33 +1328,36 @@ while [ "$#" -gt 0 ]; do
             fi
             ;;
         --emit)
-            if [ "$#" -gt 0 ]; then
-                val="$1"
-                shift
-                if [ -n "$emits" ]; then
-                    emits="${emits},${val}"
-                else
-                    emits="$val"
-                fi
+            [ "$#" -gt 0 ] && [ -n "$1" ] || fail "missing --emit value"
+            val="$1"
+            shift
+            if [ -n "$emits" ]; then
+                emits="${emits},${val}"
+            else
+                emits="$val"
             fi
             ;;
-        --out-dir=*)
-            out_dir="${arg#--out-dir=}"
-            ;;
-        --out-dir)
-            if [ "$#" -gt 0 ]; then
+        --out-dir=*|--out-dir)
+            [ -z "$out_dir" ] || fail "repeated --out-dir"
+            if [ "$arg" = --out-dir ]; then
+                [ "$#" -gt 0 ] || fail "missing --out-dir value"
                 out_dir="$1"
                 shift
+            else
+                out_dir="${arg#--out-dir=}"
             fi
-            ;;
-        -o)
-            if [ "$#" -gt 0 ]; then
-                out_file="$1"
-                shift
-            fi
+            [ -n "$out_dir" ] || fail "empty --out-dir value"
             ;;
         -o*)
-            out_file="${arg#-o}"
+            [ -z "$out_file" ] || fail "repeated -o"
+            if [ "$arg" = -o ]; then
+                [ "$#" -gt 0 ] || fail "missing -o value"
+                out_file="$1"
+                shift
+            else
+                out_file="${arg#-o}"
+            fi
+            [ -n "$out_file" ] || fail "empty -o value"
             ;;
         --cfg|--codegen|-C|-Z)
             [ "$#" -gt 0 ] || fail "missing $arg value"
@@ -1335,6 +1377,7 @@ while [ "$#" -gt 0 ]; do
             unsupported_compile=1
             ;;
         -)
+            [ "$has_stdin" -eq 0 ] || fail "multiple stdin inputs"
             has_stdin=1
             ;;
         -*)
@@ -1369,6 +1412,7 @@ if [ -n "$print_kind" ]; then
             exit 0
             ;;
         target-libdir)
+            pinned_answer cfg "$eff_target" >/dev/null
             printf '/blaze-pinned-sysroot/lib/rustlib/%s/lib\n' "$eff_target"
             exit 0
             ;;

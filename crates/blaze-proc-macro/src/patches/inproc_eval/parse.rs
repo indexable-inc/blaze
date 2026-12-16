@@ -445,11 +445,21 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            let cond = self.expr(0)?;
+            // In a let chain, && starts a separate condition. Never absorb
+            // it into the scrutinee and then match the resulting boolean.
+            let cond = self.expr(if pattern.is_some() { 3 } else { 0 })?;
             let yes = self.block()?;
             let no = if self.eat("else") {
                 if self.peek()? == "if" {
-                    Some(Box::new(self.expr(0)?))
+                    // Postfix and binary operators apply to the entire if
+                    // expression, even when the first branch is taken.
+                    self.depth += 1;
+                    if self.depth > 40 {
+                        return Err(Limit);
+                    }
+                    let nested = self.primary()?;
+                    self.depth -= 1;
+                    Some(Box::new(nested))
                 } else {
                     Some(Box::new(self.block()?))
                 }

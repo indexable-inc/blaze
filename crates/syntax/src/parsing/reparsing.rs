@@ -99,6 +99,25 @@ pub(crate) fn incremental_reparse_onto(
     )
 }
 
+/// A script fence may acquire a closing line anywhere, even inside what
+/// used to be a string or comment. Only the file lexer can decide that.
+fn local_lexing(old: &str, new: &str) -> bool {
+    let shebang = rustc_lexer::strip_shebang(old);
+    if shebang != rustc_lexer::strip_shebang(new) {
+        return false;
+    }
+    for text in [old, new] {
+        let rest = match shebang {
+            Some(_) => text.split_once('\n').map_or("", |(_, rest)| rest),
+            None => text,
+        };
+        if rest.trim_start_matches(rustc_lexer::is_whitespace).starts_with("---") {
+            return false;
+        }
+    }
+    true
+}
+
 fn reparse_onto(
     tree: &FlatTree,
     delete: TextRange,
@@ -112,13 +131,14 @@ fn reparse_onto(
 ) -> Option<(FlatTree, Vec<SyntaxError>, TextRange)> {
     // A leading #! can look through arbitrarily many comments and newlines
     // for an attribute bracket, beyond the local lexing window.
-    if rustc_lexer::strip_shebang(tree.text()) != rustc_lexer::strip_shebang(new_source) {
+    if !local_lexing(tree.text(), new_source) {
         return None;
     }
     let edit = Edit::new(
         tree, delete, insert, new_source, 0, edition, extensions, verification, outline.is_some(),
     );
-    let mut unit = edit.unit()?;
+    let mut remaining = 4 * (tree.source().len() as u64 + new_source.len() as u64);
+    let mut unit = edit.unit(&mut remaining)?;
     let merged = merge_errors(errors, core::slice::from_mut(&mut unit))?;
     let tree = tree.splice_all(&[unit.splice(new_source)], new_source.clone());
     Some((tree, merged, unit.range))
@@ -147,7 +167,7 @@ pub(crate) fn reparse_all(
     // raw::spliced has already established ordered, disjoint edits on character
     // boundaries. Both texts fit TextSize, hence every group delta fits i64.
     if TextSize::try_from(new_source.len()).is_err()
-        || rustc_lexer::strip_shebang(tree.text()) != rustc_lexer::strip_shebang(new_source)
+        || !local_lexing(tree.text(), new_source)
     {
         return None;
     }
@@ -157,6 +177,9 @@ pub(crate) fn reparse_all(
     // alloc: one of each an edit, once a call
     let (mut units, mut groups): (Vec<Unit>, Vec<Group>) = (Vec::new(), Vec::new());
     let (mut next, mut shift) = (0, 0);
+    // Overlapping lexical windows can grow by just one edit per attempt.
+    // Switch to one full parse before repeated scans become quadratic.
+    let mut remaining = 4 * (tree.source().len() as u64 + new_source.len() as u64);
     while let Some(first) = edits.get(next) {
         let mut group = Group { delete: first.0, shift, grown: grown(first) };
         next += 1;
@@ -173,16 +196,22 @@ pub(crate) fn reparse_all(
             let attempt = group.edit(
                 tree, new_source, bounds, edition, extensions, verification, outline.is_some(),
             )?;
-            let unit = attempt.unit();
+            let unit = attempt.unit(&mut remaining);
             let reach = attempt.reach.get();
+            remaining = remaining.checked_sub(
+                u64::from(u32::from(reach.len())) + attempt.insert.len() as u64,
+            )?;
             if units.last().is_some_and(|it: &Unit| it.reach.end() >= reach.start()) {
                 units.pop();
                 group = groups.pop().expect("a group for every unit").joined(group);
                 continue;
             }
-            if let Some(edit) = edits.get(next).filter(|it| it.0.start() <= reach.end()) {
+            let previous = next;
+            while let Some(edit) = edits.get(next).filter(|it| it.0.start() <= reach.end()) {
                 group = group.joined(Group { delete: edit.0, shift: 0, grown: grown(edit) });
                 next += 1;
+            }
+            if previous != next {
                 continue;
             }
             break unit?;
@@ -373,9 +402,9 @@ impl Edit<'_> {
     }
 
     /// The element parsed again for the edit: the token, else the smallest node.
-    fn unit(&self) -> Option<Unit> {
+    fn unit(&self, remaining: &mut u64) -> Option<Unit> {
         let at = covering(self.tree, self.delete)?;
-        self.token(at).or_else(|| self.node(at))
+        self.token(at).or_else(|| self.node(at, remaining))
     }
 
     /// The checks read `range` of the old text too.
@@ -472,33 +501,45 @@ impl Edit<'_> {
     }
 
     /// The smallest node holding the edit that parses again alone.
-    fn node(&self, covering: u32) -> Option<Unit> {
+    fn node(&self, covering: u32, remaining: &mut u64) -> Option<Unit> {
         let tree = self.tree;
         let start = match tree.is_token(covering) {
             true => tree.parent(covering)?,
             false => covering,
         };
         let ancestors = || core::iter::successors(Some(start), |&it| tree.parent(it));
-        // In an outline, what is in a `fn` body that is not lazy is parsed in full: the
-        // ancestors below the outermost body.
-        let outermost = ancestors().enumerate().filter(|&(_, it)| self.is_fn_body(it)).last();
+        // Editing a nested block can make a formerly eager body lazy. Recheck
+        // the whole outer body before accepting a replacement in an outline.
+        let skip = if self.outline {
+            ancestors().enumerate().filter(|&(_, it)| self.is_fn_body(it)).last()
+                .map_or(0, |(depth, _)| depth)
+        } else {
+            0
+        };
         // An ancestor holding another edit is parsed again with it, as is every one above it.
-        let in_bounds = |&(_, at): &(usize, u32)| self.new_range(tree.range(at)).is_some();
-        ancestors().enumerate().take_while(in_bounds).find_map(|(i, at)| {
-            let in_full = !self.outline || outermost.is_some_and(|(body, _)| i < body);
+        let in_bounds = |&at: &u32| self.new_range(tree.range(at)).is_some();
+        ancestors().skip(skip).take_while(in_bounds).find_map(|at| {
+            let in_full = !self.outline;
             let kind = self.kind(at);
-            if !in_full && self.is_fn_body(at) {
-                return self.body(at);
-            }
             let first_child = tree.children_with_tokens(at).next().map(|it| self.kind(it));
             let parent = tree.parent(at).map(|it| self.kind(it));
-            if let Some(reparser) = Reparser::for_node(kind, first_child, parent) {
+            let reparser = Reparser::for_node(kind, first_child, parent);
+            let body = !in_full && self.is_fn_body(at);
+            let item = parent == Some(SOURCE_FILE) && ast::Item::can_cast(kind);
+            if !body && reparser.is_none() && !item {
+                return None;
+            }
+            // A broken delimiter may reject every enclosing block. Charge
+            // each candidate, including repeated scans of inserted bytes.
+            let cost = u64::from(u32::from(tree.range(at).len())) + self.insert.len() as u64;
+            *remaining = (*remaining).checked_sub(cost)?;
+            if body {
+                return self.body(at);
+            }
+            if let Some(reparser) = reparser {
                 return self.block(at, reparser, in_full);
             }
-            if parent == Some(SOURCE_FILE) && ast::Item::can_cast(kind) {
-                return self.item(at, in_full);
-            }
-            None
+            self.item(at, in_full)
         })
     }
 
@@ -721,11 +762,17 @@ fn token_signatures<'a>(
 }
 
 /// The first [`LOOKAHEAD`] tokens of `lexed` that are not trivia.
-fn first_tokens<'a>(lexed: &'a LexedStr<'_>) -> impl Iterator<Item = (SyntaxKind, &'a str)> + 'a {
+fn first_tokens<'a>(
+    lexed: &'a LexedStr<'_>,
+) -> impl Iterator<Item = (SyntaxKind, &'a str, bool)> + 'a {
     (0..lexed.len())
         .filter(move |&it| !lexed.kind(it).is_trivia())
         .take(LOOKAHEAD)
-        .map(move |it| (lexed.kind(it), lexed.text(it)))
+        // The same punctuation with a gap can be two operators instead of one.
+        .map(move |it| {
+            let adjacent = it + 1 < lexed.len() && !lexed.kind(it + 1).is_trivia();
+            (lexed.kind(it), lexed.text(it), adjacent)
+        })
 }
 
 /// Comment style and whitespace both determine attachment to the following item.
@@ -740,7 +787,7 @@ fn leading_trivia<'a>(
 /// Whether `lexed` is a `{ ... }` that parses to its last `}`: its braces balance and it holds
 /// none of the tokens that make a block's parse take a brace as a plain token
 /// ([`parser::lazy_block_len`]).
-fn braced(lexed: &LexedStr<'_>, edition: Edition) -> bool {
+pub(crate) fn braced(lexed: &LexedStr<'_>, edition: Edition) -> bool {
     if lexed.is_empty() || lexed.kind(0) != T!['{'] || lexed.kind(lexed.len() - 1) != T!['}'] {
         return false;
     }

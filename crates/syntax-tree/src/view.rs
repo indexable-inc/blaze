@@ -15,7 +15,7 @@ use core::{
     iter,
     marker::PhantomData,
 };
-use std::sync::Arc;
+use std::{sync::Arc, vec::Vec};
 
 use crate::{
     flat::FlatTree, Direction, FlatTreeBuilder, Language, NodeOrToken, SyntaxKind, TextRange,
@@ -343,11 +343,21 @@ impl<'t, L: Language> Node<'t, L> {
     }
 
     pub fn first_token(self) -> Option<Token<'t, L>> {
-        self.first_child_or_token()?.edge_token(|node| node.first_child_or_token())
+        self.first_child_or_token()?.edge_token(
+            Some(&self),
+            |node| node.first_child_or_token(),
+            |node| node.next_sibling_or_token(),
+            |node| node.parent(),
+        )
     }
 
     pub fn last_token(self) -> Option<Token<'t, L>> {
-        self.last_child_or_token()?.edge_token(|node| node.last_child_or_token())
+        self.last_child_or_token()?.edge_token(
+            Some(&self),
+            |node| node.last_child_or_token(),
+            |node| node.prev_sibling_or_token(),
+            |node| node.parent(),
+        )
     }
 
     #[inline]
@@ -557,14 +567,24 @@ impl<'t, L: Language> Token<'t, L> {
     pub fn next_token(self) -> Option<Token<'t, L>> {
         self.next_sibling_or_token()
             .or_else(|| self.parent_ancestors().find_map(|it| it.next_sibling_or_token()))?
-            .first_token()
+            .edge_token(
+                None,
+                |node| node.first_child_or_token(),
+                |node| node.next_sibling_or_token(),
+                |node| node.parent(),
+            )
     }
 
     /// The previous token in the tree, not necessarily a sibling.
     pub fn prev_token(self) -> Option<Token<'t, L>> {
         self.prev_sibling_or_token()
             .or_else(|| self.parent_ancestors().find_map(|it| it.prev_sibling_or_token()))?
-            .last_token()
+            .edge_token(
+                None,
+                |node| node.last_child_or_token(),
+                |node| node.prev_sibling_or_token(),
+                |node| node.parent(),
+            )
     }
 }
 

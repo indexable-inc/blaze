@@ -32,11 +32,9 @@ pub(crate) const NO_LEXEME: u32 = u32::MAX;
 /// The most tokens a record holds: every index, every end and the pad's words fit a `u32`.
 pub(crate) const MAX_TOKENS: u32 = u32::MAX - 8;
 
-/// Where a word holds its syntax extensions: the four bits above [`parser::FRAGMENT`]
-/// (parser/src/input.rs asserts `FRAGMENT << 1 == 1 << EXTENSIONS_SHIFT` and a 4-bit field).
-/// parser exposes no mask; the report asks it for one.
+// All bits above FRAGMENT belong to the parser extension field.
 const EXTENSIONS_SHIFT: u32 = parser::FRAGMENT.trailing_zeros() + 1;
-const EXTENSION_BITS: u32 = 0b1111 << EXTENSIONS_SHIFT;
+const EXTENSION_BITS: u32 = u32::MAX << EXTENSIONS_SHIFT;
 
 blaze_format_core::record! {
     /// Tokens `start..end` of a token record (or of a view of one: [`crate::Tokens::slice`]),
@@ -58,6 +56,7 @@ impl TokenRange {
     }
 
     pub const fn len(self) -> u32 {
+        assert!(self.start <= self.end, "an inverted token range");
         self.end - self.start
     }
 
@@ -67,7 +66,7 @@ impl TokenRange {
 
     /// Whether `inner` lies inside this range.
     pub const fn contains(self, inner: TokenRange) -> bool {
-        self.start <= inner.start && inner.end <= self.end
+        self.start <= inner.start && inner.start <= inner.end && inner.end <= self.end
     }
 }
 
@@ -311,7 +310,8 @@ blaze_format_core::record! {
     /// - `joined`: bit `i % 64` of word `i / 64` set when token `i` is joined to the next;
     ///   `ceil(n / 64)` words, bits past the last token clear.
     /// - `lexeme_ends`: per lexeme the end of its bytes in `lexeme_bytes` (lexeme 0 starts
-    ///   at 0), non-decreasing, the last one `lexeme_bytes`' length.
+    ///   at 0), non-decreasing (an error token may have empty spelling), the last one
+    ///   `lexeme_bytes`' length.
     /// - `lexeme_bytes`: every distinct lexeme's UTF-8, once, in first-seen order.
     /// - `nodes`: the context table, each parent before its children.
     /// - `groups`: the invisible groups (a `macro_rules!` fragment passed on), as token ranges
@@ -346,14 +346,34 @@ pub(crate) fn check_word(word: u32) -> Result<SyntaxKind, &'static str> {
         Ok(_) => {}
     }
     let extensions = u8::try_from((word & EXTENSION_BITS) >> EXTENSIONS_SHIFT)
-        .expect("four bits fit a byte");
+        .expect("the parser extension field fits a byte");
     if parser::Extensions::from_bits(extensions).is_none() {
         return Err("a word marked with syntax extensions that are none");
     }
-    match parser::word_kind(word) {
-        SyntaxKind::EOF => Err("an EOF word among the tokens"),
-        kind => Ok(kind),
+    let kind = parser::word_kind(word);
+    if kind == SyntaxKind::EOF {
+        return Err("an EOF word among the tokens");
     }
+    if kind == SyntaxKind::TOMBSTONE
+        || kind.is_trivia()
+        || u16::from(kind) > u16::from(SyntaxKind::WHITESPACE)
+    {
+        return Err("a parser placeholder, trivia or syntax node among the tokens");
+    }
+    // TOMBSTONE and EOF have discriminants 0 and 1. Derive the position of
+    // the contextual field from the parser's packing, after checking both kinds.
+    const CONTEXTUAL_SHIFT: u32 = parser::word(
+        SyntaxKind::TOMBSTONE,
+        SyntaxKind::EOF,
+        parser::Edition::Edition2015,
+    ).trailing_zeros();
+    let contextual = parser::word_kind(fields >> CONTEXTUAL_SHIFT);
+    if contextual != SyntaxKind::EOF
+        && (kind != SyntaxKind::IDENT || !contextual.is_any_identifier())
+    {
+        return Err("a contextual kind other than an identifier or keyword on an identifier");
+    }
+    Ok(kind)
 }
 
 /// Whether a token of `kind` has a lexeme: its text is not fixed by its kind (an identifier, a
@@ -379,4 +399,82 @@ pub(crate) fn at(value: u32) -> usize {
 /// `value` as a record's count.
 pub(crate) fn wide(value: usize) -> u64 {
     u64::try_from(value).expect("a usize fits a u64 on every target blaze runs on")
+}
+
+/// Full records must balance. Views may start or end inside a pair. Keep the walk
+/// iterative and bound the scratch used even for hostile records.
+const NESTING: usize = 1024;
+
+/// The new node itself consumes one mark. The parent and every earlier
+/// node have already passed the parent-before-child check, so an ancestor
+/// at index i can contribute at most i + 1 further marks to the digest.
+pub(crate) fn fits_mark_depth(mut parent: Ctx, earlier: &[NodeRow]) -> bool {
+    let mut remaining = NESTING - 1;
+    while let Some(index) = parent.node() {
+        let i = at(index);
+        if i < remaining {
+            return true;
+        }
+        if remaining == 0 {
+            return false;
+        }
+        remaining -= 1;
+        parent = Ctx::from_raw(earlier[i].parent);
+    }
+    true
+}
+
+pub(crate) fn check_delimiters(words: &[u32]) -> Result<(), (u32, &'static str)> {
+    let mut stack = [0u32; NESTING];
+    let mut depth = 0;
+    for (i, &word) in words.iter().enumerate() {
+        let kind = parser::word_kind(word);
+        let token = u32::try_from(i).expect("below MAX_TOKENS");
+        if kind.is_l_delimiter() {
+            if depth == NESTING {
+                return Err((token, "delimiter nesting exceeds 1024"));
+            }
+            stack[depth] = token;
+            depth += 1;
+        } else if kind.is_r_delimiter() {
+            if depth == 0 {
+                return Err((token, "a closing delimiter without an opener"));
+            }
+            depth -= 1;
+            let open = parser::word_kind(words[at(stack[depth])]);
+            if !matches!((open, kind),
+                (SyntaxKind::L_CURLY, SyntaxKind::R_CURLY)
+                | (SyntaxKind::L_BRACK, SyntaxKind::R_BRACK)
+                | (SyntaxKind::L_PAREN, SyntaxKind::R_PAREN)
+            ) {
+                return Err((token, "a mismatched closing delimiter"));
+            }
+        }
+    }
+    if depth != 0 {
+        return Err((stack[depth - 1], "an unclosed delimiter"));
+    }
+    Ok(())
+}
+
+/// Starts are sorted outer first. Pop completed siblings before testing containment
+/// against the nearest live ancestor, even when the preceding sibling was disjoint.
+pub(crate) fn check_groups(groups: &[TokenRange]) -> Result<(), (u32, &'static str)> {
+    let mut ends = [0u32; NESTING];
+    let mut depth = 0;
+    for (i, group) in groups.iter().enumerate() {
+        while depth != 0 && ends[depth - 1] <= group.start {
+            depth -= 1;
+        }
+        let row = u32::try_from(i).expect("group count fits u32");
+        if depth != 0 && group.end > ends[depth - 1] {
+            return Err((row, "an invisible group crosses its parent"));
+        }
+        if depth == NESTING {
+            return Err((row, "invisible group nesting exceeds 1024"));
+        }
+        ends[depth] = group.end;
+        depth += 1;
+    }
+    Ok(())
 }

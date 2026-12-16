@@ -392,6 +392,24 @@ fn emit(input: &BuildScriptPatchInput<'_>, entry: &PatchEntry) -> Option<BuildSc
     let target = Target::parse(input.target)?;
     let name = entry.crate_name;
     let minor = input.rustc_minor;
+    // A source-identical script can come from a different manifest. Cargo
+    // folds case and hyphens for CARGO_FEATURE_*, while cfg!(feature = ...)
+    // tests the literal spelling. Refuse aliases when these can disagree.
+    let observed: &[&str] = match name {
+        "anyhow" | "thiserror" => &["std"],
+        "proc-macro2" => &["proc-macro", "span-locations", "procmacro2_semver_exempt"],
+        "libc" => &["rustc-dep-of-std"],
+        _other => &[],
+    };
+    for &feature in input.features {
+        if observed.iter().any(|&key| {
+            feature != key && feature.len() == key.len() && feature.bytes().zip(key.bytes()).all(|(a, b)| {
+                a.eq_ignore_ascii_case(&b) || matches!((a, b), (b'-', b'_') | (b'_', b'-'))
+            })
+        }) {
+            return None;
+        }
+    }
     let has = |feature| input.features.contains(&feature);
     if (name == "libc" && has("rustc-dep-of-std"))
         || (name == "proc-macro2" && has("procmacro2_semver_exempt"))

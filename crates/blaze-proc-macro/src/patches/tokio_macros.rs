@@ -110,7 +110,7 @@ fn runtime(args: Option<&TokenStream<'_>>, is_test: bool, multithread: bool) -> 
     match flavor {
         Flavor::CurrentThread if worker_threads.is_some() => return Err(Declined::Attribute),
         Flavor::MultiThread if !multithread || start_paused.is_some() => return Err(Declined::Attribute),
-        _ => {}
+        Flavor::CurrentThread | Flavor::MultiThread => {}
     }
     Ok(Runtime { flavor, worker_threads, start_paused })
 }
@@ -128,6 +128,7 @@ pub(crate) fn plan_tokio(
         _ => return Err(Declined::NotPatched),
     };
     let runtime = runtime(args, is_test, multithread)?;
+    super::check_attribute_spans(stream)?;
     let tokens = stream.tokens();
     let end = tokens.len();
     let mut at = 0;

@@ -120,14 +120,6 @@ fn receiver_body(stream: &TokenStream<'_>, start: usize, end: usize) -> Result<S
         if ["fn", "impl", "trait", "mod", "use", "macro_rules"].iter().any(|name| is_ident(stream, at, name)) {
             return Err(Declined::Shape);
         }
-        if is_punct(stream, at, '!')
-            && matches!(stream.tokens().get(at + 1).map(|token| token.kind), Some(TokenKind::Open(_)))
-        {
-            let close = stream.close_of(at + 1).ok_or(Declined::Shape)?;
-            if (at + 2..close).any(|at| is_ident(stream, at, "self")) {
-                return Err(Declined::HygieneSensitive);
-            }
-        }
         if is_ident(stream, at, "self") && !is_punct(stream, at + 1, ':') {
             out.push_str(&render_tokens(stream, emit_from, at));
             out.push_str(" __blaze_async_trait_self ");
@@ -268,6 +260,7 @@ fn trait_impl(stream: &TokenStream<'_>, mut at: usize, end: usize) -> bool {
 pub(crate) fn plan_async_trait(
     stream: &TokenStream<'_>, args: Option<&TokenStream<'_>>,
 ) -> Result<String, Declined> {
+    super::check_attribute_spans(stream)?;
     let send = match args {
         None => true,
         Some(args) if args.is_empty() => true,

@@ -142,9 +142,7 @@ pub fn lay_with_area<'a>(
         }
         let (files, stored): (&[(String, Vec<u8>)], &[(String, [u8; 32])]) = match mount {
             DepMount::Out { .. } => {
-                if let Some(file) = producer.stored.first()
-                    && file_area.is_none()
-                {
+                if let Some(file) = producer.stored.first().filter(|_| file_area.is_none()) {
                     return Err(LayError::View(DepViewError::StoredOut { links: links.to_owned(), file: file.clone() }));
                 }
                 (producer.out.as_slice(), producer.stored_files.as_slice())
@@ -219,6 +217,21 @@ pub fn lay_with_area<'a>(
                 }
                 if std::fs::hard_link(&src, &dst).is_err() {
                     std::fs::copy(&src, &dst).map_err(|e| failed(format!("{name} (from {}): {e}", src.display())))?;
+                }
+                // Check the bytes the reader will see against the digest in its key.
+                let mut file = std::fs::File::open(&dst).map_err(|e| failed(format!("{name}: {e}")))?;
+                let mut sha = blaze_sha256::Sha256::new();
+                let mut chunk = [0u8; 16 * 1024];
+                loop {
+                    match std::io::Read::read(&mut file, &mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => { sha.update(&chunk[..n]); }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(e) => return Err(failed(format!("{name}: {e}"))),
+                    }
+                }
+                if sha.finish() != *digest {
+                    return Err(failed(format!("{name}: stored OUT_DIR SHA-256 mismatch")));
                 }
             }
         }

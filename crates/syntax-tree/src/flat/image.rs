@@ -18,15 +18,11 @@
 //!   its errors rows `[start, end, message offset, message length]` of [`Column::Errors`] with
 //!   the messages' bytes in [`Column::Messages`].
 //!
-//! Reading checks, in time independent of the tree's size, that every column is inside the
-//! record, aligned, and of the length the tree's element count makes it; of the lazy nodes and
-//! parts, that each is in order and each part is its lazy node's kind over its range. The
-//! bytes' integrity is the store's to check (the image's page groups): bytes that pass these
-//! checks and are not a tree this wrote can make a read of the tree panic on an index out of
-//! bounds, never read outside the bytes.
+//! Reading validates the layout and walks the packed preorder before exposing a tree.
+//! The store still authenticates the contents, including cached hashes and language data.
 
-use core::ops::Range;
-use std::sync::OnceLock;
+use core::{mem::size_of, ops::Range};
+use std::{boxed::Box, sync::OnceLock, vec::Vec};
 
 use blaze_bytes::{
     le::{get_u32 as u32_at, get_u64 as u64_at},
@@ -35,7 +31,8 @@ use blaze_bytes::{
 
 use super::{
     block::{self, bytes_of, Block, Col, Viewable},
-    Expand, FlatTree, Kept, Lazy, Part, Slot, MARK,
+    Expand, FlatTree, Kept, Lazy, Part, Slot, FAR, FAR_KIND, HUGE, LAZY, LONG, MARK, NODE,
+    NO_PARENT, TAG, TOKEN, UP, VALUE,
 };
 use crate::{Text, TextRange, TextSize};
 
@@ -191,9 +188,25 @@ impl FlatTree {
         source: Text,
         expand: Expand,
     ) -> Result<FlatTree, ImageError> {
+        Self::read_record(bytes, at, source, expand, None)
+    }
+
+    fn read_record(
+        bytes: &Bytes,
+        at: usize,
+        source: Text,
+        expand: Expand,
+        part_range: Option<TextRange>,
+    ) -> Result<FlatTree, ImageError> {
         let wrong = |what| ImageError { at, what };
         if cfg!(target_endian = "big") {
             return Err(wrong("a big-endian target reads no stored tree"));
+        }
+        if at.checked_add(HEAD * 4).is_none_or(|end| end > bytes.len()) {
+            return Err(wrong("a record past the end of its bytes"));
+        }
+        if at % 8 != 0 || bytes[at..].as_ptr() as usize % 8 != 0 {
+            return Err(wrong("a column not aligned for its values"));
         }
         let mut head = [0u32; HEAD];
         for (n, word) in head.iter_mut().enumerate() {
@@ -207,8 +220,18 @@ impl FlatTree {
             return Err(wrong("a record's length past the end of its bytes"));
         }
         let record = Record { at, len, head: &head };
+        if part_range.is_some() && head[3] != 0 {
+            return Err(wrong("a parsed part cannot have lazy nodes"));
+        }
+        let parts_start = record.layout()?;
         let elements = head[2] as usize;
         let kept = record.count(Column::KeptHashes);
+        if kept > record.count(Column::NodeParents) || kept > elements
+            || record.count(Column::KeptElements) != kept
+        {
+            return Err(wrong("invalid kept column lengths"));
+        }
+        let (hashes_at, _) = record.span(Column::KeptHashes, 16)?;
         // clone: a handle on the mapped bytes, which the tree's borrowed columns keep alive
         let mut block = Block::holding(block::room::<Slot>(0, kept), bytes.clone());
         let nodes: Col<u64> = record.view(&block, Column::Nodes)?;
@@ -222,10 +245,7 @@ impl FlatTree {
         let marks: Col<u32> = record.view(&block, Column::Marks)?;
         let kept_ranks: Col<u32> = record.view(&block, Column::KeptRanks)?;
         let kept_elements: Col<u32> = record.view(&block, Column::KeptElements)?;
-        let parents = match (nodes.last(), ranks.last()) {
-            (Some(bits), Some(&before)) => before as usize + bits.count_ones() as usize,
-            _ => 0,
-        };
+        let parents = node_parents.len();
         let kept_words = match kept {
             0 => 0,
             _ => parents.div_ceil(64),
@@ -234,19 +254,22 @@ impl FlatTree {
             && words.len() == elements
             && nodes.len() == elements.div_ceil(64)
             && ranks.len() == nodes.len()
-            && node_parents.len() == parents
             && marks.len() == elements / MARK as usize + 1
-            && kept_elements.len() == kept
             && bits.len() == kept_words
             && kept_ranks.len() == kept_words;
         if !fits {
             return Err(wrong("columns of other lengths than the tree's elements make them"));
         }
-        let (hashes_at, _) = record.span(Column::KeptHashes, 16)?;
+        if let Some(range) = part_range {
+            if marks[0] != u32::from(range.start()) {
+                return Err(wrong("a part that is not its lazy node over its text"));
+            }
+        }
         let hashes = block.fill(kept, |n| {
             let at = hashes_at + 16 * n;
             let (low, high) = (u64_at(bytes, at), u64_at(bytes, at + 8));
-            Slot::new(u128::from(low.unwrap_or(0)) | u128::from(high.unwrap_or(0)) << 64)
+            Slot::new(u128::from(low.expect("validated hash span"))
+                | u128::from(high.expect("validated hash span")) << 64)
         });
         let lazy = match head[3] {
             0 if record.count(Column::LazyNodes) == 0 && head[5] == 0 => None,
@@ -268,8 +291,9 @@ impl FlatTree {
             kept,
             block,
         };
+        record.validate(&tree)?;
         if tree.lazy.is_some() {
-            record.parts(bytes, &tree, expand)?;
+            record.parts(bytes, &tree, expand, parts_start)?;
         }
         Ok(tree)
     }
@@ -321,17 +345,178 @@ impl Record<'_> {
         self.head[FIXED + 2 * column as usize + 1] as usize
     }
 
+    /// Reproduce the writer's placement before any allocation. Only the space
+    /// between the lazy list and the parts table may hold nested records.
+    fn layout(&self) -> Result<usize, ImageError> {
+        let mut next = self.at + HEAD * 4;
+        let mut parts_start = next;
+        for (column, width) in [
+            (Column::Nodes, 8), (Column::KeptBits, 8), (Column::KeptHashes, 16),
+            (Column::Words, 4), (Column::Ranks, 4), (Column::NodeParents, 4),
+            (Column::Far, 8), (Column::Big, 8), (Column::Kinds, 8),
+            (Column::Marks, 4), (Column::KeptRanks, 4), (Column::KeptElements, 4),
+            (Column::LazyNodes, 4), (Column::Parts, PART * 4),
+            (Column::Errors, ERROR * 4), (Column::Messages, 1),
+        ] {
+            let (start, count) = self.span(column, width)?;
+            if self.head[3] == 0 && column as usize >= Column::LazyNodes as usize {
+                if start != self.at || count != 0 {
+                    return Err(self.wrong("lazy columns without an expander"));
+                }
+                continue;
+            }
+            if matches!(column, Column::Parts) && start >= next && start % 8 == 0 {
+                parts_start = next;
+                next = start;
+            }
+            if start != next {
+                return Err(self.wrong("a misplaced or overlapping tree column"));
+            }
+            // The span is inside a byte slice, whose size is at most isize::MAX.
+            next = (start + count * width).next_multiple_of(8);
+        }
+        if next != self.at + self.len || self.head[7] != 0
+            || self.head[3] > 1 || (self.head[3] == 0 && self.head[4] != 0)
+            || self.count(Column::Parts) != self.head[5] as usize
+            || self.count(Column::Errors) != self.head[6] as usize
+        {
+            return Err(self.wrong("inconsistent tree header"));
+        }
+        Ok(parts_start)
+    }
+
+    fn validate(&self, tree: &FlatTree) -> Result<(), ImageError> {
+        let kept = &tree.kept;
+        for (bits, ranks, len, count) in [
+            (&tree.nodes[..], &tree.ranks[..], tree.words.len(), tree.node_parents.len()),
+            (&kept.bits[..], &kept.ranks[..], tree.node_parents.len(), kept.elements.len()),
+        ] {
+            let mut before = 0usize;
+            for (i, &word) in bits.iter().enumerate() {
+                let remaining = len - i * 64;
+                if ranks[i] as usize != before || (remaining < 64 && word >> remaining != 0) {
+                    return Err(self.wrong("invalid bit column rank or padding"));
+                }
+                before += word.count_ones() as usize;
+            }
+            if before != count {
+                return Err(self.wrong("invalid bit column population"));
+            }
+        }
+
+        // Consume the side tables in lockstep. Only after this pass may
+        // random access use binary search or rank to decode a word.
+        let mut kinds = tree.kinds.iter();
+        let mut far = tree.far.iter();
+        let mut big = tree.big.iter();
+        let mut lazy = tree.lazy_nodes().iter();
+        let mut saved = kept.elements.iter();
+        let mut rank = 0usize;
+        let mut offset = tree.marks[0];
+        if !tree.source.is_char_boundary(offset as usize) {
+            return Err(self.wrong("tree starts outside a source character boundary"));
+        }
+        for (i, &word) in tree.words.iter().enumerate() {
+            let at = i as u32;
+            if at % MARK == 0 && tree.marks[i / MARK as usize] != offset {
+                return Err(self.wrong("incorrect tree text mark"));
+            }
+            let tag = word & TAG;
+            let node = tree.nodes[i / 64] >> (i % 64) & 1 != 0;
+            if node != (tag == NODE) || !matches!(tag, NODE | TOKEN | LAZY)
+                || (at == 0 && tag == TOKEN)
+            {
+                return Err(self.wrong("invalid element tag or node bit"));
+            }
+            if word & FAR_KIND == FAR_KIND {
+                let Some(&(key, kind)) = kinds.next() else {
+                    return Err(self.wrong("missing extended kind"));
+                };
+                if key != at || u32::from(kind) < FAR_KIND {
+                    return Err(self.wrong("invalid extended kind"));
+                }
+            }
+            let limit = if node { HUGE } else { LONG };
+            let mut value = (word >> VALUE) & limit;
+            if value == limit {
+                let Some(&(key, full)) = big.next() else {
+                    return Err(self.wrong("missing extended size"));
+                };
+                if key != at || full < limit {
+                    return Err(self.wrong("invalid extended size"));
+                }
+                value = full;
+            }
+            if node {
+                if value == 0 || value > tree.len() - at {
+                    return Err(self.wrong("invalid subtree extent"));
+                }
+                if !kept.bits.is_empty() && kept.bits[rank / 64] >> (rank % 64) & 1 != 0
+                    && saved.next() != Some(&at)
+                {
+                    return Err(self.wrong("invalid kept node index"));
+                }
+                rank += 1;
+            } else {
+                if tag == LAZY && lazy.next() != Some(&at) {
+                    return Err(self.wrong("invalid lazy node index"));
+                }
+                let up = word >> UP;
+                if up == FAR {
+                    let Some(&(key, parent)) = far.next() else {
+                        return Err(self.wrong("missing extended parent"));
+                    };
+                    if key != at || at.checked_sub(parent).is_none_or(|d| d < FAR) {
+                        return Err(self.wrong("invalid extended parent"));
+                    }
+                } else if up > at {
+                    return Err(self.wrong("leaf parent before the tree"));
+                }
+                offset = offset.checked_add(value).ok_or(self.wrong("tree text overflow"))?;
+                if !tree.source.is_char_boundary(offset as usize) {
+                    return Err(self.wrong("leaf ends outside a source character boundary"));
+                }
+            }
+        }
+        if kinds.len() != 0 || far.len() != 0 || big.len() != 0
+            || lazy.len() != 0 || saved.len() != 0
+            || (tree.len() % MARK == 0 && tree.marks.last() != Some(&offset))
+        {
+            return Err(self.wrong("extra tree entries or wrong final mark"));
+        }
+
+        // The validated prefix is its own stack. Every ascent follows an
+        // already checked strict ancestor. Equal ends close together.
+        let mut parent = NO_PARENT;
+        let mut end = tree.len();
+        for at in 0..tree.len() {
+            while at == end && parent != NO_PARENT {
+                parent = tree.parent(parent).unwrap_or(NO_PARENT);
+                end = if parent == NO_PARENT { tree.len() } else { tree.end(parent) };
+            }
+            let child_end = tree.end(at);
+            if (at != 0 && parent == NO_PARENT) || tree.parent(at).unwrap_or(NO_PARENT) != parent
+                || child_end > end
+            {
+                return Err(self.wrong("inconsistent parent or crossing subtrees"));
+            }
+            if tree.words[at as usize] & TAG == NODE {
+                parent = at;
+                end = child_end;
+            }
+        }
+        Ok(())
+    }
+
     /// Where `column`'s values of `size` bytes start in the bytes, and how many there are:
     /// inside the record, or an error.
     fn span(&self, column: Column, size: usize) -> Result<(usize, usize), ImageError> {
         let (offset, count) = (self.head[FIXED + 2 * column as usize] as usize, self.count(column));
         let end = count.checked_mul(size).and_then(|it| it.checked_add(offset));
-        match end {
-            Some(end) if end <= self.len && (count == 0 || offset >= HEAD * 4) => {
-                Ok((self.at + offset, count))
-            }
-            _ => Err(self.wrong("a column outside its record")),
+        if end.is_none_or(|end| end > self.len) || (count != 0 && offset < HEAD * 4) {
+            return Err(self.wrong("a column outside its record"));
         }
+        Ok((self.at + offset, count))
     }
 
     /// `column`, borrowed from the bytes `block` holds.
@@ -354,6 +539,8 @@ impl Record<'_> {
         {
             return Err(self.wrong("lazy nodes out of order or past the tree"));
         }
+        core::alloc::Layout::array::<OnceLock<Part>>(nodes.len())
+            .map_err(|_| self.wrong("too many lazy nodes"))?;
         // alloc: the lazy nodes and their parts' slots, once per tree read
         let parts = (0..nodes.len()).map(|_| OnceLock::new()).collect();
         // alloc: as above
@@ -361,16 +548,24 @@ impl Record<'_> {
     }
 
     /// Reads the parsed parts into `tree`'s slots.
-    fn parts(&self, bytes: &Bytes, tree: &FlatTree, expand: Expand) -> Result<(), ImageError> {
+    fn parts(
+        &self,
+        bytes: &Bytes,
+        tree: &FlatTree,
+        expand: Expand,
+        mut next: usize,
+    ) -> Result<(), ImageError> {
         let lazy = tree.lazy.as_deref().expect("a tree with lazy nodes");
         let (rows, parts) = self.span(Column::Parts, PART * 4)?;
         let (errors_at, errors) = self.span(Column::Errors, ERROR * 4)?;
         let (messages_at, messages) = self.span(Column::Messages, 1)?;
-        if parts != self.head[5] as usize || errors != self.head[6] as usize {
-            return Err(self.wrong("parts or errors of other counts than the head's"));
-        }
         let messages = &bytes[messages_at..messages_at + messages];
-        let row = |at: usize, n: usize| u32_at(bytes, at + 4 * n).map_or(0, |it| it as usize);
+        let row = |at: usize, n: usize| {
+            u32_at(bytes, at + 4 * n).expect("validated table span") as usize
+        };
+        let mut previous = None;
+        let mut next_error = 0;
+        let mut next_message = 0;
         for part in 0..parts {
             let at = rows + PART * 4 * part;
             let (index, offset, len, first, count) =
@@ -378,14 +573,22 @@ impl Record<'_> {
             let Some(&node) = lazy.nodes.get(index) else {
                 return Err(self.wrong("a part of no lazy node"));
             };
-            let inside = offset >= HEAD * 4 && offset.saturating_add(len) <= self.len;
-            let stored_len = u32_at(bytes, self.at + offset + 4).map(|it| it as usize);
-            if !inside || stored_len != Some(len) || first + count > errors {
+            if previous.is_some_and(|prior| prior >= index) || row(at, 5) != 0 {
+                return Err(self.wrong("invalid or unordered part rows"));
+            }
+            previous = Some(index);
+            if offset != next - self.at || len < HEAD * 4
+                || next.checked_add(len).is_none_or(|end| end > rows)
+                || u32_at(bytes, next + 4) != Some(len as u32)
+                || first != next_error || count > errors - first
+            {
                 return Err(self.wrong("a part outside its record"));
             }
-            // clone: a handle on the file's text, which a part shares
-            let part = FlatTree::from_image(bytes, self.at + offset, tree.source.clone(), expand)?;
             let (kind, range) = (tree.kind(node), tree.range(node));
+            // clone: a handle on the file's text, which a part shares
+            let part = FlatTree::read_record(bytes, next, tree.source.clone(), expand, Some(range))?;
+            next += len;
+            next_error = first + count;
             let matches = part.lazy.is_none()
                 && !part.is_token(0)
                 && part.kind(0) == kind
@@ -394,15 +597,21 @@ impl Record<'_> {
                 return Err(self.wrong("a part that is not its lazy node over its text"));
             }
             // alloc: the part's errors, as a parse makes them
+            core::alloc::Layout::array::<(TextRange, Box<str>)>(count)
+                .map_err(|_| self.wrong("too many errors in a part"))?;
             let mut read = Vec::with_capacity(count);
             for error in first..first + count {
                 let at = errors_at + ERROR * 4 * error;
                 let (start, end) = (row(at, 0), row(at, 1));
-                let message = messages.get(row(at, 2)..row(at, 2).saturating_add(row(at, 3)));
-                let message = message.and_then(|it| core::str::from_utf8(it).ok());
-                let (Some(message), true) = (message, start <= end) else {
+                if row(at, 2) != next_message || row(at, 3) > messages.len() - next_message
+                    || tree.source.as_str().get(start..end).is_none()
+                {
                     return Err(self.wrong("an error of a part that is not one"));
-                };
+                }
+                let until = next_message + row(at, 3);
+                let message = core::str::from_utf8(&messages[next_message..until])
+                    .map_err(|_| self.wrong("invalid UTF-8 in a part's error"))?;
+                next_message = until;
                 let (start, end) = (TextSize::from(start as u32), TextSize::from(end as u32));
                 let error = TextRange::new(start, end);
                 if !range.contains_range(error) {
@@ -416,24 +625,26 @@ impl Record<'_> {
                 return Err(self.wrong("a part stored twice"));
             }
         }
+        if next != rows || next_error != errors || next_message != messages.len() {
+            return Err(self.wrong("unused parts, errors or message bytes"));
+        }
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{sync::Arc, vec, vec::Vec};
 
     use blaze_bytes::Bytes;
     use blaze_ids::rng::SplitMix64;
 
     use super::{super::tests as flat, FlatTree, ImageError, HEAD, MAGIC};
 
+    type Columns = (Vec<Vec<u32>>, Vec<Vec<u64>>, Vec<Vec<(u32, u32)>>, Vec<(u32, u16)>, Vec<u128>);
+
     /// Every column of `tree`, copied out, with the kept hashes.
-    #[allow(clippy::type_complexity)]
-    fn columns(
-        tree: &FlatTree,
-    ) -> (Vec<Vec<u32>>, Vec<Vec<u64>>, Vec<Vec<(u32, u32)>>, Vec<(u32, u16)>, Vec<u128>) {
+    fn columns(tree: &FlatTree) -> Columns {
         let kept = &tree.kept;
         let words = [&tree.words, &tree.ranks, &tree.node_parents, &tree.marks];
         (
@@ -487,11 +698,8 @@ mod tests {
                 let read = read(&tree, &bytes, at).unwrap_or_else(|it| panic!("seed {seed}: {it}"));
                 check_same(&read, &tree, seed);
                 assert_eq!(read.subtree_hash(0), tree.subtree_hash(0), "seed {seed}");
-                #[allow(
-                    clippy::redundant_clone,
-                    reason = "the copy is the point: a clone packs a tree read in place into a block of its own"
-                )]
                 let copy = read.clone();
+                assert!(read.is_read_in_place());
                 assert!(!copy.is_read_in_place(), "a copy is packed into a block of its own");
                 flat::same_arrays(&copy, &tree, seed);
             }
@@ -557,6 +765,7 @@ mod tests {
             read(&tree, &bytes, at).expect_err("refused").what
         };
         assert_eq!(refused(out[..HEAD * 4 - 1].to_vec(), 0), "a record past the end of its bytes");
+        assert_eq!(refused(out.clone(), usize::MAX), "a record past the end of its bytes");
         let short = refused(out[..record.end - 8].to_vec(), 0);
         assert_eq!(short, "a record's length past the end of its bytes");
         let mut other = out.clone();
@@ -576,7 +785,42 @@ mod tests {
         assert_eq!(read(&tree, &whole, 0).map(|it| it.len()), Ok(tree.len()));
     }
 
-    /// A part whose root is not its lazy node over its text is refused.
+    #[test]
+    fn invalid_packed_elements_are_refused_before_traversal() {
+        use crate::{FlatTreeBuilder, SyntaxKind};
+
+        let mut builder = FlatTreeBuilder::new();
+        builder.start_node(SyntaxKind(1));
+        builder.start_node(SyntaxKind(2));
+        builder.token(SyntaxKind(3), "é");
+        builder.finish_node();
+        builder.finish_node();
+        let tree = builder.finish();
+        let (bytes, start) = stored(&tree, 0);
+        let column = |col: super::Column| {
+            super::u32_at(&bytes, 4 * (super::FIXED + 2 * col as usize)).unwrap() as usize
+        };
+        let refused = |at: usize, value: u32| {
+            let mut out = bytes.to_vec();
+            out[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            let damaged = Bytes::from(Arc::<[u8]>::from(out));
+            read(&tree, &damaged, start).expect_err("invalid packed element").what
+        };
+        // The second node points to itself instead of the root.
+        assert_eq!(
+            refused(column(super::Column::NodeParents) + 4, 1),
+            "inconsistent parent or crossing subtrees"
+        );
+        assert_eq!(
+            refused(column(super::Column::Ranks), 1),
+            "invalid bit column rank or padding"
+        );
+        let token = column(super::Column::Words) + 8;
+        let split = super::u32_at(&bytes, token).unwrap() - (1 << super::VALUE);
+        assert_eq!(refused(token, split), "leaf ends outside a source character boundary");
+    }
+
+    /// A part must have no lazy nodes and must cover exactly its lazy node's text.
     #[test]
     fn a_part_that_is_not_its_lazy_node_is_refused() {
         for seed in 0..200 {
@@ -590,6 +834,13 @@ mod tests {
             let word = |out: &[u8], at: usize| super::u32_at(out, at).unwrap() as usize;
             let rows = word(&out, 4 * (super::FIXED + 2 * super::Column::Parts as usize));
             let tree_at = word(&out, rows + 4);
+            let mut nested = out.clone();
+            nested[tree_at + 12..tree_at + 16].copy_from_slice(&1u32.to_le_bytes());
+            let nested = Bytes::from(Arc::<[u8]>::from(nested));
+            assert_eq!(
+                read(&tree, &nested, start).expect_err("nested lazy tree").what,
+                "a parsed part cannot have lazy nodes"
+            );
             // The part's root's first mark: its start, moved one byte on.
             let marks = tree_at + 4 * (super::FIXED + 2 * super::Column::Marks as usize);
             let marks = tree_at + word(&out, marks);

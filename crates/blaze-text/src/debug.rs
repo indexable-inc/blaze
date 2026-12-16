@@ -3,7 +3,7 @@
 //!
 //! How it works. For each type the walk reaches, a constant [`Form`] is computed at compile
 //! time from the type's reflection: a leaf (integer, float, `bool`, `char`, string, address),
-//! a reference, an array, or parts (a struct's, a tuple's or each enum variant's fields, each
+//! a reference, an array, or parts (a struct's or tuple's fields, each
 //! with its name, its offset and the vtable of [`Reflect`] for its type, found from its
 //! `TypeId`). At run time one non-generic interpreter ([`walk`]) reads the value through that
 //! form; a field is written by calling its type's own `Reflect` through the vtable, so the
@@ -15,23 +15,12 @@
 //! through [`DebugForm`], `f16` and `f128`, and a field whose type is not sized. Each such
 //! type, or one holding it, implements [`DebugForm`]. Because the pinned nightly's reflection
 //! gives `core::num::NonZero<T>` no size (blocking reflected walks of `Option<NonZero<T>>`),
-//! `blaze-text` supplies explicit [`DebugForm`] impls for `NonZero<T>` and `Option<NonZero<T>>`
-//! across all primitive integer types.
+//! `blaze-text` supplies explicit [`DebugForm`] impls for primitive nonzero integers.
 //!
-//! Enums. A value gives its discriminant (`discriminant_value`), not its variant's index, and
-//! reflection on the pinned nightly (and upstream, 5fb8a16f5f) names no variant's
-//! discriminant, so which variant a value is can be read only where index and discriminant
-//! are known to be equal. That is proved for `core::option::Option` and
-//! `core::result::Result` (their definitions in the pinned `core` set no discriminant, and the
-//! name `core::..` can be no other crate's), and nothing else ([`reads_variants`]). Every other
-//! enum stops the build with a message naming it and the line that gives it its own form:
-//! [`crate::debug_variants!`] for a fieldless enum (an exhaustive `match`, so it is right by
-//! construction), else an `impl DebugForm`. What the compiler fork needs to lift this: a
-//! compile-time intrinsic `type_id_variant_discriminant(TypeId, usize) -> u128` (the bits of
-//! `AdtDef::discriminant_for_variant`, beside `type_id_variant_name` in
-//! rustc_const_eval/src/const_eval/machine.rs), so the walk maps a discriminant to its index.
-//! A `#[repr(packed)]` struct implements [`DebugForm`]: its fields are not aligned, and the
-//! walk reads a field in place.
+//! Enums use a typed match (Option and Result), a custom form, or core Debug.
+//! Reflection has no discriminant-to-variant mapping. Type names cannot establish
+//! type identity, so never use them to select an active enum payload.
+//! Unaligned packed fields, UnsafeCell and ManuallyDrop contents are opaque.
 //!
 //! Layout. Structs, tuples, lists, sets and maps are written by the builders below
 //! ([`DebugStruct`], [`DebugTuple`], [`DebugList`], [`DebugMap`]), the walk's and every own
@@ -101,35 +90,47 @@ pub(crate) fn debug_planted<T: ?Sized>(x: &T, out: &mut dyn Put, plant: impl Pla
     sized::<&T>(&x, out, plant);
 }
 
+// Carry the depth through dynamic dispatch, including callbacks into DebugForm.
+struct Nested<'a> {
+    inner: &'a mut dyn Put,
+    depth: usize,
+}
+
+impl Put for Nested<'_> {
+    fn debug_depth(&self) -> usize {
+        self.depth
+    }
+
+    fn pretty(&self) -> bool {
+        self.inner.pretty()
+    }
+
+    fn put_str(&mut self, text: &str) {
+        self.inner.put_str(text);
+    }
+
+    fn put_byte(&mut self, byte: u8) {
+        self.inner.put_byte(byte);
+    }
+
+    fn reserve(&mut self, additional: usize) {
+        self.inner.reserve(additional);
+    }
+}
+
 /// A sized value's form: its own [`DebugForm`], else the one reflection reads.
 fn sized<T>(x: &T, out: &mut dyn Put, plant: TextPlant) {
+    let depth = out.debug_depth();
+    if depth >= 64 {
+        out.put_str("<debug depth limit>");
+        return;
+    }
+    let out = &mut Nested { inner: out, depth: depth + 1 };
     // One constant per type, its own form found first: a type with one is never reflected on,
     // so a field reflection cannot read (`NonNull`'s pattern type in a `Vec`) is never asked.
     let form: Form = const { form::<T>() };
-    let variant = match form {
-        Form::Enum { .. } => variant_index(x),
-        _ => 0,
-    };
-    // SAFETY: `form` was read from `T`'s own reflection, and `x` is a live, aligned `T`.
-    unsafe { walk(form, ptr::from_ref(x).cast::<u8>(), variant, out, plant) }
-}
-
-/// The index of `x`'s variant: its discriminant, read at the discriminant's own width.
-fn variant_index<T>(x: &T) -> u128 {
-    let discriminant = core::intrinsics::discriminant_value(x);
-    let at = ptr::from_ref(&discriminant).cast::<u8>();
-    // SAFETY: `at` points at the discriminant, of the size matched, which is an integer of
-    // that width.
-    unsafe {
-        match size_of_val(&discriminant) {
-            1 => u128::from(at.read()),
-            2 => u128::from(at.cast::<u16>().read()),
-            4 => u128::from(at.cast::<u32>().read()),
-            8 => u128::from(at.cast::<u64>().read()),
-            16 => at.cast::<u128>().read(),
-            _ => unreachable!("a discriminant is an integer of 1, 2, 4, 8 or 16 bytes"),
-        }
-    }
+    // SAFETY: the form was read from T's own reflection; x is live and aligned.
+    unsafe { walk(form, ptr::from_ref(x).cast::<u8>(), out, plant) }
 }
 
 /// A field: its name (a tuple's is its index), its offset in its parent, and its type's
@@ -141,9 +142,10 @@ struct Field {
     write: DynMetadata<dyn Reflect>,
 }
 
-/// A struct's or a variant's name and fields; `named` when written `{ a: .. }`.
+/// A struct's name and fields; `named` when written `{ a: .. }`.
 #[derive(Clone, Copy)]
 struct Parts {
+    align: usize,
     name: &'static str,
     fields: &'static [Field],
     named: bool,
@@ -173,14 +175,12 @@ enum Form {
     Address,
     Tuple(&'static [Field]),
     Struct(Parts),
-    Enum { type_name: &'static str, variants: &'static [Parts] },
 }
 
 /// # Safety
 ///
-/// `at` points at a live value whose type `form` was read from; for an enum, `variant` is the
-/// value's discriminant.
-unsafe fn walk(form: Form, at: *const u8, variant: u128, out: &mut dyn Put, plant: TextPlant) {
+/// `at` points at a live value whose type `form` was read from.
+unsafe fn walk(form: Form, at: *const u8, out: &mut dyn Put, plant: TextPlant) {
     // SAFETY (every read below): the form says what type is at `at`, and it is aligned for it.
     unsafe {
         match form {
@@ -200,22 +200,26 @@ unsafe fn walk(form: Form, at: *const u8, variant: u128, out: &mut dyn Put, plan
                 let value: &dyn core::fmt::Debug = &*ptr::from_raw_parts::<dyn core::fmt::Debug>(at.cast::<()>(), dbg);
                 let pretty = out.pretty();
                 let mut sink = PutFmt(out);
-                let _ = if pretty { write!(sink, "{value:#?}") } else { write!(sink, "{value:?}") };
+                let result = if pretty { write!(sink, "{value:#?}") } else { write!(sink, "{value:?}") };
+                if result.is_err() {
+                    out.put_str("<Debug returned fmt::Error>");
+                }
             }
-            Form::Bool =>_ = out.bool(at.cast::<bool>().read()),
+            Form::Bool => _ = out.bool(at.cast::<bool>().read()),
             Form::Char => char_debug(at.cast::<char>().read(), out),
             Form::Unsigned(1) => _ = out.int(at.read()),
             Form::Unsigned(2) => _ = out.int(at.cast::<u16>().read()),
             Form::Unsigned(4) => _ = out.int(at.cast::<u32>().read()),
             Form::Unsigned(8) => _ = out.int(at.cast::<u64>().read()),
-            Form::Unsigned(_) => _ = out.int(at.cast::<u128>().read()),
+            Form::Unsigned(16) => _ = out.int(at.cast::<u128>().read()),
             Form::Signed(1) => _ = out.int(at.cast::<i8>().read()),
             Form::Signed(2) => _ = out.int(at.cast::<i16>().read()),
             Form::Signed(4) => _ = out.int(at.cast::<i32>().read()),
             Form::Signed(8) => _ = out.int(at.cast::<i64>().read()),
-            Form::Signed(_) => _ = out.int(at.cast::<i128>().read()),
+            Form::Signed(16) => _ = out.int(at.cast::<i128>().read()),
             Form::Float(4) => _ = out.float_debug(at.cast::<f32>().read()),
-            Form::Float(_) => _ = out.float_debug(at.cast::<f64>().read()),
+            Form::Float(8) => _ = out.float_debug(at.cast::<f64>().read()),
+            Form::Float(_) | Form::Signed(_) | Form::Unsigned(_) => panic!("unsupported numeric width"),
             Form::Str => str_debug(&*at.cast::<*const str>().read(), out),
             Form::Slice { element, stride } => {
                 let slice = at.cast::<*const [u8]>().read();
@@ -235,13 +239,6 @@ unsafe fn walk(form: Form, at: *const u8, variant: u128, out: &mut dyn Put, plan
                 tuple.finish();
             }
             Form::Struct(parts) => self::parts(at, parts, out, plant),
-            Form::Enum { type_name, variants } => match usize::try_from(variant).ok().and_then(|i| variants.get(i)) {
-                Some(parts) => self::parts(at, *parts, out, plant),
-                _ => panic!(
-                    "blaze-text: a `{type_name}` has discriminant {variant}, which names no variant by index: an enum with \
-                     discriminants set by hand implements `blaze_text::DebugForm`"
-                ),
-            },
         }
     }
 }
@@ -277,20 +274,29 @@ unsafe fn parts(at: *const u8, parts: Parts, out: &mut dyn Put, plant: TextPlant
         out.put_str(parts.name);
         return;
     }
+    // A packed field may happen to be aligned on one pass and not the next.
+    // Use the layout guarantee so Count and the actual writer agree.
+    let emit = |f: &Field, o: &mut dyn Put| {
+        let align = f.write.align_of();
+        if parts.align < align || f.offset % align != 0 {
+            o.put_str("<unaligned>");
+        } else {
+            // SAFETY: the reflected field lies in this live value and is aligned.
+            unsafe { field(at.add(f.offset), f.write, o, plant) };
+        }
+    };
     match parts.named {
         true => {
             let mut form = DebugStruct::new(out, parts.name);
             for f in parts.fields {
-                // SAFETY: the field's offset in a live value, per the caller.
-                form.field_with(field_name(f.name, plant), |o| unsafe { field(at.add(f.offset), f.write, o, plant) });
+                form.field_with(field_name(f.name, plant), |o| emit(f, o));
             }
             form.finish();
         }
         false => {
             let mut form = DebugTuple::new(out, parts.name);
             for f in parts.fields {
-                // SAFETY: the field's offset in a live value, per the caller.
-                form.field_with(|o| unsafe { field(at.add(f.offset), f.write, o, plant) });
+                form.field_with(|o| emit(f, o));
             }
             form.finish();
         }
@@ -320,9 +326,13 @@ fn field_name(name: &'static str, plant: TextPlant) -> &'static str {
 ///
 /// # Safety
 ///
-/// `at` points at a live, aligned value of the type `write` is for.
+/// `at` points at a live, possibly packed value of the type `write` is for.
 unsafe fn field(at: *const u8, write: DynMetadata<dyn Reflect>, out: &mut dyn Put, plant: TextPlant) {
-    // SAFETY: per the caller; `write` is that type's vtable for `Reflect`.
+    if at.addr() % write.align_of() != 0 {
+        out.put_str("<unaligned>");
+        return;
+    }
+    // SAFETY: alignment checked above; `write` is that type's vtable for `Reflect`.
     let value: &dyn Reflect = unsafe { &*ptr::from_raw_parts::<dyn Reflect>(at.cast::<()>(), write) };
     value.reflect(out, plant);
 }
@@ -383,69 +393,65 @@ fn form<T>() -> Form {
     if name.as_bytes()[0] == b'(' {
         return Form::Tuple(fields_of(id, 0, name));
     }
-    form_of(id, name)
+    form_of(id, name, align_of::<T>())
 }
 
 /// The form of the sized type `id`, not a tuple.
 #[rustc_comptime]
-fn form_of(id: TypeId, name: &'static str) -> Form {
+fn form_of(id: TypeId, name: &'static str, align: usize) -> Form {
     let size = match id.size() {
         Some(size) => size,
         None => refuse(name, "is not sized"),
     };
-    match id.info().kind {
-        TypeKind::Bool => Form::Bool,
-        TypeKind::Char => Form::Char,
-        TypeKind::Int if id.is_signed() => Form::Signed(size),
-        TypeKind::Int => Form::Unsigned(size),
-        TypeKind::Float if size == 4 || size == 8 => Form::Float(size),
-        TypeKind::Float => refuse(name, "is a float of a width blaze-text writes no debug form for"),
-        TypeKind::Reference => match id.points_to() {
+    // TypeKind is non-exhaustive. Only recognized layouts can be read directly.
+    let kind = &id.info().kind;
+    if let TypeKind::Bool = kind {
+        return Form::Bool;
+    }
+    if let TypeKind::Char = kind {
+        return Form::Char;
+    }
+    if let TypeKind::Int = kind {
+        return if id.is_signed() { Form::Signed(size) } else { Form::Unsigned(size) };
+    }
+    if let TypeKind::Float = kind {
+        if size == 4 || size == 8 {
+            return Form::Float(size);
+        }
+        refuse(name, "is a float of a width blaze-text writes no debug form for");
+    }
+    if let TypeKind::Reference = kind {
+        return match id.points_to() {
             Some(pointee) => pointee_form(pointee, name),
             None => refuse(name, "is a reference reflection names no pointee for"),
-        },
-        TypeKind::Pointer | TypeKind::FnPtr => Form::Address,
-        TypeKind::Array => match id.element_ty() {
+        };
+    }
+    if let TypeKind::Pointer | TypeKind::FnPtr = kind {
+        return Form::Address;
+    }
+    if let TypeKind::Array = kind {
+        return match id.element_ty() {
             Some(element) => {
                 let len = id.array_len();
                 Form::Array { element: reflect_of(element, name), stride: if len == 0 { 0 } else { size / len }, len }
             }
             None => refuse(name, "is an array reflection names no element type for"),
-        },
-        TypeKind::Struct => {
-            let fields = fields_of(id, 0, name);
-            Form::Struct(Parts { name: short_name(name), fields, named: named(fields) })
-        }
-        TypeKind::Enum if reads_variants(name) => {
-            let count = id.variants();
-            Form::Enum { type_name: name, variants: variants_of(id, count, name) }
-        }
-        TypeKind::Enum => match id.trait_info_of::<dyn core::fmt::Debug>() {
-            Some(dbg) => Form::CoreDebug(dbg.get_vtable()),
-            None => refuse_enum(id, name),
-        },
-        _ => match id.trait_info_of::<dyn core::fmt::Debug>() {
-            Some(dbg) => Form::CoreDebug(dbg.get_vtable()),
-            None if starts_with(name, "pattern_type!(usize is ") => Form::Unsigned(size),
-            None => refuse(name, "is a union, a closure, a `dyn` or another type reflection gives no fields for"),
-        },
+        };
     }
-}
-
-/// Whether the enum named `name` is one whose variant indexes are proved equal to its
-/// discriminants: `core`'s `Option` and `Result`, whose definitions in the pinned `core` set
-/// no discriminant by hand. No other enum: reflection names no variant's discriminant, so for
-/// any other the index a value's discriminant names cannot be shown to be its variant's.
-#[rustc_comptime]
-pub(crate) fn reads_variants(name: &str) -> bool {
-    starts_with(name, "core::option::Option<") || starts_with(name, "core::result::Result<")
-}
-
-/// Whether `T` is an enum the walk reads, for the tests.
-#[cfg(test)]
-#[rustc_comptime]
-pub(crate) fn walks_enum<T>() -> bool {
-    reads_variants(core::intrinsics::reflection::type_name::<T>())
+    if let TypeKind::Struct = kind {
+        let fields = fields_of(id, 0, name);
+        return Form::Struct(Parts { align, name: short_name(name), fields, named: named(fields) });
+    }
+    if let Some(dbg) = id.trait_info_of::<dyn core::fmt::Debug>() {
+        return Form::CoreDebug(dbg.get_vtable());
+    }
+    if let TypeKind::Enum = kind {
+        refuse_enum(id, name);
+    }
+    if starts_with(name, "pattern_type!(usize is ") {
+        return Form::Unsigned(size);
+    }
+    refuse(name, "is a union, a closure, a `dyn` or another type reflection gives no fields for")
 }
 
 #[rustc_comptime]
@@ -517,17 +523,20 @@ fn pointee_form(pointee: TypeId, name: &'static str) -> Form {
     if pointee.size().is_some() {
         return Form::To(reflect_of(pointee, name));
     }
-    match pointee.info().kind {
-        TypeKind::Str(_) => Form::Str,
-        TypeKind::Slice => match pointee.element_ty() {
+    let kind = &pointee.info().kind;
+    if let TypeKind::Str(_) = kind {
+        return Form::Str;
+    }
+    if let TypeKind::Slice = kind {
+        return match pointee.element_ty() {
             Some(element) => match element.size() {
                 Some(stride) => Form::Slice { element: reflect_of(element, name), stride },
                 None => refuse(name, "is a slice of unsized elements"),
             },
             None => refuse(name, "is a slice reflection names no element type for"),
-        },
-        _ => refuse(name, "points at a `dyn` or another unsized type: implement `blaze_text::DebugForm` for it"),
+        };
     }
+    refuse(name, "points at a `dyn` or another unsized type: implement `blaze_text::DebugForm` for it")
 }
 
 /// The vtable of [`Reflect`] for the sized type `id`, reached from the type `name`.
@@ -576,23 +585,6 @@ fn fields_of(id: TypeId, variant: usize, parent: &'static str) -> &'static [Fiel
         let name = field.name();
         // SAFETY: `at` holds `count` fields' room; `i < count`.
         unsafe { at.add(i).write(Field { name, offset: field.offset(), write: reflect_of(field.type_id(), parent) }) };
-        i += 1;
-    }
-    keep(at, count)
-}
-
-/// Each variant's name and fields.
-#[rustc_comptime]
-fn variants_of(id: TypeId, count: usize, name: &'static str) -> &'static [Parts] {
-    if count == 0 {
-        return &[];
-    }
-    let at = allocate::<Parts>(count);
-    let mut i = 0;
-    while i < count {
-        let fields = fields_of(id, i, name);
-        // SAFETY: `at` holds `count` variants' room; `i < count`.
-        unsafe { at.add(i).write(Parts { name: id.variant(i).name(), fields, named: named(fields) }) };
         i += 1;
     }
     keep(at, count)
@@ -681,6 +673,10 @@ impl Put for Indent<'_> {
         self.inner.reserve(additional);
     }
 
+    fn debug_depth(&self) -> usize {
+        self.inner.debug_depth()
+    }
+
     #[inline]
     fn pretty(&self) -> bool {
         true
@@ -706,6 +702,10 @@ impl Put for Pretty<'_> {
     #[inline]
     fn reserve(&mut self, additional: usize) {
         self.inner.reserve(additional);
+    }
+
+    fn debug_depth(&self) -> usize {
+        self.inner.debug_depth()
     }
 
     #[inline]
@@ -1116,6 +1116,37 @@ impl<T: ?Sized> DebugForm for NonNull<T> {
     }
 }
 
+// Neither wrapper promises a live, shareable inner value to a reflective reader.
+impl<T> DebugForm for core::cell::UnsafeCell<T> {
+    fn debug_form(&self, out: &mut dyn Put) {
+        out.put_str("UnsafeCell { .. }");
+    }
+}
+
+impl<T> DebugForm for core::mem::ManuallyDrop<T> {
+    fn debug_form(&self, out: &mut dyn Put) {
+        out.put_str("ManuallyDrop { .. }");
+    }
+}
+
+impl<T> DebugForm for Option<T> {
+    fn debug_form(&self, out: &mut dyn Put) {
+        match self {
+            Some(x) => _ = out.debug_tuple("Some", |t| t.field_with(|o| sized(x, o, TextPlant::None))),
+            None => out.put_str("None"),
+        }
+    }
+}
+
+impl<T, E> DebugForm for Result<T, E> {
+    fn debug_form(&self, out: &mut dyn Put) {
+        match self {
+            Ok(x) => _ = out.debug_tuple("Ok", |t| t.field_with(|o| sized(x, o, TextPlant::None))),
+            Err(e) => _ = out.debug_tuple("Err", |t| t.field_with(|o| sized(e, o, TextPlant::None))),
+        }
+    }
+}
+
 macro_rules! impl_nonzero_debug_form {
     ($($int:ty),+ $(,)?) => {
         $(
@@ -1125,17 +1156,6 @@ macro_rules! impl_nonzero_debug_form {
                 }
             }
 
-            impl DebugForm for Option<core::num::NonZero<$int>> {
-                fn debug_form(&self, out: &mut dyn Put) {
-                    match self {
-                        Some(v) => {
-                            let val = v.get();
-                            let _ = out.debug_tuple("Some", |t| t.field(&val));
-                        }
-                        None => out.put_str("None"),
-                    }
-                }
-            }
         )+
     };
 }

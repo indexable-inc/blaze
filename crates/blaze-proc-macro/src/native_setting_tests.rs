@@ -771,10 +771,12 @@ fn pinned_sysroot_is_accepted_and_threads_target_sysroot_and_darwin_min_into_cla
     let shelf = home.join(SHELF_DIR).join(linux_pin_hex.as_str());
     for member in SHELF_MEMBERS_LINUX {
         let path = shelf.join(member);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).expect("linux shelf dir");
+        if member == "lib/clang" {
+            fs::create_dir_all(&path).expect("resource dir");
+        } else {
+            fs::create_dir_all(path.parent().expect("linux shelf parent")).expect("linux shelf dir");
+            fs::write(&path, b"").expect("linux shelf member");
         }
-        fs::write(&path, b"").expect("linux shelf member");
     }
 
     // 1. Pinned Darwin sysroot with `SDKSettings.json` + `SystemVersion.plist`.
@@ -824,6 +826,10 @@ fn pinned_sysroot_is_accepted_and_threads_target_sysroot_and_darwin_min_into_cla
     .expect("Sysroot::Pinned in clang table must be accepted");
     bstd::test::assert_eq!(from_table.sysroot, Sysroot::Pinned { sha256: digest });
     bstd::test::assert_eq!(from_table.sdk_version.as_str(), digest_hex.as_str());
+    fs::write(darwin_sdk.join("changed.h"), b"#define VERSION 2\n").expect("add cross header");
+    let (_, updated, _) = resolve_verified_pinned_sysroot("aarch64-apple-darwin", Some(darwin_s), Some(home_s), alloc)
+        .expect("resolve changed sysroot");
+    assert_ne!(updated, digest, "a cross header changes the key even when SDK settings are unchanged");
 
     // 3. Missing pinned sysroot fails loudly naming `BLAZE_SYSROOT_<TRIPLE>` and `~/.blaze/sysroots/<triple>`.
     let Err(missing_err) = resolve_verified_pinned_sysroot(

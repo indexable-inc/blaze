@@ -334,10 +334,10 @@ fn disk_node(root: &RealRoot, rel: &str, plant: impl blaze_own::planted::Planted
     // blaze's own folder and cargo's tagged build folder are no part of the checkout a script
     // sees (blaze_build_script::served): absent, reached by name or through a link. Without
     // this a run read `.blaze/profile.txt`, which every command rewrites (turso c1851p).
-    if let Some(std::path::Component::Normal(first)) = real.strip_prefix(root.path()).ok().and_then(|inner| inner.components().next())
-        && !served_at_root(root, first.as_encoded_bytes())
-    {
-        return Ok(None);
+    if let Some(std::path::Component::Normal(first)) = real.strip_prefix(root.path()).ok().and_then(|inner| inner.components().next()) {
+        if !served_at_root(root, first.as_encoded_bytes()) {
+            return Ok(None);
+        }
     }
     let meta = std::fs::metadata(&real).map_err(|error| fault("stat", error))?;
     if !meta.is_file() && !meta.is_dir() {
@@ -444,7 +444,7 @@ impl Tree {
                 }
                 match disk_node(root, rel, blaze_own::planted::NoPlant) {
                     Ok(Some((real, _))) => real == root.path().join(rel),
-                    _ => false,
+                    Ok(None) | Err(_) => false,
                 }
             }
         }
@@ -599,6 +599,25 @@ pub fn owned_env(env: &blaze_build_script::Env<'_>, alloc: blaze_own::Alloc<'_>)
     run.vars.iter().map(|(name, value)| (name.as_str().to_owned(), value.as_str().to_owned())).collect()
 }
 
+impl ScriptRoot {
+    /// Resolve a Git working directory without accepting parent traversal.
+    pub(crate) fn git_folder(&self, cwd: &str) -> Option<String> {
+        if cwd.is_empty() || cwd.contains('\0') {
+            return None;
+        }
+        let seen = self.seen();
+        let joined;
+        let absolute = if cwd.starts_with('/') {
+            cwd
+        } else {
+            joined = format!("{seen}/{cwd}");
+            &joined
+        };
+        let rel = seen.in_tree(absolute)?;
+        Some(parts(rel)?.join("/"))
+    }
+}
+
 impl Script {
     /// `OUT_DIR`, from the environment.
     pub fn out_dir(&self) -> &str {
@@ -696,6 +715,8 @@ pub enum Malformed {
     EndsAt(usize),
     /// This field is not UTF-8.
     NotUtf8(&'static str),
+    /// The named field has no such encoding.
+    Invalid(&'static str),
     /// More arguments than the shim ever sends.
     Arguments(u32),
     /// An empty argv: no program.
@@ -707,6 +728,7 @@ impl core::fmt::Display for Malformed {
         match self {
             Malformed::EndsAt(at) => write!(f, "it ends at byte {at}"),
             Malformed::NotUtf8(what) => write!(f, "{what} is not UTF-8"),
+            Malformed::Invalid(field) => write!(f, "invalid {field}"),
             Malformed::Arguments(n) => write!(f, "{n} arguments"),
             Malformed::NoProgram => f.write_str("no program"),
         }
@@ -823,6 +845,7 @@ pub struct ScriptSandbox {
     pub(crate) stderr: Vec<u8>,
     environ: Vec<u8>,
     pub(crate) reads: Vec<Read>,
+    read_index: BTreeMap<String, usize>,
     pub(crate) refused: Option<Refusal>,
     /// `proc_exit`'s code, when it exited.
     pub(crate) exit: Option<u32>,
@@ -965,6 +988,7 @@ impl ScriptSandbox {
             stderr: Vec::new(),
             environ,
             reads: Vec::new(),
+            read_index: BTreeMap::new(),
             refused: None,
             exit: None,
             c_requests: Vec::new(),
@@ -994,10 +1018,10 @@ impl ScriptSandbox {
     /// The bytes held are capped at `OUT_DIR`'s own byte limit (rule 18): past it the script
     /// is refused by name.
     pub(crate) fn snap_out(&mut self) -> Result<u32, Stop> {
-        if let Some((edits, state)) = self.c_snapped
-            && edits == self.out.edits()
-        {
-            return Ok(state);
+        if let Some((edits, state)) = self.c_snapped {
+            if edits == self.out.edits() {
+                return Ok(state);
+            }
         }
         let limit = self.script.limits.out_dir_bytes;
         let mut entries: OutState = Vec::with_capacity(self.out.len());
@@ -1030,7 +1054,7 @@ impl ScriptSandbox {
         }
         let state = match self.c_states.last() {
             Some(last) if *last == entries => self.c_states.len() - 1,
-            _ => {
+            Some(_) | None => {
                 self.c_states.push(entries);
                 self.c_states.len() - 1
             }
@@ -1044,20 +1068,21 @@ impl ScriptSandbox {
         if self.reads.len() > READS_CAP {
             return; // the overflow witness already refuses this whole run
         }
-        if let Some(previous) = self.reads.iter().find(|it| it.subject == subject) {
-            if previous.digest == digest {
+        if let Some(&index) = self.read_index.get(&subject) {
+            if self.reads[index].digest == digest {
                 return;
             }
             // Both answers contributed to one run. A single cell can never
             // prove both. Keep the conflicting subject for the engine's note.
             subject.insert_str(0, "changed-during-run:");
-            if self.reads.iter().any(|it| it.subject == subject) {
+            if self.read_index.contains_key(&subject) {
                 return;
             }
         }
         if self.reads.len() == READS_CAP {
             subject.insert_str(0, "read-limit:");
         }
+        self.read_index.insert(subject.clone(), self.reads.len());
         self.reads.push(Read { subject, digest });
     }
 
@@ -1181,6 +1206,10 @@ impl ScriptSandbox {
         }
     }
 
+    pub(crate) fn out_file_open(&self, rel: &str) -> bool {
+        self.opened.iter().flatten().any(|fd| matches!(fd, Opened::Out { path, .. } if path == rel))
+    }
+
     /// `path_unlink_file` (`dir: false`) and `path_remove_directory` (`dir: true`).
     pub fn remove(&mut self, at: u32, path: &[u8], dir: bool) -> Answer<()> {
         let path = match self.from(at, path) {
@@ -1193,6 +1222,7 @@ impl ScriptSandbox {
                 Some(Some(_)) if dir => Ok(Err(Errno::NOTDIR)),
                 Some(None) if !dir => Ok(Err(Errno::ISDIR)),
                 Some(None) if !self.out_listing(&rel).is_empty() => Ok(Err(Errno::NOTEMPTY)),
+                Some(Some(_)) if self.out_file_open(&rel) => Ok(Err(Errno::NOTSUP)),
                 Some(_) => {
                     if let Some(Some(bytes)) = self.out.edit().remove(&rel) {
                         self.out_bytes -= bytes.len() as u64;
@@ -1202,7 +1232,7 @@ impl ScriptSandbox {
             },
             Place::Work(rel) => Err(self.work_write(&rel)),
             Place::Dep { mount, rel } => Err(self.dep_write(mount, &rel)),
-            _ => Ok(Err(Errno::PERM)),
+            Place::Out(_) | Place::Above(_) | Place::Ancestor(_) => Ok(Err(Errno::PERM)),
         }
     }
 
@@ -1216,7 +1246,7 @@ impl ScriptSandbox {
             (Place::Out(from), Place::Out(to)) if !from.is_empty() && !to.is_empty() => (from, to),
             (Place::Work(rel), _) | (_, Place::Work(rel)) => return Err(self.work_write(&rel)),
             (Place::Dep { mount, rel }, _) | (_, Place::Dep { mount, rel }) => return Err(self.dep_write(mount, &rel)),
-            _ => return Ok(Err(Errno::PERM)),
+            (Place::Out(_) | Place::Above(_) | Place::Ancestor(_), Place::Out(_) | Place::Above(_) | Place::Ancestor(_)) => return Ok(Err(Errno::PERM)),
         };
         let Some(Some(_)) = self.out.get(&from) else {
             // A folder is not renamed: no script of tempo's renames one.
@@ -1225,7 +1255,22 @@ impl ScriptSandbox {
         if !self.out_parent_exists(&to) || matches!(self.out.get(&to), Some(None)) {
             return Ok(Err(Errno::NOENT));
         }
-        let bytes = self.out.edit().remove(&from).flatten().unwrap_or_default();
+        if from == to {
+            return Ok(Ok(()));
+        }
+        // OUT_DIR handles identify files by path. Never retarget a descriptor of
+        // the replaced file to the incoming file.
+        if self.out_file_open(&to) {
+            return Ok(Err(Errno::NOTSUP));
+        }
+        let Some(Some(bytes)) = self.out.edit().remove(&from) else { return Ok(Err(Errno::NOENT)) };
+        for fd in self.opened.iter_mut().flatten() {
+            if let Opened::Out { path, .. } = fd {
+                if *path == from {
+                    path.clone_from(&to);
+                }
+            }
+        }
         if let Some(Some(old)) = self.out.edit().insert(to, Some(bytes)) {
             self.out_bytes -= old.len() as u64;
         }
@@ -1239,12 +1284,14 @@ impl ScriptSandbox {
             Some(_) => return Ok(Err(Errno::BADF)),
             None => return Ok(Err(Errno::BADF)),
         };
-        let now = self.out.get(&path).and_then(|it| it.as_ref()).map_or(0, |b| b.len() as u64);
+        let Some(Some(file)) = self.out.get(&path) else { return Ok(Err(Errno::BADF)) };
+        let now = file.len() as u64;
+        if size > isize::MAX as u64 { return Ok(Err(Errno::FBIG)); }
         self.grow(size.saturating_sub(now))?;
         if let Some(Some(bytes)) = self.out.edit().get_mut(&path) {
             bytes.resize(size as usize, 0);
         }
-        self.out_bytes = self.out_bytes - now.min(self.out_bytes) + size.min(now) + size.saturating_sub(now);
+        self.out_bytes = self.out_bytes - now + size;
         Ok(Ok(()))
     }
 
@@ -1259,7 +1306,7 @@ impl ScriptSandbox {
     /// Admits `more` bytes into `OUT_DIR`.
     pub(crate) fn grow(&mut self, more: u64) -> Result<(), Stop> {
         let limit = self.script.limits.out_dir_bytes;
-        if self.out_bytes.saturating_add(more) > limit {
+        if self.out_bytes.checked_add(more).is_none_or(|total| total > limit) {
             return Err(self.refuse(Refusal::OutDir(format!("wrote more than {limit} bytes into OUT_DIR"))));
         }
         Ok(())
@@ -1286,7 +1333,13 @@ impl ScriptSandbox {
 
     /// A file's bytes for a spawn's snippet: `path` as the script named it, from `cwd`.
     pub(crate) fn snippet_file(&mut self, cwd: &str, path: &str) -> Result<Option<Vec<u8>>, Stop> {
-        let full = if path.starts_with('/') { path.to_owned() } else { format!("{cwd}/{path}") };
+        let full = if path.starts_with('/') {
+            path.to_owned()
+        } else if cwd.starts_with('/') {
+            format!("{cwd}/{path}")
+        } else {
+            format!("{}/{cwd}/{path}", self.script.cwd())
+        };
         Ok(match self.place(full.as_bytes())? {
             Place::Out(rel) => self.out.get(&rel).cloned().flatten(),
             Place::Work(rel) => {
@@ -1298,7 +1351,7 @@ impl ScriptSandbox {
                 self.record_node(rel, NodeRead::Bytes, found.as_ref());
                 match found {
                     Some(Node::File(bytes)) => Some(bytes.into_owned()),
-                    _ => None,
+                    Some(Node::Folder(_)) | None => None,
                 }
             }
             Place::Dep { mount, rel } => self.dep_file(mount, rel)?,
@@ -1380,7 +1433,7 @@ impl ScriptSandbox {
             crate::spawn_route::Route::Rustc => {
                 let env = crate::spawn_route::child_env(&self.script.env, &spawned);
                 let bootstrap_gated = env.iter().any(|(k, v)| k == "RUSTC_BOOTSTRAP" && v == "-1");
-                if bootstrap_gated && let Some(probes) = self.script.probes.as_ref().map(blaze_own::Share::share) {
+                if let Some(probes) = self.script.probes.as_ref().filter(|_| bootstrap_gated).map(blaze_own::Share::share) {
                     self.checked_probe(&probes, &args_text, &spawned, args)?
                 } else {
                     match probe_ask::classify(&args_text, alloc) {
@@ -1388,7 +1441,7 @@ impl ScriptSandbox {
                         Ok(Ask::Version { verbose }) => (0, probe::version(verbose, &self.script.host, alloc).as_bytes().to_vec(), Vec::new()),
                         Ok(Ask::Print { what, target }) => {
                             let env_refs: Vec<(&str, &str)> =
-                                self.script.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                                env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
                             match crate::script::answer_rustc_print(
                                 what,
                                 target,
@@ -1460,7 +1513,7 @@ impl ScriptSandbox {
                 let command = words.join(" ");
                 let folder = match &spawned.cwd {
                     None => Some(self.script.root.seen().folder().to_owned()),
-                    Some(cwd) => self.script.root.seen().in_tree(cwd).map(str::to_owned),
+                    Some(cwd) => self.script.root.git_folder(cwd),
                 };
                 let script = Arc::clone(&self.script);
                 let answered = folder.as_deref().ok_or(git::Refused::NoRepository).and_then(|folder| {
@@ -1493,8 +1546,7 @@ impl ScriptSandbox {
                 return Err(self.refuse(Refusal::Spawn(SpawnRefusal::NoSandbox { program: program.clone(), args: owned(), why })));
             }
         };
-        self.set_reply(code, &stdout, &stderr);
-        Ok(())
+        self.deliver(program, spawned.modes, code, &stdout, &stderr)
     }
 
     /// Records a deferred C/native compile request (`CMode::Deferred`) and replies exit 0 with
@@ -1521,8 +1573,7 @@ impl ScriptSandbox {
             self.c_trees.push((self.c_requests.len() as u32, cwd, env));
         }
         self.c_requests.push((text, state));
-        self.set_reply(0, &[], &[]);
-        Ok(())
+        self.deliver(program, spawned.modes, 0, &[], &[])
     }
 }
 
@@ -1563,7 +1614,6 @@ pub fn git_question<'a>(tree: &Tree, folder: &str, question: git::Question, allo
 /// granted to the script, through the same reader as [`git_question`] (E3, blaze-build-script
 /// git.rs `status_after`): byte-equal to its answer; the answer, how it was made, and what it
 /// listed and read of the ignore files.
-#[allow(clippy::too_many_arguments, reason = "the tree, the question, the previous answer and its proof, the place now, the allocator and the plant")]
 pub fn status_after<'a>(
     tree: &Tree,
     work: &str,
@@ -1969,7 +2019,11 @@ impl GitFiles for GitView<'_> {
             Tree::Mem { .. } => match self.tree.node(rel) {
                 Ok(Some(Node::File(bytes))) => Some(git::FileStat { kind: git::FileKind::File, size: bytes.len() as u64, mtime: (0, 0), ctime: (0, 0), ino: 0, uid: 0, gid: 0, executable: false }),
                 Ok(Some(Node::Folder(_))) => Some(git::FileStat { kind: git::FileKind::Dir, size: 0, mtime: (0, 0), ctime: (0, 0), ino: 0, uid: 0, gid: 0, executable: false }),
-                _ => None,
+                Ok(None) => None,
+                Err(_) => {
+                    self.fault.get_or_insert(git::Refused::CannotAnswerYet);
+                    None
+                }
             },
         }
     }
@@ -2076,11 +2130,14 @@ impl System for ScriptSandbox {
         }
         let (path, pos, append) = match vfs::opened(&mut self.opened, fd) {
             Some(Opened::Out { path, pos, append, write: true }) => (path.clone(), *pos, *append),
-            _ => return Ok(Err(Errno::BADF)),
+            Some(Opened::Out { write: false, .. } | Opened::Ro { .. }) | None => return Ok(Err(Errno::BADF)),
         };
-        let len = self.out.get(&path).and_then(|it| it.as_ref()).map_or(0, |b| b.len() as u64);
+        let Some(Some(file)) = self.out.get(&path) else { return Ok(Err(Errno::BADF)) };
+        if bytes.is_empty() { return Ok(Ok(0)); }
+        let len = file.len() as u64;
         let start = if append { len } else { pos };
-        let end = start + bytes.len() as u64;
+        let Some(end) = start.checked_add(bytes.len() as u64) else { return Ok(Err(Errno::OVERFLOW)) };
+        if end > isize::MAX as u64 { return Ok(Err(Errno::FBIG)); }
         self.grow(end.saturating_sub(len))?;
         if let Some(Some(file)) = self.out.edit().get_mut(&path) {
             if (file.len() as u64) < end {
@@ -2104,7 +2161,8 @@ impl System for ScriptSandbox {
             Some(Opened::Ro { bytes, pos, .. }) => (bytes, pos),
             Some(Opened::Out { path, pos, .. }) => match self.out.get(path.as_str()) {
                 Some(Some(bytes)) => (bytes, pos),
-                _ => return Ok(Err(Errno::ISDIR)),
+                Some(None) => return Ok(Err(Errno::ISDIR)),
+                None => return Ok(Err(Errno::BADF)),
             },
             None => return Ok(Err(Errno::BADF)),
         };
@@ -2201,11 +2259,11 @@ impl System for ScriptSandbox {
                         self.out.edit().insert(rel.clone(), Some(Vec::new()));
                     }
                 }
-                if how.truncate()
-                    && let Some(Some(bytes)) = self.out.edit().get_mut(&rel)
-                {
-                    self.out_bytes -= bytes.len() as u64;
-                    bytes.clear();
+                if how.truncate() {
+                    if let Some(Some(bytes)) = self.out.edit().get_mut(&rel) {
+                        self.out_bytes -= bytes.len() as u64;
+                        bytes.clear();
+                    }
                 }
                 let write = how.write() || how.append();
                 Ok(Ok(self.slot(Opened::Out { path: rel, pos: 0, append: how.append(), write })))

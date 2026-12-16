@@ -347,17 +347,34 @@ pub(crate) const BLAZE_TMP_DIR: &str = ".blaze-tmp";
 
 /// Workspace walk. Skip generated trees and VCS metadata at every level.
 pub fn listed_under(root: &bstd::fs::Dir<bstd::fs::ReadWrite>, folder: &str) -> Result<std::vec::Vec<Listed>, NativeScriptError> {
-    list_files(root, folder, |path| !matches!(path.rsplit('/').next(), Some("target" | ".blaze" | ".git" | BLAZE_TMP_DIR)))
+    list_files(root, folder, false, |path| !matches!(path.rsplit('/').next(), Some("target" | ".blaze" | ".git" | BLAZE_TMP_DIR)))
+}
+
+/// Include empty directories and every subtree in the checkout's served root listing.
+/// Only the root hides .blaze and a cargo-tagged target. Nested names are ordinary inputs.
+pub(crate) fn listed_workspace_with_dirs(
+    root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
+    folder: &str,
+    tree: &crate::script_sandbox::Tree,
+) -> Result<std::vec::Vec<Listed>, NativeScriptError> {
+    let failed = |why| NativeScriptError::Files { folder: folder.to_owned(), why };
+    let Some(crate::script_sandbox::Node::Folder(names)) = tree.node("").map_err(|e| failed(e.to_string()))? else {
+        return Err(failed("missing workspace directory".to_owned()));
+    };
+    list_files(root, folder, true, |path| {
+        path.contains('/') || names.binary_search_by(|(name, _)| name.as_slice().cmp(path.as_bytes())).is_ok()
+    })
 }
 
 /// Only the run's own scratch directory is reserved. A script owns every other subtree.
 fn listed_under_out_dir(root: &bstd::fs::Dir<bstd::fs::ReadWrite>, folder: &str) -> Result<std::vec::Vec<Listed>, NativeScriptError> {
-    list_files(root, folder, |path| path != BLAZE_TMP_DIR)
+    list_files(root, folder, false, |path| path != BLAZE_TMP_DIR)
 }
 
 fn list_files(
     root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
     folder: &str,
+    include_dirs: bool,
     descend: impl Fn(&str) -> bool,
 ) -> Result<std::vec::Vec<Listed>, NativeScriptError> {
     let io = root.world();
@@ -376,9 +393,12 @@ fn list_files(
             let path = entries.path(i).map_err(|e| format!("{}: not a path: {e:?}", entries.name(i)))?;
             if kind == bstd::fs::EntryKind::Dir {
                 if descend(path.as_str()) {
+                    if include_dirs {
+                        out.push(Listed { name: path.as_str().to_owned(), kind, len: 0, executable: false });
+                    }
                     enter.enter(i);
                 }
-            } else {
+            } else if !include_dirs || descend(path.as_str()) {
                 out.push(Listed { name: path.as_str().to_owned(), kind, len: entries.len_of(i), executable: entries.executable(i) });
             }
         }
@@ -391,8 +411,8 @@ fn list_files(
     Ok(out)
 }
 
-/// Lists every subdirectory and non-directory entry under `root` (skipping `target`, `.blaze`,
-/// `.git`), sorted by path bytes, allocated in `alloc`.
+/// Lists every entry under `root` for cleanup or certification of a whole directory grant.
+/// A workspace ignore rule cannot exclude files that a granted directory lets a script read.
 pub(crate) fn walk_tree<'a>(
     root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
     alloc: Alloc<'a>,
@@ -407,14 +427,11 @@ pub(crate) fn walk_tree<'a>(
                 let kind = entries.kind(i);
                 let path = entries.path(i).map_err(|_| "entry is not a valid path")?;
                 if kind == bstd::fs::EntryKind::Dir {
-                    let name = entries.name(i);
-                    if name != "target" && name != ".blaze" && name != ".git" {
-                        dirs.push(guard(CapString::from_str(path.as_str()), alloc));
-                        enter.enter(i);
-                    }
-                    continue;
+                    dirs.push(guard(CapString::from_str(path.as_str()), alloc));
+                    enter.enter(i);
+                } else {
+                    files.push(guard(CapString::from_str(path.as_str()), alloc));
                 }
-                files.push(guard(CapString::from_str(path.as_str()), alloc));
             }
             Ok::<(), &'static str>(())
         }
@@ -549,26 +566,18 @@ fn build_stdout_pairs<'a, 's>(
     // Rewrite specific shim executables (`<facts>/bin/rustc`, `<facts>/bin/cargo`, or staged
     // pinned-rustc) BEFORE the shorter `facts_folder` prefix so `RUSTC`/`CARGO` echo back to
     // their canonical keyed spellings (`blaze_build_script::env`: `"rustc"` / `"cargo"`).
-    if let Some(rustc) = fact_paths.rustc
-        && !rustc.is_empty()
-    {
+    if let Some(rustc) = fact_paths.rustc.filter(|path| !path.is_empty()) {
         pairs.push((rustc, "rustc"));
     }
-    if let Some(cargo) = fact_paths.cargo
-        && !cargo.is_empty()
-    {
+    if let Some(cargo) = fact_paths.cargo.filter(|path| !path.is_empty()) {
         pairs.push((cargo, "cargo"));
     }
-    if let Some(folder) = fact_paths.facts_folder
-        && !folder.is_empty()
-    {
+    if let Some(folder) = fact_paths.facts_folder.filter(|path| !path.is_empty()) {
         pairs.push((folder, "/blaze/facts"));
     }
     if matches!(c.sysroot_kind, Sysroot::LinuxHost | Sysroot::Pinned { .. }) {
         let mut host_pairs: Scratch<'_, (&str, &str)> = Scratch::new();
-        if let Some(cfg_dir) = linux_cfg_dir
-            && !cfg_dir.is_empty()
-        {
+        if let Some(cfg_dir) = linux_cfg_dir.filter(|path| !path.is_empty()) {
             host_pairs.push((cfg_dir, "/cfg"));
         }
         if !c.shelf.dir.is_empty() {
@@ -582,9 +591,11 @@ fn build_stdout_pairs<'a, 's>(
                 host_pairs.push((*extra, "/sdk-extra"));
             }
         }
-        host_pairs.as_mut_slice().sort_by(|a, b| b.0.len().cmp(&a.0.len()));
         pairs.extend_from_slice(host_pairs.as_slice());
     }
+    // map_paths takes the first match. A workspace can contain the run's work
+    // directory, including the fact shim, compiler configuration and OUT_DIR.
+    pairs.as_mut_slice().sort_by(|a, b| b.0.len().cmp(&a.0.len()));
     pairs
 }
 
@@ -597,10 +608,7 @@ fn build_forbidden_hosts<'a, 's>(c: &CInputs<'s>, linux_cfg_dir: Option<&'s str>
         if !c.shelf.dir.is_empty() {
             forbidden_hosts.push(c.shelf.dir);
         }
-        if let Some(cfg_dir) = linux_cfg_dir
-            && !cfg_dir.is_empty()
-            && !forbidden_hosts.contains(&cfg_dir)
-        {
+        if let Some(cfg_dir) = linux_cfg_dir.filter(|dir| !dir.is_empty() && !forbidden_hosts.contains(dir)) {
             forbidden_hosts.push(cfg_dir);
         }
         if c.sysroot != "/usr" && !c.sysroot.is_empty() && !forbidden_hosts.contains(&c.sysroot) {
@@ -675,45 +683,55 @@ fn store_out_dir_checked<'a>(
             return Err(NativeScriptError::NotAFile { folder: out_dir.to_owned(), name: file.name.clone(), kind: file.kind });
         }
         let named = |why: std::string::String| failed(format!("{}: {why}", file.name));
+        bstd::path::Path::new(&file.name).map_err(|_| named("invalid OUT_DIR entry".to_owned()))?;
+        stored.bytes = stored.bytes.checked_add(file.len).ok_or_else(|| named("output byte count overflow".to_owned()))?;
         // An hour for one file's digest and rename: a deadline, never a hang (rule 18); an
         // 810 MB archive hashes in seconds.
         let cx = io.cx(Duration::from_secs(3600), TASK_FRAME).map_err(|_| named("its world stopped".to_owned()))?;
         let joined = |rel: &str, name: &str| if rel.is_empty() { name.to_owned() } else { format!("{rel}/{name}") };
         let from_text = joined(&out_rel, &file.name);
         let from = bstd::path::Path::new(&from_text).map_err(|_| named("not a relative path".to_owned()))?;
-        let opened = root.open_read(&cx, &from).map_err(|e| named(e.to_string()))?;
-        let mut sha = blaze_sha256::Sha256::new();
-        let mut at = 0u64;
-        tail.clear();
-        loop {
-            chunk.clear();
-            let n = opened.read_at(&cx, at, CHUNK, &mut chunk).map_err(|e| named(e.to_string()))?;
-            if n == 0 {
-                break;
+        let mut stream = |path: &bstd::path::Path, hosts: &[&str]| -> Result<[u8; 32], NativeScriptError> {
+            let opened = root.open_read(&cx, path).map_err(|e| named(e.to_string()))?;
+            let mut sha = blaze_sha256::Sha256::new();
+            let mut at = 0u64;
+            tail.clear();
+            loop {
+                chunk.clear();
+                let n = opened.read_at(&cx, at, CHUNK, &mut chunk).map_err(|e| named(e.to_string()))?;
+                if n == 0 {
+                    break;
+                }
+                let host = with alloc = alloc {
+                    scan_stream_chunk(chunk.as_slice(), hosts, max_needle, &mut tail, &mut bridge)
+                };
+                if let Some(host) = host {
+                    return Err(NativeScriptError::HostPath { file: file.name.as_str().into(), host: host.into() });
+                }
+                sha.update(chunk.as_slice());
+                at = at.checked_add(n as u64).filter(|end| *end <= file.len)
+                    .ok_or_else(|| named(format!("{path:?} grew past {} bytes", file.len)))?;
             }
-            let host = with alloc = alloc {
-                scan_stream_chunk(chunk.as_slice(), forbidden_hosts, max_needle, &mut tail, &mut bridge)
-            };
-            if let Some(host) = host {
-                return Err(NativeScriptError::HostPath { file: file.name.as_str().into(), host: host.into() });
+            if at != file.len {
+                return Err(named(format!("{path:?} expected {} bytes and read {at}", file.len)));
             }
-            sha.update(chunk.as_slice());
-            at += n as u64;
-        }
-        if at != file.len {
-            return Err(named(format!("it was listed with {} bytes and read with {at}: it changed after its script ended", file.len)));
-        }
-        let sha256 = sha.finish();
+            Ok(sha.finish())
+        };
+        let sha256 = stream(&from, forbidden_hosts)?;
         let to_text = joined(&area_rel, &blaze_hex::Hex(&sha256).to_string());
         let to = bstd::path::Path::new(&to_text).map_err(|_| named(format!("{to_text}: not a relative path")))?;
         match root.stat(&cx, &to).map_err(|e| named(e.to_string()))? {
-            Some(meta) if !meta.dir && meta.len == file.len => stored.present += 1,
-            _ => root.rename_replacing_unsynced(&cx, &from, &to, bstd::fs::Unsynced::No).map_err(|e| named(format!("renamed into the file area {area}: {e}")))?,
+            Some(meta) => {
+                if meta.dir || meta.len != file.len || stream(&to, &[])? != sha256 {
+                    return Err(named(format!("{area}/{}: stored bytes disagree with their digest", blaze_hex::Hex(&sha256))));
+                }
+                stored.present += 1;
+            }
+            None => root.rename_replacing_unsynced(&cx, &from, &to, bstd::fs::Unsynced::No).map_err(|e| named(format!("renamed into the file area {area}: {e}")))?,
         }
         let mode = if file.executable { FileMode::Executable } else { FileMode::Plain };
-        outputs.add_stored(&file.name, at, mode, sha256, limits, alloc).map_err(|e| named(format!("{e:?}")))?;
+        outputs.add_stored(&file.name, file.len, mode, sha256, limits, alloc).map_err(|e| named(format!("{e:?}")))?;
         stored.files += 1;
-        stored.bytes += at;
     }
     stored.peak = arena.used();
     Ok(stored)
@@ -1461,10 +1479,11 @@ fn build_script_roots_and_mounts<'a, 's>(
     let tree = RootKind::Tree { tree: Digest(key.0) };
     let mut roots = Scratch::new();
     let mut spellings = Scratch::new();
+    let mut mounted = std::collections::HashSet::new();
     for &folder in reads {
         // One mount a spelling: a folder named twice (a tool's and the shelf's) is one root.
         // The fact shim's folder is a channel, not a root (below).
-        if !spellings.contains(&folder) && Some(folder) != facts_folder {
+        if Some(folder) != facts_folder && mounted.insert(folder) {
             RootId::from_index(roots.len()).map_err(ScriptRootsError::Roots)?;
             roots.push(Root { name: "a folder a native build script reads", kind: tree });
             spellings.push(folder);
@@ -1472,7 +1491,12 @@ fn build_script_roots_and_mounts<'a, 's>(
     }
     let mut package_root: Option<(RootId, &'s [&'s str])> = None;
     if let Some(confined) = confined {
-        if spellings.contains(&confined.workspace) || Some(confined.workspace) == facts_folder {
+        // Directory grants include their descendants. An ancestor grant
+        // would invalidate the file-by-file proof for this workspace.
+        let workspace = Path::new(confined.workspace);
+        if mounted.iter().copied().chain(facts_folder).chain(core::iter::once(out_dir))
+            .any(|folder| workspace.starts_with(folder))
+        {
             return Err(ScriptRootsError::ConfinedOverlap);
         }
         let id = RootId::from_index(roots.len()).map_err(ScriptRootsError::Roots)?;
@@ -1598,7 +1622,7 @@ fn pinned_dsymutil_paths() -> Option<&'static (std::string::String, std::string:
             let path = if candidate.is_file() {
                 Some(candidate.to_path_buf())
             } else {
-                std::process::Command::new("xcrun")
+                std::process::Command::new("/usr/bin/xcrun")
                     .args(["--find", "dsymutil"])
                     .output()
                     .ok()
@@ -1722,7 +1746,11 @@ fn collect_outputs(
             if let Some(read) = clang_reads(c, name, bytes.as_slice(), alloc) {
                 for word in read.iter() {
                     let input = Path::new(word.as_str());
-                    if let Some(under) = dependency_under(input, c.sysroot) {
+                    // Match sysroot_primary_read. A script can supply its own .d
+                    // file, so it cannot nominate arbitrary files below /usr.
+                    let header = dependency_under(input, c.sysroot)
+                        .filter(|path| c.sysroot_kind != Sysroot::LinuxHost || path.starts_with("include/"));
+                    if let Some(under) = header {
                         outputs.headers.push((under, [0; 32]));
                     } else if input.is_absolute()
                         && ![c.package, c.out_dir, c.shelf.dir].into_iter().chain(c.sysroot_extra_reads.iter().copied())
@@ -1772,7 +1800,7 @@ fn run_script_in<'a>(script: &NativeScript<'_>) -> Result<NativeScriptRun<'a>, N
     // omit the fifo jobserver when Apple `make` (`gnumake`) is in play so `configure`/`make` succeed.
     let jobs = match (script.jobs, xcode_dev_dir) {
         (Some(server), None) => server.jobs(),
-        _ => blaze_build_script::Jobs::One,
+        (None, _) | (Some(_), Some(_)) => blaze_build_script::Jobs::One,
     };
     let run_env = script.env.for_run(jobs, alloc);
     let shim_rustc = script.facts.map(|facts| {
@@ -1841,12 +1869,15 @@ fn run_script_in<'a>(script: &NativeScript<'_>) -> Result<NativeScriptRun<'a>, N
     let mut cleaned_flags = Scratch::new();
     if runs_out_dir {
         for (name, value) in toolchain.iter() {
-            if matches!(name.as_str(), "CFLAGS" | "CXXFLAGS") && value.as_str().contains(" -MD") {
-                let mut s = guard(CapString::new(), alloc);
-                for part in value.as_str().split(" -MD") {
-                    s.0.push_str(part);
+            if matches!(name.as_str(), "CFLAGS" | "CXXFLAGS") {
+                // c_env appends the dependency flag after the path maps.
+                // Preserve path components containing a similar substring.
+                if let Some((before, after)) = value.as_str().rsplit_once(" -MD ") {
+                    let mut s = guard(CapString::from_str(before), alloc);
+                    s.0.push(' ');
+                    s.0.push_str(after);
+                    cleaned_flags.push((name.as_str(), s));
                 }
-                cleaned_flags.push(s);
             }
         }
     }
@@ -1864,7 +1895,7 @@ fn run_script_in<'a>(script: &NativeScript<'_>) -> Result<NativeScriptRun<'a>, N
     if let Some(facts) = script.facts {
         path.0.push_str(&facts.bin);
     }
-    let dsymutil = if runs_out_dir { pinned_dsymutil_paths() } else { None };
+    let dsymutil = if runs_out_dir && c.sysroot_kind == Sysroot::MacosSdk { pinned_dsymutil_paths() } else { None };
     if let Some((dsym_dir, _)) = dsymutil {
         if !path.0.is_empty() {
             path.0.push(':');
@@ -1910,26 +1941,20 @@ fn run_script_in<'a>(script: &NativeScript<'_>) -> Result<NativeScriptRun<'a>, N
         };
         vars.push((name.as_str(), value));
     }
-    if !saw_rustc
-        && let Some(rustc_path) = shim_rustc.as_ref().map(|path| path.0.as_str()).or(fallback_pinned_rustc.as_ref().map(|path| path.0.as_str()))
-    {
-        vars.push(("RUSTC", rustc_path));
+    if !saw_rustc {
+        if let Some(rustc_path) = shim_rustc.as_ref().or(fallback_pinned_rustc.as_ref()) {
+            vars.push(("RUSTC", rustc_path.0.as_str()));
+        }
     }
-    if !saw_cargo
-        && let Some(cargo_path) = shim_cargo.as_ref().map(|path| path.0.as_str())
-    {
-        vars.push(("CARGO", cargo_path));
+    if !saw_cargo {
+        if let Some(cargo_path) = shim_cargo.as_ref() {
+            vars.push(("CARGO", cargo_path.0.as_str()));
+        }
     }
-    let mut cleaned_idx = 0usize;
     let mut injected_md = false;
     for (name, value) in toolchain.iter() {
-        let val = if runs_out_dir && matches!(name.as_str(), "CFLAGS" | "CXXFLAGS") && value.as_str().contains(" -MD") {
-            let s = cleaned_flags[cleaned_idx].0.as_str();
-            cleaned_idx += 1;
-            s
-        } else {
-            value.as_str()
-        };
+        let val = cleaned_flags.iter().find(|(key, _)| *key == name.as_str())
+            .map_or(value.as_str(), |(_, flags)| flags.0.as_str());
         injected_md |= !runs_out_dir && !c.shelf.dir.is_empty() && matches!(name.as_str(), "CFLAGS" | "CXXFLAGS")
             && val.split_ascii_whitespace().any(|flag| flag == "-MD");
         vars.push((name.as_str(), val));
@@ -2109,7 +2134,7 @@ fn run_script_in<'a>(script: &NativeScript<'_>) -> Result<NativeScriptRun<'a>, N
     for &pair in vars.iter() {
         match env.last_mut() {
             Some(last) if last.0 == pair.0 => *last = pair,
-            _ => env.push(pair),
+            Some(_) | None => env.push(pair),
         }
     }
     let clock = match env.iter().find(|(name, _)| *name == "SOURCE_DATE_EPOCH") {

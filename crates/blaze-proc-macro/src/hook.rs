@@ -170,7 +170,7 @@ struct MacroCrate {
     module_store: Option<std::path::PathBuf>,
     /// Populated once when an initially-`Missing` module is published to `module_store` later in
     /// the same command.
-    published: PublishOnce<ModuleRecord>,
+    published: AtomicList<Result<ModuleRecord, ModuleError>>,
     /// Whether its missing or unloadable module was reported.
     reported: AtomicBool,
     /// Its module as the runtime loaded it, for the command: asked of the runtime once (its
@@ -188,16 +188,21 @@ impl MacroCrate {
         match &self.module {
             Ok(module) => Ok(module),
             Err(error) => {
-                if let Some(module) = self.published.get() {
-                    return Ok(module);
+                if let Some(module) = self.published.iter().next() {
+                    return module.as_ref();
                 }
                 if let (Some(store), ModuleError::Missing { name, version, key }) = (&self.module_store, error) {
-                    if let Ok(record) = crate::module::read_module_by_key(store, key.clone(), name, version) {
-                        drop(self.published.set(record));
-                        if let Some(module) = self.published.get() {
-                            return Ok(module);
-                        }
+                    let record = crate::module::read_module_by_key(store, key.clone(), name, version);
+                    if matches!(record, Err(ModuleError::Missing { .. })) {
+                        return match self.published.iter().next() {
+                            Some(module) => module.as_ref(),
+                            None => Err(error),
+                        };
                     }
+                    // Unlike a failed PublishOnce::set followed by get, this returns the
+                    // winning record even when two readers publish concurrently.
+                    let (published, _) = self.published.insert_if_absent(record, |_, _| true);
+                    return published.as_ref();
                 }
                 Err(error)
             }
@@ -563,12 +568,16 @@ impl<'r> ProcMacros<'r> {
     pub fn keep_all(&self) -> Result<KeptAll, RecordError> {
         let mut mark = self.runtime.parts().start();
         let mut kept = KeptAll::default();
+        // Group once instead of scanning all packages again for every table.
+        let mut slots = blaze_own::Vec::from_iter_in(self.slots.iter(), self.runtime.heap().shared());
+        slots.sort_unstable_by_key(|slot| Arc::as_ptr(&slot.results).addr());
+        let mut verdicts = blaze_own::Vec::new_in(self.runtime.heap().shared());
         for results in self.tables.iter() {
-            let mut verdicts = blaze_own::Vec::new_in(self.runtime.heap().shared());
-            for slot in self.slots.iter() {
-                if Arc::ptr_eq(&slot.results, results) {
-                    verdicts.push(&slot.verdicts);
-                }
+            let wanted = Arc::as_ptr(results).addr();
+            let first = slots.as_slice().partition_point(|slot| Arc::as_ptr(&slot.results).addr() < wanted);
+            verdicts.clear();
+            for slot in slots.as_slice().iter().skip(first).take_while(|slot| Arc::ptr_eq(&slot.results, results)) {
+                verdicts.push(&slot.verdicts);
             }
             if let Kept::Written { rows, bytes } = results.keep(self.store, verdicts.as_slice())? {
                 kept.tables += 1;
@@ -627,7 +636,7 @@ impl<'r> ProcMacros<'r> {
             module,
             provenance,
             module_store,
-            published: PublishOnce::new(),
+            published: AtomicList::new(self.runtime.heap().shared()),
             reported: AtomicBool::new(false),
             loaded: PublishOnce::new(),
         });
@@ -766,7 +775,7 @@ impl<'r> ProcMacros<'r> {
         let module = match macro_crate.resolve_module() {
             Ok(module) => module,
             Err(error) => {
-                if self.patched(macro_crate, kind, name) {
+                if matches!(error, ModuleError::Missing { .. }) && self.patched(macro_crate, kind, name) {
                     return None;
                 }
                 let (name, version) = macro_crate.label.split_once(' ').unwrap_or((&macro_crate.label, ""));
@@ -774,9 +783,6 @@ impl<'r> ProcMacros<'r> {
             }
         };
         if module.find(kind, name).is_none() {
-            if self.patched(macro_crate, kind, name) {
-                return None;
-            }
             return Some(Finding::NoSuchMacro { krate: macro_crate.label.clone(), name: name.to_owned(), kind });
         }
         match macro_crate.loaded(self.runtime, module) {
@@ -809,7 +815,7 @@ impl<'r> ProcMacros<'r> {
                 // The comptime patch: patched crates (`serde_derive`, `bytemuck_derive`,
                 // `thiserror-impl`, `derive_more`, `strum_macros`, `paste`) expand in-process
                 // even when no wasm module has been compiled.
-                if self.patched(macro_crate, kind, name) {
+                if matches!(error, ModuleError::Missing { .. }) && self.patched(macro_crate, kind, name) {
                     // Declined: the real macro's call, and it has no module (below).
                     if let Some(produced) = self.patch_route(macro_crate, kind, name, call, edition, alloc)? {
                         return Ok(produced);

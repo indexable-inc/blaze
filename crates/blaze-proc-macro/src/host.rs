@@ -237,11 +237,20 @@ enum SlotOutcome {
 /// One module's load slot in a runtime: lock-free single-flight state (`0` loading, `1` finished)
 /// paired with `PublishOnce` and futex/ulock wake (`blaze_core::wait::{wait_shared, wake_shared}`).
 struct Slot {
+    key: String,
+    dir: PathBuf,
+    digest: String,
+    decls: String,
     state: AtomicU64,
     result: PublishOnce<SlotOutcome>,
 }
 
 impl Slot {
+    fn matches(&self, module: &ModuleRecord) -> bool {
+        self.key == module.key && self.dir == module.dir
+            && self.digest == module.wasm_sha256 && self.decls == module.decls
+    }
+
     fn publish(&self, outcome: SlotOutcome) {
         match self.result.set(outcome) {
             Ok(()) => {}
@@ -439,8 +448,8 @@ unsafe impl Sync for Loaded {}
 /// `VerifiedSafe` modules in-process and `unsafe` modules to pooled OS-confined workers.
 pub struct Runtime {
     code_id: String,
-    /// Loaded modules keyed by `ModuleRecord::key` (wait-free reads, lock-free insert).
-    slots: AtomicList<(String, Arc<Slot>)>,
+    /// A package key can recur across stores or after a module has been rebuilt.
+    slots: AtomicList<Slot>,
     /// Count of compilations performed by this runtime (0 for direct native `dlopen`).
     compiles: AtomicU64,
     /// Cumulative compile time in nanoseconds (0 for direct native `dlopen`).
@@ -534,6 +543,9 @@ impl Runtime {
     /// Overrides the worker executable spawned for [`ProcMacroExecTier::ConfinedWorker`] modules
     /// (defaults to `std::env::current_exe()`).
     pub fn with_worker_exe(mut self, worker_exe: PathBuf) -> Self {
+        if self.worker_exe.as_ref() != Some(&worker_exe) {
+            self.slots = AtomicList::new(self.heap.shared());
+        }
         self.worker_exe = Some(worker_exe);
         self
     }
@@ -591,13 +603,18 @@ impl Runtime {
     /// `dlsym`. A concurrent worker asking for the same key waits up to [`LOAD_DEADLINE`].
     pub fn load(&self, module: &ModuleRecord) -> Result<Arc<Loaded>, RuntimeError> {
         use crate::ShareArc as _;
-        let (slot, mine) = match self.slots.find(|(k, _)| k == &module.key) {
-            Some((_, slot)) => (slot.share_arc(), false),
+        let (slot, mine) = match self.slots.find(|slot| slot.matches(module)) {
+            Some(slot) => (slot, false),
             None => {
-                let fresh = Arc::new(Slot { state: AtomicU64::new(0), result: PublishOnce::new() });
-                let ((_, slot), inserted) =
-                    self.slots.insert_if_absent((module.key.clone(), fresh), |(a, _), (b, _)| a == b);
-                (slot.share_arc(), inserted)
+                let fresh = Slot {
+                    key: module.key.clone(),
+                    dir: module.dir.clone(),
+                    digest: module.wasm_sha256.clone(),
+                    decls: module.decls.clone(),
+                    state: AtomicU64::new(0),
+                    result: PublishOnce::new(),
+                };
+                self.slots.insert_if_absent(fresh, |existing, _| existing.matches(module))
             }
         };
         let label = || format!("{} {}", module.name, module.version);
@@ -613,7 +630,7 @@ impl Runtime {
                     }
                 }
             }
-            let mut guard = PanicGuard { slot: &slot, published: false };
+            let mut guard = PanicGuard { slot, published: false };
             let loaded = self.load_now(module);
             let outcome = match &loaded {
                 Ok(loaded) => SlotOutcome::Ready(loaded.share_arc()),
@@ -877,7 +894,7 @@ pub(crate) struct CallContext {
 
 impl CallContext {
     fn record_panic(&mut self, payload: Box<dyn std::any::Any + Send>) {
-        let msg = panic_payload_message(&payload);
+        let msg = panic_payload_message(&*payload);
         self.stop.get_or_insert_with(|| Stop(format!("host callback panicked: {msg}")));
     }
 }
@@ -1113,7 +1130,7 @@ unsafe extern "C" fn host_current_dir(ctx_ptr: *mut u8, into: *mut u8, capacity:
         if ctx.stop.is_some() {
             return -1;
         }
-        let dir = ctx.sandbox.package().cwd();
+        let dir = ctx.sandbox.track_cwd();
         // SAFETY: Guest guarantees `into` is valid for writes up to `capacity` bytes.
         unsafe { write_sized_reply(Some(ctx), into, capacity, dir.as_bytes()) }
     }));
@@ -1188,7 +1205,7 @@ pub(crate) fn handle_comptime_frame(ctx: &mut CallContext, req: &[u8]) -> core::
             write_comptime_answer(ctx, &Answer::Hello { protocol: PROTOCOL })
         }
         Call::Cwd => {
-            let cwd = ctx.sandbox.package().cwd();
+            let cwd = ctx.sandbox.track_cwd();
             write_comptime_answer(ctx, &Answer::Value { value: Some(cwd.as_bytes()) })
         }
         Call::Args => write_comptime_answer(ctx, &Answer::Words { words: Words::EMPTY }),
@@ -1209,11 +1226,7 @@ pub(crate) fn handle_comptime_frame(ctx: &mut CallContext, req: &[u8]) -> core::
             }
         }
         Call::EnvAll => {
-            let mut names: Vec<String> = ctx.sandbox.package().env.vars().map(|(k, _)| k.to_owned()).collect();
-            names.push("CARGO_MANIFEST_DIR".to_owned());
-            names.push("CARGO_MANIFEST_PATH".to_owned());
-            names.sort_unstable();
-            names.dedup();
+            let names = ctx.sandbox.track_env_names();
             let mut words = Vec::new();
             for name in &names {
                 match ctx.sandbox.var(name) {
@@ -1230,7 +1243,11 @@ pub(crate) fn handle_comptime_frame(ctx: &mut CallContext, req: &[u8]) -> core::
                     }
                 }
             }
-            write_comptime_answer(ctx, &Answer::Words { words: Words::new(&words).unwrap_or(Words::EMPTY) })
+            let Some(words) = Words::new(&words) else {
+                ctx.stop = Some(Stop("unterminated environment list".to_owned()));
+                return -1;
+            };
+            write_comptime_answer(ctx, &Answer::Words { words })
         }
         Call::Look { path, want } => {
             let mapped = match want {
@@ -1247,7 +1264,11 @@ pub(crate) fn handle_comptime_frame(ctx: &mut CallContext, req: &[u8]) -> core::
                     write_comptime_answer(ctx, &Answer::Stat { kind: FileKind::Dir, len: 0 })
                 }
                 Ok(ComptimeFound::Listing(words)) => {
-                    write_comptime_answer(ctx, &Answer::Listing { names: Words::new(&words).unwrap_or(Words::EMPTY) })
+                    let Some(names) = Words::new(&words) else {
+                        ctx.stop = Some(Stop("unterminated directory listing".to_owned()));
+                        return -1;
+                    };
+                    write_comptime_answer(ctx, &Answer::Listing { names })
                 }
                 Ok(ComptimeFound::NotFound) => write_comptime_answer(ctx, &Answer::Error(SysError::NotFound)),
                 Ok(ComptimeFound::IsADir) => write_comptime_answer(ctx, &Answer::Error(SysError::IsADir)),
@@ -1490,7 +1511,6 @@ impl Runtime {
 
     /// Runs `export` inside `pool`'s OS-confined worker child over FD 4, driving the exact same
     /// [`CallContext`] (`Server` + `Sandbox` + `resolve_outcome` + `Reads`) as in-process runs.
-    #[allow(clippy::too_many_arguments)]
     fn expand_confined<'a>(
         &self,
         crate_name: &str,
@@ -1510,9 +1530,12 @@ impl Runtime {
         let failed = |why: String| named(CallError::Failed(why));
         let mut mark = self.parts.start();
         let mut run_input = Vec::new();
-        let server = Server::new(edition, limits.server, call, self.heap.alloc(), &mut run_input).map_err(|error| match error {
-            ServerError::Limit(limit) => named(CallError::Limit { limit, why: error.to_string() }),
-            _ => failed(format!("its input could not be served: {error}")),
+        let server = Server::new(edition, limits.server, call, self.heap.alloc(), &mut run_input).map_err(|error| {
+            if let ServerError::Limit(limit) = error {
+                named(CallError::Limit { limit, why: error.to_string() })
+            } else {
+                failed(format!("its input could not be served: {error}"))
+            }
         })?;
         mark.lap(Part::Serve);
 
@@ -1571,9 +1594,12 @@ impl Runtime {
         let failed = |why: String| named(CallError::Failed(why));
         let mut mark = self.parts.start();
         let mut run_input = Vec::new();
-        let server = Server::new(edition, limits.server, call, self.heap.alloc(), &mut run_input).map_err(|error| match error {
-            ServerError::Limit(limit) => named(CallError::Limit { limit, why: error.to_string() }),
-            _ => failed(format!("its input could not be served: {error}")),
+        let server = Server::new(edition, limits.server, call, self.heap.alloc(), &mut run_input).map_err(|error| {
+            if let ServerError::Limit(limit) = error {
+                named(CallError::Limit { limit, why: error.to_string() })
+            } else {
+                failed(format!("its input could not be served: {error}"))
+            }
         })?;
         mark.lap(Part::Serve);
 
@@ -1622,7 +1648,6 @@ impl Runtime {
 
 /// Shared post-execution finalization for both in-process and OS-confined proc-macro expansions
 /// (Rule 30: one outcome resolution, tracked-read collection, and token production path).
-#[allow(clippy::too_many_arguments)]
 fn finish_expansion<'a>(
     call_ctx: &mut CallContext,
     export: &Exported,
@@ -1644,10 +1669,11 @@ fn finish_expansion<'a>(
                 }
             }
             Tracked::Path(path) => {
-                if call_ctx.sandbox.track_path(&path).is_err()
-                    && let Some((limit, why)) = call_ctx.sandbox.refused.take()
-                {
-                    return Err(named(CallError::Limit { limit, why }));
+                if let Err(stop) = call_ctx.sandbox.track_path(&path) {
+                    if let Some((limit, why)) = call_ctx.sandbox.refused.take() {
+                        return Err(named(CallError::Limit { limit, why }));
+                    }
+                    return Err(failed(stop.0));
                 }
             }
         }
@@ -1667,9 +1693,12 @@ fn finish_expansion<'a>(
         Outcome::Tokens(handle) => (*handle, None),
         Outcome::Panicked(message) => (None, Some(message.as_str())),
     };
-    let produced = call_ctx.server.produce(handle, panicked, reads, alloc).map_err(|error| match error {
-        ProduceError::Server(ServerError::Limit(limit)) => named(CallError::Limit { limit, why: format!("{error:?}") }),
-        _ => failed(format!("its output does not make tokens: {error:?}")),
+    let produced = call_ctx.server.produce(handle, panicked, reads, alloc).map_err(|error| {
+        if let ProduceError::Server(ServerError::Limit(limit)) = error {
+            named(CallError::Limit { limit, why: format!("{error:?}") })
+        } else {
+            failed(format!("its output does not make tokens: {error:?}"))
+        }
     })?;
     mark.lap(Part::Produce);
     Ok(Ran { produced, fuel: 0, peak_memory: 0, requests: call_ctx.requests })
@@ -1696,7 +1725,16 @@ fn resolve_outcome(
             | ServerError::FileOfDefSite
             | ServerError::FileOfMadeCall
             | ServerError::FileOfMadeToken => CallError::Refused(server_error.to_string()),
-            _ => CallError::Failed(format!("its request was not the bridge's: {server_error}")),
+            ServerError::Malformed { .. }
+            | ServerError::NoSuchMethod(_)
+            | ServerError::NoSuchStream { .. }
+            | ServerError::NoSuchSpan { .. }
+            | ServerError::BadPunct(_)
+            | ServerError::UnbalancedGroup { .. }
+            | ServerError::Trailing { .. }
+            | ServerError::ArgumentsOnNonAttribute { .. } => {
+                CallError::Failed(format!("its request was not the bridge's: {server_error}"))
+            }
         });
     }
     if ctx.over_output {
@@ -1719,10 +1757,12 @@ fn resolve_outcome(
             Err(CallError::Failed(format!("the shim could not enter its package's folder: {name} (errno {errno})")))
         }
         Ok(status) => {
-            if let Some(bytes) = ctx.output.take()
-                && let Ok(Outcome::Panicked(message)) = ctx.server.outcome(&bytes)
-            {
-                return Ok(Outcome::Panicked(message));
+            if let Some(bytes) = ctx.output.take() {
+                match ctx.server.outcome(&bytes) {
+                    Ok(Outcome::Panicked(message)) => return Ok(Outcome::Panicked(message)),
+                    Ok(Outcome::Tokens(_)) => {}
+                    Err(error) => return Err(CallError::Failed(format!("module status {status}, invalid output: {error}"))),
+                }
             }
             Err(CallError::Failed(format!("the module returned status {status}, which the shim has not")))
         }
@@ -1730,11 +1770,11 @@ fn resolve_outcome(
             if let Some(bytes) = ctx.output.take() {
                 return match ctx.server.outcome(&bytes) {
                     Ok(Outcome::Panicked(message)) => Ok(Outcome::Panicked(message)),
-                    Ok(Outcome::Tokens(_)) => Err(CallError::Failed(format!("panicked after it gave its output: {}", panic_payload_message(&payload)))),
+                    Ok(Outcome::Tokens(_)) => Err(CallError::Failed(format!("panicked after it gave its output: {}", panic_payload_message(&*payload)))),
                     Err(e) => Err(CallError::Failed(format!("its output is not the bridge's: {e}"))),
                 };
             }
-            Ok(Outcome::Panicked(panic_payload_message(&payload)))
+            Ok(Outcome::Panicked(panic_payload_message(&*payload)))
         }
     }
 }

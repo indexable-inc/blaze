@@ -41,10 +41,13 @@ fn sized_tail(stream: &TokenStream<'_>, start: usize, end: usize, ty: &str) -> b
             close + 1 == end && find_top_level(stream, start + 1, close, &[';']) < close
         }),
         TokenKind::Open(Delim::Paren) => stream.close_of(start) == Some(start + 1) && end == start + 2,
-        _ => ty.strip_prefix("::core::primitive::").is_some_and(|primitive| {
+        TokenKind::Punct { char: ':', .. } => ty.strip_prefix("::core::primitive::").is_some_and(|primitive| {
             matches!(primitive, "bool" | "char" | "f32" | "f64" | "i8" | "i16" | "i32"
                 | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize")
         }),
+        TokenKind::Punct { .. } | TokenKind::Ident { raw: Raw::Yes, .. }
+        | TokenKind::Open(Delim::Brace | Delim::Invisible) | TokenKind::Close(_)
+        | TokenKind::Literal { .. } => false,
     }
 }
 
@@ -91,7 +94,7 @@ pub(crate) fn plan_zerocopy(
     let mut needs_padding_check = false;
     let known_layout_repr_c = if derive == Derive::KnownLayout {
         let repr = bytemuck_repr(&adt.attrs).ok_or(Declined::Attribute)?;
-        if repr.c && let Some(field) = adt.variants[0].fields.last() {
+        if let Some(field) = adt.variants[0].fields.last().filter(|_| repr.c) {
             let (start, end) = field.ty_range;
             if !sized_tail(stream, start, end, &field.ty) {
                 return Err(Declined::Shape);
@@ -117,8 +120,8 @@ pub(crate) fn plan_zerocopy(
         // also needs per-field validators for its broader TryFromBytes impl.
         return Err(Declined::Generics);
     }
-    if (derive == Derive::KnownLayout || needs_padding_check)
-        && let Some(field) = adt.variants[0].fields.last()
+    if let Some(field) = adt.variants.first().and_then(|variant| variant.fields.last())
+        .filter(|_| derive == Derive::KnownLayout || needs_padding_check)
     {
         let (start, end) = field.ty_range;
         let slice = matches!(stream.tokens()[start].kind, TokenKind::Open(Delim::Bracket))
@@ -152,7 +155,7 @@ pub(crate) fn emit_zerocopy(plan: &ZerocopyPlan) -> String {
         }
     } else if *derive == Derive::KnownLayout {
         bounds.push("Self: ::core::marker::Sized".to_owned());
-        if *known_layout_repr_c && let Some(field) = adt.variants[0].fields.last() {
+        if let Some(field) = adt.variants[0].fields.last().filter(|_| *known_layout_repr_c) {
             bounds.push(format!("{}: ::zerocopy::KnownLayout", field.ty));
         }
     }

@@ -299,18 +299,20 @@ fn k() { #[a] }
     let fns: Vec<ast::Fn> = outline
         .tree()
         .items()
-        .filter_map(|it| match it {
-            ast::Item::Fn(it) => Some(vec![it]),
-            ast::Item::Impl(it) => Some(
+        .filter_map(|it| {
+            if let ast::Item::Fn(it) = it {
+                return Some(vec![it]);
+            }
+            let ast::Item::Impl(it) = it else { return None };
+            Some(
                 it.assoc_item_list()?
                     .assoc_items()
-                    .filter_map(|it| match it {
-                        ast::AssocItem::Fn(it) => Some(it),
-                        _ => None,
+                    .filter_map(|it| {
+                        let ast::AssocItem::Fn(it) = it else { return None };
+                        Some(it)
                     })
                     .collect(),
-            ),
-            _ => None,
+            )
         })
         .flatten()
         .collect();

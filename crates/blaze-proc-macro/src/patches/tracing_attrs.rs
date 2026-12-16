@@ -349,6 +349,10 @@ fn return_edge(stream: &TokenStream<'_>, params_end: usize, body: usize) -> Stri
 pub(crate) fn plan_instrument(
     stream: &TokenStream<'_>, args: Option<&TokenStream<'_>>, version: Option<&str>,
 ) -> Result<String, Declined> {
+    super::check_attribute_spans(stream)?;
+    if let Some(args) = args {
+        super::check_attribute_spans(args)?;
+    }
     let tracing = Tracing::for_version(version);
     let path = tracing.path;
     let options = parse_args(args, path)?;

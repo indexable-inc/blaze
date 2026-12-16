@@ -54,7 +54,7 @@ const UNPACK_POLL_STEP: Duration = Duration::from_millis(50);
 /// Maximum time `tar --version` may take when detecting GNU vs BSD tar flavor (rule 18).
 const TAR_PROBE_DEADLINE: Duration = Duration::from_secs(5);
 
-/// Maximum stderr/stdout bytes kept from a `tar --version` probe or failed `tar` invocation (rule 18).
+/// Maximum stderr/stdout bytes kept from a `tar --version` probe (rule 18).
 const MAX_TAR_STDERR_BYTES: usize = 8 * 1024;
 
 /// Maximum symlink resolution hops allowed when extracting dangling symlink targets from a
@@ -213,6 +213,9 @@ pub fn resolve_shelf_paths_at_root<'t>(
     shelf_root: &str,
     host: &'t str,
 ) -> Result<ShelfPaths<'t>, ClangShelfError> {
+    if shelf_root.is_empty() {
+        return Err(ClangShelfError::Pin { host: host.to_owned(), detail: "empty shelf root".to_owned() });
+    }
     let pin = toolchain::clang_pin(pin_table, host).map_err(|error| ClangShelfError::Pin {
         host: host.to_owned(),
         detail: std::format!("{error}"),
@@ -224,10 +227,11 @@ pub fn resolve_shelf_paths_at_root<'t>(
     let archive_top = pin
         .name
         .strip_suffix(".tar.xz")
-        .filter(|top| !top.is_empty())
+        .filter(|top| !top.is_empty() && !matches!(*top, "." | "..")
+            && !top.contains(['/', '\\', '*', '?', '[', '\0']))
         .ok_or_else(|| ClangShelfError::Pin {
             host: host.to_owned(),
-            detail: std::format!("pinned archive `{}` does not end with `.tar.xz`", pin.name),
+            detail: std::format!("expected one literal .tar.xz archive name, got `{}`", pin.name),
         })?;
     let digest = std::format!("{}", blaze_hex::Hex(&pin.sha256));
     let root_trimmed = shelf_root.trim_end_matches('/');
@@ -260,6 +264,9 @@ pub fn resolve_shelf_paths_in_table<'t>(
     home: &str,
     host: &'t str,
 ) -> Result<ShelfPaths<'t>, ClangShelfError> {
+    if home.is_empty() {
+        return Err(ClangShelfError::Pin { host: host.to_owned(), detail: "empty shelf home".to_owned() });
+    }
     let trimmed = home.trim_end_matches('/');
     let shelf_root = if trimmed.is_empty() && home.starts_with('/') {
         std::format!("/{SHELF_DIR}")
@@ -272,12 +279,11 @@ pub fn resolve_shelf_paths_in_table<'t>(
 /// Checks whether `shelf_dir` is an existing directory containing every required member for
 /// `sysroot` (`fs::metadata` follows symlinks, matching `native_setting.rs`).
 pub fn shelf_complete(shelf_dir: &Path, sysroot: Sysroot) -> Result<(), &'static str> {
-    let is_dir = fs::metadata(shelf_dir).map(|m| m.is_dir()).unwrap_or(false);
-    if !is_dir {
-        let first = toolchain::shelf_members_for(sysroot).first().copied().unwrap_or("bin/clang");
-        return Err(first);
-    }
-    match toolchain::shelf_missing_for(sysroot, |member| fs::metadata(shelf_dir.join(member)).is_ok()) {
+    let root = fs::canonicalize(shelf_dir).map_err(|_| "bin/clang")?;
+    match toolchain::shelf_missing_for(sysroot, |member| {
+        let Ok(path) = fs::canonicalize(root.join(member)) else { return false };
+        path.starts_with(&root) && if member == "lib/clang" { path.is_dir() } else { path.is_file() }
+    }) {
         None => Ok(()),
         Some(missing) => Err(missing),
     }
@@ -327,6 +333,7 @@ fn probe_tar_flavor(tar_bin: &str) -> TarFlavor {
         reason = "one-time bounded `tar --version` probe detects GNU vs BSD tar wildcard support"
     )]
     let Ok(mut child) = std::process::Command::new(tar_bin)
+        .env_remove("TAR_OPTIONS")
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -418,22 +425,30 @@ impl ArchiveUnpacker for TarXzUnpacker {
 
         #[expect(
             clippy::disallowed_methods,
-            reason = "tar -xJf unpacks the already SHA-256-verified LLVM .tar.xz with explicit current_dir(stage_dir) until blaze-xz exists"
+            reason = "tar -xJf unpacks the already SHA-256-verified LLVM .tar.xz inside stage_dir until blaze-xz exists"
         )]
         let mut cmd = std::process::Command::new(tar_bin);
-        cmd.current_dir(stage_dir);
+        // Resolve the archive before changing directories. A relative shelf root must
+        // not be applied twice, nor should tar interpret a colon as a remote host.
+        let archive = fs::canonicalize(archive_path)
+            .map_err(|err| std::format!("resolving archive {}: {err}", archive_path.display()))?;
+        cmd.current_dir(stage_dir).env_remove("TAR_OPTIONS")
+            .env_remove("XZ_DEFAULTS").env_remove("XZ_OPT");
+        if flavor == TarFlavor::Gnu {
+            cmd.arg("--force-local");
+        }
         if flavor == TarFlavor::Gnu && used_wildcard {
             cmd.arg("--wildcards");
         }
         cmd.arg("-xJf")
-            .arg(archive_path)
-            .arg("-C")
-            .arg(stage_dir)
+            .arg(archive)
             .arg("--strip-components=1")
+            .arg("--")
             .args(&effective_members)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+            // Waiting before draining piped diagnostics can block tar on a full pipe.
+            .stderr(Stdio::inherit());
 
         let mut child = cmd
             .spawn()
@@ -469,18 +484,7 @@ impl ArchiveUnpacker for TarXzUnpacker {
             return Ok(());
         }
 
-        let mut stderr_buf = std::vec::Vec::new();
-        if let Some(mut stderr) = child.stderr.take() {
-            let mut limited = stderr.by_ref().take(MAX_TAR_STDERR_BYTES as u64);
-            let _ = limited.read_to_end(&mut stderr_buf);
-        }
-        let stderr_text = std::string::String::from_utf8_lossy(&stderr_buf);
-        let stderr_trimmed = stderr_text.trim();
-        if stderr_trimmed.is_empty() {
-            Err(std::format!("`{tar_bin} -xJf` exited with {status}"))
-        } else {
-            Err(std::format!("`{tar_bin} -xJf` exited with {status}: {stderr_trimmed}"))
-        }
+        Err(std::format!("`{tar_bin} -xJf` exited with {status}"))
     }
 }
 
@@ -545,11 +549,11 @@ impl ArchiveFetcher for HttpArchiveFetcher<'_, '_> {
                 Some(blaze_http::Event::Body { bytes, .. }) => {
                     got = got.saturating_add(bytes.len() as u64);
                     sink(&bytes)?;
-                    if let Some(progress) = self.on_progress.as_deref_mut()
-                        && got >= last_reported.saturating_add(REPORT_STEP)
-                    {
-                        last_reported = got;
-                        progress(got, expected_size);
+                    if got >= last_reported.saturating_add(REPORT_STEP) {
+                        if let Some(progress) = self.on_progress.as_deref_mut() {
+                            last_reported = got;
+                            progress(got, expected_size);
+                        }
                     }
                 }
                 Some(blaze_http::Event::Done { .. }) => break,
@@ -756,7 +760,6 @@ fn download_verified_archive(
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let part_path = incoming_dir.join(std::format!("{stem}.{pid}.{seq}.tar.xz.part"));
-    let part_guard = RemoveFileOnDrop(part_path.clone());
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -765,6 +768,7 @@ fn download_verified_archive(
             path: part_path.display().to_string(),
             detail: std::format!("create partial archive: {err}"),
         })?;
+    let part_guard = RemoveFileOnDrop(part_path.clone());
     let mut writer = BufWriter::with_capacity(WRITE_BUF_BYTES, file);
     let mut sha = blaze_sha256::Sha256::new();
     let mut got_size: u64 = 0;
@@ -902,6 +906,12 @@ pub fn ensure_shelf_with(
 ) -> Result<EnsureOutcome, ClangShelfError> {
     let shelf_dir = Path::new(&paths.dir);
     let shelf_root = Path::new(&paths.root);
+    if paths != &resolve_shelf_paths_at_root(pin_table, &paths.root, paths.pin.target)? {
+        return Err(ClangShelfError::Pin {
+            host: paths.pin.target.to_owned(),
+            detail: "shelf paths do not match the selected archive pin".to_owned(),
+        });
+    }
 
     // 1. Fast-path check: already present?
     if path_exists_no_follow(shelf_dir) {
@@ -985,6 +995,14 @@ pub fn ensure_shelf_with(
         },
     )?;
 
+    // Refuse special files before opening any member for hashing.
+    if let Err(member) = shelf_complete(&stage_path, paths.sysroot) {
+        return Err(ClangShelfError::Incomplete {
+            shelf_dir: stage_path.display().to_string(),
+            member,
+        });
+    }
+
     // 6. Verify every pinned binary in `shelf_programs` via `shelf_pins::check_member` BEFORE
     //    publishing the staging directory.
     let alloc = heap.alloc();
@@ -1008,14 +1026,6 @@ pub fn ensure_shelf_with(
         })?;
     }
 
-    // 7. Verify all required shelf members exist inside `stage_path`.
-    if let Err(member) = shelf_complete(&stage_path, paths.sysroot) {
-        return Err(ClangShelfError::Incomplete {
-            shelf_dir: stage_path.display().to_string(),
-            member,
-        });
-    }
-
     // 8. Write shelf config files / Linux ld.lld alias inside the staging directory before publish.
     match paths.sysroot {
         Sysroot::MacosSdk => {
@@ -1036,8 +1046,11 @@ pub fn ensure_shelf_with(
             {
                 let ld_lld = stage_path.join("bin/ld.lld");
                 let lld = stage_path.join("bin/lld");
-                if !path_exists_no_follow(&ld_lld) && fs::metadata(&lld).is_ok() {
-                    let _ = std::os::unix::fs::symlink("lld", &ld_lld);
+                if !path_exists_no_follow(&ld_lld) {
+                    std::os::unix::fs::symlink("lld", &ld_lld).map_err(|err| ClangShelfError::Io {
+                        path: ld_lld.display().to_string(),
+                        detail: std::format!("linking {}: {err}", lld.display()),
+                    })?;
                 }
             }
         }
@@ -1122,6 +1135,8 @@ fn resolve_stage_symlink_target(
 fn collect_dangling_symlinks(
     stage_dir: &Path,
 ) -> Result<std::vec::Vec<(std::string::String, std::string::String)>, std::string::String> {
+    let root = fs::canonicalize(stage_dir)
+        .map_err(|err| std::format!("resolving {}: {err}", stage_dir.display()))?;
     let mut dangling = std::vec::Vec::new();
     let mut dirs = std::vec![PathBuf::new()];
     while let Some(rel_dir) = dirs.pop() {
@@ -1152,12 +1167,16 @@ fn collect_dangling_symlinks(
                 std::format!("inspecting staged entry `{}`: {err}", rel_path.display())
             })?;
             if sym_meta.file_type().is_symlink() {
-                if fs::metadata(&abs_path).is_err() {
-                    let target = fs::read_link(&abs_path).map_err(|err| {
-                        std::format!("reading symlink target `{}`: {err}", rel_path.display())
-                    })?;
-                    let target_rel = resolve_stage_symlink_target(&rel_path, &target)?;
-                    dangling.push((rel_path.to_string_lossy().into_owned(), target_rel));
+                let target = fs::read_link(&abs_path).map_err(|err| {
+                    std::format!("reading symlink target `{}`: {err}", rel_path.display())
+                })?;
+                let target_rel = resolve_stage_symlink_target(&rel_path, &target)?;
+                match fs::canonicalize(&abs_path) {
+                    Ok(path) if path.starts_with(&root) => {}
+                    Ok(path) => return Err(std::format!(
+                        "symlink `{}` escapes the shelf root via `{}`", rel_path.display(), path.display()
+                    )),
+                    Err(_) => dangling.push((rel_path.to_string_lossy().into_owned(), target_rel)),
                 }
             } else if sym_meta.file_type().is_dir() {
                 dirs.push(rel_path);
@@ -1284,6 +1303,9 @@ pub fn resolve_cross_sysroot_paths_in_table<'t>(
     home: &str,
     target: &'t str,
 ) -> Result<CrossSysrootPaths<'t>, ClangShelfError> {
+    if home.is_empty() {
+        return Err(ClangShelfError::Pin { host: target.to_owned(), detail: "empty sysroot home".to_owned() });
+    }
     let pin = toolchain::cross_sysroot_pin(pin_table, target).map_err(|error| ClangShelfError::Pin {
         host: cat_str(&[target]),
         detail: cat_str(&[CLANG_PATH, ": invalid cross_sysroots entry for ", target, " (", match error {
@@ -1348,15 +1370,23 @@ fn probe_cross_sysroot(dir: &Path, paths: &CrossSysrootPaths<'_>) -> SysrootRead
         return SysrootReady::MissingMarker;
     }
     let stamp_path = dir.join(SYSROOT_ARCHIVE_STAMP);
-    if is_regular_file(&stamp_path) {
-        return match fs::read_to_string(&stamp_path) {
-            Ok(text) if text.trim().eq_ignore_ascii_case(&paths.digest) => SysrootReady::Ready,
-            Ok(_) => SysrootReady::Stale,
-            Err(err) => SysrootReady::ReadStampFailed(err),
-        };
+    match fs::symlink_metadata(&stamp_path) {
+        // A user-installed custom sysroot has no Blaze stamp.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return SysrootReady::Ready,
+        Err(err) => return SysrootReady::ReadStampFailed(err),
+        Ok(meta) if !meta.is_file() || meta.len() > 128 => {
+            return SysrootReady::ReadStampFailed(io::Error::from(io::ErrorKind::InvalidData));
+        }
+        Ok(_) => {}
     }
-    // User-installed custom sysroot without a Blaze stamp: accept as ready.
-    SysrootReady::Ready
+    match fs::read_to_string(&stamp_path) {
+        Ok(text) if text.trim().eq_ignore_ascii_case(&paths.digest) => SysrootReady::Ready,
+        Ok(text) if text.trim().len() == 64 && text.trim().bytes().all(|b| b.is_ascii_hexdigit()) => {
+            SysrootReady::Stale
+        }
+        Ok(_) => SysrootReady::ReadStampFailed(io::Error::from(io::ErrorKind::InvalidData)),
+        Err(err) => SysrootReady::ReadStampFailed(err),
+    }
 }
 
 /// Core state machine ensuring `paths.dir` holds the verified pinned cross-compilation sysroot,
@@ -1370,15 +1400,26 @@ pub fn ensure_cross_sysroot_with(
 ) -> Result<EnsureOutcome, ClangShelfError> {
     let sysroot_dir = Path::new(&paths.dir);
     let sysroot_root = Path::new(&paths.root);
+    if paths.root.is_empty()
+        || paths.target.is_empty()
+        || !paths.target.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || matches!(paths.target, "." | "..")
+        || sysroot_dir != sysroot_root.join(paths.target)
+        || paths.digest != hex_sha256(&paths.sha256)
+        || paths.marker.is_empty()
+        || !Path::new(paths.marker).components().all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err(ClangShelfError::Pin {
+            host: paths.target.to_owned(),
+            detail: "invalid cross-sysroot directory, marker or archive digest".to_owned(),
+        });
+    }
 
     // 1. Fast-path check: already unpacked and up to date?
-    let mut replacing_stale = false;
     if path_exists_no_follow(sysroot_dir) {
         match probe_cross_sysroot(sysroot_dir, paths) {
             SysrootReady::Ready => return Ok(EnsureOutcome::Hit { shelf_dir: cat_str(&[&paths.dir]) }),
-            SysrootReady::Stale => {
-                replacing_stale = true;
-            }
+            SysrootReady::Stale => {}
             SysrootReady::MissingMarker => {
                 return Err(ClangShelfError::Io {
                     path: cat_str(&[&paths.dir]),
@@ -1436,7 +1477,12 @@ pub fn ensure_cross_sysroot_with(
         })?;
 
     // 5. Verify expected marker exists inside the unpacked staging dir, then write archive stamp.
-    if !is_regular_file(&stage_path.join(paths.marker)) {
+    let marker = stage_path.join(paths.marker);
+    let root = fs::canonicalize(&stage_path).map_err(|err| ClangShelfError::Io {
+        path: stage_path.display().to_string(),
+        detail: std::format!("resolving staged sysroot: {err}"),
+    })?;
+    if !fs::canonicalize(&marker).is_ok_and(|path| path.starts_with(&root) && path.is_file()) {
         return Err(ClangShelfError::Unpack {
             archive: cat_str(&[part_path.to_str().unwrap_or(paths.url)]),
             detail: cat_str(&["unpacked sysroot archive is missing expected marker `", paths.marker, "`"]),
@@ -1444,34 +1490,61 @@ pub fn ensure_cross_sysroot_with(
     }
     let stamp_path = stage_path.join(SYSROOT_ARCHIVE_STAMP);
     let stamp_body = cat_str(&[&paths.digest, "\n"]);
-    fs::write(&stamp_path, stamp_body.as_bytes()).map_err(|err| ClangShelfError::Io {
-        path: cat_str(&[&paths.dir, "/", SYSROOT_ARCHIVE_STAMP]),
-        detail: cat_str(&["writing sysroot archive stamp failed: ", io_kind_str(err.kind())]),
-    })?;
+    File::create_new(&stamp_path)
+        .and_then(|mut file| file.write_all(stamp_body.as_bytes()))
+        .map_err(|err| ClangShelfError::Io {
+            path: cat_str(&[&paths.dir, "/", SYSROOT_ARCHIVE_STAMP]),
+            detail: cat_str(&["writing sysroot archive stamp failed: ", io_kind_str(err.kind())]),
+        })?;
 
-    // 6. Atomically publish `<stage>` -> `<sysroot_root>/<target>`.
-    let _old_guard = if replacing_stale {
-        let old_seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let mut seq_buf = [0u8; 20];
-        let seq_s = blaze_core::decimal::decimal(old_seq, &mut seq_buf);
-        let old_path = sysroot_root.join(cat_str(&[".stale-", paths.target, ".", seq_s]));
-        match fs::rename(sysroot_dir, &old_path) {
-            Ok(()) => Some(RemoveDirOnDrop::new(old_path)),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-            Err(err) => {
-                return Err(ClangShelfError::Io {
-                    path: cat_str(&[&paths.dir]),
-                    detail: cat_str(&["moving stale sysroot aside failed: ", io_kind_str(err.kind())]),
-                });
+    // The observation before the download cannot authorize moving the current tree.
+    // Serialize writers and inspect the stamp again after acquiring the lock.
+    let lock_path = sysroot_root.join(".publish.lock");
+    let lock_error = |err: io::Error| ClangShelfError::Io {
+        path: lock_path.display().to_string(),
+        detail: std::format!("locking sysroot publication: {err}"),
+    };
+    let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(&lock_path).map_err(lock_error)?;
+    lock.lock().map_err(lock_error)?;
+    let mut displaced = None;
+    if path_exists_no_follow(sysroot_dir) {
+        match probe_cross_sysroot(sysroot_dir, paths) {
+            SysrootReady::Ready => return Ok(EnsureOutcome::Raced { shelf_dir: paths.dir.clone() }),
+            SysrootReady::MissingMarker => return Err(ClangShelfError::Io {
+                path: paths.dir.clone(),
+                detail: std::format!("missing sysroot marker `{}` at publication", paths.marker),
+            }),
+            SysrootReady::ReadStampFailed(err) => return Err(ClangShelfError::Io {
+                path: paths.dir.clone(),
+                detail: std::format!("reading sysroot stamp at publication: {err}"),
+            }),
+            SysrootReady::Stale => {
+                let old = sysroot_root.join(std::format!(
+                    ".stale-{stem}.{}.{}", std::process::id(), STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
+                ));
+                fs::rename(sysroot_dir, &old).map_err(|err| ClangShelfError::Io {
+                    path: paths.dir.clone(),
+                    detail: std::format!("moving stale sysroot aside: {err}"),
+                })?;
+                displaced = Some(old);
             }
         }
-    } else {
-        None
-    };
-
-    publish_stage_dir(&stage_path, stage_guard, sysroot_dir, &paths.dir, got_size, |dir| {
+    }
+    let result = publish_stage_dir(&stage_path, stage_guard, sysroot_dir, &paths.dir, got_size, |dir| {
         matches!(probe_cross_sysroot(dir, paths), SysrootReady::Ready)
-    })
+    });
+    if let Some(old) = displaced {
+        if let Err(publish_err) = &result {
+            fs::rename(&old, sysroot_dir).map_err(|err| ClangShelfError::Io {
+                path: paths.dir.clone(),
+                detail: std::format!("{publish_err}; restoring {} failed: {err}", old.display()),
+            })?;
+        } else {
+            drop(RemoveDirOnDrop::new(old));
+        }
+    }
+    result
 }
 
 /// Streams a regular file and computes `(byte_len, sha256)`.

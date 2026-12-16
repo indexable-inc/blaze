@@ -1,6 +1,5 @@
-//! Text to a float, correctly rounded (to nearest, ties to even) for every input: the exact
-//! conversion, now only the tests' oracle (`Parse` for floats calls `core`'s, which is 50
-//! times faster until this crate has an Eisel-Lemire path). [`Number`] is the scanned token.
+//! Exact conversion of long decimal tokens, also the tests' oracle for short tokens.
+//! [`Number`] is the scanned token. Rounding is to nearest with ties to even.
 //!
 //! Two paths. The fast one is Clinger's (1990): at most 19 significant digits whose integer
 //! `w` is exact in the type (`w <= 2^53`, or `2^24` for `f32`) and a power of ten that is
@@ -11,9 +10,6 @@
 //! sticky bit for the digits past 768. It is exact and slow (about a microsecond); the
 //! Eisel-Lemire path `core` puts between the two is not written yet, so inputs of 17 to 19
 //! digits (the shortest form of most random floats) take it.
-
-// Outside the tests only `Number` and `EXP_CLAMP` are used.
-#![cfg_attr(not(test), allow(dead_code, reason = "the exact conversion is the tests' oracle"))]
 
 use blaze_int::{Int as _, idx};
 
@@ -27,11 +23,12 @@ pub(crate) struct Number<'a> {
     /// Digits after it.
     pub(crate) frac: &'a [u8],
     /// The exponent written, clamped to `±EXP_CLAMP`.
-    pub(crate) exp: i64,
+    pub(crate) exp: i128,
 }
 
-/// Past this the value is zero or infinite whatever the digits; keeps the sums in range.
-pub(crate) const EXP_CLAMP: i64 = 1 << 20;
+/// Exceeds any slice length plus the entire f64 decimal exponent range.
+/// Even the scanner's final multiply by ten and digit addition fit in i128.
+pub(crate) const EXP_CLAMP: i128 = 1 << 65;
 
 /// What the value of `number` is: a float, or out of the type's range.
 pub(crate) fn value<F: Float>(number: &Number<'_>) -> Option<F> {
@@ -58,9 +55,9 @@ pub(crate) fn value<F: Float>(number: &Number<'_>) -> Option<F> {
         return Some(sign(F::from_bits64(0)));
     }
     if significant <= 19 {
-        let exp10 = number.exp - number.frac.len().narrow_or_stop::<i64>();
-        if w <= F::FAST_MAX_MANTISSA && exp10.abs() <= F::FAST_MAX_EXP10 {
-            return Some(sign(F::fast(w, exp10)));
+        let exp10 = number.exp - number.frac.len().widen_to::<i128>();
+        if w <= F::FAST_MAX_MANTISSA && exp10.abs() <= i128::from(F::FAST_MAX_EXP10) {
+            return Some(sign(F::fast(w, exp10.narrow_or_stop::<i64>())));
         }
     }
     slow::<F>(number).map(|bits| sign(F::from_bits64(bits)))
@@ -271,10 +268,10 @@ fn slow<F: Float>(number: &Number<'_>) -> Option<u64> {
     // The digits from the first nonzero to the last nonzero, and where the point is.
     let int = trim_start_zeros(number.int);
     let (point, digits_int, digits_frac) = match int.is_empty() {
-        false => (int.len().narrow_or_stop::<i64>(), int, number.frac),
+        false => (int.len().widen_to::<i128>(), int, number.frac),
         true => {
             let frac = trim_start_zeros(number.frac);
-            (frac.len().narrow_or_stop::<i64>() - number.frac.len().narrow_or_stop::<i64>(), &[][..], frac)
+            (frac.len().widen_to::<i128>() - number.frac.len().widen_to::<i128>(), &[][..], frac)
         }
     };
     let last_nonzero = digits_int.len() + digits_frac.len() - trailing_zeros(digits_int, digits_frac);

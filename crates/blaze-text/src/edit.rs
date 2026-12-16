@@ -7,7 +7,7 @@
 //!
 //! The names are not called Levenshtein's: a swap of neighbours costs 1 here, 2 under Levenshtein.
 //!
-//! Cost: the common prefix and suffix are cut off first (free); then `O(len(a) * len(b))` steps
+//! Cost: after trimming common ends, each row visits at most `min(len(b), 2 * limit + 1)` cells
 //! over three rows of `len(shorter) + 1` counts, in the allocator the caller hands, plus the code
 //! points of both names when either is not ASCII (or, for cargo's, has an upper-case letter). A
 //! refused allocation is the caller's [`AllocFailure`], never a guess.
@@ -130,9 +130,18 @@ fn distance_in<T: PartialEq, A: Allocator>(a: &[T], b: &[T], limit: usize, alloc
     for (j, cell) in rows[prev..prev + width].iter_mut().enumerate() {
         *cell = j;
     }
+    // Every path through (i, j) costs at least |i - j|. A transposition
+    // moves diagonally by two, so its predecessor stays inside the band.
+    // Poison both edges on each rotation to prevent reading stale cells.
+    let outside = a.len() + 1;
     for i in 1..=a.len() {
-        rows[current] = i;
-        for j in 1..=b.len() {
+        let start = i.saturating_sub(limit).max(1);
+        let end = i.saturating_add(limit).min(b.len());
+        rows[current + start - 1] = if start == 1 { i } else { outside };
+        if end < b.len() {
+            rows[current + end + 1] = outside;
+        }
+        for j in start..=end {
             let substitution_cost = usize::from(a[i - 1] != b[j - 1]);
             let mut cell = cmp::min(rows[prev + j] + 1, cmp::min(rows[current + j - 1] + 1, rows[prev + j - 1] + substitution_cost));
             // `prev_prev` holds a real row whenever `i > 1`: row 0 after the first rotation.
@@ -149,7 +158,7 @@ fn distance_in<T: PartialEq, A: Allocator>(a: &[T], b: &[T], limit: usize, alloc
 
 #[cfg(test)]
 mod tests {
-    use std::{string::String as StdString, vec::Vec as StdVec};
+    use alloc::{string::String as StdString, vec::Vec as StdVec};
 
     use blaze_own::Alloc;
     use blaze_sim::{Config, Tape};
@@ -197,9 +206,9 @@ mod tests {
         if b.is_empty() {
             return Some(min_dist);
         }
-        let mut prev_prev = std::vec![usize::MAX; b.len() + 1];
+        let mut prev_prev = alloc::vec![usize::MAX; b.len() + 1];
         let mut prev: StdVec<usize> = (0..=b.len()).collect();
-        let mut current = std::vec![0; b.len() + 1];
+        let mut current = alloc::vec![0; b.len() + 1];
         for i in 1..=a.len() {
             current[0] = i;
             for j in 1..=b.len() {

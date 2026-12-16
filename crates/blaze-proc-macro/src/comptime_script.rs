@@ -669,8 +669,9 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
             args: args_owned.clone(),
             why: "cwd is not UTF-8".to_owned(),
         })?;
+        let package = self.package;
         let refused = |why: String| ComptimeScriptError::SpawnRefused {
-            package: self.package.to_owned(),
+            package: package.to_owned(),
             program: program.to_owned(),
             args: args_owned.clone(),
             why,
@@ -695,19 +696,22 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
             Route::Rustc => {
                 // Collect child environment from `env_words` (`KEY=VAL`), falling back to the
                 // script's own environment when the guest sent no explicit `envp`.
-                let mut child_env_owned: Vec<(String, String)> = Vec::new();
+                let mut child_env_refs: Vec<(&str, &str)> = Vec::new();
+                let mut names = std::collections::BTreeSet::new();
                 for word in env_words.iter() {
-                    if let Ok(entry) = core::str::from_utf8(word)
-                        && let Some((k, v)) = entry.split_once('=')
-                    {
-                        child_env_owned.push((k.to_owned(), v.to_owned()));
+                    let entry = core::str::from_utf8(word)
+                        .map_err(|error| refused(format!("invalid rustc environment: {error}")))?;
+                    let (k, v) = entry.split_once('=')
+                        .ok_or_else(|| refused("rustc environment entry lacks '='".to_owned()))?;
+                    if k.is_empty() || !names.insert(k) {
+                        return Err(refused(format!("empty or duplicate rustc environment key {k:?}")));
                     }
+                    child_env_refs.push((k, v));
                 }
-                let child_env_refs: Vec<(&str, &str)> = if !child_env_owned.is_empty() {
-                    child_env_owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
-                } else {
-                    self.env.vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
-                };
+                if child_env_refs.is_empty() {
+                    let inherited = self.env;
+                    child_env_refs.extend(inherited.vars.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+                }
                 let bootstrap_gated = child_env_refs.iter().any(|(k, v)| *k == "RUSTC_BOOTSTRAP" && *v == "-1");
                 match probe_ask::classify(&args_refs, alloc) {
                     Err(why) => Err(refused(format!("rustc args refused at {}: {:?}", why.at, why.why))),
@@ -743,20 +747,40 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
                         }
                     }
                     Ok(Ask::Compile(compile)) => {
+                        // A traced spawn exposes stdout to the guest. The verdict table
+                        // and checker cannot supply compiler-generated artifact bytes.
+                        if compile.out == Some("-") || args_refs.iter().enumerate().any(|(index, arg)| {
+                            (arg.starts_with("--emit=") || (index > 0 && args_refs[index - 1] == "--emit"))
+                                && arg.split(',').any(|kind| kind.ends_with("=-"))
+                        }) {
+                            return Err(refused("rustc probe requested an artifact on stdout".to_owned()));
+                        }
                         let bytes: Vec<u8> = match compile.input {
+                            // Sys::spawn rejects non-null fd 0 actions before sending
+                            // the request. Its inherited stdin also reads as EOF.
                             Snippet::Stdin => Vec::new(),
                             Snippet::File(path) => {
                                 let rel = self.resolve_tree_path(cwd, path).ok_or_else(|| {
                                     refused(format!("rustc probe file `{path}` is outside the served tree"))
                                 })?;
-                                match self.tree.node(&rel) {
+                                let bytes = match self.tree.node(&rel) {
                                     Ok(Some(Node::File(bytes))) => bytes.into_owned(),
-                                    _ => return Err(refused(format!("rustc probe file `{path}` not found in served tree"))),
-                                }
+                                    Ok(Some(Node::Folder(_))) | Ok(None) => {
+                                        return Err(refused(format!("rustc probe file `{path}` not found in served tree")));
+                                    }
+                                    Err(error) => return Err(refused(format!("rustc probe file `{path}`: {error}"))),
+                                };
+                                // This read bypasses the guest's Look protocol. Bind the exact
+                                // bytes used to answer the probe to the replay record too.
+                                self.record_spawn_read(format!("file:{rel}"), Some(file_answer(&bytes)))?;
+                                bytes
                             }
                         };
-                        if bootstrap_gated && let Some(probes) = self.probes {
-                            return match script_probes::answer_probe(probes, &args_refs, &bytes, self.host, &child_env_refs, false) {
+                        if bootstrap_gated {
+                            let probes = self.probes.ok_or_else(|| refused(
+                                "RUSTC_BOOTSTRAP=-1 requires a bootstrap-aware checker".to_owned(),
+                            ))?;
+                            return match script_probes::answer_probe(probes, &args_refs, &bytes, self.host, &child_env_refs, true) {
                                 Ok(reply) => Ok(SpawnReply { status: reply.code, stdout: reply.stdout, stderr: reply.stderr }),
                                 Err(err) => Err(refused(err.to_string())),
                             };
@@ -771,7 +795,7 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
                             }),
                             Verdict::Unanswered(_) => {
                                 if let Some(probes) = self.probes {
-                                    match script_probes::answer_probe(probes, &args_refs, &bytes, self.host, &child_env_refs, false) {
+                                    match script_probes::answer_probe(probes, &args_refs, &bytes, self.host, &child_env_refs, true) {
                                         Ok(reply) => Ok(SpawnReply {
                                             status: reply.code,
                                             stdout: reply.stdout,
@@ -799,7 +823,7 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
                 let folder = if cwd.is_empty() {
                     Some(self.root.seen().folder().to_owned())
                 } else {
-                    self.root.seen().in_tree(cwd).map(str::to_owned)
+                    self.root.git_folder(cwd)
                 };
                 let folder = folder.ok_or_else(|| refused(format!("git cwd `{cwd}` is outside the served tree")))?;
                 if folder.contains('\n') || words.iter().any(|w| w.is_empty() || w.contains(char::is_whitespace)) {
@@ -841,7 +865,9 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
                     stderr: answer.stderr.as_bytes().to_vec(),
                 })
             }
-            Route::Deferred => Ok(SpawnReply { status: 0, stdout: Vec::new(), stderr: Vec::new() }),
+            Route::Deferred => Err(refused(format!(
+                "cannot defer `{name}` in VerifiedSafe traced mode without a spawn-time OUT_DIR snapshot"
+            ))),
             Route::Executor | Route::Refused => Err(refused(
                 "VerifiedSafe traced build scripts do not spawn unrouted host processes".to_owned(),
             )),
@@ -1196,11 +1222,13 @@ pub fn run_traced<'a>(script: &TracedScript<'_>, alloc: Alloc<'a>) -> Result<Scr
     let child = started_child.child;
     let raw_stdout = started_child.stdout;
     let raw_stderr = started_child.stderr;
-    if let Some(ref fd) = raw_stdout {
-        let _ = blaze_sys::posix::io::set_nonblocking(blaze_sys::Fd::new(fd.as_raw_fd()), true);
-    }
-    if let Some(ref fd) = raw_stderr {
-        let _ = blaze_sys::posix::io::set_nonblocking(blaze_sys::Fd::new(fd.as_raw_fd()), true);
+    for fd in raw_stdout.iter().chain(raw_stderr.iter()) {
+        blaze_sys::posix::io::set_nonblocking(blaze_sys::Fd::new(fd.as_raw_fd()), true)
+            .map_err(|errno| ComptimeScriptError::Io {
+                package: script.package.to_owned(),
+                op: "nonblock(child output)",
+                errno: i32::from(errno.raw()),
+            })?;
     }
 
     let started_at = Instant::now();
@@ -1322,15 +1350,9 @@ pub fn run_traced<'a>(script: &TracedScript<'_>, alloc: Alloc<'a>) -> Result<Scr
                                 incoming.0.extend_from_slice(chunk);
                             }
                         }
-                        if incoming.0.len() > (WireLimits::SHIPPED.most_frame as usize).saturating_add(4) {
-                            return Err(ComptimeScriptError::Wire {
-                                package: script.package.to_owned(),
-                                error: WireError::Frame {
-                                    len: incoming.0.len() as u64,
-                                    most: WireLimits::SHIPPED.most_frame,
-                                },
-                            });
-                        }
+                        // Decode before reading more. split_frame bounds each individual
+                        // frame, even when the socket coalesces several writes.
+                        break;
                     }
                     Err(blaze_sys::Errno::Intr) => continue,
                     Err(blaze_sys::Errno::Again) => break,
@@ -1351,18 +1373,23 @@ pub fn run_traced<'a>(script: &TracedScript<'_>, alloc: Alloc<'a>) -> Result<Scr
     drop(host_fd);
 
     // Reap or kill the child process group cleanly (Rule 18: never leak a child).
-    if killed || loop_result.is_err() || host.state() != HostState::Finished {
-        let _ = child.kill_group();
+    let child_error = |why: String| ComptimeScriptError::SpawnChild {
+        package: script.package.to_owned(), why,
+    };
+    let child_exit = if killed || loop_result.is_err() || host.state() != HostState::Finished {
+        child.kill_group().map_err(|error| child_error(format!("kill/reap: {error}")))?;
+        None
     } else {
         let grace = blaze_core::wait::Deadline::after(child.clock().now(), FINISH_WAIT);
         match child.wait_until(grace) {
-            Ok(blaze_core::linked::Waited::Ended(_)) => {}
+            Ok(blaze_core::linked::Waited::Ended(exit)) => Some(exit),
             Ok(blaze_core::linked::Waited::Running(still)) => {
-                let _ = still.kill_group();
+                still.kill_group().map_err(|error| child_error(format!("kill/reap: {error}")))?;
+                return Err(child_error("child still running after reporting exit".to_owned()));
             }
-            Err(_) => {}
+            Err(error) => return Err(child_error(format!("wait: {error}"))),
         }
-    }
+    };
 
     if let Some(ref fd) = raw_stderr {
         drain_raw_pipe(fd, &mut |chunk| push_tail(&mut raw_err_tail, chunk, STDERR_CAP));
@@ -1372,6 +1399,9 @@ pub fn run_traced<'a>(script: &TracedScript<'_>, alloc: Alloc<'a>) -> Result<Scr
 
     let stderr_text = String::from_utf8_lossy(&raw_err_tail).into_owned();
     let done = host.finish().map_err(|ended| map_ended(script.package, ended, stderr_text))?;
+    if done.exit == Some(0) && child_exit != Some(blaze_core::linked::Exit::Exited(0)) {
+        return Err(child_error(format!("child reported success but ended with {child_exit:?}")));
+    }
     driver.finish_done(done, script.key, shown_out, script.limits, alloc)
 }
 
@@ -1703,7 +1733,7 @@ unsafe extern "C" fn inproc_script_frame_trampoline(
         *reply_ptr_out = core::ptr::null();
         *reply_len_out = 0;
     }
-    if req_len == 0 || req_ptr.is_null() {
+    if req_len == 0 || req_ptr.is_null() || req_len > (WireLimits::SHIPPED.most_frame as usize).saturating_add(4) {
         return -1;
     }
     // SAFETY: `ctx_ptr` points to the stack-local `InprocCtx` alive for the entire
@@ -1833,7 +1863,7 @@ pub unsafe fn run_traced_inproc_fn_planted<'a, P: Planted<ComptimePlant>>(
     }
 
     let mut panic_stderr = String::new();
-    match call_result {
+    let returned = match call_result {
         Ok(Ok(exit_code)) => {
             if !host.state().ended() {
                 let exit_frame = with alloc = alloc {
@@ -1857,12 +1887,9 @@ pub unsafe fn run_traced_inproc_fn_planted<'a, P: Planted<ComptimePlant>>(
                 })?;
                 let _ = driver.drain_effects(&mut host, now_ns, alloc, |_| Ok(()))?;
             }
+            Some(exit_code)
         }
-        Ok(Err(install_err)) => {
-            if !host.state().ended() {
-                return Err(install_err);
-            }
-        }
+        Ok(Err(install_err)) => return Err(install_err),
         Err(payload) => {
             let msg = panic_payload_text(&*payload);
             if !host.state().ended() {
@@ -1873,10 +1900,23 @@ pub unsafe fn run_traced_inproc_fn_planted<'a, P: Planted<ComptimePlant>>(
                 });
             }
             panic_stderr = msg;
+            None
         }
-    }
+    };
 
+    // Explicit guest exit unwinds through the interceptor. A subsequent unrelated
+    // panic or failing return cannot turn an earlier Exit(0) into a valid result.
+    let succeeded = match returned {
+        Some(code) => code == 0,
+        None => panic_stderr == "blaze-comptime-sys: in-process compile-time child exited with status 0",
+    };
     let done = host.finish().map_err(|ended| map_ended(script.package, ended, panic_stderr))?;
+    if done.exit == Some(0) && !succeeded {
+        return Err(ComptimeScriptError::Inproc {
+            package: script.package.to_owned(),
+            why: format!("guest reported success but entry panicked or returned {returned:?}"),
+        });
+    }
     driver.finish_done(done, script.key, shown_out, script.limits, alloc)
 }
 
@@ -1892,22 +1932,33 @@ pub fn run_traced_inproc<'a>(
     alloc: Alloc<'a>,
 ) -> Result<ScriptRun<'a>, ComptimeScriptError> {
     let fail = |why: String| ComptimeScriptError::Inproc { package: script.package.to_owned(), why };
+    // dlopen can return the very same image for concurrent invocations. The
+    // interceptor has one global callback slot pointing into the caller's stack.
+    // Serialize from open through clear and unload, including path aliases.
+    static INVOCATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _invocation = INVOCATION.lock().map_err(|error| fail(format!("in-process script lock: {error}")))?;
     let path = Path::new(dylib_path);
+    if !path.is_absolute() {
+        return Err(fail(format!("{dylib_path}: expected an absolute library path")));
+    }
     let parent = path.parent().ok_or_else(|| fail(format!("{dylib_path}: has no parent directory")))?;
-    let dir_meta = fs::metadata(parent).map_err(|e| fail(format!("{}: {e}", parent.display())))?;
+    if path != parent.join(INPROC_SCRIPT_LIB_FILE) || Path::new(script.program) != parent.join("script.bin") {
+        return Err(fail(format!("{dylib_path}: library does not belong to {}", script.program)));
+    }
+    let dir_meta = fs::symlink_metadata(parent).map_err(|e| fail(format!("{}: {e}", parent.display())))?;
+    if !dir_meta.is_dir() {
+        return Err(fail(format!("{}: expected a real directory", parent.display())));
+    }
     #[cfg(unix)]
-    if dir_meta.mode() & 0o022 != 0 {
+    if dir_meta.mode() & 0o022 != 0 || dir_meta.uid() != blaze_sys::posix::thread::geteuid() {
         return Err(fail(format!(
-            "{}: mode {:o} lets group or others write it; refusing in-process dlopen",
+            "{}: untrusted library directory (uid {}, mode {:o})",
             parent.display(),
+            dir_meta.uid(),
             dir_meta.mode() & 0o7777
         )));
     }
-    #[cfg(not(unix))]
-    if !dir_meta.is_dir() {
-        return Err(fail(String::from("parent is not a directory")));
-    }
-    let meta = fs::metadata(path).map_err(|e| fail(format!("{dylib_path}: {e}")))?;
+    let meta = fs::symlink_metadata(path).map_err(|e| fail(format!("{dylib_path}: {e}")))?;
     if !meta.is_file() {
         return Err(fail(format!("{dylib_path}: is not a regular file")));
     }
@@ -1921,21 +1972,36 @@ pub fn run_traced_inproc<'a>(
         )));
     }
 
+    #[cfg(target_os = "macos")]
+    for checked in [parent, path] {
+        let name = std::ffi::CString::new(checked.as_os_str().as_encoded_bytes())
+            .map_err(|error| fail(format!("{}: {error}", checked.display())))?;
+        if blaze_sys::macos::has_extended_acl(&name)
+            .map_err(|error| fail(format!("{}: ACL check failed (errno {})", checked.display(), error.raw())))?
+        {
+            return Err(fail(format!("{}: extended ACL on in-process script path", checked.display())));
+        }
+    }
+    // This entry point is public. Apply the same publication gate as native_unit
+    // even when a caller supplies a library path directly.
+    let module = parent.to_str().ok_or_else(|| fail("module path is not UTF-8".to_owned()))?;
+    let tier = crate::native_unit::select_build_script_tier(module).map_err(|error| fail(error.to_string()))?;
+    if !matches!(tier, crate::native_unit::BuildScriptExecTier::InProcVerifiedSafe) {
+        return Err(fail(format!("{dylib_path}: no verified in-process publication")));
+    }
     let fail_str = |why: &str| fail(why.to_owned());
     // SAFETY: Opening verified `VerifiedSafe` build-script shared library via the shared loader.
     let lib = unsafe { crate::host::NativeLib::open(path, fail_str) }?;
     let install_sym = lib.require(path, INPROC_INSTALL_SYMBOL, c"__blaze_comptime_install_inproc", fail_str)?;
     let entry_sym = lib.require(path, INPROC_SCRIPT_ENTRY_SYMBOL, c"blaze_script_main", fail_str)?;
-    let clear_sym = lib.lookup(c"__blaze_comptime_clear_inproc");
+    let clear_sym = lib.require(path, INPROC_CLEAR_SYMBOL, c"__blaze_comptime_clear_inproc", fail_str)?;
 
     // SAFETY: Symbols resolved from the verified `VerifiedSafe` build-script shared library.
     let install: InprocInstallFn = unsafe { core::mem::transmute::<*mut c_void, InprocInstallFn>(install_sym) };
     // SAFETY: As above.
     let entry: InprocScriptMainFn = unsafe { core::mem::transmute::<*mut c_void, InprocScriptMainFn>(entry_sym) };
-    let clear: Option<InprocClearFn> = clear_sym.map(|sym| {
-        // SAFETY: As above.
-        unsafe { core::mem::transmute::<*mut c_void, InprocClearFn>(sym) }
-    });
+    // SAFETY: As above. The loader requires the clear hook before installing any callback.
+    let clear = Some(unsafe { core::mem::transmute::<*mut c_void, InprocClearFn>(clear_sym) });
 
     // SAFETY: `lib` remains alive across the entire call and symbols were resolved from it.
     let result = unsafe { run_traced_inproc_fn(script, install, entry, clear, alloc) };
@@ -1954,25 +2020,27 @@ fn process_buffered_frames(
     package: &str,
     alloc: Alloc<'_>,
 ) -> Result<bool, ComptimeScriptError> {
+    let mut offset = 0;
     while !host.state().ended() {
-        let Some((body_len, consumed)) =
-            split_frame(incoming, WireLimits::SHIPPED)
+        let Some((body, consumed)) =
+            split_frame(&incoming[offset..], WireLimits::SHIPPED)
                 .map_err(|error| ComptimeScriptError::Wire { package: package.to_owned(), error })?
-                .map(|(body, consumed)| (body.len(), consumed))
         else {
             break;
         };
         let now_ns = elapsed_nanos(started_at);
-        let body_end = 4 + body_len;
-        let step_res = host.step(now_ns, Event::Frame(&incoming[4..body_end]));
-        incoming.copy_within(consumed.., 0);
-        incoming.truncate(incoming.len() - consumed);
-        step_res.map_err(|error| ComptimeScriptError::HostProtocol { package: package.to_owned(), error })?;
+        host.step(now_ns, Event::Frame(body))
+            .map_err(|error| ComptimeScriptError::HostProtocol { package: package.to_owned(), error })?;
+        offset += consumed;
         if driver.drain_effects(host, now_ns, alloc, |frame| {
             write_all_nonblocking(host_sys_fd, frame, started_at, deadline, package)
         })? {
             return Ok(true);
         }
+    }
+    if offset != 0 {
+        incoming.copy_within(offset.., 0);
+        incoming.truncate(incoming.len() - offset);
     }
     Ok(false)
 }
@@ -2158,8 +2226,8 @@ fn spawn_confined_child(
     add_path("/dev/null", null_access, false)?;
 
     let mut filter = [SockFilter { code: 0, jt: 0, jf: 0, k: 0 }; MOST_FILTER];
-    let filter_len = confine::build(Filter { processes: false }, &mut filter).len();
-    let seconds = (deadline.as_secs() + u64::from(deadline.subsec_nanos() > 0)).max(1);
+    let filter = confine::build(Filter { processes: false }, &mut filter);
+    let seconds = deadline.as_secs().saturating_add(u64::from(deadline.subsec_nanos() > 0)).max(1);
     let limits = [
         (Resource::Cpu, Rlimit { soft: seconds, hard: seconds.saturating_add(1) }),
         (Resource::AddressSpace, Rlimit { soft: 4 << 30, hard: 4 << 30 }),
@@ -2167,7 +2235,7 @@ fn spawn_confined_child(
     ];
     let confine = ChildConfine {
         ruleset: ruleset.fd(),
-        filter: filter.get(..filter_len).unwrap_or(&[]),
+        filter,
         limits: &limits,
         exec_fd: None,
     };

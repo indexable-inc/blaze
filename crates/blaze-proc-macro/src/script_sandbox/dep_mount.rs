@@ -296,18 +296,22 @@ impl DepViews {
                             ));
                         };
                         let mut hex_buf = [0u8; 64];
-                        let hex = match stored.get(i).map(|(_, digest)| blaze_hex::encode_into(&digest[..], &mut hex_buf)) {
-                            Some(Ok(hex)) => hex,
-                            Some(Err(_)) | None => "",
-                        };
+                        let digest = &stored[i].1;
+                        let hex = blaze_hex::encode_into(&digest[..], &mut hex_buf)
+                            .map_err(|err| format!("encoding stored OUT_DIR digest for {rel}: {err}"))?;
                         let read_err = |msg: &dyn fmt::Display, show_path: bool| {
                             let at = if show_path { format!(" ({})", area.join(hex).display()) } else { String::new() };
                             format!("reading `links = \"{}\"` stored OUT_DIR file `{rel}`{at}: {msg}", mounted.links)
                         };
                         let area_root = RealRoot::resolve(area).map_err(|err| read_err(&err, true))?;
                         return match Tree::Dir(area_root).node(hex) {
-                            Ok(Some(Node::File(bytes))) => Ok(Some(Node::File(Cow::Owned(bytes.into_owned())))),
-                            Ok(_) => Err(read_err(&"not found", show_area)),
+                            Ok(Some(Node::File(bytes))) => {
+                                if blaze_sha256::digest(bytes.as_ref()) != *digest {
+                                    return Err(read_err(&"SHA-256 mismatch", show_area));
+                                }
+                                Ok(Some(Node::File(Cow::Owned(bytes.into_owned()))))
+                            }
+                            Ok(Some(Node::Folder(_)) | None) => Err(read_err(&"not found", show_area)),
                             Err(err) => Err(read_err(&err, show_area)),
                         };
                     }
@@ -590,7 +594,7 @@ fn snapshot_member_dir(root: &RealRoot, dir: &str, links: &str) -> Result<Served
     while let Some(rel_dir) = stack.pop() {
         let Some(Node::Folder(entries)) = tree.node(rel_dir.0.as_str()).map_err(|why| match why {
             super::TreeFault::Outside(_) => outside(rel_dir.0.as_str()),
-            _ => other(),
+            super::TreeFault::Io { .. } | super::TreeFault::Special(_) | super::TreeFault::Submodule { .. } => other(),
         })?
         else {
             continue;
@@ -614,7 +618,7 @@ fn snapshot_member_dir(root: &RealRoot, dir: &str, links: &str) -> Result<Served
                 }
                 let node = tree.node(rel.0.as_str()).map_err(|why| match why {
                     super::TreeFault::Outside(_) => outside(rel.0.as_str()),
-                    _ => other(),
+                    super::TreeFault::Io { .. } | super::TreeFault::Special(_) | super::TreeFault::Submodule { .. } => other(),
                 })?;
                 let Some(Node::File(bytes)) = node else { continue };
                 let bytes = bytes.into_owned();
@@ -653,7 +657,7 @@ fn mounted(mount: DepMount<'_>, producer: &DepProducer, reader: &Tree, allow_sto
                 (Tree::Dir(theirs), Tree::Dir(ours)) if theirs == ours => Served::ReaderTree,
                 (Tree::Dir(theirs), _) => match producer.root.seen() {
                     SeenRoot::Member { dir } if !dir.is_empty() => snapshot_member_dir(theirs, dir, links)?,
-                    _ => return Err(DepViewError::OtherWorkspace { links: links.to_owned() }),
+                    SeenRoot::Member { .. } | SeenRoot::Package | SeenRoot::Git { .. } => return Err(DepViewError::OtherWorkspace { links: links.to_owned() }),
                 },
             };
             (links, format!("{DEPS_ROOT}/{links}"), served)
@@ -731,7 +735,7 @@ impl ScriptSandbox {
         let path = if rel.is_empty() { at } else { format!("{at}/{rel}") };
         let whose = match mounted.served {
             Served::Native { .. } => format!("the native input `{links}` served read-only"),
-            _ => format!("the `links = \"{links}\"` dependency served read-only (its DEP_* paths)"),
+            Served::Keyed { .. } | Served::Stored { .. } | Served::ReaderTree => format!("the `links = \"{links}\"` dependency served read-only (its DEP_* paths)"),
         };
         self.refuse(Refusal::Path(format!("wrote {path}, a file of {whose}, outside OUT_DIR, the only folder a build script may write")))
     }
@@ -778,7 +782,7 @@ impl ScriptSandbox {
     pub(super) fn dep_file(&mut self, mount: usize, rel: String) -> Result<Option<Vec<u8>>, Stop> {
         Ok(match self.dep_node(mount, rel, super::NodeRead::Bytes)? {
             Some(Node::File(bytes)) => Some(bytes.into_owned()),
-            _ => None,
+            Some(Node::Folder(_)) | None => None,
         })
     }
 
@@ -849,6 +853,23 @@ mod tests {
 
     const READ: Open = Open { dirflags: 0, oflags: 0, rights_base: 1 << 1, rights_inheriting: 0, fdflags: 0 };
     const CREATE: Open = Open { dirflags: 0, oflags: 1 | 8, rights_base: 1 << 6, rights_inheriting: 0, fdflags: 0 };
+
+    #[test]
+    fn renamed_output_keeps_its_open_descriptor() {
+        let mut sandbox = ScriptSandbox::new(reader(DepViews::none(), &[]));
+        let from = format!("{READER_OUT}/before");
+        let to = format!("{READER_OUT}/after");
+        let fd = sandbox.open(ROOT_FD, from.as_bytes(), CREATE).unwrap().unwrap();
+        sandbox.rename(ROOT_FD, from.as_bytes(), ROOT_FD, to.as_bytes()).unwrap().unwrap();
+        assert_eq!(sandbox.remove(ROOT_FD, to.as_bytes(), false).unwrap(), Err(Errno::NOTSUP));
+        sandbox.seek(fd, 8, 0).unwrap().unwrap();
+        assert_eq!(sandbox.write(fd, b"").unwrap(), Ok(0));
+        assert_eq!(sandbox.out_bytes, 0);
+        sandbox.seek(fd, 0, 0).unwrap().unwrap();
+        assert_eq!(sandbox.write(fd, b"bytes").unwrap(), Ok(5));
+        assert_eq!(read_whole(&mut sandbox, &to), Ok(b"bytes".to_vec()));
+        assert_eq!(sandbox.out_bytes, 5);
+    }
 
     fn read_whole(sandbox: &mut ScriptSandbox, path: &str) -> Result<Vec<u8>, Errno> {
         let fd = match sandbox.open(ROOT_FD, path.as_bytes(), READ) {
@@ -1111,6 +1132,8 @@ mod tests {
         let mut sandbox = ScriptSandbox::new(reader(viewed.views, &env));
         assert_eq!(read_whole(&mut sandbox, &format!("{OUT}/include/zstd.h")), Ok(b"#define ZSTD 1\n".to_vec()));
         assert_eq!(read_whole(&mut sandbox, &format!("{OUT}/lib/libzstd.a")), Ok(obj_bytes.to_vec()));
+        std::fs::write(area.join(&hex), b"changed").expect("replace stored file");
+        assert!(sandbox.script.deps.lookup_mount(0, "lib/libzstd.a", &reader_tree).is_err());
 
         let _ = std::fs::remove_dir_all(&area);
     }

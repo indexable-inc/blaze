@@ -32,7 +32,7 @@ use blaze_sim::{Broken, Config, Tape, check, controls};
 
 use crate::{
     comptime_script::{
-        ComptimePlant, ComptimeScriptError, InprocFrameFn, TracedDriver, TracedGrantBacking, TracedGrantSlices,
+        ComptimePlant, ComptimeScriptError, InprocFrameFn, InprocScriptMainFn, TracedDriver, TracedGrantBacking, TracedGrantSlices,
         TracedScript, map_ended, run_traced_inproc_fn, run_traced_inproc_fn_planted,
     },
     fact_pins::read_now,
@@ -1245,6 +1245,21 @@ fn rustc_print_in_host_answers_without_shell() {
         matches!(unknown, Err(ComptimeScriptError::SpawnRefused { .. })),
         "unknown --print must be refused, got {unknown:?}"
     );
+    // A print request with '-' needs no source. A binary compilation gets
+    // EOF on inherited stdin and the empty crate has no main.
+    let host = "aarch64-apple-darwin";
+    let (status, cfg_stdin) = run_traced_rustc_spawn(env_pairs, b"--print=cfg\0-\0", host, host)
+        .expect("print before reading stdin");
+    assert_eq!(status, 0);
+    assert_eq!(cfg_stdin, cfg_eq);
+    let (status, stdout) = run_traced_rustc_spawn(env_pairs, b"-\0", host, host)
+        .expect("empty stdin compile probe");
+    assert_ne!(status, 0);
+    assert!(stdout.is_empty());
+    for line in [b"-o\0-\0probe.rs\0".as_slice(), b"--emit=metadata=-\0probe.rs\0".as_slice()] {
+        let missing_output = run_traced_rustc_spawn(env_pairs, line, host, host);
+        assert!(matches!(missing_output, Err(ComptimeScriptError::SpawnRefused { why, .. }) if why.contains("stdout")));
+    }
 
     // 2. `ScriptSandbox::spawn` (`script_sandbox.rs`) answers the exact same `--print` queries in-host.
     let script = Arc::new(Script {
@@ -1370,10 +1385,10 @@ fn run_parity_op_on_sys<E>(
             let name = ENV_NAMES[idx % ENV_NAMES.len()];
             sys.getenv(name.as_bytes()).expect("getenv");
             pump(sys)?;
-            if let Ok(Ret::Env(Some(slot))) = sys.result().expect("getenv result")
-                && let Some(val) = sys.env_value(slot)
-            {
-                digest_acc.update(val);
+            if let Ok(Ret::Env(Some(slot))) = sys.result().expect("getenv result") {
+                if let Some(val) = sys.env_value(slot) {
+                    digest_acc.update(val);
+                }
             }
         }
         ParityOp::WriteOut(idx) => {
@@ -1973,6 +1988,26 @@ fn inproc_script_panic_and_exit_codes_turn_into_typed_errors() {
         matches!(init_err, ComptimeScriptError::Inproc { .. }),
         "expected ComptimeScriptError::Inproc, got {init_err:?}"
     );
+
+    // The protocol and the ABI must agree on success before publishing outputs.
+    unsafe extern "C" fn finished_install(cb: InprocFrameFn, ctx: *mut u8) -> core::ffi::c_int {
+        let alloc = heap();
+        let mut sys = Sys::new(SysOpts { os: Os::Mac, limits: sys_limits(), wire: WireLimits::SHIPPED, alloc });
+        let mut now = 0;
+        pump_sys_over_inproc_cb(&mut sys, cb, ctx, &mut now);
+        sys.exit(0).expect("exit 0");
+        pump_sys_over_inproc_cb(&mut sys, cb, ctx, &mut now);
+        0
+    }
+    // SAFETY: finished_install uses the callback synchronously and retains no pointers.
+    unsafe { run_traced_inproc_fn(&traced, finished_install, ok_entry, None, alloc) }
+        .expect("matching successful exits");
+    let failing_entries: [InprocScriptMainFn; 2] = [panicking_entry, nonzero_exit_entry];
+    for entry in failing_entries {
+        // SAFETY: the same synchronous installer, and entry unwinds through the C-unwind ABI.
+        let result = unsafe { run_traced_inproc_fn(&traced, finished_install, entry, None, alloc) };
+        assert!(matches!(result, Err(ComptimeScriptError::Inproc { .. })));
+    }
 }
 
 #[test]

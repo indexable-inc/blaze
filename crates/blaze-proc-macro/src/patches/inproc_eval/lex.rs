@@ -36,6 +36,9 @@ pub(super) fn tokens(source: &str) -> Result<Vec<&str>, BailReason> {
         } else if first.is_ascii_alphanumeric() || first == b'_' {
             bytes.iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_').count()
         } else if rest.starts_with("'static") {
+            if bytes.get("'static".len()).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') {
+                return Err(Syntax);
+            }
             "'static".len()
         } else if matches!(rest.get(..2), Some("::" | "==" | "!=" | "=>" | "->" | "||" | "&&")) {
             2
@@ -161,6 +164,9 @@ fn scan_literal(bytes: &[u8], mut emit: impl FnMut(u8)) -> Result<usize, BailRea
                         return Err(Syntax);
                     }
                     while matches!(bytes.get(at), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                        if bytes[at] == b'\r' && bytes.get(at + 1) != Some(&b'\n') {
+                            return Err(Syntax);
+                        }
                         at += 1;
                     }
                     continue;

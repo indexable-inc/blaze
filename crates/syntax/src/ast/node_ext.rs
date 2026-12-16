@@ -21,19 +21,20 @@ use super::{GenericParam, RangeItem, RangeOp};
 
 impl ast::Lifetime {
     pub fn text(&self) -> &str {
-        text_of_first_token(self.syntax())
+        node_text(self.syntax())
     }
 }
 
 impl ast::Name {
     pub fn text(&self) -> &str {
-        text_of_first_token(self.syntax())
+        // An interpolated item name such as set_{f.name} spans several tokens.
+        node_text(self.syntax())
     }
 }
 
 impl ast::NameRef {
     pub fn text(&self) -> &str {
-        text_of_first_token(self.syntax())
+        node_text(self.syntax())
     }
 
     pub fn as_tuple_field(&self) -> Option<usize> {
@@ -45,8 +46,9 @@ impl ast::NameRef {
     }
 }
 
-fn text_of_first_token(node: &SyntaxNode) -> &str {
-    node.first_child_token_text().unwrap()
+fn node_text(node: &SyntaxNode) -> &str {
+    let (tree, at) = node.flat().expect("syntax nodes belong to a flat tree");
+    &tree.text()[tree.range(at)]
 }
 
 fn into_comma(it: NodeOrToken<SyntaxNode, SyntaxToken>) -> Option<SyntaxToken> {
@@ -88,7 +90,7 @@ impl ast::BlockExpr {
     pub fn may_carry_attributes(&self) -> bool {
         matches!(
             self.syntax().parent().map(|it| it.kind()),
-            Some(SyntaxKind::BLOCK_EXPR | SyntaxKind::EXPR_STMT)
+            Some(SyntaxKind::STMT_LIST | SyntaxKind::EXPR_STMT)
         )
     }
 }
@@ -116,17 +118,13 @@ impl From<ast::MacroDef> for Macro {
 macro_rules! node_variants {
     ($node:ty, $syntax:ty; $($kind:ident => $variant:ident($ty:ident)),+) => {
         fn can_cast(kind: SyntaxKind) -> bool {
-            match kind {
-                $(SyntaxKind::$kind => true,)+
-                _ => false,
-            }
+            matches!(kind, $(SyntaxKind::$kind)|+)
         }
 
         fn cast(syntax: $node) -> Option<Self> {
-            match syntax.kind() {
-                $(SyntaxKind::$kind => Some(Self::$variant(ast::$ty { syntax })),)+
-                _ => None,
-            }
+            let kind = syntax.kind();
+            $(if kind == SyntaxKind::$kind { return Some(Self::$variant(ast::$ty { syntax })); })+
+            None
         }
 
         fn syntax(&self) -> $syntax {
@@ -198,6 +196,23 @@ impl AttrKind {
     }
 }
 
+// The parser uses an explicit stack and accepts arbitrarily nested unsafe(...).
+macro_rules! meta_path {
+    ($meta:expr) => {{
+        let mut current = $meta;
+        loop {
+            match current {
+                ast::Meta::CfgAttrMeta(_) | ast::Meta::CfgMeta(_) => break None,
+                ast::Meta::KeyValueMeta(it) => break it.path(),
+                ast::Meta::PathMeta(it) => break it.path(),
+                ast::Meta::TokenTreeMeta(it) => break it.path(),
+                ast::Meta::UnsafeMeta(it) => current = it.meta()?,
+            }
+        }
+    }};
+}
+pub(crate) use meta_path;
+
 impl ast::Meta {
     pub fn as_simple_atom(&self) -> Option<SmolStr> {
         Some(self.as_simple_path()?.as_single_name_ref()?.text().into())
@@ -217,34 +232,37 @@ impl ast::Meta {
         match self {
             ast::Meta::CfgAttrMeta(_) => Some(SmolStr::new_static("cfg_attr")),
             ast::Meta::CfgMeta(_) => Some(SmolStr::new_static("cfg")),
-            _ => {
+            ast::Meta::KeyValueMeta(_) | ast::Meta::PathMeta(_)
+            | ast::Meta::TokenTreeMeta(_) | ast::Meta::UnsafeMeta(_) => {
                 let path = self.path()?;
                 match (path.segment(), path.qualifier()) {
                     (Some(segment), None) => Some(segment.syntax().first_token()?.text().into()),
-                    _ => None,
+                    (None, _) | (Some(_), Some(_)) => None,
                 }
             }
         }
     }
 
     pub fn path(&self) -> Option<ast::Path> {
-        match self {
-            ast::Meta::CfgAttrMeta(_) | ast::Meta::CfgMeta(_) => None,
-            ast::Meta::KeyValueMeta(it) => it.path(),
-            ast::Meta::PathMeta(it) => it.path(),
-            ast::Meta::TokenTreeMeta(it) => it.path(),
-            ast::Meta::UnsafeMeta(it) => it.meta()?.path(),
-        }
+        meta_path!(self.clone())
     }
 
     /// Includes `cfg_attr()` inner metas (without considering the predicate).
     pub fn skip_cfg_attrs(self) -> Vec<ast::Meta> {
-        match self {
-            ast::Meta::CfgAttrMeta(meta) => {
-                meta.metas().flat_map(|meta| meta.skip_cfg_attrs()).collect()
+        // Descend only through cfg_attr, collecting each leaf exactly once.
+        let mut metas = Vec::new();
+        let mut walk = self.syntax().preorder();
+        while let Some(event) = walk.next() {
+            if let crate::WalkEvent::Enter(node) = event {
+                if node.kind() != SyntaxKind::CFG_ATTR_META {
+                    walk.skip_subtree();
+                    if let Some(meta) = ast::Meta::cast(node) {
+                        metas.push(meta);
+                    }
+                }
             }
-            _ => vec![self],
         }
+        metas
     }
 
     /// FIXME: Calling this is almost always incorrect, as `cfg_attr` can contains multiple `Meta`s.
@@ -308,7 +326,7 @@ impl ast::DocComment {
 
     /// Returns the text with the `/**...*/` or `/*!...*/` or `///...` or `//!...` markers.
     pub fn text_with_markers(&self) -> &str {
-        text_of_first_token(&self.syntax)
+        node_text(&self.syntax)
     }
 
     /// Returns the textual content of a doc comment node as a single string with prefix and suffix removed.
@@ -348,12 +366,17 @@ pub enum PathSegmentKind {
 macro_rules! segment_kind {
     ($segment:expr) => {{
         if let Some(name) = $segment.name_ref() {
-            Some(match name.token_kind() {
-                T![Self] => PathSegmentKind::SelfTypeKw,
-                T![self] => PathSegmentKind::SelfKw,
-                T![super] => PathSegmentKind::SuperKw,
-                T![crate] => PathSegmentKind::CrateKw,
-                _ => PathSegmentKind::Name(name),
+            let kind = name.token_kind();
+            Some(if kind == T![Self] {
+                PathSegmentKind::SelfTypeKw
+            } else if kind == T![self] {
+                PathSegmentKind::SelfKw
+            } else if kind == T![super] {
+                PathSegmentKind::SuperKw
+            } else if kind == T![crate] {
+                PathSegmentKind::CrateKw
+            } else {
+                PathSegmentKind::Name(name)
             })
         } else {
             // <T> or <T as Trait>. Only the second type must be a path.
@@ -619,13 +642,13 @@ impl NameLike {
     pub fn as_name_ref(&self) -> Option<&ast::NameRef> {
         match self {
             NameLike::NameRef(name_ref) => Some(name_ref),
-            _ => None,
+            NameLike::Name(_) | NameLike::Lifetime(_) => None,
         }
     }
     pub fn as_lifetime(&self) -> Option<&ast::Lifetime> {
         match self {
             NameLike::Lifetime(lifetime) => Some(lifetime),
-            _ => None,
+            NameLike::Name(_) | NameLike::NameRef(_) => None,
         }
     }
     pub fn text(&self) -> &str {
@@ -686,7 +709,7 @@ impl ast::RecordPatField {
         let candidate = field_name.syntax().parent().and_then(ast::RecordPatField::cast)?;
         match candidate.field_name()? {
             NameOrNameRef::NameRef(name_ref) if name_ref == *field_name => Some(candidate),
-            _ => None,
+            NameOrNameRef::Name(_) | NameOrNameRef::NameRef(_) => None,
         }
     }
 
@@ -695,7 +718,7 @@ impl ast::RecordPatField {
             field_name.syntax().ancestors().nth(2).and_then(ast::RecordPatField::cast)?;
         match candidate.field_name()? {
             NameOrNameRef::Name(name) if name == *field_name => Some(candidate),
-            _ => None,
+            NameOrNameRef::Name(_) | NameOrNameRef::NameRef(_) => None,
         }
     }
 
@@ -783,18 +806,17 @@ pub struct SlicePatComponents {
 
 // A slice rest can be bound, and either form can sit under one reference.
 macro_rules! is_slice_prefix {
-    ($pat:expr) => {
-        match $pat {
-            ast::Pat::RestPat(_) => false,
-            ast::Pat::IdentPat(bp) => !matches!(bp.pat(), Some(ast::Pat::RestPat(_))),
-            ast::Pat::RefPat(rp) => match rp.pat() {
-                Some(ast::Pat::RestPat(_)) => false,
-                Some(ast::Pat::IdentPat(bp)) => !matches!(bp.pat(), Some(ast::Pat::RestPat(_))),
-                _ => true,
-            },
-            _ => true,
-        }
-    };
+    ($pat:expr) => {{
+        let inner;
+        let pat = if let ast::Pat::RefPat(rp) = $pat {
+            inner = rp.pat();
+            inner.as_ref()
+        } else {
+            Some($pat)
+        };
+        !matches!(pat, Some(ast::Pat::RestPat(_)))
+            && !matches!(pat, Some(ast::Pat::IdentPat(bp)) if matches!(bp.pat(), Some(ast::Pat::RestPat(_))))
+    }};
 }
 pub(crate) use is_slice_prefix;
 
@@ -857,10 +879,8 @@ impl ast::TypeBound {
             Some(TypeBoundKind::PathType(for_binder.for_binder(), path_type))
         } else if let Some(args) = self.use_bound_generic_args() {
             Some(TypeBoundKind::Use(args))
-        } else if let Some(lifetime) = self.lifetime() {
-            Some(TypeBoundKind::Lifetime(lifetime))
         } else {
-            unreachable!()
+            self.lifetime().map(TypeBoundKind::Lifetime)
         }
     }
 }
@@ -923,7 +943,7 @@ macro_rules! visibility_kind {
                 Some(it) if it.crate_token().is_some() => VisibilityKind::PubCrate,
                 Some(it) if it.super_token().is_some() => VisibilityKind::PubSuper,
                 Some(it) if it.self_token().is_some() => VisibilityKind::PubSelf,
-                _ => VisibilityKind::In(path),
+                Some(_) | None => VisibilityKind::In(path),
             },
         }
     };
@@ -955,10 +975,12 @@ impl ast::Module {
 
 // A range pattern accepts the historical inclusive `...` as well as `..=`.
 pub(crate) fn range_pat_op(kind: SyntaxKind) -> Option<RangeOp> {
-    match kind {
-        T![..] => Some(RangeOp::Exclusive),
-        T![..=] | T![...] => Some(RangeOp::Inclusive),
-        _ => None,
+    if kind == T![..] {
+        Some(RangeOp::Exclusive)
+    } else if matches!(kind, T![..=] | T![...]) {
+        Some(RangeOp::Inclusive)
+    } else {
+        None
     }
 }
 
@@ -1030,7 +1052,8 @@ impl ast::GenericArgList {
     pub fn lifetime_args(&self) -> impl Iterator<Item = ast::LifetimeArg> {
         self.generic_args().filter_map(|arg| match arg {
             ast::GenericArg::LifetimeArg(it) => Some(it),
-            _ => None,
+            ast::GenericArg::AssocTypeArg(_) | ast::GenericArg::ConstArg(_)
+            | ast::GenericArg::TypeArg(_) => None,
         })
     }
 }
@@ -1042,12 +1065,8 @@ impl ast::GenericParamList {
             ast::GenericParam::TypeParam(_) | ast::GenericParam::ConstParam(_) => None,
         })
     }
-    pub fn type_or_const_params(&self) -> impl Iterator<Item = ast::TypeOrConstParam> + use<> {
-        self.generic_params().filter_map(|param| match param {
-            ast::GenericParam::TypeParam(it) => Some(ast::TypeOrConstParam::Type(it)),
-            ast::GenericParam::LifetimeParam(_) => None,
-            ast::GenericParam::ConstParam(it) => Some(ast::TypeOrConstParam::Const(it)),
-        })
+    pub fn type_or_const_params(&self) -> ast::AstChildren<TypeOrConstParam> {
+        support::children(self.syntax())
     }
 }
 

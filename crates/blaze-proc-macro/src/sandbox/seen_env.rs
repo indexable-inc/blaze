@@ -64,10 +64,10 @@ impl Package {
     /// the same ([`Package::row_var`]).
     pub fn new(files: Files, env: PackageEnv) -> Result<Package, SeenMismatch> {
         for (name, given) in env.vars() {
-            if let Some(row) = row_value(files.seen(), name)
-                && row != given
-            {
-                return Err(SeenMismatch { name: name.to_owned(), given: given.to_owned(), row });
+            if let Some(row) = row_value(files.seen(), name) {
+                if row != given {
+                    return Err(SeenMismatch { name: name.to_owned(), given: given.to_owned(), row });
+                }
             }
         }
         Ok(Package { files, env })

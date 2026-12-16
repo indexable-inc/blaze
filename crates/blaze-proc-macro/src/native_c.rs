@@ -31,7 +31,7 @@
 //! its reads are made guest paths before any key sees them.
 
 use core::time::Duration;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 
 use blaze_build_script::c_tasks::{Area, CCompiler, Compile, CompilerKind, Compiled, ERROR_LINES, FactError, FileRef, GuestRoots, Lang, Refused, StoreFailed, Today};
 use blaze_build_script::guarded::{GuardedString, GuardedVec};
@@ -106,7 +106,12 @@ fn join<'b>(buf: &'b mut [u8; PATH_MOST], parts: &[&str]) -> Option<&'b str> {
 
 /// The laid root `guest` is under and the rest of it (empty, or starting with `/`).
 fn laid_of<'l, 'g>(laid: impl IntoIterator<Item = Laid<'l>>, guest: &'g str) -> Option<(Laid<'l>, &'g str)> {
-    laid.into_iter().find_map(|l| guest.strip_prefix(l.guest).filter(|rest| rest.is_empty() || rest.starts_with('/')).map(|rest| (l, rest)))
+    if guest.contains('\\') || guest.split('/').any(|part| part == "..") {
+        return None;
+    }
+    laid.into_iter()
+        .filter_map(|l| guest.strip_prefix(l.guest).filter(|rest| rest.is_empty() || rest.starts_with('/')).map(|rest| (l, rest)))
+        .min_by_key(|(_, rest)| rest.len())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -259,13 +264,19 @@ impl Area for FileArea<'_> {
         let file = FileRef { sha256: blaze_sha256::digest(bytes), len: bytes.len() as u64 };
         let mut at = [0u8; PATH_MOST];
         let at = self.path(&file.sha256, "", &mut at)?;
-        if std::fs::metadata(at).is_ok_and(|meta| meta.is_file() && meta.len() == file.len) {
+        if self.has(file) {
             return Ok(file);
         }
         // Written beside its name, then renamed: a reader never sees part of it.
         let mut part = [0u8; PATH_MOST];
-        let part = self.path(&file.sha256, ".part", &mut part)?;
-        std::fs::write(part, bytes).map_err(|_| StoreFailed)?;
+        // Exclusive staging avoids a second writer truncating the published inode.
+        static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+        let seq = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let suffix = format!(".part.{}.{seq}", std::process::id());
+        let part = self.path(&file.sha256, &suffix, &mut part)?;
+        let mut tmp = std::fs::File::create_new(part).map_err(|_| StoreFailed)?;
+        tmp.write_all(bytes).map_err(|_| StoreFailed)?;
+        drop(tmp);
         std::fs::rename(part, at).map_err(|_| StoreFailed)?;
         Ok(file)
     }
@@ -274,12 +285,16 @@ impl Area for FileArea<'_> {
         let mut at = [0u8; PATH_MOST];
         let at = self.path(&file.sha256, "", &mut at)?;
         let mut opened = std::fs::File::open(at).map_err(|_| StoreFailed)?;
+        let meta = opened.metadata().map_err(|_| StoreFailed)?;
+        if !meta.is_file() || meta.len() != file.len {
+            return Err(StoreFailed);
+        }
         let len = usize::try_from(file.len).map_err(|_| StoreFailed)?;
         into.clear();
         into.resize(len, 0);
         opened.read_exact(into).map_err(|_| StoreFailed)?;
         // One byte more would be a file other than the one named.
-        if opened.read(&mut [0u8; 1]).map_err(|_| StoreFailed)? != 0 {
+        if opened.read(&mut [0u8; 1]).map_err(|_| StoreFailed)? != 0 || blaze_sha256::digest(into.as_slice()) != file.sha256 {
             return Err(StoreFailed);
         }
         Ok(())
@@ -290,7 +305,22 @@ impl Area for FileArea<'_> {
         let Ok(at) = self.path(&file.sha256, "", &mut at) else {
             return false;
         };
-        std::fs::metadata(at).is_ok_and(|meta| meta.is_file() && meta.len() == file.len)
+        if !std::fs::symlink_metadata(at).is_ok_and(|meta| meta.is_file() && meta.len() == file.len) {
+            return false;
+        }
+        let Ok(mut opened) = std::fs::File::open(at) else { return false };
+        let mut hash = blaze_sha256::Sha256::new();
+        let mut buf = [0u8; 16384];
+        let mut left = file.len;
+        while left > 0 {
+            let Ok(n) = opened.read(&mut buf) else { return false };
+            if n == 0 || n as u64 > left {
+                return false;
+            }
+            left -= n as u64;
+            hash.update(&buf[..n]);
+        }
+        matches!(opened.read(&mut [0u8; 1]), Ok(0)) && hash.finish() == file.sha256
     }
 }
 
@@ -574,7 +604,7 @@ pub(crate) fn push_pinned_sysroot_flags<'a>(
     let sysroot_flag = CLANG_SYSROOT_EQ.trim_end_matches('=');
     let has_target = existing_args
         .iter()
-        .any(|arg| arg.starts_with(target_flag) || *arg == "-target");
+        .any(|arg| *arg == target_flag || arg.starts_with(CLANG_TARGET_EQ) || *arg == "-target");
     if !has_target && !target.is_empty() {
         let mut flag = guard(CapString::from_str(CLANG_TARGET_EQ), alloc);
         flag.0.push_str(target);
@@ -634,7 +664,8 @@ impl ShelfClang<'_> {
             held.push(text(&["--no-default-config"]));
             // Under Linux Landlock `/proc/self/exe` is outside the roots, so pin Clang's builtin
             // resource directory explicitly to the shelf.
-            let major = toolchain::clang_major(blaze_pins::CLANG_JSON).unwrap_or("23");
+            let major = toolchain::clang_major(blaze_pins::CLANG_JSON)
+                .map_err(|error| refused(alloc, &["invalid clang toolchain pin: ", &format!("{error:?}")]))?;
             held.push(text(&["-resource-dir"]));
             held.push(text(&[self.shelf.host, "/lib/clang/", major]));
         } else {
@@ -659,6 +690,9 @@ impl ShelfClang<'_> {
             }
             has_sysroot |= arg.starts_with("-isysroot") || arg.starts_with(CLANG_SYSROOT_EQ.trim_end_matches('='));
             held.push(self.host_arg(arg)?);
+        }
+        if skip_value {
+            return Err(refused(alloc, &["missing value for a clang dependency flag"]));
         }
         match self.sysroot {
             Sysroot::MacosSdk => {
@@ -873,6 +907,9 @@ fn preprocessed_stem(source: &str) -> Option<&str> {
 }
 
 pub(super) fn replace_all<'a>(text: &str, from: &str, to: &str) -> Guarded<'a, CapString> using alloc: Alloc<'a> {
+    if from.is_empty() {
+        return guard(CapString::from_str(text), alloc);
+    }
     let mut out = guard(CapString::new(), alloc);
     let mut rest = text;
     while let Some(at) = rest.find(from) {

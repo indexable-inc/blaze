@@ -14,19 +14,18 @@ use nodes::{ExprStmt, Item, LetStmt, Stmt};
 // Stmt is the only nested enum, so it's easier to just hand-write it
 impl<'t> AstNode<'t> for Stmt<'t> {
     fn can_cast(kind: SyntaxKind) -> bool {
-        match kind {
-            LET_STMT | EXPR_STMT => true,
-            _ => Item::can_cast(kind),
-        }
+        matches!(kind, LET_STMT | EXPR_STMT) || Item::can_cast(kind)
     }
 
     fn cast(syntax: Node<'t>) -> Option<Self> {
-        let res = match syntax.kind() {
-            LET_STMT => Stmt::LetStmt(LetStmt { syntax }),
-            EXPR_STMT => Stmt::ExprStmt(ExprStmt { syntax }),
-            _ => Stmt::Item(Item::cast(syntax)?),
-        };
-        Some(res)
+        let kind = syntax.kind();
+        if kind == LET_STMT {
+            Some(Stmt::LetStmt(LetStmt { syntax }))
+        } else if kind == EXPR_STMT {
+            Some(Stmt::ExprStmt(ExprStmt { syntax }))
+        } else {
+            Item::cast(syntax).map(Stmt::Item)
+        }
     }
 
     fn syntax(&self) -> Node<'t> {

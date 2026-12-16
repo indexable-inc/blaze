@@ -54,7 +54,7 @@ impl Parts {
                 let start = usize::from(start);
                 Parts::Table(&tables::NFD_CHARS[start..start + usize::from(len)])
             }
-            _ => Parts::Itself(c),
+            Some(_) | None => Parts::Itself(c),
         }
     }
 

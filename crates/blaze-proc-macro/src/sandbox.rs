@@ -245,11 +245,10 @@ impl Files {
         let real = match fs::canonicalize(&root.join(rel)) {
             Ok(real) => real,
             Err(err) if err.raw_os_error() == Some(i32::from(blaze_sys::Errno::Loop.raw())) => return Ok(Real::Loop),
-            Err(_) => return Ok(Real::Missing),
+            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => return Ok(Real::Missing),
+            Err(err) => return Err(format!("cannot resolve {}: {err}", shown())),
         };
-        let Ok(top) = fs::canonicalize(root) else {
-            return Err(format!("opened {}, but the folder {} is served from cannot be resolved", shown(), seen.mount()));
-        };
+        let top = fs::canonicalize(root).map_err(|err| format!("cannot resolve {}: {err}", seen.mount()))?;
         if !real.starts_with(&top) {
             return Err(format!("opened {}, a link out of {}, the tree the macro is served", shown(), seen.mount()));
         }
@@ -276,14 +275,13 @@ impl Files {
 
     fn submodule_covering(&self, rel: &str) -> Option<(&str, [u8; 20])> {
         let (Files::Listed(files) | Files::Repo { files, .. }) = self else { return None };
-        for (path, bytes) in files.iter() {
-            let ListedBytes::Submodule(commit) = bytes else { continue };
-            if rel == path.as_str()
-                || (rel.len() > path.len()
-                    && rel.starts_with(path.as_str())
-                    && rel.as_bytes().get(path.len()) == Some(&b'/'))
-            {
-                return Some((path.as_str(), *commit));
+        // Listed paths are sorted and unique. Only the path and its component
+        // prefixes can cover it, regardless of the size of the checkout.
+        for end in rel.match_indices('/').map(|(at, _)| at).chain(core::iter::once(rel.len())) {
+            if let Ok(at) = files.binary_search_by(|(path, _)| path.as_str().cmp(&rel[..end])) {
+                if let (path, ListedBytes::Submodule(commit)) = &files[at] {
+                    return Some((path.as_str(), *commit));
+                }
             }
         }
         None
@@ -295,7 +293,7 @@ impl Files {
             Files::Folder(root) | Files::Member { workspace: root, .. } => {
                 if follow {
                     return Ok(match self.real(root, rel)? {
-                        Real::Found(real, top) => stat_of(&real, true, &top, mount),
+                        Real::Found(real, top) => stat_of(&real, true, &top, mount, rel)?,
                         Real::Loop => Some(Found::Loop),
                         Real::Missing => None,
                     });
@@ -309,20 +307,20 @@ impl Files {
                 }
                 if rel.is_absolute() {
                     return Ok(match self.real(root, rel)? {
-                        Real::Found(real, top) => stat_of(&real, true, &top, mount),
+                        Real::Found(real, top) => stat_of(&real, true, &top, mount, rel)?,
                         Real::Loop => Some(Found::Loop),
                         Real::Missing => None,
                     });
                 }
                 let (Some(parent), Some(name)) = (rel.parent(), rel.file_name()) else {
                     return Ok(match self.real(root, rel)? {
-                        Real::Found(real, top) => stat_of(&real, true, &top, mount),
+                        Real::Found(real, top) => stat_of(&real, true, &top, mount, rel)?,
                         Real::Loop => Some(Found::Loop),
                         Real::Missing => None,
                     });
                 };
                 Ok(match self.real(root, parent)? {
-                    Real::Found(parent_real, top) => stat_of(&parent_real.join(name), false, &top, mount),
+                    Real::Found(parent_real, top) => stat_of(&parent_real.join(name), false, &top, mount, rel)?,
                     Real::Loop => Some(Found::Loop),
                     Real::Missing => None,
                 })
@@ -344,7 +342,12 @@ impl Files {
     fn bytes(&self, rel: &Path) -> Result<Option<Vec<u8>>, String> {
         match self {
             Files::Folder(root) | Files::Member { workspace: root, .. } => Ok(match self.real(root, rel)? {
-                Real::Found(real, _) => fs::read(real).ok(),
+                Real::Found(real, top) => match stat_of(&real, true, &top, self.seen().mount(), rel)? {
+                    Some(Found::File(_)) => Some(fs::read(real).map_err(|error| {
+                        format!("cannot read `{}/{}`: {error}", self.seen().mount(), rel.display())
+                    })?),
+                    Some(Found::Folder | Found::Link(_) | Found::Loop) | None => None,
+                },
                 Real::Missing | Real::Loop => None,
             }),
             Files::Listed(files) | Files::Repo { files, .. } => {
@@ -352,7 +355,10 @@ impl Files {
                 if let Some((path, commit)) = self.submodule_covering(rel) {
                     return Err(format!("`{rel}` is inside unpopulated git submodule `{path}` at commit {}", blaze_hex::Hex(&commit)));
                 }
-                Ok(files.binary_search_by(|(path, _)| path.as_str().cmp(rel)).ok().map(|at| files[at].1.to_vec()))
+                Ok(match files.binary_search_by(|(path, _)| path.as_str().cmp(rel)) {
+                    Ok(at) => Some(files[at].1.to_vec()),
+                    Err(_) => None,
+                })
             }
         }
     }
@@ -444,6 +450,22 @@ impl Package {
     pub fn cwd(&self) -> String {
         self.files.seen().to_string()
     }
+
+    fn env_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.env.vars().map(|(name, _)| name.to_owned()).collect();
+        names.extend(seen_env::ROW_VARS.iter().map(|name| (*name).to_owned()));
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+}
+
+fn env_names_digest(names: &[String]) -> ContentId {
+    let mut hasher = blaze_ids::Hasher::new(READ_DOMAIN);
+    for name in names {
+        hasher.update(&(name.len() as u64).to_le_bytes()).update(name.as_bytes());
+    }
+    hasher.finish()
 }
 
 /// A file or folder the macro opened.
@@ -463,6 +485,8 @@ pub struct Sandbox {
     package: Arc<Package>,
     files: Vec<Option<Opened>>,
     pub(crate) reads: Vec<Read>,
+    // Keep first-observation order in reads while indexing repeats independently.
+    read_index: std::collections::BTreeMap<String, Option<ContentId>>,
     /// Why the sandbox stopped the run, when a limit did.
     pub(crate) refused: Option<(ProcLimit, String)>,
     /// The first variable read whose value this build does not know: the run stops with it.
@@ -546,31 +570,34 @@ fn stat_digest(filetype: Filetype, size: u64) -> ContentId {
 /// absolute in-tree targets report the length of their virtual `{mount}/{rel}` pathname so
 /// `lstat` sizes and digests are independent of the host checkout path; out-of-tree absolute
 /// targets report `0`.
-fn virtual_link_len(top: &Path, mount: &str, path: &Path, fallback: u64) -> u64 {
-    let Ok(norm) = read_normalized_link(top, path) else {
-        return fallback;
-    };
-    let len = match norm {
+fn virtual_link_len(top: &Path, mount: &str, path: &Path) -> Result<u64, Error> {
+    let len = match read_normalized_link(top, path)? {
         Some((false, rel)) => rel.as_os_str().as_encoded_bytes().len(),
         Some((true, norm)) => {
             let n = norm.as_os_str().as_encoded_bytes().len();
             if n == 0 { mount.len() } else { mount.len() + 1 + n }
         }
-        None => return 0,
+        None => return Ok(0),
     };
-    u64::try_from(len).unwrap_or(u64::MAX)
+    Ok(len as u64)
 }
 
-fn stat_of(path: &Path, follow: bool, top: &Path, mount: &str) -> Option<Found> {
-    let meta = disk_metadata(path, follow).ok()?;
+fn stat_of(path: &Path, follow: bool, top: &Path, mount: &str, rel: &Path) -> Result<Option<Found>, String> {
+    let meta = match disk_metadata(path, follow) {
+        Ok(meta) => meta,
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => return Ok(None),
+        Err(err) => return Err(format!("cannot stat {mount}/{}: {err}", rel.display())),
+    };
     let ft = meta.file_type();
-    Some(if ft.is_symlink() {
-        Found::Link(virtual_link_len(top, mount, path, meta.len()))
+    Ok(Some(if ft.is_symlink() {
+        Found::Link(virtual_link_len(top, mount, path).map_err(|err| format!("cannot read link {mount}/{}: {err}", rel.display()))?)
     } else if ft.is_dir() {
         Found::Folder
-    } else {
+    } else if ft.is_file() {
         Found::File(meta.len())
-    })
+    } else {
+        return Err(format!("unsupported special file {mount}/{}", rel.display()));
+    }))
 }
 
 /// The subject of the read `Span::file` makes (server.rs): the file holding the call, as the
@@ -666,6 +693,9 @@ pub fn answer_now(package: &Package, subject: &str) -> Result<Option<ContentId>,
     let unknown = || UnknownSubject(subject.to_owned());
     let (raw_kind, rest) = subject.split_once(':').ok_or_else(unknown)?;
     let files = &package.files;
+    if subject == "env-names:" {
+        return Ok(Some(env_names_digest(&package.env_names())));
+    }
     if raw_kind == "env" {
         return Ok(if let Some(row) = package.row_var(rest) {
             Some(digest(row.as_bytes()))
@@ -694,7 +724,7 @@ pub fn answer_now(package: &Package, subject: &str) -> Result<Option<ContentId>,
                 let (canon, entries) = files.listing(path).map_err(UnknownSubject)?;
                 Some(listing_digest(&canon, &entries))
             }
-            _ => None,
+            Some(Found::File(_) | Found::Link(_) | Found::Loop) | None => None,
         },
         "stat" | "lstat" if path.as_os_str().is_empty() => Some(stat_digest(Filetype::Directory, 0)),
         "stat" | "lstat" => match files.find(path, kind == "stat").map_err(UnknownSubject)? {
@@ -713,7 +743,8 @@ pub fn answer_now(package: &Package, subject: &str) -> Result<Option<ContentId>,
                         Real::Found(parent_real, top) => match read_normalized_link(&top, &parent_real.join(name)) {
                             Ok(Some((is_abs, norm))) => Some(link_target_digest(is_abs, &norm)),
                             Ok(None) => return Err(unknown()),
-                            Err(_) => None,
+                            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidInput) => None,
+                            Err(err) => return Err(UnknownSubject(format!("cannot read link {}/{}: {err}", files.seen().mount(), path.display()))),
                         },
                         Real::Missing | Real::Loop => None,
                     }
@@ -729,7 +760,7 @@ pub fn answer_now(package: &Package, subject: &str) -> Result<Option<ContentId>,
 
 impl Sandbox {
     pub fn new(package: Arc<Package>) -> Sandbox {
-        Sandbox { package, files: Vec::new(), reads: Vec::new(), refused: None, env_refused: None }
+        Sandbox { package, files: Vec::new(), reads: Vec::new(), read_index: std::collections::BTreeMap::new(), refused: None, env_refused: None }
     }
 
     pub fn package(&self) -> &Package {
@@ -737,9 +768,25 @@ impl Sandbox {
     }
 
     fn record(&mut self, subject: String, digest: Option<ContentId>) {
-        if !self.reads.iter().any(|it| it.subject == subject) {
-            self.reads.push(Read { subject, digest });
+        if self.read_index.get(&subject) == Some(&digest) {
+            return;
         }
+        // Preserve conflicting observations. A cache hit must satisfy both.
+        self.read_index.insert(subject.clone(), digest);
+        self.reads.push(Read { subject, digest });
+    }
+
+    pub(crate) fn track_cwd(&mut self) -> String {
+        let cwd = self.package.cwd();
+        self.record("env:CARGO_MANIFEST_DIR".to_owned(), Some(digest(cwd.as_bytes())));
+        cwd
+    }
+
+    #[cfg(feature = "runtime")]
+    pub(crate) fn track_env_names(&mut self) -> Vec<String> {
+        let names = self.package.env_names();
+        self.record("env-names:".to_owned(), Some(env_names_digest(&names)));
+        names
     }
 
     /// Formats a path read subject (`kind:rel`, or `kind-hex:<hex>` when `rel` is not UTF-8).
@@ -763,28 +810,55 @@ impl Sandbox {
     pub fn var(&mut self, name: &str) -> Result<Option<String>, EnvRefused> {
         // D96: `CARGO_MANIFEST_DIR` / `_PATH` from the package's mount row, the one fact the
         // sandbox serves its files by (seen_env.rs), never a value given apart from it.
-        let row = self.package.row_var(name);
-        let value = match self.package.env.get(name) {
-            _ if row.is_some() => row,
-            EnvAnswer::Set(value) => Some(value.to_owned()),
-            EnvAnswer::Unset => None,
-            EnvAnswer::Unknown => {
-                let refused = EnvRefused { name: name.to_owned(), krate: self.package.env.crate_name().map(str::to_owned) };
-                self.env_refused.get_or_insert_with(|| refused.clone());
-                return Err(refused);
-            }
+        let value = match self.package.row_var(name) {
+            Some(value) => Some(value),
+            None => match self.package.env.get(name) {
+                EnvAnswer::Set(value) => Some(value.to_owned()),
+                EnvAnswer::Unset => None,
+                EnvAnswer::Unknown => {
+                    let refused = EnvRefused { name: name.to_owned(), krate: self.package.env.crate_name().map(str::to_owned) };
+                    self.env_refused.get_or_insert_with(|| refused.clone());
+                    return Err(refused);
+                }
+            },
         };
         self.record(format!("env:{name}"), value.as_deref().map(|it| digest(it.as_bytes())));
         Ok(value)
     }
 
+    fn resolve_guest_path(&mut self, path: &str) -> Answer<(PathBuf, u64)> {
+        let absolute;
+        let path = if path.starts_with('/') {
+            path
+        } else {
+            absolute = format!("{}/{path}", self.track_cwd());
+            absolute.as_str()
+        };
+        match self.resolve_at(ROOT_FD, path.trim_start_matches('/').as_bytes(), RIGHT_PATH_OPEN, None)? {
+            Ok(resolved) => Ok(Ok(resolved)),
+            Err(errno) if errno == Errno::NOENT || errno == Errno::NOTDIR || errno == Errno::LOOP => Ok(Err(errno)),
+            Err(errno) => Err(self.refuse(format!("cannot resolve `{path}`: {errno:?}"))),
+        }
+    }
+
     /// A `track_path` of the macro: the file's digest, recorded like an open.
     pub fn track_path(&mut self, path: &str) -> Result<(), Stop> {
-        let Ok((rel, _)) = self.resolve_at(ROOT_FD, path.trim_start_matches('/').as_bytes(), RIGHT_PATH_OPEN, None)? else {
+        let Ok((rel, _)) = self.resolve_guest_path(path)? else {
             return Ok(());
         };
-        let bytes = self.package.files.bytes(&rel).map_err(|why| self.refuse(why))?;
-        self.record(Self::subject("file", &rel), bytes.as_deref().map(digest));
+        match self.found(&rel, true)? {
+            Some(Found::Folder) => {
+                let (canon, entries) = self.package.files.listing(&rel).map_err(|why| self.refuse(why))?;
+                self.record(Self::subject("dir", &rel), Some(listing_digest(&canon, &entries)));
+            }
+            Some(Found::File(_)) => {
+                let bytes = self.package.files.bytes(&rel).map_err(|why| self.refuse(why))?
+                    .ok_or_else(|| self.refuse(format!("cannot read tracked file {}", rel.display())))?;
+                self.record(Self::subject("file", &rel), Some(digest(&bytes)));
+            }
+            Some(Found::Loop | Found::Link(_)) => return Err(self.refuse(format!("cannot resolve tracked file {}", rel.display()))),
+            None => self.record(Self::subject("stat", &rel), None),
+        }
         Ok(())
     }
 
@@ -796,70 +870,43 @@ impl Sandbox {
         let Ok(raw) = core::str::from_utf8(path) else {
             return Err(self.refuse(format!("named the path {:?}, which is not UTF-8", String::from_utf8_lossy(path))));
         };
-        let abs = if raw.starts_with('/') {
-            raw.to_owned()
-        } else {
-            format!("{}/{raw}", self.package.cwd())
-        };
-        let Ok((rel, _)) = self.resolve_at(ROOT_FD, abs.trim_start_matches('/').as_bytes(), RIGHT_PATH_OPEN, None)? else {
+        let Ok((rel, _)) = self.resolve_guest_path(raw)? else {
             return Ok(ComptimeFound::NotFound);
         };
-        match want {
-            ComptimeWant::Read => match self.package.files.find(&rel, true).map_err(|w| self.refuse(w))? {
-                Some(Found::Folder) => {
-                    self.record(Self::subject("stat", &rel), Some(stat_digest(Filetype::Directory, 0)));
-                    Ok(ComptimeFound::IsADir)
-                }
-                Some(Found::File(_)) => {
-                    let bytes = self.package.files.bytes(&rel).map_err(|w| self.refuse(w))?;
-                    self.record(Self::subject("file", &rel), bytes.as_deref().map(digest));
-                    Ok(match bytes {
-                        Some(b) => ComptimeFound::File(b),
-                        None => ComptimeFound::NotFound,
-                    })
-                }
-                _ => {
-                    self.record(Self::subject("file", &rel), None);
-                    Ok(ComptimeFound::NotFound)
-                }
-            },
-            ComptimeWant::Stat => match self.package.files.find(&rel, true).map_err(|w| self.refuse(w))? {
-                Some(Found::Folder) => {
-                    self.record(Self::subject("stat", &rel), Some(stat_digest(Filetype::Directory, 0)));
-                    Ok(ComptimeFound::StatDir)
-                }
-                Some(Found::File(size)) => {
-                    self.record(Self::subject("stat", &rel), Some(stat_digest(Filetype::RegularFile, size)));
-                    Ok(ComptimeFound::StatFile(size))
-                }
-                Some(Found::Link(size)) => {
-                    self.record(Self::subject("stat", &rel), Some(stat_digest(Filetype::SymbolicLink, size)));
-                    Ok(ComptimeFound::NotFound)
-                }
-                Some(Found::Loop) => {
-                    self.record(Self::subject("stat", &rel), Some(stat_digest(Filetype::Unknown, 0)));
-                    Ok(ComptimeFound::NotFound)
-                }
-                None => {
-                    self.record(Self::subject("stat", &rel), None);
-                    Ok(ComptimeFound::NotFound)
-                }
-            },
-            ComptimeWant::List => match self.package.files.find(&rel, true).map_err(|w| self.refuse(w))? {
-                Some(Found::Folder) => {
+        // Negative answers depend on the path's type, too. A missing file
+        // becoming a directory changes Read, and the converse changes List.
+        match self.found(&rel, true)? {
+            Some(Found::Folder) => {
+                if want == ComptimeWant::List {
                     let (canon, entries) = self.package.files.listing(&rel).map_err(|w| self.refuse(w))?;
                     self.record(Self::subject("dir", &rel), Some(listing_digest(&canon, &entries)));
-                    Ok(ComptimeFound::Listing(vfs::pack_dir_words(entries.as_slice())))
+                    return Ok(ComptimeFound::Listing(vfs::pack_dir_words(entries.as_slice())));
                 }
-                Some(Found::File(size)) => {
-                    self.record(Self::subject("stat", &rel), Some(stat_digest(Filetype::RegularFile, size)));
-                    Ok(ComptimeFound::NotADir)
+                self.record(Self::subject("stat", &rel), Some(stat_digest(Filetype::Directory, 0)));
+                Ok(if want == ComptimeWant::Read { ComptimeFound::IsADir } else { ComptimeFound::StatDir })
+            }
+            Some(Found::File(size)) => {
+                if want == ComptimeWant::Read {
+                    let bytes = self.package.files.bytes(&rel).map_err(|w| self.refuse(w))?
+                        .ok_or_else(|| self.refuse(format!("cannot read {}", rel.display())))?;
+                    self.record(Self::subject("file", &rel), Some(digest(&bytes)));
+                    return Ok(ComptimeFound::File(bytes));
                 }
-                _ => {
-                    self.record(Self::subject("dir", &rel), None);
-                    Ok(ComptimeFound::NotFound)
-                }
-            },
+                self.record(Self::subject("stat", &rel), Some(stat_digest(Filetype::RegularFile, size)));
+                Ok(if want == ComptimeWant::List { ComptimeFound::NotADir } else { ComptimeFound::StatFile(size) })
+            }
+            Some(Found::Link(size)) => {
+                self.record(Self::subject("stat", &rel), Some(stat_digest(Filetype::SymbolicLink, size)));
+                Ok(ComptimeFound::NotFound)
+            }
+            Some(Found::Loop) => {
+                self.record(Self::subject("stat", &rel), Some(stat_digest(Filetype::Unknown, 0)));
+                Ok(ComptimeFound::NotFound)
+            }
+            None => {
+                self.record(Self::subject("stat", &rel), None);
+                Ok(ComptimeFound::NotFound)
+            }
         }
     }
 
@@ -894,7 +941,10 @@ impl Sandbox {
         let top = match &self.package.files {
             Files::Folder(root) | Files::Member { workspace: root, .. } => {
                 let root = if root.as_os_str().is_empty() { Path::new(".") } else { root.as_path() };
-                fs::canonicalize(root).ok()
+                match fs::canonicalize(root) {
+                    Ok(top) => Some(top),
+                    Err(err) => return Err(self.refuse(format!("cannot resolve {mount}: {err}"))),
+                }
             }
             Files::Listed(_) | Files::Repo { .. } => None,
         };
@@ -922,10 +972,10 @@ impl Sandbox {
             if rights_base & required_right == 0 {
                 return Ok(Err(Errno::NOTCAPABLE));
             }
-            if let Some((req_base, req_inheriting)) = child_rights
-                && ((req_base & !rights_inheriting) != 0 || (req_inheriting & !rights_inheriting) != 0)
-            {
-                return Ok(Err(Errno::NOTCAPABLE));
+            if let Some((req_base, req_inheriting)) = child_rights {
+                if (req_base & !rights_inheriting) != 0 || (req_inheriting & !rights_inheriting) != 0 {
+                    return Ok(Err(Errno::NOTCAPABLE));
+                }
             }
             if path.starts_with(b"/") {
                 let shown = String::from_utf8_lossy(path);
@@ -981,14 +1031,15 @@ impl Sandbox {
                             if meta.file_type().is_symlink() {
                                 hops += 1;
                                 if hops > MAX_SYMLINK_HOPS {
-                                    let len = virtual_link_len(top_dir, mount, &cur_disk, meta.len());
+                                    let len = virtual_link_len(top_dir, mount, &cur_disk)
+                                        .map_err(|err| self.refuse(format!("cannot read link {mount}/{}: {err}", cur_rel.display())))?;
                                     self.record(Self::subject("lstat", &cur_rel), Some(stat_digest(Filetype::SymbolicLink, len)));
                                     return Ok(Err(Errno::LOOP));
                                 }
                                 let (is_abs, norm) = match read_normalized_link(top_dir, &cur_disk) {
                                     Ok(Some(resolved)) => resolved,
                                     Ok(None) => return Err(self.refuse_link_out(mount, &cur_rel)),
-                                    Err(_) => return Ok(Err(Errno::IO)),
+                                    Err(err) => return Err(self.refuse(format!("cannot resolve {mount}/{}: {err}", cur_rel.display()))),
                                 };
                                 self.record(Self::subject("link", &cur_rel), Some(link_target_digest(is_abs, &norm)));
                                 last_link = Some(cur_rel);
@@ -1001,7 +1052,10 @@ impl Sandbox {
                                         pending.push(bytes_to_os_string(part));
                                     }
                                 }
-                            } else if !meta.file_type().is_dir() {
+                            } else if meta.file_type().is_dir() {
+                                // A later ".." can erase this component from the final subject.
+                                self.record(Self::subject("lstat", &cur_rel), Some(stat_digest(Filetype::Directory, 0)));
+                            } else {
                                 self.record(Self::subject("stat", &cur_rel), Some(stat_digest(Filetype::RegularFile, meta.len())));
                                 return Ok(Err(Errno::NOTDIR));
                             }
@@ -1011,11 +1065,13 @@ impl Sandbox {
                             return Ok(Err(Errno::NOENT));
                         }
                         Err(err) if err.kind() == ErrorKind::NotADirectory => return Ok(Err(Errno::NOTDIR)),
-                        Err(_) => return Ok(Err(Errno::IO)),
+                        Err(err) => return Err(self.refuse(format!("cannot resolve {mount}/{}: {err}", cur_rel.display()))),
                     }
                 } else if matches!(&self.package.files, Files::Listed(_) | Files::Repo { .. }) {
                     match self.package.files.find(&cur_rel, true).map_err(|why| self.refuse(why))? {
-                        Some(Found::Folder) => {}
+                        Some(Found::Folder) => {
+                            self.record(Self::subject("lstat", &cur_rel), Some(stat_digest(Filetype::Directory, 0)));
+                        }
                         Some(Found::File(size)) => {
                             self.record(Self::subject("stat", &cur_rel), Some(stat_digest(Filetype::RegularFile, size)));
                             return Ok(Err(Errno::NOTDIR));
@@ -1121,6 +1177,14 @@ impl System for Sandbox {
         };
         let rights_base = how.rights_base & parent_inheriting;
         let rights_inheriting = how.rights_inheriting & parent_inheriting;
+        if !follow {
+            // A replacement link to identical contents still changes a no-follow open.
+            match &found {
+                Found::Folder => self.record(Self::subject("lstat", &rel), Some(stat_digest(Filetype::Directory, 0))),
+                Found::File(size) => self.record(Self::subject("lstat", &rel), Some(stat_digest(Filetype::RegularFile, *size))),
+                Found::Link(_) | Found::Loop => {}
+            }
+        }
         let opened = match found {
             Found::Folder => {
                 let (canon, entries) = self.package.files.listing(&rel).map_err(|why| self.refuse(why))?;
@@ -1191,7 +1255,8 @@ impl System for Sandbox {
     fn dir_entry(&mut self, fd: u32, cookie: u64) -> Answer<Option<Dirent<'_>>> {
         let Some(file) = vfs::opened(&mut self.files, fd) else { return Ok(Err(Errno::BADF)) };
         let Some((_, entries)) = &file.dir else { return Ok(Err(Errno::NOTDIR)) };
-        Ok(Ok(entries.get(cookie as usize).map(|(name, filetype)| Dirent { ino: 0, filetype: *filetype, name })))
+        let Ok(index) = usize::try_from(cookie) else { return Ok(Ok(None)) };
+        Ok(Ok(entries.get(index).map(|(name, filetype)| Dirent { ino: 0, filetype: *filetype, name })))
     }
 
     fn poll_oneoff(&mut self) -> Stop {
@@ -1211,6 +1276,29 @@ mod seen_tests {
 
     fn wrap(pkg: Package) -> Sandbox {
         Sandbox::new(Arc::new(pkg))
+    }
+
+    #[cfg(feature = "runtime")]
+    #[test]
+    fn enumeration_and_relative_lookup_invalidate_when_the_package_changes() {
+        let package = Package::new(Files::Listed(Arc::from([])), PackageEnv::default()).expect("package");
+        let mut sandbox = wrap(package.clone());
+        assert_eq!(sandbox.track_env_names(), ["CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH"]);
+        assert!(matches!(sandbox.comptime_look(b"later", super::ComptimeWant::Read), Ok(super::ComptimeFound::NotFound)));
+        assert!(matches!(sandbox.comptime_look(b"other", super::ComptimeWant::List), Ok(super::ComptimeFound::NotFound)));
+        let changed = Package::new(
+            Files::Listed(Arc::from([
+                ("later/child".into(), ListedBytes::Static(b"")),
+                ("other".into(), ListedBytes::Static(b"")),
+            ])),
+            PackageEnv::set_only(vec![("ADDED".to_owned(), String::new())]).expect("env"),
+        ).expect("changed package");
+        for subject in ["env-names:", "stat:later", "stat:other"] {
+            let read = sandbox.reads.iter().find(|r| r.subject == subject).expect("recorded");
+            assert_eq!(super::answer_now(&package, subject), Ok(read.digest));
+            assert_ne!(super::answer_now(&changed, subject), Ok(read.digest));
+        }
+        assert!(sandbox.reads.iter().any(|r| r.subject == "env:CARGO_MANIFEST_DIR"));
     }
 
     /// D96 (3): a member's macro runs in `/workspace/<dir>` and opens its workspace's files by

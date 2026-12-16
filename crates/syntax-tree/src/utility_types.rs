@@ -239,7 +239,10 @@ impl<T> TokenAtOffset<T> {
             (Some(left), Some(right)) if left != right => {
                 match (descend(&left, offset), descend(&right, offset)) {
                     (Self::Single(left), Self::Single(right)) => Self::Between(left, right),
-                    _ => unreachable!(),
+                    (Self::None | Self::Between(..), _)
+                    | (Self::Single(_), Self::None | Self::Between(..)) => {
+                        unreachable!("each side of a child boundary contributes one token")
+                    }
                 }
             }
             (Some(it), _) | (None, Some(it)) => descend(&it, offset),
@@ -284,6 +287,6 @@ pub(crate) fn debug_token(
     }
     let cut = (21..25).find(|&it| text.is_char_boundary(it)).expect("a char is 4 bytes at most");
     // alloc: debug output only, quote the truncated text together with the ellipsis
-    let text = format!("{} ...", &text[..cut]);
+    let text = std::format!("{} ...", &text[..cut]);
     write!(f, " {text:?}")
 }

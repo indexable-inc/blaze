@@ -96,7 +96,7 @@ fn variant_names(
                     ascii_case_insensitive = Some(match value {
                         None | Some("true") => true,
                         Some("false") => false,
-                        _ => return None,
+                        Some(_) => return None,
                     });
                 }
                 _ => return None,
@@ -200,13 +200,12 @@ pub(crate) fn plan_strum(stream: &TokenStream<'_>, macro_name: &str) -> Result<S
         names.push(names_for_variant);
     }
     if which == StrumMacro::EnumString {
-        let mut exact = Vec::new();
+        let mut exact = std::collections::BTreeSet::new();
         for variant in names.iter().filter(|variant| !variant.ascii_case_insensitive) {
             for serialization in &variant.serializations {
-                if exact.contains(&serialization) {
+                if !exact.insert(serialization) {
                     return Err(Declined::Attribute);
                 }
-                exact.push(serialization);
             }
         }
     }
