@@ -1485,11 +1485,15 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
         // Match every non-IV header parameter as either a secondary lockstep pointer IV (for
         // pointer-IV or 0-based counted zip loops), a conditional-count reduction (`CountCond` /
         // `CountCondMask`, including widening `u8/u16/u32 -> u32/u64`), `Popcnt`, or an associative
-        // / strict-IEEE ordered reduction. In 16-byte integer mode, if attempt 0 rejects only
+        // / strict-IEEE ordered reduction. In integer mode, if attempt 0 rejects only
         // because a widening integer reduction accumulator (`sum_u32 += bytes[i] as u32`) is wider
         // than `base_elem_ty`, retry once at that accumulator width so `CountCond`/`Popcnt` keep
         // full narrow-lane width when they match on attempt 0.
         let mut elem_ty = base_elem_ty;
+        // AVX2 can extend a single narrow load directly into the accumulator lanes.
+        // Keep mixed-width stores, masks and pointer steps under their existing gates.
+        let avx2_sum_candidate =
+            vec_bytes == 32 && has_int_mem && load_count == 1 && store_count == 0 && h_params.len() == 2;
         let mut sec_ptr_ivs: Vec<SecPtrIv, A> = Vec::new_in(alloc);
         let mut reductions: Vec<ReductionSpec, A> = Vec::new_in(alloc);
         let mut is_reduction_update = filled(len, false, &alloc);
@@ -1622,7 +1626,7 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
 
                 if p_ty != elem_ty {
                     if attempt == 0
-                        && allow_mixed
+                        && (allow_mixed || avx2_sum_candidate)
                         && p_ty.is_scalar()
                         && p_ty.is_int()
                         && p_ty.bits(64) > elem_ty.bits(64)
@@ -1723,6 +1727,7 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
         let Some((vec_ty, elem_shift, lanes)) = supported_elem(elem_ty, vec_bytes) else {
             continue;
         };
+        let avx2_sum = avx2_sum_candidate && elem_ty != base_elem_ty;
         if let IvKind::Pointer { ptr_shift } = iv_kind
             && ptr_shift > elem_shift
         {
@@ -1739,6 +1744,10 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
         let mut is_mem_inst = filled(len, false, &alloc);
         for inst in body_start..body_end {
             let op = view.op(inst);
+            if avx2_sum && op != Op::Load && !super::dce::removable(op) {
+                bad_body = true;
+                break;
+            }
             if op == Op::Load {
                 let mem_ty = Ty(at(view.tys, inst));
                 let Some(mem_shift) = elem_shift_of(mem_ty) else {
@@ -1846,6 +1855,22 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
         }
         if bad_body || (stores.is_empty() && (loads.is_empty() || reductions.is_empty())) {
             continue;
+        }
+        if avx2_sum {
+            // Only vpmov[s/z]x from 64/128-bit inputs. Extend each element before
+            // adding, so the four partial sums wrap at the original accumulator width.
+            let ([red], [load]) = (reductions.as_slice(), loads.as_slice()) else { continue };
+            let ReductionInput::Elem(input) = red.input else { continue };
+            let cast = to_idx(input);
+            if red.op != Op::Add
+                || red.flags != Flags::NONE
+                || !matches!(load.mem_vec_ty.bits(64), 64 | 128)
+                || !matches!(view.op(cast), Op::Zext | Op::Sext)
+                || Flags(at(view.flags, cast)) != Flags::NONE
+                || at(view.data, cast) != load.inst
+            {
+                continue;
+            }
         }
         // Only vectorize SingleBlock loops when all exit args are either outside values (<= preheader) or reduction updates.
         if matches!(shape, LoopShape::SingleBlock { .. }) {
@@ -2068,8 +2093,8 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
                 stack.push(fv_u32);
                 continue;
             }
-            // Widening integer casts (`Zext`/`Sext`) from `<lanes x i1>` masks or narrow loads in 16-byte mode.
-            if allow_mixed && matches!(op, Op::Zext | Op::Sext) {
+            // Widening integer casts from masks or narrow loads.
+            if (allow_mixed || avx2_sum) && matches!(op, Op::Zext | Op::Sext) {
                 let src = at(view.data, vi);
                 let si = to_idx(src);
                 let src_ty = Ty(at(view.tys, si));
@@ -9182,39 +9207,54 @@ mod tests {
 
         let v4i8 = Ty::vector(Scalar::I8, 4).unwrap();
         let v4i32 = Ty::vector(Scalar::I32, 4).unwrap();
-        let lengths: &[usize] = &[0, 1, 3, 4, 7, 16, 23, 35];
+        let lengths: &[usize] = &[0, 1, 3, 4, 7, 15, 16, 17, 23, 31, 32, 33, 35];
         let cap = 40usize;
 
-        // (A) Widening load + reduction: `for i in 0..n { sum_u32 += bytes[i] as u32; }`
-        {
+        // (A) Widening sums with negative inputs, wrapping seeds and scalar tails.
+        for (width, src, dst, ext) in [
+            (16, Ty::I8, Ty::I32, Op::Zext),
+            (32, Ty::I8, Ty::I32, Op::Zext),
+            (32, Ty::I16, Ty::I64, Op::Sext),
+            (32, Ty::I32, Ty::I64, Op::Zext),
+        ] {
+            let shift = elem_shift_of(src).unwrap();
+            let (wide_vec, _, lanes) = supported_elem(dst, width).unwrap();
+            let narrow_vec = Ty::vector(src.elem(), lanes).unwrap();
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, blaze_own::testing::heap().alloc());
-            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I32)]);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(dst)]);
             b.set_signature(sig);
-            let slot = b.slot(u32::try_from(cap).unwrap(), 0, SlotKind::Temp);
+            let slot = b.slot(u32::try_from(cap).unwrap() << shift, 0, SlotKind::Temp);
             let [entry, hdr, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
 
             b.begin(entry);
             let n = b.param(Ty::I64);
             let base = b.slot_addr(slot);
             for k in 0..cap {
-                let bv = b.iconst(Ty::I8, u128::try_from((k * 37 + 19) & 0xFF).unwrap());
-                b.store(Flags::NONE, bv, base, i32::try_from(k).unwrap(), MemAttrs::aligned(0));
+                let bits = (1u128 << src.bits(64)) - 1;
+                let bv = b.iconst(src, bits.wrapping_sub(u128::try_from(k * 37).unwrap()) & bits);
+                b.store(Flags::NONE, bv, base, i32::try_from(k).unwrap() << shift, MemAttrs::aligned(0));
             }
             let z64 = b.iconst(Ty::I64, 0);
             let one64 = b.iconst(Ty::I64, 1);
-            let z32 = b.iconst(Ty::I32, 0);
-            b.jump((hdr, &[z64, z32]));
+            let seed = b.iconst(dst, (1u128 << dst.bits(64)) - 2);
+            b.jump((hdr, &[z64, seed]));
 
             b.begin(hdr);
             let i = b.param(Ty::I64);
-            let acc = b.param(Ty::I32);
+            let acc = b.param(dst);
             let keep = b.icmp(IntCond::Ult, i, n);
             b.br(Flags::NONE, keep, (body, &[]), (exit, &[]));
 
             b.begin(body);
-            let p = b.ptr_add(Flags::NONE, base, i);
-            let ch = b.load(Ty::I8, Flags::NONE, p, 0, MemAttrs::aligned(0));
-            let wide = b.convert(Op::Zext, Flags::NONE, Ty::I32, ch);
+            let off = if shift == 0 {
+                i
+            } else {
+                let scale = b.iconst(Ty::I64, u128::from(shift));
+                b.binary(Op::Shl, Flags::NONE, i, scale)
+            };
+            let p = b.ptr_add(Flags::NONE, base, off);
+            let ch = b.load(src, Flags::NONE, p, 0, MemAttrs::aligned(0));
+            let wide = b.convert(ext, Flags::NONE, dst, ch);
             let acc_next = b.binary(Op::Add, Flags::NONE, acc, wide);
             let i_next = b.binary(Op::Add, Flags::NONE, i, one64);
             b.jump((hdr, &[i_next, acc_next]));
@@ -9223,21 +9263,21 @@ mod tests {
             b.ret(&[acc]);
             let func = b.finish_checked().unwrap();
 
-            let out = auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()).unwrap();
-            assert_eq!(out.stats.loops_vectorized, 1, "widening u8 -> u32 sum must vectorize");
-            verify(out.func.view()).unwrap();
-            let second = auto_vectorize_loops(out.func.view(), blaze_own::testing::heap().alloc()).unwrap();
+            let alloc = blaze_own::testing::heap().alloc();
+            let out = auto_vectorize_loops_with_width(func.view(), width, alloc).unwrap();
+            assert_eq!(out.stats.loops_vectorized, 1, "{src:?} -> {dst:?} sum must vectorize");
+            verify::verify_in(out.func.view(), alloc).unwrap();
+            let second = auto_vectorize_loops_with_width(out.func.view(), width, alloc).unwrap();
             assert_eq!(second.stats.loops_vectorized, 0, "must not re-vectorize");
 
             let v = out.func.view();
-            assert!(
-                (0..v.len()).any(|k| v.op(k) == Op::Load && Ty(v.tys[k]) == v4i8),
-                "expected <4 x i8> narrow vector load"
-            );
-            assert!(
-                (0..v.len()).any(|k| v.op(k) == Op::Zext && Ty(v.tys[k]) == v4i32),
-                "expected <4 x i8> -> <4 x i32> Op::Zext"
-            );
+            let count = |op, ty| (0..v.len()).filter(|&k| v.op(k) == op && Ty(v.tys[k]) == ty).count();
+            assert_eq!(count(Op::Load, narrow_vec), 4);
+            assert_eq!(count(ext, wide_vec), 4);
+            assert_eq!(count(Op::ReduceAdd, dst), 1);
+            assert!((0..v.blocks()).any(|block| {
+                v.params(Block(to_u32(block))).filter(|&k| Ty(v.tys[k]) == wide_vec).count() == 4
+            }));
 
             let mut legalized = out.func;
             legalize(&mut legalized, &NoRoutines, blaze_own::testing::heap().alloc()).unwrap();
@@ -9248,14 +9288,14 @@ mod tests {
                 let Outcome::Returned(orig) =
                     eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
                 else {
-                    panic!("orig u8->u32 sum failed at n={len_val}");
+                    panic!("orig {src:?}->{dst:?} sum failed at n={len_val}");
                 };
                 let Outcome::Returned(got) =
                     eval::run_in(legalized.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
                 else {
-                    panic!("vec u8->u32 sum failed at n={len_val}");
+                    panic!("vec {src:?}->{dst:?} sum failed at n={len_val}");
                 };
-                assert_eq!(got.as_slice(), orig.as_slice(), "u8->u32 sum mismatch at n={len_val}");
+                assert_eq!(got.as_slice(), orig.as_slice(), "{src:?}->{dst:?} sum mismatch at n={len_val}");
             }
         }
 
