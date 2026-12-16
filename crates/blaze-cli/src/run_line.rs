@@ -834,6 +834,7 @@ impl Watch for ProgressSink<'_, '_> {
 /// progress cadence, and the first write failure.
 struct PlainBuildState {
     stage: Option<&'static str>,
+    check_reported: bool,
     stage_started_ms: u64,
     last_emit_ms: Option<u64>,
     stopped: bool,
@@ -880,6 +881,7 @@ impl<'l, 'a> PlainBuildSink<'l, 'a> {
                 "run.line.plain_build",
                 PlainBuildState {
                     stage: None,
+                    check_reported: false,
                     stage_started_ms: 0,
                     last_emit_ms: None,
                     stopped: false,
@@ -1020,6 +1022,7 @@ impl Watch for PlainBuildSink<'_, '_> {
         let mut state = self.state.lock();
         match step {
             Step::Began(stage) => {
+                state.check_reported = false;
                 let word = stage.word();
                 self.transition_stage(&mut state, word, now_ms);
                 self.telemetry.set_active(
@@ -1029,6 +1032,7 @@ impl Watch for PlainBuildSink<'_, '_> {
                 );
             }
             Step::Activity(act) => {
+                state.check_reported = false;
                 self.transition_stage(&mut state, act.verb, now_ms);
                 let workers = act.active.max(1);
                 if let Some((done, total)) = act.progress {
@@ -1047,16 +1051,25 @@ impl Watch for PlainBuildSink<'_, '_> {
                 self.maybe_emit_due(&mut state, now_ms);
             }
             Step::Dashboard(snap) => {
-                self.transition_stage(&mut state, snap.verb, now_ms);
+                // The check watcher keeps publishing while the coordinator saves the
+                // answer after reporting diagnostics. This is still the same check.
+                state.check_reported &= snap.verb == "checking";
+                let stage = if state.check_reported {
+                    "finalizing check"
+                } else {
+                    snap.verb
+                };
+                self.transition_stage(&mut state, stage, now_ms);
                 let workers = u32::from(snap.active_workers).max(1);
                 if snap.total > 0 {
                     self.telemetry.set_progress(u64::from(snap.done), u64::from(snap.total));
                 }
                 let phase = crate::code_pool::BuildPhase::from_stage_word(snap.verb);
-                self.telemetry.set_active(phase, workers, snap.verb);
+                self.telemetry.set_active(phase, workers, snap.top_root_cause().unwrap_or(stage));
                 self.maybe_emit_due(&mut state, now_ms);
             }
             Step::Progress { stage, done, total, .. } => {
+                state.check_reported = false;
                 self.transition_stage(&mut state, stage, now_ms);
                 self.telemetry.set_progress(u64::from(done), u64::from(total));
                 let phase = crate::code_pool::BuildPhase::from_stage_word(stage);
@@ -1065,6 +1078,9 @@ impl Watch for PlainBuildSink<'_, '_> {
             }
             Step::Says => {
                 self.maybe_finish_stage(&mut state, now_ms);
+                if state.stage == Some("checking") {
+                    state.check_reported = true;
+                }
                 state.stage = None;
                 self.telemetry.set_active(crate::code_pool::BuildPhase::Idle, 0, "");
             }
@@ -1708,6 +1724,43 @@ mod tests {
             stderr.contains("blaze build: finished checking in 5.0s\n"),
             "missing finished checking line: {stderr:?}"
         );
+    }
+
+    #[test]
+    fn plain_build_dashboard_after_diagnostics_reports_check_finalization() {
+        let io = Io::simulated(SimWorld::new(55, Limits::USUAL));
+        let cx = io.cx(Duration::from_secs(60), 1 << 20).expect("cx");
+        let err = io.need_err().expect("err");
+        let clock = io.need_clock().expect("clock");
+        let opts = LineOpts::new(&|_| None, &err, Choice::Auto, Command::Build, View::Person, false);
+        let mut snap = blaze_screen::DashboardSnapshot::EMPTY;
+        snap.verb = "checking";
+        snap.set_top_root_cause("saving answer");
+        watched_build(&cx, &err, &clock, opts, Some(Duration::from_secs(2)), false, |watch, bg| {
+            watch.see(Step::Began(blaze_screen::Stage::Checking));
+            clock.sleep(&cx, Duration::from_secs(3)).expect("check");
+            watch.see(Step::Says);
+            watch.see(Step::Says);
+            bg.see(Step::Dashboard(&snap));
+            clock.sleep(&cx, Duration::from_secs(2)).expect("save");
+            bg.see(Step::Dashboard(&snap));
+            watch.see(Step::Says);
+            snap.verb = "compiling";
+            bg.see(Step::Dashboard(&snap));
+            snap.verb = "checking";
+            bg.see(Step::Dashboard(&snap));
+            clock.sleep(&cx, Duration::from_secs(2)).expect("next check");
+            watch.see(Step::Began(blaze_screen::Stage::Crates));
+        })
+        .expect("watched_build ok");
+        let stderr = io
+            .script(|host| std::string::String::from_utf8_lossy(&host.err).into_owned())
+            .expect("sim host");
+        assert_eq!(stderr.matches("finished checking").count(), 2, "{stderr}");
+        assert!(stderr.contains("finished checking in 3.0s"), "{stderr}");
+        assert!(stderr.contains("finished checking in 2.0s"), "{stderr}");
+        assert_eq!(stderr.matches("finished finalizing check in 2.0s").count(), 1, "{stderr}");
+        assert!(stderr.contains("1c-stall: check/saving answer (2.0s)"), "{stderr}");
     }
 
     #[test]

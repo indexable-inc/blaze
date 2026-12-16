@@ -47,7 +47,7 @@ use blaze_typeck::ItemKey;
 
 use crate::front2::keys::MemberKind;
 use crate::front2::poly_canon::{OptTier, PolyShapeKey};
-use crate::front2::tables::head::{WANT_BYTES, VerifiedTextCache, VerifiedTextKey};
+use crate::front2::tables::head::{FrozenImportPlans, WANT_BYTES, VerifiedTextCache, VerifiedTextKey};
 use crate::front_words::{At, FnKind};
 
 /// Number of cache-line-padded shards per hot concurrent table. Power of two so shard selection is
@@ -693,8 +693,8 @@ impl SharedMemberIndex {
             }
             return;
         }
-        let Ok(name_at) = u32::try_from(self.names.len()) else { return };
-        let Ok(name_len) = u32::try_from(name.len()) else { return };
+        let name_at = u32::try_from(self.names.len()).expect("shared member name offset exceeds u32");
+        let name_len = u32::try_from(name.len()).expect("shared member name length exceeds u32");
         self.names.push_str(name);
         self.rows.insert(key, Some(SharedMemberRow { container, kind, name_at, name_len }));
     }
@@ -720,8 +720,8 @@ impl SharedMemberIndex {
     #[inline]
     fn name_of(&self, row: SharedMemberRow) -> &str {
         let start = row.name_at as usize;
-        let end = start.saturating_add(row.name_len as usize);
-        self.names.as_str().get(start..end).unwrap_or("")
+        let end = start + row.name_len as usize;
+        &self.names.as_str()[start..end]
     }
 }
 
@@ -873,9 +873,16 @@ impl Drop for HeadClaimGuard<'_> {
     }
 }
 
+/// Only the immutable winner for a full Want may populate its import plan.
+/// A backing read beyond the shard cap has bytes but no shared plan.
+pub(super) struct HeadHit<'a> {
+    pub(super) bytes: SharedBytes,
+    pub(super) imports: Option<&'a FrozenImportPlans>,
+}
+
 /// Outcome of [`SharedLazyFront::claim_head_guard_for`].
 pub(super) enum HeadGuardOutcome<'a> {
-    Hit(SharedBytes),
+    Hit(HeadHit<'a>),
     Claimed(HeadClaimGuard<'a>),
     TimedOut,
 }
@@ -980,6 +987,7 @@ pub struct SharedLazyFront {
     backing_heads: Option<BackingHeadsHandle>,
     backing_poly_code: Option<BackingPolyCodeHandle>,
     heads: ShardedMap<[u8; WANT_BYTES], SharedBytes>,
+    imports: FrozenImportPlans,
     heads_flight: ShardedSingleflight<[u8; WANT_BYTES]>,
     const_bits: ShardedMap<LibKey, (u128, Option<blaze_typeck::PNode>)>,
     pure_consts: ShardedMap<ItemKey, Arc<SharedDataRecord, SharedAlloc<'static>>>,
@@ -1039,6 +1047,7 @@ impl SharedLazyFront {
             backing_heads: None,
             backing_poly_code: None,
             heads: ShardedMap::new_in("lazy.shared.heads", max_heads, alloc),
+            imports: FrozenImportPlans::new(alloc),
             heads_flight: ShardedSingleflight::new_in("lazy.shared.heads.flight", "lazy.shared.heads.wait", alloc),
             const_bits: ShardedMap::new_in("lazy.shared.const_bits", max_const_bits, alloc),
             pure_consts: ShardedMap::new_in("lazy.shared.pure_consts", max_pure_consts, alloc),
@@ -1195,12 +1204,12 @@ impl SharedLazyFront {
 
     /// Before a claim only look at memory. The claim owns the wait and
     /// backing read, so a cold miss cannot do either twice.
-    pub(super) fn resident_head(&self, cell: crate::front2::heads::Want) -> Option<SharedBytes> {
+    pub(super) fn resident_head(&self, cell: crate::front2::heads::Want) -> Option<HeadHit<'_>> {
         let key = crate::front2::tables::head::want_bytes(cell);
         let shard = shard_of_want(&key);
         let hit = self.heads.get_cloned(shard, &key)?;
         self.counters.row(shard).head_hits.fetch_add(1, Ordering::Relaxed);
-        Some(hit)
+        Some(HeadHit { bytes: hit, imports: Some(&self.imports) })
     }
 
     fn probe_head(&self, key: &[u8; WANT_BYTES], cell: Option<crate::front2::heads::Want>) -> Option<SharedBytes> {
@@ -1210,7 +1219,7 @@ impl SharedLazyFront {
             self.heads.get_cloned(shard, key)
         });
         let bytes = probe.resolve(&row.head_singleflight_waits, &row.head_singleflight_hits, || {
-            self.load_backing_head(shard, key, cell?)
+            self.load_backing_head(shard, key, cell?).map(|hit| hit.bytes)
         });
         counted(bytes, &row.head_hits, &row.head_misses)
     }
@@ -1220,12 +1229,20 @@ impl SharedLazyFront {
         shard: usize,
         key: &[u8; WANT_BYTES],
         cell: crate::front2::heads::Want,
-    ) -> Option<SharedBytes> {
+    ) -> Option<HeadHit<'_>> {
         let bytes = self.backing_heads.as_ref()?.load_head(cell, self.alloc)?;
         let row = self.counters.row(shard);
-        count_put(self.heads.insert_if_absent(shard, *key, || Arc::clone(&bytes)), &row.head_puts);
         row.head_backing_hits.fetch_add(1, Ordering::Relaxed);
-        Some(bytes)
+        let inserted = self.heads.insert_if_absent(shard, *key, || Arc::clone(&bytes));
+        if count_put(inserted, &row.head_puts) {
+            return Some(HeadHit { bytes, imports: Some(&self.imports) });
+        }
+        // A sibling can publish during the backing read. Use its exact bytes
+        // even if the backing store serialized the same cell differently.
+        Some(match self.heads.get_cloned(shard, key) {
+            Some(winner) => HeadHit { bytes: winner, imports: Some(&self.imports) },
+            None => HeadHit { bytes, imports: None },
+        })
     }
 
     /// Acquires a RAII singleflight guard for frozen head `(cell, key)`, consulting
@@ -1243,21 +1260,25 @@ impl SharedLazyFront {
         }) {
             SingleflightClaim::Hit(bytes) => {
                 row.head_hits.fetch_add(1, Ordering::Relaxed);
-                HeadGuardOutcome::Hit(bytes)
+                HeadGuardOutcome::Hit(HeadHit { bytes, imports: Some(&self.imports) })
             }
             SingleflightClaim::WaitedHit(bytes) => {
                 row.head_singleflight_waits.fetch_add(1, Ordering::Relaxed);
                 row.head_singleflight_hits.fetch_add(1, Ordering::Relaxed);
                 row.head_hits.fetch_add(1, Ordering::Relaxed);
-                HeadGuardOutcome::Hit(bytes)
+                HeadGuardOutcome::Hit(HeadHit { bytes, imports: Some(&self.imports) })
             }
             SingleflightClaim::Claimed => {
                 let guard = HeadClaimGuard { shared: self, key: *key };
-                if let Some(bytes) = self.load_backing_head(shard, key, cell) {
-                    self.heads_flight.finish(shard, key);
+                if let Some(hit) = self.load_backing_head(shard, key, cell) {
+                    // Only a resident result can satisfy another worker's
+                    // lease. On a capped read the guard releases our own.
+                    if hit.imports.is_some() {
+                        self.heads_flight.finish(shard, key);
+                    }
                     row.head_hits.fetch_add(1, Ordering::Relaxed);
                     drop(guard);
-                    return HeadGuardOutcome::Hit(bytes);
+                    return HeadGuardOutcome::Hit(hit);
                 }
                 row.head_misses.fetch_add(1, Ordering::Relaxed);
                 HeadGuardOutcome::Claimed(guard)
@@ -1297,7 +1318,11 @@ impl SharedLazyFront {
             let buf = OwnVec::from_slice_in(bytes, alloc);
             Arc::new_in(buf, alloc)
         });
-        self.heads_flight.finish(shard, &key);
+        if inserted || self.heads.contains(shard, &key) {
+            self.heads_flight.finish(shard, &key);
+        } else {
+            self.heads_flight.abandon_owned(shard, &key);
+        }
         count_put(inserted, &self.counters.row(shard).head_puts)
     }
 
@@ -2539,7 +2564,7 @@ mod tests {
             alloc,
         );
         let backing_dyn: BackingHeadsHandle = Arc::clone(&backing) as BackingHeadsHandle;
-        let shared = SharedLazyFront::new_in(alloc).with_backing_heads(backing_dyn);
+        let shared = SharedLazyFront::new_in(alloc).with_backing_heads(backing_dyn.clone());
 
         // First lookup hits backing and populates the sharded in-memory map.
         let got1 = shared.get_head_want(target).expect("backing hit");
@@ -2551,14 +2576,17 @@ mod tests {
         assert_eq!(got2.as_slice(), b"BZFZ-stub-payload");
         assert_eq!(backing.loads.load(Ordering::SeqCst), 1);
         let key = want_bytes(target);
-        assert!(matches!(shared.claim_head_guard_for(target, &key), HeadGuardOutcome::Hit(_)));
+        let HeadGuardOutcome::Hit(hit) = shared.claim_head_guard_for(target, &key) else {
+            panic!("expected a resident head");
+        };
+        let plans = hit.imports.expect("resident import plans");
+        assert!(Arc::ptr_eq(&hit.bytes, &got1));
         assert_eq!(backing.loads.load(Ordering::SeqCst), 1);
 
         // Missing cell probes backing once and returns Claimed guard.
         let miss_key = want_bytes(missing);
-        let guard = match shared.claim_head_guard_for(missing, &miss_key) {
-            HeadGuardOutcome::Claimed(g) => g,
-            _ => panic!("expected Claimed for missing cell"),
+        let HeadGuardOutcome::Claimed(guard) = shared.claim_head_guard_for(missing, &miss_key) else {
+            panic!("expected Claimed for missing cell");
         };
         drop(guard);
         assert_eq!(backing.loads.load(Ordering::SeqCst), 2);
@@ -2568,6 +2596,37 @@ mod tests {
         assert_eq!(stats.head_hits, 3);
         assert_eq!(stats.head_misses, 1);
         assert_eq!(stats.head_puts, 1);
+
+        let resident = shared.resident_head(target).expect("resident after claim");
+        assert!(core::ptr::eq(plans, resident.imports.expect("resident plans")));
+        let capped = SharedLazyFront::with_caps_in(alloc, 0, 1, 1, 1, 1).with_backing_heads(backing_dyn.clone());
+        let HeadGuardOutcome::Hit(uncached) = capped.claim_head_guard_for(target, &key) else {
+            panic!("backing read should succeed even when the shard is full");
+        };
+        assert!(uncached.imports.is_none());
+        assert_eq!(uncached.bytes.as_slice(), got1.as_slice());
+        assert!(capped.resident_head(target).is_none());
+        // A late publisher whose lease expired cannot release the new
+        // owner's claim when the cap prevented publication.
+        assert!(matches!(capped.claim_or_wait_head(&key, Duration::ZERO), SingleflightClaim::Claimed));
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert!(!capped.put_head(key, b"late")));
+        });
+        let flight = &capped.heads_flight.shards[shard_of_want(&key) & (SHARDS - 1)].0;
+        assert_eq!(flight.state.lock().get(&key).map(|entry| entry.owner), Some(current_thread_id()));
+        capped.abandon_head_claim(&key);
+
+        // Model a sibling publishing between a cold probe and the backing
+        // read finishing. Only the winner may supply bytes for this plan.
+        let race = SharedLazyFront::new_in(alloc).with_backing_heads(backing_dyn);
+        assert!(race.put_head(key, b"winner"));
+        let late = race.load_backing_head(shard_of_want(&key), &key, target).expect("late read");
+        let winner = race.resident_head(target).expect("published head");
+        assert!(Arc::ptr_eq(&late.bytes, &winner.bytes));
+        assert_eq!(late.bytes.as_slice(), b"winner");
+        let race_plans = late.imports.expect("winner's plans");
+        assert!(core::ptr::eq(race_plans, winner.imports.expect("resident plans")));
+        assert!(!core::ptr::eq(race_plans, plans), "separate commands cannot share plans");
     }
 
     #[test]

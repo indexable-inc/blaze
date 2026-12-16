@@ -18,6 +18,48 @@ use crate::front2::inline_for::SpecRow;
 
 type Filled<'n, R> = Result<Option<(R, Checked<'static>, Vec<ItemKey, Alloc<'n>>)>, LazyRefusal>;
 
+#[derive(Default)]
+struct BodyNeeds {
+    coroutine: bool,
+    index: bool,
+    format: bool,
+}
+
+impl BodyNeeds {
+    fn of(exprs: &[tc::Expr]) -> Self {
+        let mut needs = Self::default();
+        for expr in exprs {
+            needs.coroutine |= matches!(expr, tc::Expr::AsyncBlock { .. } | tc::Expr::Closure { is_async: true, .. });
+            needs.index |= matches!(expr, tc::Expr::Index { .. });
+            needs.format |= matches!(expr, tc::Expr::FormatArgs { .. });
+        }
+        needs
+    }
+}
+
+// Binding is per (caller, callee), independent of the number of call sites.
+// Retain first occurrences in seam order, without changing row creation order.
+fn binding_order(callees: &mut Vec<ItemKey, Alloc<'_>>, values: usize, alloc: Alloc<'_>) {
+    callees.rotate_left(values);
+    if callees.len() <= 1 {
+        return;
+    }
+    if callees.len() <= 8 {
+        let mut kept = 0;
+        for i in 0..callees.len() {
+            let k = callees[i];
+            if !callees[..kept].contains(&k) {
+                callees[kept] = k;
+                kept += 1;
+            }
+        }
+        callees.truncate(kept);
+    } else {
+        let mut seen = Map::new_in(alloc);
+        callees.retain(|&k| seen.insert(k, ()).is_none());
+    }
+}
+
 /// A static made for record verification or emission.
 pub enum StaticMade<'a> {
     /// An evaluated initializer and the kind used to emit it.
@@ -230,52 +272,71 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 consts.extend(world.consts(id));
             }
         }
+        use blaze_core::wait::Clock as _;
+        let clock = self.clock;
+        let now = || clock.map_or(0, |c| u64::try_from(c.now().as_nanos()).unwrap_or(u64::MAX));
+        let start = now();
         self.adt_rows(adts)?;
+        let heads_start = now();
+        let mut opaque_ns = 0u64;
         for &callee in &callees {
             self.callee_row(callee)?;
         }
         for head in heads {
             match head {
                 Head::Opaque(k) => {
+                    let before = now();
                     self.ensure_opaque(k)?;
+                    opaque_ns += now().saturating_sub(before);
                 }
                 Head::Callee(k) => {
                     self.callee_row(k)?;
                 }
             }
         }
-        self.async_rows(&made)?;
+        let lang_start = now();
+        let needs = BodyNeeds::of(&made.typeck.exprs);
+        if needs.coroutine {
+            self.async_rows()?;
+        }
         self.closure_rows(checked)?;
-        self.deref_and_index_rows(&made, checked)?;
-        self.fmt_rows(&made, fmt_owner, function)?;
+        self.deref_and_index_rows(needs.index, checked)?;
+        if needs.format {
+            self.fmt_rows(&made, fmt_owner, function)?;
+        }
         // Again after the callees' and async items' heads: their types name ADTs too (the
         // rounds over the store's table pick them up; nothing missing is nothing made).
+        let close_start = now();
         self.adt_rows(Vec::new_in(self.alloc))?;
-        use blaze_core::wait::Clock as _;
+        let data_start = now();
+        self.last_check_timings.fact_adts_ns = heads_start.saturating_sub(start) + data_start.saturating_sub(close_start);
+        self.last_check_timings.fact_heads_ns = lang_start.saturating_sub(heads_start);
+        self.last_check_timings.fact_opaque_ns = opaque_ns;
+        self.last_check_timings.fact_lang_ns = close_start.saturating_sub(lang_start);
+        let mut objects_start = data_start;
         if !consts.is_empty() {
-            let start = self.clock.map(|c| c.now());
             self.body_consts(fmt_owner, consts)?;
-            if let (Some(c), Some(from)) = (self.clock, start) {
-                self.last_check_timings.fact_consts_ns = u64::try_from(c.now().saturating_sub(from).as_nanos()).unwrap_or(u64::MAX);
-            }
+            objects_start = now();
+            self.last_check_timings.fact_consts_ns = objects_start.saturating_sub(data_start);
         }
         if !statics.is_empty() {
-            let start = self.clock.map(|c| c.now());
+            let before = objects_start;
             self.body_statics(fmt_owner, function, statics)?;
-            if let (Some(c), Some(from)) = (self.clock, start) {
-                self.last_check_timings.fact_statics_ns = u64::try_from(c.now().saturating_sub(from).as_nanos()).unwrap_or(u64::MAX);
-            }
+            objects_start = now();
+            self.last_check_timings.fact_statics_ns = objects_start.saturating_sub(before);
         }
         self.body_objects(objects, function)?;
+        self.last_check_timings.fact_objects_ns = now().saturating_sub(objects_start);
         // Its async blocks' state recipes (coroutine_recipes.rs, as `Front2Program::make_from`
         // makes them), AFTER its callees' heads are in the store: the lowering relates a call
         // through its callee's signature (an `async fn` called with an `.await`, its future's
         // lifetimes), and with no head there the call is refused `ElisionAmbiguous`. A body
         // with no async block asks nothing.
-        self.body_recipes(&made, checked, function)?;
+        if needs.coroutine {
+            self.body_recipes(&made, checked, function)?;
+        }
         self.keep_body(i, made, function)?;
-        // Preserve the seam's binding order (calls before values) without a second scan.
-        callees.rotate_left(values);
+        binding_order(&mut callees, values, self.store.work_alloc());
         Ok(callees)
     }
 
@@ -470,26 +531,31 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         if self.store.made(want) {
             return Ok(());
         }
-        // `MemberFn` and `Members` require their container head (and for trait impls, the trait's
-        // head + members) to be filed in `self.store` before any frozen-head hit returns `Ok(())`;
-        // otherwise `lower_member` -> `own_trait::of_member` fails with `BodyError::NoHead(container)`.
-        match want {
-            Want::MemberFn(container, _) => {
+        // An impl method's container is a separate cell. A trait's head and
+        // members share ONE cell. Claim it once and let Store::step request
+        // its head on a cold lowering, keeping the claim through publication.
+        let mut local_impl = None;
+        if let Want::MemberFn(container, _) = want {
+            // A local check can have made the impl without publishing it.
+            if self.store.made(Want::Impl(container)) {
+                local_impl = Some(container);
+            } else {
                 self.make_want(Want::Impl(container), checker_of(container), asker)?;
-                if let Some(imp) = self.store.impls.get(&checker_of(container))
-                    && let Some(trait_) = imp.trait_
-                    && let Some(lib) = self.front.keys.library_in(self.front.names, trait_)
-                {
-                    self.make_want(Want::Head(lib), trait_, asker)?;
-                    self.make_want(Want::Members(lib), trait_, asker)?;
-                }
             }
-            Want::Members(container) => self.make_want(Want::Head(container), checker_of(container), asker)?,
-            _ => {}
+            if let Some(imp) = self.store.impls.get(&checker_of(container))
+                && let Some(trait_) = imp.trait_
+                && let Some(lib) = self.front.keys.library_in(self.front.names, trait_)
+            {
+                self.make_want(Want::Members(lib), trait_, asker)?;
+            }
+            if self.store.made(want) {
+                return Ok(());
+            }
         }
-        if self.store.made(want) {
-            return Ok(());
-        }
+        let shared_failed = |program: &Self, action: &str, need: Want, error: SeedError| LazyRefusal::Head {
+            item: program.refused_shown(item),
+            why: format!("{asker} (lazy/fill.rs) asked {want:?}: {action} {need:?}: {error}").into_boxed_str(),
+        };
         let shared = self.shared();
         let mut _head_guard = None;
         if let Some(ref shared) = shared {
@@ -505,10 +571,10 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             {
                 let key = crate::front2::tables::head::want_bytes(cell);
                 match shared.claim_head_guard_for(cell, &key) {
-                    super::shared::HeadGuardOutcome::Hit(bytes) => {
-                        if super::file_shared_cell(self.front.names, cell, bytes.as_slice(), &self.store, &self.front.keys, import_cache, alloc)
-                            && self.store.made(want)
-                        {
+                    super::shared::HeadGuardOutcome::Hit(hit) => {
+                        super::file_shared_cell(self.front.names, cell, &hit, &self.store, &self.front.keys, import_cache, alloc)
+                            .map_err(|error| shared_failed(self, "importing", cell, error))?;
+                        if self.store.made(want) {
                             return Ok(());
                         }
                     }
@@ -522,7 +588,36 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         let mut lens = 0u32;
         loop {
             let names = self.front.names;
-            match self.store.ensure(names, &mut self.front.keys, want) {
+            let ensured = if let Some(ref shared) = shared {
+                let cache = self.shared_import_cache.borrow();
+                let cache = cache.as_ref().expect("shared head lookup initialized the import cache");
+                let alloc = self.store.tys.alloc();
+                let mut failed = None;
+                let result = self.store.ensure_seeded(names, &mut self.front.keys, want, &mut |_| {}, &mut |store, keys, need| {
+                    use crate::front2::heads::{SeedFailed, Seeded};
+                    // A parked head may ask for just its supertraits even
+                    // though made(Head) is true. Leave that phase to step.
+                    // Never wait on another claim while holding this one.
+                    if store.made(need) || need.key() == want.key() {
+                        return Ok(Seeded::Lower);
+                    }
+                    match super::try_import_need_from_shared(names, shared, store, keys, need, cache, alloc) {
+                        Ok(true) => Ok(Seeded::Filed),
+                        Ok(false) => Ok(Seeded::Lower),
+                        Err(error) => {
+                            failed = Some((need, error));
+                            Err(SeedFailed)
+                        }
+                    }
+                });
+                if let Some((need, error)) = failed {
+                    return Err(shared_failed(self, "importing", need, error));
+                }
+                result
+            } else {
+                self.store.ensure(names, &mut self.front.keys, want)
+            };
+            match ensured {
                 Err(error) if lens < MOST_ADT_LENS && error.need_const().is_some() => {
                     let c = error.need_const().expect("matched a missing constant");
                     lens += 1;
@@ -559,10 +654,13 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 Ok(()) => {
                     if let Some(ref shared) = shared {
                         let alloc = self.store.tys.alloc();
-                        if let Want::MemberFn(container, _) = want {
-                            super::publish_cell_to_shared(names, shared, &mut self.store, &self.front.keys, Want::Head(container), alloc);
+                        if let Some(container) = local_impl {
+                            let parent = Want::Impl(container);
+                            super::publish_cell_to_shared(names, shared, &mut self.store, &self.front.keys, parent, alloc)
+                                .map_err(|error| shared_failed(self, "publishing", parent, error))?;
                         }
-                        super::publish_cell_to_shared(names, shared, &mut self.store, &self.front.keys, want, alloc);
+                        super::publish_cell_to_shared(names, shared, &mut self.store, &self.front.keys, want, alloc)
+                            .map_err(|error| shared_failed(self, "publishing", want, error))?;
                     }
                     return Ok(());
                 }
@@ -1116,10 +1214,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// checked later or never). A library without such an item files nothing here: the
     /// builder refuses the async block naming `Adts::async_items`. Rows their fields name are
     /// made by `adt_rows` after this.
-    fn async_rows(&mut self, made: &crate::front2::body::Body<'_>) -> Result<(), LazyRefusal> {
-        if !made.typeck.exprs.iter().any(|e| matches!(e, tc::Expr::AsyncBlock { .. } | tc::Expr::Closure { is_async: true, .. })) {
-            return Ok(());
-        }
+    fn async_rows(&mut self) -> Result<(), LazyRefusal> {
         for name in ["Poll", "pin"] {
             let Some(lib) = self.front.index.lang(name) else { continue };
             let k = crate::front2::keys::checker_of(lib);
@@ -1207,7 +1302,8 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                         }
                     }
                 }
-                _ => {}
+                tc::SigFrom::Clause { output_trait: None, .. } | tc::SigFrom::Written
+                | tc::SigFrom::Inferred | tc::SigFrom::Object | tc::SigFrom::FnPtr => {}
             }
         }
         Ok(())
@@ -1217,18 +1313,22 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// are filed upfront whenever `checked` / `made` performs overloaded deref adjustments or
     /// index expressions (which the builder calls via `Adts::deref_fn` / `Adts::index_fn` without
     /// them appearing in `checked.callees`), so cold cached-`Typed` runs always have their ABI.
-    fn deref_and_index_rows(&mut self, made: &crate::front2::body::Body<'_>, checked: &Checked<'static>) -> Result<(), LazyRefusal> {
+    fn deref_and_index_rows(&mut self, need_index: bool, checked: &Checked<'static>) -> Result<(), LazyRefusal> {
         let mut need_deref = false;
         let mut need_deref_mut = false;
         for adj in checked.adjusts.column::<1>() {
             match adj {
                 tc::AdjustKind::Deref { overloaded: Some(tc::Mutbl::Not) } => need_deref = true,
                 tc::AdjustKind::Deref { overloaded: Some(tc::Mutbl::Mut) } => need_deref_mut = true,
-                _ => {}
+                tc::AdjustKind::Deref { overloaded: None } | tc::AdjustKind::NeverToAny
+                | tc::AdjustKind::Borrow { .. } | tc::AdjustKind::ReifyFnPointer
+                | tc::AdjustKind::ClosureFnPointer | tc::AdjustKind::UnsafeFnPointer
+                | tc::AdjustKind::MutToConstPointer | tc::AdjustKind::Unsize
+                | tc::AdjustKind::UnionInject { .. } | tc::AdjustKind::UnionWiden
+                | tc::AdjustKind::RecordProject | tc::AdjustKind::UniformityWiden => {}
             }
         }
         let need_index_mut = !checked.index_mut.is_empty();
-        let need_index = made.typeck.exprs.iter().any(|e| matches!(e, tc::Expr::Index { .. }));
         for (needed, lang_name, method_name) in [
             (need_deref, "deref", "deref"),
             (need_deref_mut, "deref_mut", "deref_mut"),
@@ -1704,5 +1804,87 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         let body = again(made)?;
         self.refork = Some(tys);
         Ok(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expression_needs_distinguish_async_closures_and_indexing() {
+        use tc::{Expr, ExprId, List};
+        let closure = |is_async| Expr::Closure {
+            params: List::EMPTY, param_tys: List::EMPTY, ret: None,
+            body: ExprId(0), is_async, is_move: false,
+        };
+        let plain = BodyNeeds::of(&[Expr::Missing, closure(false)]);
+        assert!(!plain.coroutine && !plain.index && !plain.format);
+        let indexed = BodyNeeds::of(&[Expr::Index { base: ExprId(0), index: ExprId(1) }]);
+        assert!(indexed.index && !indexed.coroutine && !indexed.format);
+        let asynchronous = BodyNeeds::of(&[closure(true)]);
+        assert!(asynchronous.coroutine && !asynchronous.format && !asynchronous.index);
+        let format = Expr::FormatArgs { args: List::EMPTY, uses: List::EMPTY };
+        let formatted = BodyNeeds::of(core::slice::from_ref(&format));
+        assert!(formatted.format && !formatted.coroutine && !formatted.index);
+        let both = BodyNeeds::of(&[closure(true), format]);
+        assert!(both.coroutine && both.format && !both.index);
+        assert!(BodyNeeds::of(&[Expr::AsyncBlock { body: ExprId(0), capture: tc::Capture::Ref }]).coroutine);
+    }
+
+    #[test]
+    fn bind_once_in_call_then_value_order() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let [a, b, c, d] = [1, 2, 3, 4].map(ItemKey);
+        for repetitions in [1, 64] {
+            let mut edges = Vec::new_in(alloc);
+            edges.extend_from_slice(&[a, b, c, a]);
+            for _ in 0..repetitions {
+                edges.extend_from_slice(&[c, d, b, c]);
+            }
+            binding_order(&mut edges, 4, alloc);
+            assert_eq!(edges.as_slice(), &[c, d, b, a]);
+        }
+    }
+
+    #[test]
+    fn cold_trait_claim_covers_its_head_and_reuses_resident_signature_dependencies() {
+        use crate::front2::tables::head_tests::{a, cells, world_of};
+        let (names, _, frame) = world_of("#![no_std]\npub type Output = u32; pub trait Show { fn show(&self) -> Output; }");
+        let wants = cells(names);
+        let alias = wants.iter().copied().find(|w| matches!(w, Want::Head(_))).expect("Output");
+        let members = wants.iter().copied().find(|w| matches!(w, Want::Members(_))).expect("Show");
+        let alloc = blaze_own::testing::heap().shared();
+        let worker = |shared: &SharedLazyFrontHandle| {
+            let p = LazyProgram::from_records(names, frame, &[0, 1], None, a()).expect("lazy worker");
+            p.attach_shared(shared);
+            p
+        };
+        // A bad alias must be refused both as the root and as a nested need.
+        let corrupt = SharedLazyFrontHandle::new_in(SharedLazyFront::new_in(alloc), alloc);
+        assert!(corrupt.put_head(want_bytes(alias), b"truncated"));
+        for root in [alias, members] {
+            let mut reader = worker(&corrupt);
+            let failure = reader.make_want(root, checker_of(root.key()), "bad alias").expect_err("corrupt frozen alias");
+            assert!(matches!(failure, LazyRefusal::Head { why, .. } if why.contains("importing") && why.contains("header")));
+            assert!(!reader.store.made(root));
+        }
+        let shared = SharedLazyFrontHandle::new_in(SharedLazyFront::new_in(alloc), alloc);
+        let mut producer = worker(&shared);
+        producer.make_want(alias, checker_of(alias.key()), "test alias").expect("publish alias");
+        let before = shared.stats();
+        let mut cold = worker(&shared);
+        let key = checker_of(members.key());
+        cold.make_want(members, key, "test trait").expect("lower trait");
+        assert!(cold.store.made(alias));
+        assert!(cold.store.made(Want::Head(members.key())) && cold.store.made(members));
+        let after = shared.stats();
+        assert_eq!(after.head_misses - before.head_misses, 1);
+        assert!(after.head_hits > before.head_hits);
+        let mut warm = worker(&shared);
+        warm.make_want(members, key, "test trait").expect("import trait");
+        assert!(warm.store.made(Want::Head(members.key())) && warm.store.made(members));
+        assert_eq!(warm.store.lowered, 0);
+        assert!(warm.front.keys.filed_member(key, MemberKind::Fn, "show").is_some());
     }
 }

@@ -30,32 +30,37 @@ struct Reverse<A: Allocator> {
 }
 
 impl<A: Allocator + Copy> Reverse<A> {
-    fn new_in(alloc: A) -> Self {
-        Self { rows: Vec::new_in(alloc), by_key: HashMap::new_in(alloc) }
-    }
-
-    fn push(&mut self, owner: Owner) -> u32 {
-        let at = u32::try_from(self.rows.len()).expect("opaque owner index exceeds u32");
-        self.rows.push(owner);
-        at
-    }
-
-    fn add(&mut self, owner: Owner) {
-        let key = match owner {
-            Owner::Free(lib) | Owner::Alias(lib) => checker_of(lib),
-            Owner::Member(key) => key,
-            Owner::Twin(_) => unreachable!("twins are indexed with their member"),
-        };
-        let at = self.push(owner);
-        let twin = matches!(owner, Owner::Member(_)).then(|| self.push(Owner::Twin(key)));
-        // The same four ordinals as the cold search, in the same order.
-        for index in 0..4 {
-            let source = opaque_key(key, index);
-            self.by_key.entry(source.0 as u64).or_insert(at);
-            if let Some(twin) = twin {
-                self.by_key.entry(default_key(source).0 as u64).or_insert(twin);
+    fn new_in(rows: Vec<Owner, A>, alloc: A) -> Self {
+        // Four ordinals per owner, including a separate row for each twin.
+        let last = rows.len().saturating_sub(1);
+        assert!(u32::try_from(last).is_ok(), "opaque owner index exceeds u32");
+        let capacity = rows.len().checked_mul(4).expect("opaque ordinal capacity exceeds usize");
+        let mut index = Self { by_key: HashMap::with_capacity_in(capacity, alloc), rows };
+        for (at, &owner) in index.rows.iter().enumerate() {
+            let key = match owner {
+                Owner::Free(lib) | Owner::Alias(lib) => checker_of(lib),
+                Owner::Member(key) => key,
+                Owner::Twin(_) => continue,
+            };
+            let at = u32::try_from(at).expect("opaque owner index exceeds u32");
+            for ordinal in 0..4 {
+                let source = opaque_key(key, ordinal);
+                index.by_key.entry(source.0 as u64).or_insert(at);
+                if let Owner::Member(_) = owner {
+                    index.by_key.entry(default_key(source).0 as u64).or_insert(at + 1);
+                }
             }
         }
+        index
+    }
+
+    fn members(alloc: A, list: impl FnOnce(&mut dyn FnMut(ItemKey))) -> Self {
+        let mut rows = Vec::new_in(alloc);
+        list(&mut |key| {
+            rows.push(Owner::Member(key));
+            rows.push(Owner::Twin(key));
+        });
+        Self::new_in(rows, alloc)
     }
 
     fn get(&self, opaque: ItemKey) -> Option<Owner> {
@@ -82,12 +87,12 @@ impl<A: Allocator + Copy> Catalog<A> {
         let free = if let Some(free) = self.free.get() {
             free
         } else {
-            let mut index = Reverse::new_in(alloc);
+            let mut rows = Vec::new_in(alloc);
             let complete = program.front.names.each_item_kind(krate, &mut |lib, kind, _ctor| {
                 if kind == blaze_surface::ItemKind::Function {
-                    index.add(Owner::Free(lib));
+                    rows.push(Owner::Free(lib));
                 } else if kind == blaze_surface::ItemKind::TypeAlias {
-                    index.add(Owner::Alias(lib));
+                    rows.push(Owner::Alias(lib));
                 }
             });
             if !complete || program.names_failed() {
@@ -96,7 +101,8 @@ impl<A: Allocator + Copy> Catalog<A> {
                     item: format!("crate {krate} (opaque owner of {:032x})", opaque.0).into_boxed_str(),
                 });
             }
-            self.free.get_or_init(|| index)
+            // Only the winner hashes the four ordinals of every item.
+            self.free.get_or_init(|| Reverse::new_in(rows, alloc))
         };
         if let Some(hit) = free.get(opaque) {
             return Ok(Some(hit));
@@ -110,21 +116,19 @@ impl<A: Allocator + Copy> Catalog<A> {
         if shared.is_none() {
             program.member_index(krate)?;
         }
-        let members = self.members.get_or_init(|| {
-            let mut index = Reverse::new_in(alloc);
+        let members = self.members.get_or_init(|| Reverse::members(alloc, |add| {
             if let Some(ix) = shared {
-                ix.each_member_fn(|key| index.add(Owner::Member(key)));
+                ix.each_member_fn(add);
             } else {
                 let rows = program.member_rows.borrow();
                 let ix = rows.get(&krate).expect("member_index just filed the crate");
                 for (&key, row) in ix.rows.iter() {
                     if row.as_ref().is_some_and(|r| r.kind == MemberKind::Fn) {
-                        index.add(Owner::Member(key));
+                        add(key);
                     }
                 }
             }
-            index
-        });
+        }));
         Ok(members.get(opaque))
     }
 }
@@ -192,13 +196,25 @@ fn same_crate_opaque_queries_share_one_reverse_index() {
     let second = shared.opaque_catalog(krate);
     let prefix = u128::from(u64::from_be_bytes([0x42; 8])) << 64;
     let members = [ItemKey(prefix | 23), ItemKey(prefix | 47)];
-    let build = || {
-        let mut index = Reverse::new_in(alloc);
+    let function = LibKey(ContentId([0x42; 32]));
+    let mut alias = function;
+    alias.0.0[15] = 3;
+    let mut rows = Vec::new_in(alloc);
+    rows.push(Owner::Free(function));
+    rows.push(Owner::Alias(alias));
+    let free = first.free.get_or_init(|| Reverse::new_in(rows, alloc));
+    let reused = second.free.get_or_init(|| panic!("rebuilt the free item index"));
+    assert!(core::ptr::eq(free, reused));
+    for ordinal in 0..4 {
+        assert_eq!(free.get(opaque_key(checker_of(function), ordinal)), Some(Owner::Free(function)));
+        assert_eq!(free.get(opaque_key(checker_of(alias), ordinal)), Some(Owner::Alias(alias)));
+    }
+    assert!(first.members.get().is_none());
+    let build = || Reverse::members(alloc, |add| {
         for member in members {
-            index.add(Owner::Member(member));
+            add(member);
         }
-        index
-    };
+    });
     let cold = first.members.get_or_init(build);
     let hot = second.members.get_or_init(|| panic!("rescanned the same crate"));
     assert!(core::ptr::eq(cold, hot));

@@ -965,6 +965,12 @@ pub struct LowerBreakdown {
     pub type_record_count: u64,
     pub type_record_peak: Option<TypeRecordPeak>,
     pub table_facts: core::time::Duration,
+    pub fact_adts: core::time::Duration,
+    pub fact_heads: core::time::Duration,
+    /// Included in fact_heads.
+    pub fact_opaque: core::time::Duration,
+    pub fact_lang: core::time::Duration,
+    pub fact_objects: core::time::Duration,
     pub fact_consts: core::time::Duration,
     pub fact_statics: core::time::Duration,
     pub consts: core::time::Duration,
@@ -993,6 +999,11 @@ impl LowerBreakdown {
             }
         }
         self.table_facts += core::time::Duration::from_nanos(t.table_facts_ns);
+        self.fact_adts += core::time::Duration::from_nanos(t.fact_adts_ns);
+        self.fact_heads += core::time::Duration::from_nanos(t.fact_heads_ns);
+        self.fact_opaque += core::time::Duration::from_nanos(t.fact_opaque_ns);
+        self.fact_lang += core::time::Duration::from_nanos(t.fact_lang_ns);
+        self.fact_objects += core::time::Duration::from_nanos(t.fact_objects_ns);
         self.fact_consts += core::time::Duration::from_nanos(t.fact_consts_ns);
         self.fact_statics += core::time::Duration::from_nanos(t.fact_statics_ns);
     }
@@ -1066,8 +1077,10 @@ impl core::fmt::Display for MakeSizes {
             let b = self.lower_breakdown;
             write!(
                 f,
-                " [lower: open_names {:?}, lower_body {:?}, type_record {:?}, table_facts {:?}, consts {:?}, coro_lay {:?}, resolve_refs {:?}]",
-                b.open_names, b.lower_body, b.type_record, b.table_facts, b.consts, b.coro_lay, b.resolve_refs,
+                " [lower: open_names {:?}, lower_body {:?}, type_record {:?}, table_facts {:?} (adts {:?}, heads {:?} including opaque {:?}, lang {:?}, objects {:?}, consts {:?}, statics {:?}), consts {:?}, coro_lay {:?}, resolve_refs {:?}]",
+                b.open_names, b.lower_body, b.type_record, b.table_facts,
+                b.fact_adts, b.fact_heads, b.fact_opaque, b.fact_lang, b.fact_objects, b.fact_consts, b.fact_statics,
+                b.consts, b.coro_lay, b.resolve_refs,
             )?;
         }
         Ok(())
@@ -10207,6 +10220,28 @@ mod ask_progress_tests {
     use blaze_typeck::{Checked, List, Mutbl, PNode, PTy, PTys, PortableTys};
 
     const TEST_ISA: Isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs };
+
+    #[test]
+    fn table_facts_accumulate_without_double_counting_nested_opaque_work() {
+        let mut times = super::LowerBreakdown::default();
+        for owner in [ItemKey(1), ItemKey(2)] {
+            times.add_check(owner, crate::seam::CheckTimings {
+                table_facts_ns: 32,
+                fact_adts_ns: 5,
+                fact_heads_ns: 12,
+                fact_opaque_ns: 8,
+                fact_lang_ns: 3,
+                fact_objects_ns: 7,
+                ..crate::seam::CheckTimings::default()
+            });
+        }
+        assert_eq!(times.table_facts.as_nanos(), 64);
+        assert_eq!(times.fact_adts.as_nanos(), 10);
+        assert_eq!(times.fact_heads.as_nanos(), 24);
+        assert_eq!(times.fact_opaque.as_nanos(), 16);
+        assert_eq!(times.fact_lang.as_nanos(), 6);
+        assert_eq!(times.fact_objects.as_nanos(), 14);
+    }
 
     #[test]
     fn type_record_peak_tracks_the_slowest_owner_and_excludes_declarations() {

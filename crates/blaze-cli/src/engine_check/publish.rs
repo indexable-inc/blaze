@@ -116,7 +116,7 @@ impl<'m> Standing<'_, 'm> {
     }
 }
 
-/// Ready saves carry the preceding beside indexes. If the overlay did not
+/// Paged saves carry the preceding beside indexes. If the overlay did not
 /// touch this partition (including removals), retain it without reading any
 /// task pages, reconstructing the manifest or copying shard payloads.
 pub(super) fn unchanged<'a>(

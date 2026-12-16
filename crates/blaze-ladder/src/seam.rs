@@ -154,6 +154,13 @@ pub struct CheckTimings {
     /// Owner and dependency heads, constants, statics, object and coroutine
     /// facts, and the lowering retained for future instances of this owner.
     pub table_facts_ns: u64,
+    /// Both ADT closure passes. Head filling includes opaque owner resolution.
+    pub fact_adts_ns: u64,
+    pub fact_heads_ns: u64,
+    pub fact_opaque_ns: u64,
+    /// Coroutine, closure, operator and formatting heads, then object tables.
+    pub fact_lang_ns: u64,
+    pub fact_objects_ns: u64,
     /// Subsets of table_facts_ns spent locating and evaluating data dependencies.
     pub fact_consts_ns: u64,
     pub fact_statics_ns: u64,
