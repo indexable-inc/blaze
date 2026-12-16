@@ -432,3 +432,309 @@ fn a_function_with_no_slots_takes_the_fast_path() {
         Outcome::<TestHeap>::Returned(vals![Val::Int(42)])
     );
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Escape {
+    Exit,
+    SharedExit,
+    Body,
+    UnwrittenOnZeroTrips,
+}
+
+/// The validator uses run_in, which cannot follow calls. Inline the observer on both
+/// sides only *after* SROA has seen the real escaping call.
+fn observe_sum(func: &Func<TestHeap>) -> Func<TestHeap> {
+    use crate::{
+        body::{Bodies, BodyId},
+        inline::{TRIVIAL, inline_trivial},
+    };
+
+    struct Reader(Func<TestHeap>);
+    impl Bodies for Reader {
+        fn callee(&self, from: BodyId, reference: crate::func::RefId) -> Option<(BodyId, crate::View<'_>)> {
+            (from == BodyId([0; 32]) && reference.0 == 0).then(|| (BodyId([1; 32]), self.0.view()))
+        }
+    }
+
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let ptr = b.param(Ty::PTR);
+    let sum = b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::default());
+    b.ret(&[sum]);
+    let reader = Reader(b.finish_checked().expect("reader builds"));
+    let out = inline_trivial(func.view(), BodyId([0; 32]), &reader, TRIVIAL, TestHeap).expect("reader inlines");
+    assert_eq!(count(&out.func, Op::Call), 0);
+    out.func
+}
+
+fn accumulator(escape: Escape) -> (Func<TestHeap>, Block) {
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let read = b.reference(crate::func::RefKind::Func, 0);
+    let read_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+    let [entry, header, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+    b.begin(entry);
+    let x = b.param(Ty::I64);
+    let zero = b.iconst(Ty::I64, 0);
+    let one = b.iconst(Ty::I64, 1);
+    let mask = b.iconst(Ty::I64, 3);
+    let limit = b.binary(Op::And, Flags::NONE, x, mask);
+    let slot = b.slot(8, 3, SlotKind::Named);
+    let ptr = b.slot_addr(slot);
+    if escape != Escape::UnwrittenOnZeroTrips {
+        b.store(Flags::NONE, x, ptr, 0, MemAttrs::default());
+    }
+    if escape == Escape::SharedExit {
+        let skip = b.icmp(IntCond::Slt, x, zero);
+        b.br(Flags::NONE, skip, (exit, &[one]), (header, &[zero]));
+    } else {
+        b.jump((header, &[zero]));
+    }
+    b.begin(header);
+    let i = b.param(Ty::I64);
+    let more = b.icmp(IntCond::Slt, i, limit);
+    b.br(Flags::NONE, more, (body, &[]), (exit, &[i]));
+    b.begin(body);
+    let sum = if escape == Escape::UnwrittenOnZeroTrips {
+        x
+    } else {
+        b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::default())
+    };
+    let next = b.binary(Op::Add, Flags::NONE, sum, one);
+    b.store(Flags::NONE, next, ptr, 0, MemAttrs::default());
+    if escape == Escape::Body {
+        b.call(Flags::NONE, read, read_sig, &[ptr]);
+    }
+    let inc = b.binary(Op::Add, Flags::NONE, i, one);
+    b.jump((header, &[inc]));
+    b.begin(exit);
+    let tag = b.param(Ty::I64);
+    let observed = b.call(Flags::NONE, read, read_sig, &[ptr]);
+    let result = b.binary(Op::Add, Flags::NONE, observed, tag);
+    b.ret(&[result]);
+
+    let input = b.finish_checked().expect("accumulator builds");
+    let out = scalar_replace(input.view(), TestHeap).expect("accumulator promotes");
+    let v = out.view();
+    verify(v).expect("partial promotion verifies");
+    let before = observe_sum(&input);
+    let after = observe_sum(&out);
+    let report =
+        super::validate_equivalence(before.view(), after.view(), super::ValidationOpts::default_fast(), TestHeap);
+    assert!(report.is_valid(), "{report:?}\n{}", print(v));
+    assert!(v.block(exit).any(|at| v.op(at) == Op::Call));
+    if matches!(escape, Escape::Exit | Escape::SharedExit) {
+        assert_eq!(v.params(header).len(), 2, "counter and accumulator\n{}", print(v));
+        for block in [entry, header, body] {
+            assert!(!v.block(block).any(|at| matches!(v.op(at), Op::Load | Op::Store)), "{}", print(v));
+        }
+        let mut branch = v.operands(v.terminator(header));
+        branch.value();
+        assert_eq!(branch.target().block, body);
+        let spill = branch.target().block;
+        assert!(v.block(spill).any(|at| v.op(at) == Op::Store), "{}", print(v));
+        if escape == Escape::SharedExit {
+            assert_ne!(spill, exit);
+            assert_eq!(v.operands(v.terminator(spill)).target().block, exit);
+            assert!(!v.block(exit).any(|at| v.op(at) == Op::Store));
+        }
+    }
+    (out, body)
+}
+
+#[test]
+fn accumulator_spills_only_on_exit() {
+    let (out, _) = accumulator(Escape::Exit);
+    assert_eq!(count(&out, Op::Store), 1);
+}
+
+#[test]
+fn shared_exit_splits_critical_edges_and_forwards_arguments() {
+    let (out, _) = accumulator(Escape::SharedExit);
+    assert_eq!(count(&out, Op::Store), 2);
+}
+
+#[test]
+fn escape_on_the_backedge_keeps_loop_accesses_in_memory() {
+    let (out, body) = accumulator(Escape::Body);
+    let v = out.view();
+    for op in [Op::Load, Op::Store, Op::Call] {
+        assert!(v.block(body).any(|at| v.op(at) == op), "{}", print(v));
+    }
+}
+
+#[test]
+fn zero_trip_exit_does_not_store_an_unwritten_field() {
+    let (out, body) = accumulator(Escape::UnwrittenOnZeroTrips);
+    let v = out.view();
+    assert_eq!(count(&out, Op::Store), 1);
+    assert!(v.block(body).any(|at| v.op(at) == Op::Store));
+}
+
+#[test]
+fn dynamic_offset_observes_both_fields_after_escape() {
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    signature(&mut b);
+    let entry = b.create_block(BlockKind::Normal);
+    let exit = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let (x, y) = (b.param(Ty::I64), b.param(Ty::I64));
+    let slot = b.slot(16, 3, SlotKind::Temp);
+    let base = b.slot_addr(slot);
+    b.store(Flags::NONE, x, base, 0, MemAttrs::default());
+    let first = b.load(Ty::I64, Flags::NONE, base, 0, MemAttrs::default());
+    let sum = b.binary(Op::Add, Flags::NONE, first, y);
+    b.store(Flags::NONE, sum, base, 8, MemAttrs::default());
+    b.jump((exit, &[]));
+    b.begin(exit);
+    let mask = b.iconst(Ty::I64, 8);
+    let offset = b.binary(Op::And, Flags::NONE, y, mask);
+    let ptr = b.ptr_add(Flags::NONE, base, offset);
+    let observed = b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::default());
+    b.ret(&[observed]);
+    let input = b.finish_checked().unwrap();
+    let out = scalar_replace(input.view(), TestHeap).unwrap();
+    let v = out.view();
+    verify(v).unwrap();
+    assert_eq!(v.blocks(), 3);
+    assert_eq!(count(&out, Op::Load), 1);
+    assert_eq!(v.block(Block(2)).filter(|&i| v.op(i) == Op::Store).count(), 2);
+    let report = super::validate_equivalence(input.view(), v, super::ValidationOpts::default_fast(), TestHeap);
+    assert!(report.is_valid(), "{report:?}");
+}
+
+#[test]
+fn write_only_loop_before_escape_stays_live_out_without_loads() {
+    // Zero SSA loads of `slot` in the promoted region: synthetic escape-edge
+    // liveness must still place the loop header parameter and spill on exit.
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let read = b.reference(crate::func::RefKind::Func, 0);
+    let read_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+    let [entry, header, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+    b.begin(entry);
+    let x = b.param(Ty::I64);
+    let zero = b.iconst(Ty::I64, 0);
+    let one = b.iconst(Ty::I64, 1);
+    let mask = b.iconst(Ty::I64, 3);
+    let limit = b.binary(Op::And, Flags::NONE, x, mask);
+    let slot = b.slot(8, 3, SlotKind::Named);
+    let ptr = b.slot_addr(slot);
+    b.store(Flags::NONE, x, ptr, 0, MemAttrs::default());
+    b.jump((header, &[zero]));
+    b.begin(header);
+    let i = b.param(Ty::I64);
+    let more = b.icmp(IntCond::Slt, i, limit);
+    b.br(Flags::NONE, more, (body, &[]), (exit, &[]));
+    b.begin(body);
+    let next = b.binary(Op::Add, Flags::NONE, i, one);
+    b.store(Flags::NONE, next, ptr, 0, MemAttrs::default());
+    b.jump((header, &[next]));
+    b.begin(exit);
+    let observed = b.call(Flags::NONE, read, read_sig, &[ptr]);
+    b.ret(&[observed]);
+
+    let input = b.finish_checked().unwrap();
+    let out = scalar_replace(input.view(), TestHeap).unwrap();
+    let v = out.view();
+    verify(v).unwrap();
+    assert_eq!(v.params(header).len(), 2, "counter and write-only slot param\n{}", print(v));
+    for block in [entry, header, body] {
+        assert!(!v.block(block).any(|at| matches!(v.op(at), Op::Load | Op::Store)), "{}", print(v));
+    }
+    assert_eq!(count(&out, Op::Store), 1);
+    let before = observe_sum(&input);
+    let after = observe_sum(&out);
+    let report = super::validate_equivalence(before.view(), after.view(), super::ValidationOpts::default_fast(), TestHeap);
+    assert!(report.is_valid(), "{report:?}\n{}", print(v));
+}
+
+#[test]
+fn overlapping_subfields_before_escape_refuse_partial_promotion() {
+    // Overlapping `[0..2)` + `[1..3)` (3-byte span) adjacent to an `i8` at offset 3
+    // must NOT be rounded up into a 4-byte `i32` store-back that would clobber byte 3.
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I16), Param::of(Ty::I8)], &[Param::of(Ty::I8)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    let exit = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let val16 = b.param(Ty::I16);
+    let guard = b.param(Ty::I8);
+    let slot = b.slot(4, 2, SlotKind::Temp);
+    let base = b.slot_addr(slot);
+    b.store(Flags::NONE, guard, base, 3, MemAttrs::default());
+    b.store(Flags::NONE, val16, base, 0, MemAttrs::default());
+    b.store(Flags::NONE, val16, base, 1, MemAttrs::default());
+    b.jump((exit, &[]));
+    b.begin(exit);
+    let off3 = b.iconst(Ty::I64, 3);
+    let zero = b.iconst(Ty::I64, 0);
+    let dyn_off = b.binary(Op::Or, Flags::NONE, off3, zero);
+    let ptr = b.ptr_add(Flags::NONE, base, dyn_off);
+    let byte3 = b.load(Ty::I8, Flags::NONE, ptr, 0, MemAttrs::default());
+    b.ret(&[byte3]);
+
+    let input = b.finish_checked().unwrap();
+    let out = scalar_replace(input.view(), TestHeap).unwrap();
+    let v = out.view();
+    verify(v).unwrap();
+    assert_eq!(v.blocks(), 2, "must not promote overlapping 3-byte span:\n{}", print(v));
+    assert_eq!(count(&out, Op::Store), 3);
+    let report = super::validate_equivalence(input.view(), v, super::ValidationOpts::default_fast(), TestHeap);
+    assert!(report.is_valid(), "{report:?}\n{}", print(v));
+}
+
+#[test]
+fn store_back_budget_caps_high_fanout_slots() {
+    // 64 switch arms entering an escaped exit across 10 slots with 8 fields each:
+    // 10 * 65 * 8 = 5200 > MAX_STORE_BACKS (4096) and each slot needs 520 > MAX_SLOT_STORE_BACKS (32),
+    // so the store-back budget keeps the exploding slots in memory instead of blowing up regalloc.
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let read = b.reference(crate::func::RefKind::Func, 0);
+    let read_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+    let entry = b.create_block(BlockKind::Normal);
+    let exit = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let sel = b.param(Ty::I64);
+    let mut ptrs = [crate::Value(0); 10];
+    for p in &mut ptrs {
+        let slot = b.slot(64, 3, SlotKind::Temp);
+        let ptr = b.slot_addr(slot);
+        for f in 0..8usize {
+            b.store(Flags::NONE, sel, ptr, (f * 8) as i32, MemAttrs::default());
+        }
+        // Second access per field so the profitability filter (`accesses > fields`) passes.
+        for f in 0..8usize {
+            let v = b.load(Ty::I64, Flags::NONE, ptr, (f * 8) as i32, MemAttrs::default());
+            b.store(Flags::NONE, v, ptr, (f * 8) as i32, MemAttrs::default());
+        }
+        *p = ptr;
+    }
+    let empty: &[crate::Value] = &[];
+    let mut case_list = [(0u128, (exit, empty)); 64];
+    for (idx, item) in case_list.iter_mut().enumerate() {
+        item.0 = idx as u128;
+    }
+    b.switch(sel, (exit, empty), &case_list);
+    b.begin(exit);
+    let mut acc = sel;
+    for ptr in ptrs {
+        let got = b.call(Flags::NONE, read, read_sig, &[ptr]);
+        acc = b.binary(Op::Add, Flags::NONE, acc, got);
+    }
+    b.ret(&[acc]);
+
+    let input = b.finish_checked().unwrap();
+    let out = scalar_replace(input.view(), TestHeap).unwrap();
+    let v = out.view();
+    verify(v).unwrap();
+    assert_eq!(v.blocks(), 2, "over-budget high-fanout slots must stay in memory:\n{}", print(v));
+}

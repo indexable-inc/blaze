@@ -986,6 +986,13 @@ fn collect_global_loop_reps<'id, A: Allocator + Copy>(
 /// Schedules pure instruction segments inside every basic block using register-pressure-aware
 /// critical-path list scheduling.
 pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<SchedOutput<A>, SimplifyError> {
+    // Both Opt and Opt-LTO enter here. Opt takes the result only if the order
+    // changed, including operand reordering that needs no further list moves.
+    let chains = super::reassoc::try_reassociate(view, alloc)?;
+    let (view, reordered) = match &chains {
+        Some((func, count)) => (func.view(), *count),
+        None => (view, 0),
+    };
     let wave_allocator = blaze_own::Erased::new(alloc);
     let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
@@ -1092,7 +1099,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
     func.block_starts.clear();
     func.block_kinds.clear();
 
-    let mut stats = SchedStats::default();
+    let mut stats = SchedStats { insts_reordered: reordered, ..SchedStats::default() };
     let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
 
     for b in 0..blocks {

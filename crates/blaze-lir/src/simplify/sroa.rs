@@ -1,4 +1,4 @@
-//! Scalar replacement of slots that do not escape (backend-next.md, D100 point 1): a stack slot
+//! Scalar replacement before escape (backend-next.md, D100 point 1): a stack slot
 //! whose address is only loaded from and stored to, at offsets known from the text, becomes one
 //! value per field it is accessed as, so the Fast tier keeps an `Option`, a range or an
 //! iterator's state in registers once the trivial inliner has spliced its methods in.
@@ -12,10 +12,10 @@
 //! - the base of a `ptr_add` by an `iconst`, whose result is used only so in turn,
 //!
 //! every use is in a block reached from the entry, the accesses lie within the slot, and two
-//! accesses either name the same bytes with the same type (one field) or bytes apart. Anything
-//! else (the address passed to a call, stored, compared, passed to a block, offset by a value, a
-//! `volatile` access, two types over one byte) keeps the slot in memory, unchanged: that is the
-//! analysis's answer, not a refusal. A field live into a block that only an unwind, return,
+//! accesses either name the same bytes with the same type (one field) or bytes apart. An
+//! escaping use keeps memory from its block forward. For independent scalar fields initialized
+//! on every exit from the remaining region, edge blocks materialize the reaching definitions.
+//! A field live into a block that only an unwind, return,
 //! label or suspend edge reaches would need a parameter such an edge cannot carry: its slot
 //! stays too.
 //!
@@ -56,7 +56,7 @@ pub enum Plant {
     KeepStaleStore,
 }
 
-/// Replaces every slot of `view` whose address does not escape by values, every buffer in
+/// Replaces eligible scalar accesses before escape by values, every buffer in
 /// `alloc`. `view` must be verified (`crate::verify`): the stage's inliner hands on a verified
 /// function, and the pass relies on its dominance. The output is verified in debug builds.
 pub fn scalar_replace<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Func<A>, SimplifyError> {
@@ -1478,7 +1478,10 @@ struct FieldRec {
 
 /// What the first walk found.
 struct Found<A: Allocator> {
-    /// Per slot: kept in memory (its address escapes, or it cannot be replaced).
+    partial: Vec<Region<A>, A>,
+    /// Root slot of a resolved address, for removing fully promoted pointer chains.
+    ptr_slot: Vec<u32, A>,
+    /// Per slot: no accesses promoted.
     kept: Vec<bool, A>,
     accesses: Vec<Access, A>,
     /// Per block reached, its accesses: `accesses[start..end]`.
@@ -1491,6 +1494,11 @@ struct Found<A: Allocator> {
 }
 
 impl<A: Allocator> Found<A> {
+    fn promotes(&self, slot: u32, b: u32) -> bool {
+        !self.kept[to_idx(slot)]
+            && !self.partial.iter().any(|r| r.slot == slot && r.escaped[to_idx(b)])
+    }
+
     fn fields_of(&self, slot: u32) -> core::ops::Range<u32> {
         let (first, count) = self.slot_fields.get(to_idx(slot)).copied().unwrap_or((0, 0));
         first..first + count
@@ -1512,6 +1520,8 @@ impl<A: Allocator> Found<A> {
 /// The first walk's state: pointers into slots by value.
 struct Walk<'v, A: Allocator> {
     view: View<'v>,
+    block: u32,
+    escapes: Vec<(u32, u32), A>,
     kept: Vec<bool, A>,
     /// Per value: [`NONE`], or its row of `ptrs`: a pointer `offset` bytes into `slot`.
     ptr_at: Vec<u32, A>,
@@ -1650,6 +1660,7 @@ impl<A: Allocator + Copy> Walk<'_, A> {
         };
         if !allowed {
             self.kept[slot as usize] = true;
+            self.escapes.push((slot, self.block));
         }
     }
 
@@ -1776,6 +1787,8 @@ fn find<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, alloc: &A) -> Result
     let (n, blocks, slots) = (view.len(), view.blocks(), view.slots.len());
     let mut w = Walk {
         view: *view,
+        block: NONE,
+        escapes: Vec::new_in(*alloc),
         kept: filled(slots, false, alloc),
         ptr_at: filled(n, NONE, alloc),
         ptrs: Vec::new_in(*alloc),
@@ -1784,6 +1797,7 @@ fn find<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, alloc: &A) -> Result
     };
     let mut block_acc = filled(blocks, (0u32, 0u32), alloc);
     for &b in cfg.inner.rpo.iter() {
+        w.block = b;
         let start = w.accesses.len() as u32;
         for at in view.block(Block(b)) {
             w.inst(at, true)?;
@@ -1795,7 +1809,12 @@ fn find<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, alloc: &A) -> Result
             w.inst(at, false)?;
         }
     }
-    let Walk { mut kept, mut accesses, access_of, .. } = w;
+    let Walk { mut kept, mut accesses, access_of, escapes, ptr_at: mut ptr_slot, ptrs, .. } = w;
+    for row in ptr_slot.iter_mut() {
+        if *row != NONE {
+            *row = ptrs[to_idx(*row)].0;
+        }
+    }
     propagate_kept_copies(&mut kept, &accesses);
 
     // Direct scalar fields `(slot, offset, ty)` of slots not kept, plus copy/zeroset presence.
@@ -2009,7 +2028,236 @@ fn find<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, alloc: &A) -> Result
             }
         }
     }
-    Ok(Found { kept, accesses, block_acc, access_of, fields, slot_fields })
+    let mut found = Found {
+        kept, accesses, block_acc, access_of, fields, slot_fields, ptr_slot, partial: Vec::new_in(*alloc),
+    };
+    if !escapes.is_empty() {
+        found.plan_regions(view, cfg, &escapes, alloc)?;
+    }
+    Ok(found)
+}
+
+/// Bound CFG walks for address-taken locals, plus function/slot store-back
+/// budgets matching forge-opt so macro-generated functions cannot explode regalloc.
+const MAX_REGIONS: usize = 64;
+const MAX_STORE_BACKS: usize = 4096;
+const MAX_STORE_BACKS_PER_INST: usize = 16;
+const MAX_SLOT_STORE_BACKS: usize = 32;
+
+/// Exact-width writeback check: every partially-promoted field spilled on an
+/// escape-frontier edge must match the physical byte width of its `Op::Store`
+/// (`bytes(ty) == end - offset`, non-zero exact width — never a rounded-up
+/// container that could clobber adjacent fields) and fit in an `i32` offset.
+#[inline]
+fn exact_writeback_width(offset: i128, end: i128, ty: Ty, ptr_bits: u32) -> bool {
+    let width = bytes(ty, ptr_bits);
+    let bits = i128::from(ty.bits(ptr_bits));
+    width > 0
+        && width == end - offset
+        && (bits == width * 8 || ty == Ty::I1)
+        && i32::try_from(offset).is_ok()
+}
+
+struct Region<A: Allocator> {
+    slot: u32,
+    escaped: Vec<bool, A>,
+    boundary: Vec<bool, A>,
+}
+
+struct PlannedRegion<A: Allocator> {
+    region: Region<A>,
+    fields: Vec<FieldRec, A>,
+    store_backs: usize,
+}
+
+impl<A: Allocator + Copy> Found<A> {
+    fn plan_regions(
+        &mut self,
+        view: &View<'_>,
+        cfg: &Cfg<A>,
+        escapes: &[(u32, u32)],
+        alloc: &A,
+    ) -> Result<(), SimplifyError> {
+        let mut candidates = filled(view.slots.len(), false, alloc);
+        // RPO starts at entry. Let its escapes veto every later candidate.
+        for &(slot, b) in escapes.iter().rev() {
+            candidates[to_idx(slot)] = b != 0;
+        }
+        // Copy partners must agree on promotion. Leave bulk operations to full SROA.
+        for a in self.accesses.iter() {
+            if let Kind::Copy { src_slot, .. } = a.kind {
+                candidates[to_idx(src_slot)] = false;
+                candidates[to_idx(a.slot)] = false;
+            }
+        }
+        let mut planned: Vec<PlannedRegion<A>, A> = Vec::new_in(*alloc);
+        let mut total_store_backs = 0usize;
+        for (s, _) in candidates.iter().enumerate().filter(|&(_, &yes)| yes).take(MAX_REGIONS) {
+            let slot = to_u32(s);
+            if view.slots[s].kind == crate::func::SlotKind::WorkgroupShared as u8 {
+                continue;
+            }
+            let mut escaped = filled(view.blocks(), false, alloc);
+            let mut work = Vec::new_in(*alloc);
+            for &(other, b) in escapes {
+                if slot == other && !escaped[to_idx(b)] {
+                    escaped[to_idx(b)] = true;
+                    work.push(b);
+                }
+            }
+            while let Some(b) = work.pop() {
+                for &to in cfg.inner.succs(b) {
+                    if !escaped[to_idx(to)] {
+                        escaped[to_idx(to)] = true;
+                        work.push(to);
+                    }
+                }
+            }
+            if escaped[0] {
+                continue;
+            }
+            let mut boundary = filled(view.blocks(), false, alloc);
+            let mut boundary_edges = 0usize;
+            let mut supported = true;
+            for &b in cfg.inner.rpo.iter() {
+                if !escaped[to_idx(b)] {
+                    each_edge(view, view.terminator(Block(b)), |to, plain| {
+                        if escaped[to_idx(to)] {
+                            boundary[to_idx(b)] = true;
+                            boundary_edges = boundary_edges.saturating_add(1);
+                            supported &= plain && matches!(view.block_kind(Block(to)),
+                                crate::BlockKind::Normal | crate::BlockKind::Cold);
+                        }
+                    })?;
+                }
+            }
+            if !supported || boundary_edges == 0 {
+                continue;
+            }
+            let region = Region { slot, escaped, boundary };
+            if let Some(fields) = self.scalar_prefix(view, cfg, &region, alloc) {
+                let store_backs = boundary_edges.saturating_mul(fields.len());
+                total_store_backs = total_store_backs.saturating_add(store_backs);
+                planned.push(PlannedRegion { region, fields, store_backs });
+            }
+        }
+        let budget = MAX_STORE_BACKS.max(MAX_STORE_BACKS_PER_INST.saturating_mul(view.len()));
+        let over_budget = total_store_backs > budget;
+        let mut accepted_store_backs = 0usize;
+        for plan in planned {
+            if (over_budget && plan.store_backs > MAX_SLOT_STORE_BACKS)
+                || accepted_store_backs.saturating_add(plan.store_backs) > budget
+            {
+                continue;
+            }
+            accepted_store_backs = accepted_store_backs.saturating_add(plan.store_backs);
+            let slot = plan.region.slot;
+            let first = to_u32(self.fields.len());
+            let count = to_u32(plan.fields.len());
+            self.slot_fields[to_idx(slot)] = (first, count);
+            self.fields.extend_from_slice(&plan.fields);
+            for &b in cfg.inner.rpo.iter() {
+                if plan.region.escaped[to_idx(b)] {
+                    continue;
+                }
+                let (start, end) = self.block_acc[to_idx(b)];
+                for a in &mut self.accesses[to_idx(start)..to_idx(end)] {
+                    if a.slot == slot && matches!(a.kind, Kind::Load | Kind::Store { .. }) {
+                        if let Some(f) = self.find_field(slot, a.offset, a.ty) {
+                            a.field = f;
+                        }
+                    }
+                }
+            }
+            self.kept[to_idx(slot)] = false;
+            self.partial.push(plan.region);
+        }
+        Ok(())
+    }
+
+    /// Discover only fields accessed before escape. Prove definite initialization
+    /// by walking paths from entry up to their first store of each field. No such
+    /// path may reach a load or a boundary. This also checks zero-trip exits.
+    fn scalar_prefix(&self, view: &View<'_>, cfg: &Cfg<A>, r: &Region<A>, alloc: &A) -> Option<Vec<FieldRec, A>> {
+        let slot = r.slot;
+        let size = i128::from(view.slots[to_idx(slot)].size);
+        let mut fields: Vec<FieldRec, A> = Vec::new_in(*alloc);
+        let mut accesses = 0usize;
+        for &b in cfg.inner.rpo.iter() {
+            if r.escaped[to_idx(b)] {
+                continue;
+            }
+            let (start, end) = self.block_acc[to_idx(b)];
+            for a in &self.accesses[to_idx(start)..to_idx(end)] {
+                if a.slot != slot {
+                    continue;
+                }
+                match a.kind {
+                    Kind::Reset if b == 0 && accesses == 0 => continue,
+                    Kind::Reset | Kind::Copy { .. } | Kind::ZeroSet { .. } => return None,
+                    Kind::Load | Kind::Store { .. } => {}
+                }
+                accesses += 1;
+                let offset = a.offset;
+                let ty = a.ty;
+                let limit = offset.checked_add(bytes(ty, view.head.ptr_bits))?;
+                if !ty.is_scalar()
+                    || offset < 0
+                    || limit > size
+                    || !exact_writeback_width(offset, limit, ty, view.head.ptr_bits)
+                {
+                    return None;
+                }
+                let mut index = fields.len();
+                for (i, f) in fields.iter().enumerate() {
+                    if offset == f.offset && ty == f.ty {
+                        index = i;
+                        break;
+                    }
+                    if offset < f.offset + bytes(f.ty, view.head.ptr_bits) && f.offset < limit {
+                        return None;
+                    }
+                }
+                if index == fields.len() {
+                    if index == MAX_SLOT_PHI_FIELDS {
+                        return None;
+                    }
+                    fields.push(FieldRec { slot, offset, ty });
+                }
+            }
+        }
+        if accesses <= fields.len() {
+            return None;
+        }
+        let mut seen = filled(view.blocks(), NONE, alloc);
+        let mut work = Vec::new_in(*alloc);
+        for (fi, f) in fields.iter().enumerate() {
+            let tag = to_u32(fi);
+            work.push(0u32);
+            seen[0] = tag;
+            'path: while let Some(b) = work.pop() {
+                let (start, end) = self.block_acc[to_idx(b)];
+                for a in &self.accesses[to_idx(start)..to_idx(end)] {
+                    if a.slot == slot && a.offset == f.offset && a.ty == f.ty {
+                        if matches!(a.kind, Kind::Store { .. }) {
+                            continue 'path;
+                        }
+                        return None;
+                    }
+                }
+                if r.boundary[to_idx(b)] {
+                    return None;
+                }
+                for &to in cfg.inner.succs(b) {
+                    if seen[to_idx(to)] != tag {
+                        seen[to_idx(to)] = tag;
+                        work.push(to);
+                    }
+                }
+            }
+        }
+        Some(fields)
+    }
 }
 
 /// The new block parameters: per block, `field[start[b]..start[b + 1]]`, by rising field.
@@ -2039,7 +2287,7 @@ fn place<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, found: &mut Found<A
     for &b in cfg.inner.rpo.iter() {
         let (start, end) = found.block_acc[b as usize];
         for access in &found.accesses[start as usize..end as usize] {
-            if found.kept[access.slot as usize] {
+            if !found.promotes(access.slot, b) {
                 continue;
             }
             match access.kind {
@@ -2099,6 +2347,14 @@ fn place<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, found: &mut Found<A
                             }
                         }
                     }
+                }
+            }
+        }
+        // An edge store reads the value after the last instruction of its predecessor.
+        for region in found.partial.iter().filter(|r| r.boundary[to_idx(b)]) {
+            for f in found.fields_of(region.slot) {
+                if stamp[to_idx(f)] != b {
+                    uses.push((f, b));
                 }
             }
         }
@@ -2225,6 +2481,7 @@ enum Def {
 }
 
 struct Renamed<A: Allocator> {
+    writebacks: Vec<(u32, u32, Def), A>,
     /// Per access: for a load, what it reads.
     load_def: Vec<Def, A>,
     /// The new arguments of every plain edge of every reached block, in operand order.
@@ -2258,6 +2515,7 @@ fn rename<A: Allocator + Copy>(
     let mut load_def = filled(found.accesses.len(), Def::Undef, alloc);
     let mut edge_args = Vec::new_in(*alloc);
     let mut edge_at = filled(blocks, NONE, alloc);
+    let mut writebacks = Vec::new_in(*alloc);
     // (block, undo length at its entry, its next child).
     let mut stack = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
@@ -2275,7 +2533,7 @@ fn rename<A: Allocator + Copy>(
             let (start, end) = found.block_acc[b as usize];
             for i in start..end {
                 let access = found.accesses[i as usize];
-                if found.kept[access.slot as usize] {
+                if !found.promotes(access.slot, b) {
                     continue;
                 }
                 match access.kind {
@@ -2340,6 +2598,13 @@ fn rename<A: Allocator + Copy>(
                     }
                 }
             }
+            for region in found.partial.iter() {
+                if region.boundary[to_idx(b)] && !found.kept[to_idx(region.slot)] {
+                    for field in found.fields_of(region.slot) {
+                        writebacks.push((b, field, cur[to_idx(field)]));
+                    }
+                }
+            }
             edge_at[b as usize] = edge_args.len() as u32;
             each_edge(view, view.terminator(Block(b)), |to, plain| {
                 if plain {
@@ -2365,7 +2630,7 @@ fn rename<A: Allocator + Copy>(
         }
         stack.pop();
     }
-    Ok(Renamed { load_def, edge_args, edge_at })
+    Ok(Renamed { load_def, edge_args, edge_at, writebacks })
 }
 
 /// The output being written.
@@ -2378,6 +2643,84 @@ struct Out<A: Allocator> {
 }
 
 impl<A: Allocator + Copy> Out<A> {
+    /// Split only edges crossing a slot's escape frontier. Each new block has just one
+    /// predecessor, so the values reaching the end of the source dominate its stores.
+    /// Keep the source's original argument list (including any new SROA arguments)
+    /// and forward it through matching parameters to the old target.
+    fn materialize(
+        &mut self,
+        found: &Found<A>,
+        renamed: &Renamed<A>,
+        slot_row: &[u32],
+        map: &[u32],
+        n: usize,
+        alloc: A,
+    ) -> Result<(), SimplifyError> {
+        let mut targets = Vec::new_in(alloc);
+        let mut writes = &renamed.writebacks[..];
+        while let Some(&(source, ..)) = writes.first() {
+            let count = writes.iter().take_while(|w| w.0 == source).count();
+            let (group, rest) = writes.split_at(count);
+            writes = rest;
+            let term = self.func.view().terminator(Block(source));
+            let loc = self.func.locs[term];
+            targets.clear();
+            each_plain_target(&self.func.view(), term, |to, args, len| {
+                targets.push((to, args - 2, len));
+            })?;
+            for &(to, target_word, len) in targets.iter() {
+                // Different slots can escape on different arms of the same branch.
+                // Share one trampoline among all slots crossing this particular edge.
+                let mut param_start = None;
+                for &(_, field, def) in group {
+                    let rec = found.fields[to_idx(field)];
+                    let slot = to_idx(rec.slot);
+                    if found.kept[slot] || !found.partial.iter().any(|r| {
+                        r.slot == rec.slot && !r.escaped[to_idx(source)] && r.escaped[to_idx(to)]
+                    }) {
+                        continue;
+                    }
+                    let id = match def {
+                        Def::Old(value) => to_idx(value),
+                        Def::Phi(k) => n + to_idx(k),
+                        Def::Zero | Def::Undef => {
+                            return Err(SimplifyError::Refused { inst: term, what: "missing scalar at escape edge" });
+                        }
+                    };
+                    let value = at_none(map, id);
+                    if value == NONE {
+                        return Err(SimplifyError::Refused { inst: term, what: "unmapped scalar at escape edge" });
+                    }
+                    if param_start.is_none() {
+                        let first = to_idx(self.func.block_starts[to_idx(to)]);
+                        self.func.extra[target_word] = to_u32(self.func.block_starts.len());
+                        let start = to_u32(self.func.ops.len());
+                        self.func.block_starts.push(start);
+                        self.func.block_kinds.push(crate::BlockKind::Normal.to_byte());
+                        param_start = Some(start);
+                        for k in 0..len {
+                            let ty = self.func.tys[first + k];
+                            self.raw(Op::Param, 0, ty, 0, 0, loc);
+                        }
+                    }
+                    let addr = self.raw(Op::SlotAddr, 0, Ty::PTR.0, slot_row[slot], 0, loc);
+                    let data = to_u32(self.func.extra.len());
+                    self.func.extra.extend_from_slice(&[value, addr, rec.offset as u32]);
+                    self.raw(Op::Store, 0, Ty::NONE.0, data, 0, loc);
+                }
+                if let Some(start) = param_start {
+                    let data = to_u32(self.func.extra.len());
+                    self.func.extra.extend_from_slice(&[to, to_u32(len)]);
+                    for k in 0..len {
+                        self.func.extra.push(start + to_u32(k));
+                    }
+                    self.raw(Op::Jump, 0, Ty::NONE.0, data, 0, loc);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn raw(&mut self, op: Op, flags: u8, ty: u16, data: u32, attrs: u32, loc: u32) -> u32 {
         let at = self.func.ops.len() as u32;
         self.func.ops.push(op as u8);
@@ -2761,7 +3104,7 @@ fn emit<A: Allocator + Copy>(
     func.variables.clear();
     let mut slot_row = filled(view.slots.len(), NONE, &alloc);
     for (slot, rec) in view.slots.iter().enumerate() {
-        if found.kept[slot] {
+        if found.kept[slot] || found.partial.iter().any(|r| to_idx(r.slot) == slot) {
             slot_row[slot] = func.slots.len() as u32;
             func.slots.push(*rec);
         }
@@ -2808,15 +3151,15 @@ fn emit<A: Allocator + Copy>(
         for at in params.end..view.block(Block(b)).end {
             let op = view.op(at);
             let loc = view.locs[at];
-            match op {
-                Op::SlotAddr | Op::SlotLive | Op::SlotDead if replaced(view.data[at]) => continue,
-                Op::PtrAdd if root(view, at as u32).is_some_and(replaced) => continue,
-                _ => {}
+            if (matches!(op, Op::SlotAddr | Op::SlotLive | Op::SlotDead) && replaced(view.data[at]))
+                || (op == Op::PtrAdd && found.ptr_slot[at] != NONE && replaced(found.ptr_slot[at]))
+            {
+                continue;
             }
             let i = found.access_of.get(at).copied().unwrap_or(NONE);
             if i != NONE {
                 if let Some(access) = found.accesses.get(to_idx(i)).copied() {
-                    if !at_bool(&found.kept, to_idx(access.slot)) {
+                    if found.promotes(access.slot, b) {
                         let field_ty = found.fields.get(to_idx(access.field)).map_or(access.ty, |r| r.ty);
                         match access.kind {
                             Kind::Load => {
@@ -2915,28 +3258,38 @@ fn emit<A: Allocator + Copy>(
             map[at] = out.copy(view, at, phis, &slot_row, &extras)?;
         }
     }
-    // Every input value named in a copied operand becomes its number here.
-    let Out { mut func, fixups } = out;
-    for &(place, in_data, inst) in fixups.iter() {
-        let word = match in_data {
-            true => &mut func.data[place as usize],
-            false => &mut func.extra[place as usize],
-        };
-        let mut id = *word;
-        // A replaced load stands for a value that dominates it: a chain shorter than the
-        // function.
-        for _ in 0..=n {
-            match (id as usize) < n && redirect[id as usize] != NONE {
-                true => id = redirect[id as usize],
-                false => break,
-            }
+    // Collapse each load chain once, including loads used only by edge stores.
+    for start in 0..n {
+        if redirect[start] == NONE || map[start] != NONE {
+            continue;
         }
-        let to = map[id as usize];
+        let mut end = start;
+        while end < n && redirect[end] != NONE && map[end] == NONE {
+            end = to_idx(redirect[end]);
+        }
+        let value = map[end];
+        if value == NONE {
+            return Err(SimplifyError::Refused { inst: start, what: "unmapped load replacement" });
+        }
+        let mut at = start;
+        while at != end {
+            map[at] = value;
+            at = to_idx(redirect[at]);
+        }
+    }
+    for &(place, in_data, inst) in out.fixups.iter() {
+        let word = match in_data {
+            true => &mut out.func.data[place as usize],
+            false => &mut out.func.extra[place as usize],
+        };
+        let to = map[to_idx(*word)];
         if to == NONE {
             return Err(SimplifyError::Refused { inst: inst as usize, what: "a use of a value the rewrite removed" });
         }
         *word = to;
     }
+    out.materialize(found, renamed, &slot_row, &map, n, alloc)?;
+    let func = out.func;
     if u32::try_from(func.ops.len()).is_err() || u32::try_from(func.extra.len()).is_err() {
         return Err(SimplifyError::Refused { inst: 0, what: "an output past LIR's columns" });
     }

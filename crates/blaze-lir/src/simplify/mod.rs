@@ -130,6 +130,7 @@ pub mod memssa;
 pub mod modulo_sched;
 pub mod prefetch;
 mod prop;
+mod reassoc;
 pub mod reg_budget;
 pub mod rules;
 pub mod rvsdg;
@@ -243,6 +244,8 @@ mod diff_fuzz_tests;
 mod functional_opt_tests;
 #[cfg(test)]
 mod prop_tests;
+#[cfg(test)]
+mod reassoc_tests;
 #[cfg(test)]
 mod sound_tests;
 #[cfg(test)]
