@@ -24,6 +24,15 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
         _ => "?",
     };
     match finding.template {
+        Template::EagerOkOrConstruct => {
+            out.str("`.ok_or(...)` evaluates its argument even on `Some`. ");
+            out.str("Use `.ok_or_else(|| ...)` if the work can wait until `None`");
+        }
+        Template::LargeResultErr => {
+            out.str("`").str(range).str("` may make every result large. Check for payloads over 64 bytes, ");
+            out.str("multiple inline errors, or an inline cause of unknown size. ");
+            out.str("Consider a smaller error type or move large, rarely used fields into `Box<...>`");
+        }
         Template::CastToInt => {
             out.str("`").str(range).str("`: a bare cast to `").str(span(0).unwrap_or("?"));
             out.str("` can truncate or wrap; convert with `from`, `try_from` or a named truncation");

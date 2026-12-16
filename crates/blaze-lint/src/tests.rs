@@ -893,6 +893,146 @@ fn lossy_map_err_warns_on_discarded_bindings() {
 }
 
 #[test]
+fn result_cost_rules_are_advice_and_render_actionable_messages() {
+    let text = "enum ReadError { Bad([u8; 128]) } fn f() { x.ok_or(make_err(x)) }";
+    for (rule, template, lint_name, hint) in [
+        (Rule::EagerOkOrConstruct, Template::EagerOkOrConstruct, "eager_ok_or_construct", ".ok_or_else(||"),
+        (Rule::LargeResultErr, Template::LargeResultErr, "large_result_err", "Box<"),
+    ] {
+        assert_eq!(template.rule(), rule);
+        assert_eq!(Rule::from_name(template.kind()), Some(rule));
+        assert_eq!(Rule::from_lint(lint_name), Some(rule));
+        for step in [Step::Rust, Step::Suggest, Step::Edition, Step::Strict] {
+            assert_eq!(step.rules().runs(rule), matches!(step, Step::Edition | Step::Strict));
+            assert_eq!(step.levels().of(rule), Level::Advice);
+        }
+        let rules = RuleSet::only(&[rule]);
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut out = Findings::new_in(alloc);
+        let unit = Unit { text, holes: &[], scope: FILE };
+        assert!(lint(&rules, &unit, alloc, &mut out).is_ok());
+        assert_eq!(out.list.len(), 1);
+        let finding = &out.list[0];
+        assert_eq!(finding.template, template);
+        assert!(finding.fixes.is_empty());
+        assert!(message(&rules, text, &out, finding).as_str().contains(hint));
+    }
+}
+
+#[test]
+fn eager_ok_or_construct_finds_calls_macros_and_structs() {
+    let only = RuleSet::only(&[Rule::EagerOkOrConstruct]);
+    for text in [
+        "fn f() { x.ok_or(E::Short { what, at: self.at }) }",
+        "fn f() { x.ok_or::<E>(E::Short { what, at: self.at }) }",
+        "fn f() { x.ok_or((E::Short { a: 1 } as _)) }",
+        "fn f() { x.ok_or(make_err(x)) }",
+        "fn f() { x.ok_or(E::Tuple(a, b)) }",
+        "fn f() { x.ok_or(Foo::bar(a)) }",
+        "fn f() { x.ok_or(x.to_err()) }",
+        "fn f() { x.ok_or::<E>(source().to_err::<A, B>()) }",
+        r#"fn f() { x.ok_or(format!("bad: {}", n)) }"#,
+        "fn f() { x.ok_or((E::Short { what, at: self.at })) }",
+        "fn f() { x. /* why */ ok_or ( { make_err(a, b) }, )? }",
+    ] {
+        assert_eq!(found(&only, text, FILE), [("eager-ok-or-construct", "ok_or")], "{text}");
+    }
+}
+
+#[test]
+fn eager_ok_or_construct_skips_cheap_values_and_lazy_calls() {
+    none(Rule::EagerOkOrConstruct, &[
+        "fn f() { x.ok_or(E::Eof); x.ok_or(E::Short) }",
+        r#"fn f() { x.ok_or(0); x.ok_or(0u32); x.ok_or("msg"); x.ok_or(true) }"#,
+        "fn f() { x.ok_or(local_err); x.ok_or(self.err); x.ok_or(&err); x.ok_or(*err) }",
+        "fn f() { x.ok_or((err)); x.ok_or({ E::Eof }) }",
+        "fn f() { x.ok_or(if cond { E::A } else { E::B }) }",
+        "fn f() { x.ok_or(match x { true => E::A, false => E::B }) }",
+        "fn f() { x.ok_or(E::Eof as _); x.ok_or(local_copy as _) }",
+        "x.ok_or(); x.ok_or(,); x.ok_or(())",
+        "x.ok_or::<E",
+        "x.ok_or(E::Short {",
+        "stringify!(x.ok_or(make_err())",
+        "macro_rules! m { () => { x.ok_or(make_err()) } }",
+        "fn f() { x.ok_or(|| make_err()); x.ok_or((a, b)); x.ok_or(arr[0]) }",
+        "fn f() { stringify!(x.ok_or(make_err())); }",
+        "fn f() { x.ok_or_else(|| E::Short { what, at: self.at }) }",
+        "fn f() { ok_or(make_err(x)); Option::ok_or(x, make_err(x)) }",
+        r#"fn f() { let s = "x.ok_or(make_err())"; /* x.ok_or(E::Bad(x)) */ }"#,
+    ]);
+}
+
+#[test]
+fn result_cost_suppression_is_local_to_the_named_rule_and_item() {
+    let rules = RuleSet::only(&[Rule::EagerOkOrConstruct, Rule::LargeResultErr]);
+    for attr in ["expect", "allow"] {
+        let text = fixture_text(format_args!(
+            "#[{attr}(blaze::large_result_err)] enum HiddenErr {{ A([u8; 65]) }}
+             #[{attr}(blaze::eager_ok_or_construct)] fn hidden() {{ x.ok_or(make_err()) }}
+             #[{attr}(blaze::eager_ok_or_construct)] enum VisibleErr {{ A([u8; 65]) }}
+             #[{attr}(blaze::large_result_err)] fn visible() {{ x.ok_or(make_err()) }}"
+        ));
+        let rows = found(&rules, text.as_str(), FILE);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.contains(&("large-result-err", "VisibleErr")));
+        assert!(rows.contains(&("eager-ok-or-construct", "ok_or")));
+    }
+}
+
+#[test]
+fn large_result_err_finds_wide_variants_and_multiple_inline_errors() {
+    let only = RuleSet::only(&[Rule::LargeResultErr]);
+    for (text, name) in [
+        ("enum HeadRecordError { OpaqueOwner { error: FillError } }", "HeadRecordError"),
+        ("enum HeadRecordError { OpaqueOwner { key: ItemKey, owner: ItemKey, error: super::fill::FillError } }", "HeadRecordError"),
+        (
+            "enum HeadRecordError { OpaqueOwner { error: FillError, path: String, offset: usize },
+                                    Decode { error: DecodeError, at: usize }, Io(IoError) }",
+            "HeadRecordError",
+        ),
+        ("enum ReadErr { Fill(FillError), Decode(DecodeErr) }", "ReadErr"),
+        ("enum ReadErr { Both(Option<crate::FillError>, DecodeErr) }", "ReadErr"),
+        ("enum ReadErr { Bad(Option<[u16; 0x21]>) }", "ReadErr"),
+        ("enum ReadErr { Bad([u128; 18446744073709551615], u8) }", "ReadErr"),
+        ("enum ReadErr<'a> { Bad(&'a [u8], &'a dyn Display, &'a str, String) }", "ReadErr"),
+        ("enum ParseError { Large([u8; 128]) }", "ParseError"),
+        ("enum IoErr { Large(String, Vec<u8>, PathBuf) }", "IoErr"),
+        ("enum ErrorKind { Bad { data: (u128, [u64; 7]) } }", "ErrorKind"),
+        ("struct Payload([u8; 65]); enum ReadErr { Bad(Payload) }", "ReadErr"),
+        ("enum ReadErr { Bad(Body) } enum Body { Data { bytes: [u32; 17] } }", "ReadErr"),
+    ] {
+        assert_eq!(found(&only, text, FILE), [("large-result-err", name)], "{text}");
+    }
+}
+
+#[test]
+fn large_result_err_skips_small_payloads_indirection_and_non_errors() {
+    none(Rule::LargeResultErr, &[
+        "enum ReadErr { Short { at: usize }, Corrupt { tag: u8, at: usize } }",
+        "enum ErrorCode { Missing, Invalid, Other }",
+        "enum ReadError { A(String), B(String), C(String), D(usize) }",
+        "enum ReadError { Limit([u64; 8]) }",
+        "enum ReadErr<'a> { Message(&'a str, usize), Other(Option<String>) }",
+        "enum HeadRecordError { OpaqueOwner { error: Box<FillError> }, Decode(Box<DecodeError>) }",
+        "enum ReadErr { A(Arc<FillError>), B(Rc<DecodeError>), C(NonNull<IoErr>) }",
+        "enum ReadErr<'a> { A(&'a FillError), B(&'a mut DecodeError), C(*const IoErr), D(*mut IoErr) }",
+        "enum BigState { A([u8; 256]), B(String, String, String) }",
+        "enum Terrain { Bad(FillError, DecodeError) }",
+        "struct SmallError(u8); enum ReadErr { Small(SmallError, String, String) }",
+        "enum ReadErr { Bad(Body) } struct Body(Box<ReadErr>);",
+        "enum ReadErr { Bad(Body) } struct Body(Body);",
+        "enum ReadErr { Bad(Option<Box<FillError>>, std::sync::Arc<DecodeError>) }",
+        "enum ReadErr { Bad([u8; 0], [u8; 64]) }",
+        "struct TinyError(u8); enum ReadErr { Bad { error: TinyError } }",
+        "enum ReadErr { Bad { error: Option<Box<FillError>> } }",
+        "enum ReadErr { Bad { error: [FillError; 0] } }",
+        "enum ReadErr { Bad { error: Box<",
+        "stringify!(enum ReadErr { Bad([u8; 128]) });",
+        "mod m { struct Body([u8; 128]); } enum ReadErr { Bad(Body) }",
+    ]);
+}
+
+#[test]
 fn swallowed_error_cause_keeps_precedence_for_untyped_bindings() {
     let rules = RuleSet::only(&[Rule::SwallowedErrorCause, Rule::LossyMapErr]);
     let text = concat!(
@@ -1845,10 +1985,11 @@ pub(super) fn parsed_zir<'a>(text: &str, alloc: Alloc<'a>) -> LinearGuard<ZirFil
 #[test]
 fn zir_tokens_match_text_lint_around_item_holes() {
     let text = concat!(
-        "#![no_std]\nmod μ {\n    /// A documented item.\n",
+        "#![no_std]\nmod μ {\n    enum ReadErr { Bad([u8; 128]) }\n    /// A documented item.\n",
         "    fn f(inputs: Inputs) -> ids::ContentId {\n",
         "        let crate::keys::Inputs { tag, n, .. } = inputs;\n",
         "        let parsed = parse(n).map_err(move |_e: Foo| MyErr::Bad);\n",
+        "        let eager = parsed.ok_or::<ReadErr>(make_err(n));\n",
         "        let bare = parse(n).map_err(|_| MyErr::Bad);\n",
         "        let kept = parse(n).map_err(|_e| format!(\"{_e}\"));\n",
         "        let value = match store.read(n) { Err(_) => None, Ok(x) => x };\n",
@@ -1862,6 +2003,7 @@ fn zir_tokens_match_text_lint_around_item_holes() {
     let rules = RuleSet::only(&[
         Rule::Allocs, Rule::LeftUndone, Rule::IncompleteKeyHashDestructure, Rule::SilentStoreErrorDrop,
         Rule::WildcardInIrMatch, Rule::LossyMapErr, Rule::SwallowedErrorCause,
+        Rule::EagerOkOrConstruct, Rule::LargeResultErr,
     ]);
     let mut scratch = Vec::new();
     let mut expected = Findings::new_in(alloc);
@@ -1876,6 +2018,7 @@ fn zir_tokens_match_text_lint_around_item_holes() {
     for template in [
         Template::IncompleteKeyHashDestructure, Template::SilentStoreErrorDrop,
         Template::WildcardInIrMatch, Template::LossyMapErr, Template::SwallowedErrorCause,
+        Template::EagerOkOrConstruct, Template::LargeResultErr,
     ] {
         assert_eq!(expected.list.iter().filter(|finding| finding.template == template).count(), 1, "{template:?}");
     }
