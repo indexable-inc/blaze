@@ -74,6 +74,85 @@ pub(crate) fn allocate_segment<T, A: Allocator>(alloc: &A, s: usize, len: usize)
     }
 }
 
+/// Frees one detached segment block on scope exit even if element destructors unwind.
+struct OneSegDealloc<'a, T, A: Allocator> {
+    s: usize,
+    seg: *mut T,
+    keep_first: bool,
+    alloc: &'a A,
+}
+
+impl<T, A: Allocator> Drop for OneSegDealloc<'_, T, A> {
+    fn drop(&mut self) {
+        if (self.s > 0 || !self.keep_first) && size_of::<T>() != 0 {
+            // `segment_layout` succeeded when the segment was made.
+            let Ok(layout) = segment_layout::<T>(self.s, 0) else {
+                unreachable!("the segment was made with this layout");
+            };
+            // SAFETY: allocated by `self.alloc` with this layout, freed once.
+            unsafe { self.alloc.deallocate(NonNull::new_unchecked(self.seg.cast::<u8>()), layout) };
+        }
+    }
+}
+
+/// Panic-safe driver that drops initialized prefixes and deallocates detached segments even if a
+/// `T::drop` unwinds, preventing both double-drops and leaked trailing segments.
+struct SegsTearDown<'a, T, A: Allocator> {
+    segs: &'a [*mut T; SEGMENTS],
+    next_s: usize,
+    left: usize,
+    keep_first: bool,
+    alloc: &'a A,
+}
+
+impl<T, A: Allocator> SegsTearDown<'_, T, A> {
+    fn run(&mut self) {
+        while self.next_s < SEGMENTS {
+            let s = self.next_s;
+            let seg = self.segs[s];
+            if seg.is_null() {
+                self.next_s = SEGMENTS;
+                break;
+            }
+            let here = self.left.min(segment_len(s));
+            self.left -= here;
+            self.next_s = s + 1;
+            let _dealloc = OneSegDealloc { s, seg, keep_first: self.keep_first, alloc: self.alloc };
+            if here > 0 {
+                // SAFETY: the first `here` slots of this segment hold initialized values, dropped once.
+                unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(seg, here)) };
+            }
+        }
+    }
+}
+
+impl<T, A: Allocator> Drop for SegsTearDown<'_, T, A> {
+    fn drop(&mut self) {
+        self.run();
+    }
+}
+
+/// Drops the first `len` values across `segs` and frees each non-null segment (skipping segment `0`
+/// when `keep_first` is true). Panic-safe: if any `T::drop` unwinds, remaining segments are still
+/// dropped and deallocated, and no segment is dropped or freed twice.
+///
+/// # Safety
+///
+/// The caller must have already detached ownership (`len` zeroed, freed segment slots nulled or
+/// consumed). Non-null pointers in `segs` must form a dense prefix starting at segment `0`; the
+/// first `len` slots across that prefix hold initialized values, and when `size_of::<T>() != 0`
+/// every non-null segment `s` was allocated by `alloc` with `segment_layout::<T>(s, 0)` (for ZSTs
+/// non-null entries are aligned dangling pointers and are not deallocated).
+pub(crate) unsafe fn clear_detached<T, A: Allocator>(
+    segs: &[*mut T; SEGMENTS],
+    len: usize,
+    keep_first: bool,
+    alloc: &A,
+) {
+    let mut td = SegsTearDown { segs, next_s: 0, left: len, keep_first, alloc };
+    td.run();
+}
+
 /// Drops the `len` values of the segments in `segs` and frees each segment.
 ///
 /// # Safety
@@ -82,22 +161,16 @@ pub(crate) fn allocate_segment<T, A: Allocator>(alloc: &A, s: usize, len: usize)
 /// `len - 1` is allocated by `alloc` (and any past it either allocated or null), and nothing
 /// uses them after.
 pub(crate) unsafe fn drop_and_free<T, A: Allocator>(segs: impl Iterator<Item = *mut T>, len: usize, alloc: &A) {
-    let mut left = len;
-    for (s, seg) in segs.enumerate() {
+    let mut detached = [ptr::null_mut::<T>(); SEGMENTS];
+    for (dst, seg) in detached.iter_mut().zip(segs) {
         if seg.is_null() {
             break;
         }
-        let here = left.min(segment_len(s));
-        left -= here;
-        // SAFETY: the first `here` slots of this segment hold values, dropped once.
-        unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(seg, here)) };
-        if size_of::<T>() != 0 {
-            // `segment_layout` succeeded when the segment was made.
-            let Ok(layout) = segment_layout::<T>(s, 0) else { unreachable!("the segment was made with this layout") };
-            // SAFETY: allocated by `alloc` with this layout, freed once.
-            unsafe { alloc.deallocate(NonNull::new_unchecked(seg.cast::<u8>()), layout) };
-        }
+        *dst = seg;
     }
+    // SAFETY: caller guarantees the first `len` slots hold initialized values and every non-null
+    // segment belongs to `alloc` and is exclusively owned here.
+    unsafe { clear_detached(&detached, len, false, alloc) };
 }
 
 /// Drops the `len` values of the segments without deallocating (for O(1) bulk-reclaimed bump arenas).
@@ -192,31 +265,23 @@ impl<T, A: Allocator> SharedSegs<T, A> {
     /// Drops all published values and resets length to 0, freeing segments `1..` while keeping
     /// segment `0` allocated (if already allocated) so subsequent pushes reuse its backing memory.
     pub fn clear_keep_first(&mut self) {
-        let len = *self.len.get_mut();
-        let mut left = len;
+        // Detach `len` and segments `1..` before running any destructor so a panicking `T::drop`
+        // can never leave dropped slots published (UAF / double-drop on subsequent read or drop).
+        let len = core::mem::replace(self.len.get_mut(), 0);
+        let mut detached = [ptr::null_mut::<T>(); SEGMENTS];
         for (s, slot) in self.segs.iter_mut().enumerate() {
             let seg = *slot.get_mut();
             if seg.is_null() {
                 break;
             }
-            let here = left.min(segment_len(s));
-            left -= here;
-            if here > 0 {
-                // SAFETY: `&mut self`: no appender or reader is alive; the first `here` slots
-                // of segment `s` hold initialized values, dropped once here.
-                unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(seg, here)) };
-            }
+            detached[s] = seg;
             if s > 0 {
                 *slot.get_mut() = ptr::null_mut();
-                if size_of::<T>() != 0
-                    && let Ok(layout) = segment_layout::<T>(s, 0)
-                {
-                    // SAFETY: allocated by `self.alloc` with this layout, freed once.
-                    unsafe { self.alloc.deallocate(NonNull::new_unchecked(seg.cast::<u8>()), layout) };
-                }
             }
         }
-        *self.len.get_mut() = 0;
+        // SAFETY: `&mut self` guarantees exclusive access; `self.len` is already 0 and segments
+        // `1..` are nulled, while `detached` owns the `len` initialized slots and freed blocks.
+        unsafe { clear_detached(&detached, len, true, &self.alloc) };
     }
 }
 

@@ -4098,7 +4098,10 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                     }
                     let (fn_out, _) = self.kid(sig_side, &skids, fn_rest, n_in)?;
                     if let Some(term) = want_output {
-                        self.walk_with_binder(fn_out, term, Variance::Co, BinderCtx::FnPtr(Variance::Co), 1)?;
+                        // Associated-type equality `<F as FnOnce<Args>>::Output == term` is
+                        // invariant, matching `proj_of`: `Co` would drop `term: fn_out` and let
+                        // callers write a shorter reference through `&mut F::Output`.
+                        self.walk_with_binder(fn_out, term, Variance::In, BinderCtx::FnPtr(Variance::Co), 1)?;
                     }
                     let e_arg = self.outlives_log;
                     let e_arg_len = self.outlives_log_len;
@@ -4244,7 +4247,8 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             }
             let (fn_out, _) = self.kid(fn_ptr, &fkids, frest, n_in)?;
             if let Some(term) = want_output {
-                self.walk_with_binder(fn_out, term, Variance::Co, BinderCtx::FnPtr(Variance::Co), 1)?;
+                // Associated-type equality `<F as FnOnce<Args>>::Output == term` is invariant.
+                self.walk_with_binder(fn_out, term, Variance::In, BinderCtx::FnPtr(Variance::Co), 1)?;
             }
             let e_arg = self.outlives_log;
             let e_arg_len = self.outlives_log_len;

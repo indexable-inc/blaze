@@ -5714,3 +5714,159 @@ fn drop_with_scope_tracks_loan_free_storage_across_blocks() {
     assert_eq!(env.live_at(&flow, unreachable, unused), &[0, 0]);
     assert_eq!(env.live_at(&flow, next, ret), &[2, 0]);
 }
+
+/// Regression: `<F as FnOnce<Args>>::Output == R` is an invariant associated-type equality
+/// (matching `proj_of`), for both `FnDef` (`builtin_fn_trait`) and `FnPtr` (`relate_fn_ptr_sig`).
+/// With `Variance::Co`, `write_through_output(static_fn, &mut slot, local)` would drop `'local: 'static`
+/// and let a stack reference be stored into `&mut &'static u8`.
+#[test]
+fn fn_once_output_projection_is_invariant_for_fndef_and_fnptr() {
+    use blaze_typeck::region_facts::ColView;
+    use blaze_typeck::regions::RegionCol;
+
+    const T_FN_ONCE: ItemKey = ItemKey(0x9401);
+    const F_STATIC_OUT: ItemKey = ItemKey(0x9402);
+    const F_WRITE_THROUGH: ItemKey = ItemKey(0x9403);
+    const F_CALL_OUT: ItemKey = ItemKey(0x9404);
+
+    let mut t = Tys::new();
+    let u8_ = t.u8();
+    let unit = t.unit();
+    let r_u8 = t.r(u8_);
+    let mut_r_u8 = t.rm(r_u8);
+    let p0 = t.param(0); // F
+    let p1 = t.param(1); // R
+    let fn_sig_ty = t.fnptr(&[r_u8]); // `fn() -> &u8`
+    let fn_def_ty = t.n(PNode::FnDef(F_STATIC_OUT, List::EMPTY));
+    let fn_out_alias = t.alias(T_FN_ONCE, OUTPUT, &[p0, unit]);
+    let mut_fn_out = t.rm(fn_out_alias);
+    let fn_clause = t.extrait(T_FN_ONCE, &[p0, unit]);
+    let proj_clause = t.exproj(T_FN_ONCE, OUTPUT, &[p0, unit], p1);
+
+    let facts = Facts::default()
+        .trait_(T_FN_ONCE, 0)
+        .alias(T_FN_ONCE, OUTPUT, 0)
+        .fn_def(F_STATIC_OUT, 0);
+    let cols = Columns::new(t.t.view(), &facts, &facts);
+
+    let static_params = params(0, &[]);
+    let static_sig_col = RegionCol::lay(&t.t.view(), fn_sig_ty, &facts, STATIC, alloc()).expect("static sig col");
+
+    struct StaticFnSel<'a> {
+        static_params: ParamsView<'a>,
+        static_col: ColView<'a>,
+    }
+    impl Selected for StaticFnSel<'_> {
+        fn select(&self, _: Ask) -> Selection<'_> {
+            Selection::Not(NotSelected::Unanswered)
+        }
+        fn is_fn_trait(&self, trait_: ItemKey) -> bool {
+            trait_ == T_FN_ONCE
+        }
+        fn fn_def_sig(&self, item: ItemKey) -> Result<(ParamsView<'_>, ColView<'_>, ImplWhere<'_>), NotSelected> {
+            if item == F_STATIC_OUT {
+                Ok((self.static_params, self.static_col, ImplWhere::NONE))
+            } else {
+                Err(NotSelected::Builtin)
+            }
+        }
+        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+    }
+
+    let sel = StaticFnSel {
+        static_params: ParamsView::of(&static_params),
+        static_col: ColView::of(&static_sig_col),
+    };
+    let own = Own::default();
+
+    // `fn write_through_output<F: FnOnce() -> R, R>(_f: F, target: &mut F::Output, val: R)`
+    // Caller passes `val: &'0 u8` (short), `target: &'2 mut &'3 u8`, `R = &'4 u8`.
+    let w_params = params(1, &[0]); // `'a` on `&'a mut F::Output`
+    let w_inputs = [ty(p0, NONE), ty(mut_fn_out, P0), ty(p1, NONE)];
+    let w_clauses = [
+        ClauseIn::TraitOf { trait_ref: ty(fn_clause, NONE), binders: 0 },
+        ClauseIn::ProjOf { proj: ty(proj_clause, NONE), binders: 0 },
+    ];
+    let w_sig = Sig {
+        item: F_WRITE_THROUGH,
+        params: ParamsView::of(&w_params),
+        inputs: &w_inputs,
+        output: ty(unit, NONE),
+        clauses: &w_clauses,
+    };
+
+    // 1. NEGATIVE (FnDef): `F = static_fn` (`fn() -> &'static u8`), `val: &'0 u8`.
+    // `F::Output == R` MUST force `'0: 'static` so a local ref cannot be written into `&mut &'static u8`.
+    let (res_def, rec_def) = run(
+        &cols,
+        &sel,
+        &own,
+        5,
+        Callee::Fn(w_sig),
+        GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(fn_def_ty, 0, 0), arg(r_u8, 4, 1)] },
+        &[arg(fn_def_ty, 0, 0), arg(mut_r_u8, 2, 2), arg(r_u8, 0, 1)],
+        arg(unit, 0, 0),
+    );
+    assert_eq!(res_def, Ok(()), "write_through_output(FnDef) must lower cleanly: {res_def:?}");
+    assert!(
+        reach(&rec_def, 0).contains(&STATIC_NODE),
+        "NEGATIVE (FnDef): `FnOnce::Output == R` MUST constrain short val Origin(0) to 'static: statics={:?} subsets={:?}",
+        rec_def.statics,
+        rec_def.subsets,
+    );
+
+    // 2. NEGATIVE (FnPtr): `F = fn() -> &'1 u8`, `val: &'0 u8`.
+    // `F::Output == R` MUST force `'0: '1` (invariant equality, not one-way `'1: '0`).
+    let (res_ptr, rec_ptr) = run(
+        &cols,
+        &sel,
+        &own,
+        5,
+        Callee::Fn(w_sig),
+        GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(fn_sig_ty, 1, 1), arg(r_u8, 4, 1)] },
+        &[arg(fn_sig_ty, 1, 1), arg(mut_r_u8, 2, 2), arg(r_u8, 0, 1)],
+        arg(unit, 0, 0),
+    );
+    assert_eq!(res_ptr, Ok(()), "write_through_output(FnPtr) must lower cleanly: {res_ptr:?}");
+    assert!(
+        reach(&rec_ptr, 0).contains(&1),
+        "NEGATIVE (FnPtr): `FnOnce::Output == R` MUST constrain short val Origin(0) to outlive fn output Origin(1): subsets={:?}",
+        rec_ptr.subsets,
+    );
+
+    // 3. POSITIVE: `fn call_out<F: FnOnce() -> R, R>(f: F) -> R` called with `static_fn` into
+    // covariant destination `dest: &'0 u8` (`R = &'4 u8`): `'static == '4` and `'4: '0`, so
+    // `Origin(0)` is NOT forced to `'static`.
+    let c_params = params(0, &[]);
+    let c_inputs = [ty(p0, NONE)];
+    let c_sig = Sig {
+        item: F_CALL_OUT,
+        params: ParamsView::of(&c_params),
+        inputs: &c_inputs,
+        output: ty(p1, NONE),
+        clauses: &w_clauses,
+    };
+    let (res_ok, rec_ok) = run(
+        &cols,
+        &sel,
+        &own,
+        5,
+        Callee::Fn(c_sig),
+        GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(fn_def_ty, 0, 0), arg(r_u8, 4, 1)] },
+        &[arg(fn_def_ty, 0, 0)],
+        arg(r_u8, 0, 1),
+    );
+    assert_eq!(res_ok, Ok(()), "POSITIVE: call_out(static_fn) into shorter dest must lower cleanly: {res_ok:?}");
+    assert!(
+        reach(&rec_ok, 4).contains(&0) && reach(&rec_ok, 4).contains(&STATIC_NODE),
+        "POSITIVE: R (Origin(4)) must still equate with 'static and flow to dest Origin(0): statics={:?} subsets={:?}",
+        rec_ok.statics,
+        rec_ok.subsets,
+    );
+    assert!(
+        !reach(&rec_ok, 0).contains(&STATIC_NODE),
+        "POSITIVE: covariant dest Origin(0) must NOT be forced to 'static: statics={:?} subsets={:?}",
+        rec_ok.statics,
+        rec_ok.subsets,
+    );
+}

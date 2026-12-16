@@ -1820,3 +1820,154 @@ fn a_captured_empty_variant_stays_empty_only_across_unrelated_calls() {
         assert!(fs.iter().map(|f| f.kind).eq(expected), "on_true={on_true}, reaches={reaches}: {fs:?}");
     }
 }
+
+/// Regression: a labeled block without a tail expression (`'blk: { break 'blk val; }`) MUST
+/// allocate a destination temp when its type is non-unit/non-never so `break 'blk val` moves
+/// `val` into the block's result (rejecting use-after-move and tracking `#[blaze::linear]`).
+#[test]
+fn labeled_block_without_tail_break_value_moves_and_tracks_linear() {
+    use blaze_typeck::Expr;
+    use crate::lower::linear::HOLDS_LINEAR;
+
+    struct TokFacts {
+        tok: ItemKey,
+    }
+    impl LinearFacts for TokFacts {
+        fn adt(&self, k: ItemKey) -> Option<LinearAdt> {
+            (k == self.tok).then_some(LinearAdt {
+                mark: Mark::Linear,
+                drop_boundary: false,
+                holds: Holds { fixed: HOLDS_LINEAR, ..Holds::default() },
+                is_enum: false,
+                variants: 1,
+                boxed: false,
+                holder: false,
+            })
+        }
+        fn field(&self, _: ItemKey, _: u32, _: u32) -> Option<Holds> {
+            None
+        }
+        fn field_count(&self, k: ItemKey, v: u32) -> Option<u32> {
+            (k == self.tok && v == 0).then_some(0)
+        }
+        fn callee(&self, _: ItemKey) -> LinCallee {
+            LinCallee::Plain
+        }
+        fn owner_consumes(&self) -> bool {
+            false
+        }
+    }
+
+    let mut fx = Fx::new();
+    let unit = fx.unit();
+    let tok = fx.strukt("Tok", 0, &[]);
+    let tok_ty = fx.adt(tok, &[]);
+    let consume = fx.func("consume_tok", 0, &[tok_ty], unit, vec::Vec::new());
+    let f_uam = fx.func("uam_probe", 0, &[tok_ty], unit, vec::Vec::new());
+    let f_ok = fx.func("ok_probe", 0, &[tok_ty], unit, vec::Vec::new());
+    let f_leak = fx.func("leak_probe", 0, &[tok_ty], unit, vec::Vec::new());
+    fx.finish();
+
+    let mut decls = Decls::new();
+    decls.adt(tok, 0);
+    decls.func(consume, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[tok_ty], output: unit, slots: &[] });
+    decls.func(f_uam, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[tok_ty], output: unit, slots: &[] });
+    decls.func(f_ok, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[tok_ty], output: unit, slots: &[] });
+    decls.func(f_leak, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[tok_ty], output: unit, slots: &[] });
+    let facts = AdvFacts::default();
+    let lin = TokFacts { tok };
+    let heap = blaze_own::testing::heap().alloc();
+
+    let build_and_patch = |b: &mut Bb, owner: ItemKey, root: ExprId, brk: ExprId, val: ExprId, blk: ExprId| {
+        let mut exprs = blaze_own::Vec::new_in(heap);
+        let base_view = b.view(owner, root);
+        exprs.extend_from_slice(base_view.exprs);
+        exprs[brk.ix()] = Expr::Break { value: Some(val), target: blk };
+        exprs
+    };
+
+    // 1. NEGATIVE (borrowck UAM): `let x = 'blk: { break 'blk s; }; consume_tok(x); consume_tok(s);`
+    {
+        let mut b = Bb::new();
+        let s = b.param("s");
+        let s_brk = b.local(s);
+        let brk = b.break_(ExprId(0));
+        let st_brk = b.semi(brk);
+        let blk = b.block(&[st_brk], None);
+        let x = b.bind("x");
+        let st_let = b.let_(x, None, blk);
+        let f1 = b.path(&["consume_tok"]);
+        let lx = b.local(x);
+        let c1 = b.call(f1, &[lx]);
+        let st1 = b.semi(c1);
+        let f2 = b.path(&["consume_tok"]);
+        let ls = b.local(s);
+        let c2 = b.call(f2, &[ls]);
+        let st2 = b.semi(c2);
+        let root = b.block(&[st_let, st1, st2], None);
+        let exprs = build_and_patch(&mut b, f_uam, root, brk, s_brk, blk);
+        let mut view = b.view(f_uam, root);
+        view.exprs = exprs.as_slice();
+        let run = super::region_fixture::run(&fx, &view, &facts, &decls, Plant::None).expect("lowered");
+        assert!(
+            run.lines.iter().any(|l| l.contains("UseOfMoved")),
+            "use-after-move through labeled block without tail (`'blk: {{ break 'blk s; }}`) MUST report UseOfMoved, got {:?}",
+            run.lines,
+        );
+    }
+
+    // 2. NEGATIVE (linear leak): `let _x = 'blk: { break 'blk tok; };` drops `tok` without consuming it.
+    {
+        let mut b = Bb::new();
+        let s = b.param("tok");
+        let s_brk = b.local(s);
+        let brk = b.break_(ExprId(0));
+        let st_brk = b.semi(brk);
+        let blk = b.block(&[st_brk], None);
+        let x = b.bind("x");
+        let st_let = b.let_(x, None, blk);
+        let root = b.block(&[st_let], None);
+        let exprs = build_and_patch(&mut b, f_leak, root, brk, s_brk, blk);
+        let mut view = b.view(f_leak, root);
+        view.exprs = exprs.as_slice();
+        let mut ck = checked(&fx, &view);
+        let regions = decls.lay(fx.t.view(), &mut ck.types);
+        let with = WithRegions { base: &facts, regions: &regions };
+        let LinearOutcome::Checked(fs) = check_linear(&view, &ck, &with, &lin, None, heap).expect("check_linear") else {
+            panic!("linear token was skipped");
+        };
+        assert!(
+            fs.iter().any(|f| f.kind == LinearKind::Dropped),
+            "dropping linear value returned from tail-less labeled block MUST report LinearKind::Dropped, got {fs:?}",
+        );
+    }
+
+    // 3. POSITIVE: `let x = 'blk: { break 'blk tok; }; consume_tok(x);` is clean for both borrowck and linear.
+    {
+        let mut b = Bb::new();
+        let s = b.param("tok");
+        let s_brk = b.local(s);
+        let brk = b.break_(ExprId(0));
+        let st_brk = b.semi(brk);
+        let blk = b.block(&[st_brk], None);
+        let x = b.bind("x");
+        let st_let = b.let_(x, None, blk);
+        let f1 = b.path(&["consume_tok"]);
+        let lx = b.local(x);
+        let c1 = b.call(f1, &[lx]);
+        let st1 = b.semi(c1);
+        let root = b.block(&[st_let, st1], None);
+        let exprs = build_and_patch(&mut b, f_ok, root, brk, s_brk, blk);
+        let mut view = b.view(f_ok, root);
+        view.exprs = exprs.as_slice();
+        let run = super::region_fixture::run(&fx, &view, &facts, &decls, Plant::None).expect("lowered");
+        assert!(run.lines.is_empty(), "clean move through tail-less labeled block must pass borrowck: {:?}", run.lines);
+        let mut ck = checked(&fx, &view);
+        let regions = decls.lay(fx.t.view(), &mut ck.types);
+        let with = WithRegions { base: &facts, regions: &regions };
+        let LinearOutcome::Checked(fs) = check_linear(&view, &ck, &with, &lin, None, heap).expect("check_linear") else {
+            panic!("linear token was skipped");
+        };
+        assert!(fs.is_empty(), "consumed linear value through tail-less labeled block must pass linear: {fs:?}");
+    }
+}
