@@ -2,7 +2,7 @@
   "crate": "blaze-emit",
   "status": "dirty",
   "wave": 2,
-  "last_pr": 3942,
+  "last_pr": 3972,
   "fixed": [
     {
       "pr": 3865,
@@ -129,6 +129,38 @@
         "crates/blaze-emit/src/opt/x86_64/asm/assemble.rs",
         "crates/blaze-emit/src/pass.rs",
         "crates/blaze-emit/src/pass/probe.rs"
+      ]
+    },
+    {
+      "pr": 3972,
+      "lane": "H109",
+      "severity": "P0",
+      "summary": "Cross-backend parity sweep across pass/, direct_isel, misel, and x86_64/tpde_x64 plus enc-a64/enc-x64/abi extraction cut decoupling",
+      "mechanism": "Fixed calling-convention/admission, byval tail calls, AArch64 SSA Sext call/return boundaries, x86-64 sNaN/signed-zero scalar min/max, i1 atomic normalization/NAND/cmpxchg padding, single-access volatile i128 and volatile bulk refusal, TLS reference/symbol validation, and frame/unwind/OSR/probe parity; decoupled enc.rs, aarch64_spectre.rs, opt/sme2.rs, opt/abi.rs, opt/plans.rs, and opt/soft_fp_abi.rs from upward pass/mfunc/misel/opt/LIR dependencies.",
+      "files": [
+        "crates/blaze-emit/src/aarch64_spectre.rs",
+        "crates/blaze-emit/src/atomic_tests.rs",
+        "crates/blaze-emit/src/enc.rs",
+        "crates/blaze-emit/src/enc_tests.rs",
+        "crates/blaze-emit/src/lib.rs",
+        "crates/blaze-emit/src/opt/abi.rs",
+        "crates/blaze-emit/src/opt/direct_isel.rs",
+        "crates/blaze-emit/src/opt/lir_helpers.rs",
+        "crates/blaze-emit/src/opt/misel.rs",
+        "crates/blaze-emit/src/opt/mod.rs",
+        "crates/blaze-emit/src/opt/plans.rs",
+        "crates/blaze-emit/src/opt/sme2.rs",
+        "crates/blaze-emit/src/opt/soft_fp_abi.rs",
+        "crates/blaze-emit/src/opt/tests.rs",
+        "crates/blaze-emit/src/opt/x64_run_tests.rs",
+        "crates/blaze-emit/src/opt/x86_64.rs",
+        "crates/blaze-emit/src/pass.rs",
+        "crates/blaze-emit/src/pass/atomic.rs",
+        "crates/blaze-emit/src/pass/stack.rs",
+        "crates/blaze-emit/src/pass/wide.rs",
+        "crates/blaze-emit/src/record.rs",
+        "crates/blaze-emit/src/sme2_exec_tests.rs",
+        "crates/blaze-emit/src/tpde_x64.rs"
       ]
     }
   ],
