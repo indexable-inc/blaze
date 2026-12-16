@@ -6,6 +6,7 @@
 //! | module | what |
 //! |---|---|
 //! | [`ar`] | `ar` archives, BSD (`#1/len` names) and GNU (`//` long-name table) forms; symbol indexes skipped, thin archives refused |
+//! | [`coff`] | COFF objects, Windows import libraries and relocations for AMD64 and ARM64 from `blaze-coff` |
 //! | [`object`] | the one object model both formats are read into, and [`object::read`], which dispatches by the platform and the magic |
 //! | [`macho`] | Mach-O `MH_OBJECT` for `CPU_TYPE_ARM64`: sections, `nlist_64` symbols, `ARM64_RELOC_*` (ADDEND and SUBTRACTOR pairs folded), `__LD,__compact_unwind` rows |
 //! | [`elf`] | ELF64 little-endian `ET_REL` for `EM_AARCH64`: sections, symbols, RELA relocations, `SHT_GROUP` COMDAT groups |
@@ -27,7 +28,7 @@
 extern crate std;
 
 pub mod ar;
-pub mod coff;
+pub use blaze_coff as coff;
 pub mod descriptor;
 pub mod elf;
 pub mod image;

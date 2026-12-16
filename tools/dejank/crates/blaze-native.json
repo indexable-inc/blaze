@@ -2,7 +2,7 @@
   "crate": "blaze-native",
   "status": "dirty",
   "wave": 1,
-  "last_pr": 3873,
+  "last_pr": 3933,
   "fixed": [
     {
       "pr": 3873,
@@ -14,6 +14,20 @@
         "crates/blaze-native/src/layout.rs",
         "crates/blaze-native/src/resolve.rs",
         "crates/blaze-native/src/unwind.rs"
+      ]
+    },
+    {
+      "pr": 3933,
+      "lane": "H81",
+      "severity": "P1",
+      "summary": "Extract COFF parsing and relocation into blaze-coff",
+      "mechanism": "Re-export blaze-coff as blaze_native::coff and share its AR_GLOBAL_HEADER with the native archive reader.",
+      "files": [
+        "crates/blaze-native/Cargo.toml",
+        "crates/blaze-native/src/lib.rs",
+        "crates/blaze-native/src/ar.rs",
+        "crates/blaze-native/src/coff.rs",
+        "crates/blaze-coff/src/lib.rs"
       ]
     }
   ],
@@ -54,9 +68,10 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Wave-2 open items tracked in H21."
+    "notes": "blaze-coff owns COFF objects and Windows import libraries. Wave-2 open items tracked in H21."
   },
   "conclusions": [
-    "Branch/unwind bounds and quadratic COMDAT scans were fixed in H10 (#3873)."
+    "Branch/unwind bounds and quadratic COMDAT scans were fixed in H10 (#3873).",
+    "H81 preserves the blaze_native::coff API through a re-export of the standalone blaze-coff crate."
   ]
 }

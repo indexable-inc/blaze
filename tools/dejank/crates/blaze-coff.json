@@ -1,0 +1,29 @@
+{
+  "crate": "blaze-coff",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3933,
+  "fixed": [
+    {
+      "pr": 3933,
+      "lane": "H81",
+      "severity": "P1",
+      "summary": "Extract the COFF reader and relocator from blaze-native",
+      "mechanism": "Move object verification, short imports, Windows .lib archives and AMD64 and ARM64 relocations into a no_std crate with no runtime dependencies.",
+      "files": [
+        "crates/blaze-coff/Cargo.toml",
+        "crates/blaze-coff/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "COFF parsing and relocation use only core. Tests use blaze-own for explicit allocation."
+  },
+  "conclusions": [
+    "Consumers can read COFF objects and Windows import libraries without pulling in the native linker.",
+    "Both archive readers share AR_GLOBAL_HEADER."
+  ]
+}

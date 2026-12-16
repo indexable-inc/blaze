@@ -376,6 +376,7 @@ blaze-cli = { path = "crates/blaze-cli" }
 blaze-cli-spec = { path = "crates/blaze-cli-spec" }
 blaze-code = { path = "crates/blaze-code" }
 blaze-codemod = { path = "crates/blaze-codemod" }
+blaze-coff = { path = "crates/blaze-coff" }
 blaze-columns = { path = "crates/blaze-columns" }
 blaze-comptime = { path = "crates/blaze-comptime", features = ["protocol"] }
 blaze-comptime-sys = { path = "crates/blaze-comptime-sys" }
