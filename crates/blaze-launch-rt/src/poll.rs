@@ -156,6 +156,8 @@ pub enum PollError {
     TooManyMoves,
     /// A row's register is the frame pointer, the link register or `sp`.
     Register { header: u32, reg: u8 },
+    /// The signal context cannot supply live FP words or restore saved FP registers.
+    MissingFpContext { header: u32 },
     /// A saved pair names a register outside `x19..x28`, `d8..d15`.
     SavedRegister { dwarf: u16 },
     /// The new stack pointer or a save-area address is below 0.
@@ -183,6 +185,9 @@ impl fmt::Display for PollError {
             PollError::Register { header, reg } => {
                 write!(f, "loop {header}'s map names register {reg}, which holds no value {rule}")
             }
+            PollError::MissingFpContext { header } => {
+                write!(f, "loop {header} needs floating-point registers unavailable in the signal context {rule}")
+            }
             PollError::SavedRegister { dwarf } => {
                 write!(f, "a saved pair names DWARF register {dwarf}, which is not callee-saved {rule}")
             }
@@ -207,6 +212,24 @@ fn saved_dst(dwarf: u16) -> Result<Dst, PollError> {
 /// `x30` ([`loop_exit`]) and returns the moves [`apply`] makes (the module's documentation).
 /// Nothing is changed in `regs` when it refuses.
 pub fn on_poll_fault(pc: u64, regs: &mut ThreadRegs, records: &dyn PlacedRecords) -> Result<Resume, PollError> {
+    plan_poll_fault(pc, regs, records, RegisterSet::Full)
+}
+
+/// Registers the signal driver can both read and write back on return.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RegisterSet {
+    GeneralOnly,
+    Full,
+}
+
+/// Plans an OSR poll fault transition using only the registers `available` in the signal context.
+/// Refuses with [`PollError::MissingFpContext`] before mutating `regs` if FP state is required.
+pub fn plan_poll_fault(
+    pc: u64,
+    regs: &mut ThreadRegs,
+    records: &dyn PlacedRecords,
+    available: RegisterSet,
+) -> Result<Resume, PollError> {
     let (base, record) = records.holding(pc).ok_or(PollError::NotPlaced { pc })?;
     let offset = pc.checked_sub(base).ok_or(PollError::NotPlaced { pc })?;
     // The polls are sorted by `at`; the fault is at the load, one instruction in.
@@ -228,6 +251,9 @@ pub fn on_poll_fault(pc: u64, regs: &mut ThreadRegs, records: &dyn PlacedRecords
     let header = record.loop_header(poll.header as usize);
     let frame: Frame = record.unwind_frame().ok_or(PollError::NoFrame { offset })?;
     let entry = records.variant(base, poll.header).ok_or(PollError::NoVariant { offset, header: poll.header })?;
+    if available == RegisterSet::GeneralOnly && frame.d_pairs != 0 {
+        return Err(PollError::MissingFpContext { header: poll.header });
+    }
     let rows = record.live_of(header);
     let count = rows.len();
     if count > MAX_WORDS {
@@ -250,7 +276,10 @@ pub fn on_poll_fault(pc: u64, regs: &mut ThreadRegs, records: &dyn PlacedRecords
             Place::Reg(r) => match r.class() {
                 RegClass::Gpr if r.hw() < 29 => Src::Word(regs.x[r.hw() as usize]),
                 RegClass::Gpr => return Err(PollError::Register { header: poll.header, reg: r.0 }),
-                RegClass::Fpr => Src::Word(regs.d[r.hw() as usize]),
+                RegClass::Fpr => match available {
+                    RegisterSet::GeneralOnly => return Err(PollError::MissingFpContext { header: poll.header }),
+                    RegisterSet::Full => Src::Word(regs.d[r.hw() as usize]),
+                },
             },
             Place::Cell { sp_offset } => Src::Stack(sp + u64::from(sp_offset)),
             Place::Slot { sp_offset } => Src::Word(sp + u64::from(sp_offset)),
@@ -679,6 +708,47 @@ mod osr_registry_tests {
             }
             self.words[(off / 8) as usize] = word;
             Some(())
+        }
+    }
+
+    #[test]
+    fn general_only_context_refuses_fp_inputs_and_restores_before_mutation() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let registry = OsrRegistry::new();
+        registry.set_exit_stub_for_test(0x3000);
+        for (base, live, d_pairs, needs_fp) in [
+            (0x1000, Reg(48), 0, true), // live d16
+            (0x1100, Reg(9), 1, true),  // saved d8:d9
+            (0x1200, Reg(9), 0, false),
+        ] {
+            let mut e = Emitted::new_in(alloc);
+            with alloc = alloc {
+                e.code.extend_from_slice(&[0u8; 32]);
+                e.frame = 32;
+                e.unwind_frame = Some(Frame { x_pairs: 0, d_pairs });
+                e.live.push(Live { value: 1, place: Place::Reg(live) });
+                e.loops.push(LoopHeader { at: 0, first: 0, count: 1 });
+                e.polls.push(Poll { at: 8, header: 0 });
+            }
+            let sealed = seal(e).expect("seal fast record");
+            let bytes = encoded(&sealed, alloc);
+            assert!(registry.register_fast_record(base, 32, std::vec::Vec::from(bytes.as_slice()).leak()));
+            assert!(registry.register_variant(base, 0, 0x2000));
+            let mut regs = ThreadRegs { sp: STACK_LO + 512, pc: base + 12, ..ThreadRegs::default() };
+            regs.x[29] = regs.sp + 32;
+            regs.x[9] = 0xCAFE;
+            regs.d[16] = 0xABCD;
+            let before = regs;
+            let plan = plan_poll_fault(regs.pc, &mut regs, &registry, RegisterSet::GeneralOnly);
+            if needs_fp {
+                assert_eq!(plan, Err(PollError::MissingFpContext { header: 0 }));
+                assert_eq!(regs, before);
+                on_poll_fault(regs.pc, &mut regs, &registry).expect("full context supports the same transition");
+            } else {
+                let mut stack = ModelStack { words: [0; STACK_WORDS] };
+                apply(&plan.expect("integer-only transition"), &mut regs, &mut stack).expect("apply");
+                assert_eq!((regs.pc, regs.x[0]), (0x2000, 0xCAFE));
+            }
         }
     }
 

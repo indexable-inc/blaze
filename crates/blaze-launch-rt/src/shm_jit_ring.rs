@@ -200,7 +200,7 @@ pub enum ShmRingError {
     LayoutOverflow,
     /// OS mapping syscall (`mmap` / `VirtualAlloc`) failed.
     OsMap(SysError),
-    /// Attached region was smaller than the header or declared `total_bytes`.
+    /// Backing file or mapped region was smaller than required.
     MappingTooSmall { mapped_len: usize, required_bytes: usize },
     /// Attached region base pointer was not 64-byte aligned.
     MisalignedBase { addr: usize },
@@ -229,7 +229,7 @@ impl fmt::Display for ShmRingError {
             }
             ShmRingError::MappingTooSmall { mapped_len, required_bytes } => write!(
                 f,
-                "shm_jit_ring: attached mapping ({mapped_len} bytes) is smaller than required {required_bytes} bytes"
+                "shm_jit_ring: available region ({mapped_len} bytes) is smaller than required {required_bytes} bytes"
             ),
             ShmRingError::MisalignedBase { addr } => {
                 write!(f, "shm_jit_ring: mapping base {addr:#x} is not 64-byte aligned")
@@ -596,30 +596,11 @@ impl ShmPromoteRing {
     /// descriptor (`MAP_SHARED`).
     ///
     /// The caller must have sized `fd` to at least [`ShmPromoteRing::required_bytes`] before
-    /// calling this constructor.
+    /// calling this constructor and must keep that extent backed while any view is live.
     #[cfg(unix)]
     pub fn create_on_shared_fd(fd: Fd, config: ShmRingConfig) -> Result<Self, ShmRingError> {
         let layout = ShmRingLayout::compute(config)?;
-        // SAFETY: `MAP_SHARED` maps `layout.total_bytes` of `fd` at a kernel-chosen address;
-        // every shared field inside the mapping is accessed exclusively through atomics.
-        let base = unsafe {
-            mmap(
-                None,
-                layout.total_bytes,
-                Prot::READ | Prot::WRITE,
-                MapFlags::SHARED,
-                Some(fd),
-                0,
-            )
-        }
-        .map_err(|err| {
-            ShmRingError::OsMap(SysError {
-                call: "mmap (shm_jit_ring shared fd create)",
-                errno: i32::from(err.raw()),
-                at: 0,
-                len: layout.total_bytes,
-            })
-        })?;
+        let base = map_shared_fd(fd, layout.total_bytes)?;
         Ok(init_mapped_region(base, layout.total_bytes, layout))
     }
 
@@ -627,26 +608,14 @@ impl ShmPromoteRing {
     /// initialized shared-memory promotion ring over a Unix file descriptor (`MAP_SHARED`).
     ///
     /// Validates alignment, magic bytes, version, capacities, and sub-region bounds once up front
-    /// and unmaps on any validation failure.
+    /// and unmaps on any validation failure. The backing file must not shrink under a live view.
     #[cfg(unix)]
     pub fn attach_shared_fd(fd: Fd, mapped_len: usize) -> Result<Self, ShmRingError> {
         let min_len = size_of::<ShmPromoteRingHeader>();
         if mapped_len < min_len {
             return Err(ShmRingError::MappingTooSmall { mapped_len, required_bytes: min_len });
         }
-        // SAFETY: `MAP_SHARED` maps `mapped_len` bytes of `fd` at a kernel-chosen address; header
-        // bounds and magic are verified before constructing `Self`.
-        let base = unsafe {
-            mmap(None, mapped_len, Prot::READ | Prot::WRITE, MapFlags::SHARED, Some(fd), 0)
-        }
-        .map_err(|err| {
-            ShmRingError::OsMap(SysError {
-                call: "mmap (shm_jit_ring shared fd attach)",
-                errno: i32::from(err.raw()),
-                at: 0,
-                len: mapped_len,
-            })
-        })?;
+        let base = map_shared_fd(fd, mapped_len)?;
         match validate_attached_region(base, mapped_len) {
             Ok(layout) => Ok(Self { base, mapped_len, layout }),
             Err(err) => {
@@ -1082,6 +1051,32 @@ impl Drop for ShmPromoteRing {
     }
 }
 
+#[cfg(unix)]
+fn map_shared_fd(fd: Fd, len: usize) -> Result<NonNull<u8>, ShmRingError> {
+    // mmap can succeed past EOF and fault on the first access, even to the magic word.
+    let stat = blaze_sys::posix::proc::stat_fd(fd).map_err(|err| {
+        ShmRingError::OsMap(SysError {
+            call: "fstat (shm_jit_ring shared fd)",
+            errno: i32::from(err.raw()),
+            at: 0,
+            len,
+        })
+    })?;
+    let available = usize::try_from(stat.st_size).map_err(|_| ShmRingError::LayoutOverflow)?;
+    if available < len {
+        return Err(ShmRingError::MappingTooSmall { mapped_len: available, required_bytes: len });
+    }
+    // SAFETY: The file covers the requested extent, which the caller keeps backed.
+    // The kernel chooses the mapping address. Callers initialize or validate before use.
+    unsafe { mmap(None, len, Prot::READ | Prot::WRITE, MapFlags::SHARED, Some(fd), 0) }
+        .map_err(|err| ShmRingError::OsMap(SysError {
+            call: "mmap (shm_jit_ring shared fd)",
+            errno: i32::from(err.raw()),
+            at: 0,
+            len,
+        }))
+}
+
 fn map_anonymous(len: usize) -> Result<NonNull<u8>, ShmRingError> {
     #[cfg(unix)]
     {
@@ -1347,6 +1342,35 @@ mod tests {
         key[8..12].copy_from_slice(&c);
         key[12..16].copy_from_slice(&d);
         key
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_ring_requires_backing_for_the_entire_mapping() {
+        use std::os::fd::AsRawFd;
+
+        let path = std::env::temp_dir().join(format!("blaze-shm-ring-{}", std::process::id()));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("create shared ring backing");
+        std::fs::remove_file(&path).expect("unlink open ring backing");
+        let fd = blaze_sys::Fd::new(file.as_raw_fd());
+        let config = ShmRingConfig { req_capacity: 2, done_capacity: 2, slot_count: 1 };
+        let required_bytes = ShmPromoteRing::required_bytes(config).expect("tiny ring layout");
+        for mapped_len in [0, required_bytes - 1] {
+            file.set_len(mapped_len as u64).expect("size short backing");
+            let short = ShmRingError::MappingTooSmall { mapped_len, required_bytes };
+            assert_eq!(ShmPromoteRing::create_on_shared_fd(fd, config).err(), Some(short));
+            assert_eq!(ShmPromoteRing::attach_shared_fd(fd, required_bytes).err(), Some(short));
+        }
+        file.set_len(required_bytes as u64).expect("size exact backing");
+        let ring = ShmPromoteRing::create_on_shared_fd(fd, config).expect("initialize exact fit");
+        let view = ShmPromoteRing::attach_shared_fd(fd, required_bytes).expect("attach exact fit");
+        assert_eq!(view.mapped_len(), ring.mapped_len());
     }
 
     #[test]

@@ -153,6 +153,41 @@ fn an_edit_that_switches_together_goes_through_its_gate_and_the_epoch_comes_last
 }
 
 #[test]
+fn a_gate_holds_its_new_target_across_later_edits() {
+    let (mut launch, mut out) = core();
+    let thread = Thread(7);
+    launch.thread_began(thread, 0).unwrap();
+    let binds = [bind(0, CONFIG.page), bind(1, 16)];
+    launch.stage(&edit(1, &binds, true), &mut out).unwrap();
+    let Write::GateEntry { gate, new, entry: 0, .. } = out[3] else {
+        panic!("expected the first gate entry");
+    };
+    launch.commit(Txn(1), &mut out).unwrap();
+    rebind(&mut launch, 2);
+    out.clear();
+
+    // The thread loaded the gate before commit and has yet to jump to its new target.
+    let in_gate = Frame { at: gate.at + CONFIG.gate_head, kind: FrameKind::Pc };
+    launch.report(thread, 2, &[in_gate], true).unwrap();
+    assert_eq!(launch.collect(&mut out), 0);
+    assert!(out.is_empty());
+
+    let in_body = Frame { at: new.at, kind: FrameKind::Pc };
+    launch.report(thread, 2, &[in_body], true).unwrap();
+    assert_eq!(launch.collect(&mut out), 1);
+    assert_eq!(out[..], [Write::Forget { range: gate }]);
+    out.clear();
+
+    // An older walk can arrive after the gate was collected, while the body is live.
+    launch.report(thread, 2, &[in_gate], true).unwrap();
+    assert_eq!(launch.collect(&mut out), 0);
+    assert!(out.is_empty());
+    launch.report(thread, 2, &[], true).unwrap();
+    assert_eq!(launch.collect(&mut out), 1);
+    assert_eq!(out[..], [Write::Forget { range: new }, Write::Decommit { range: new }]);
+}
+
+#[test]
 fn a_thread_born_before_an_unlink_holds_it_and_one_born_after_does_not() {
     let (mut launch, mut out) = core();
     rebind(&mut launch, 1);

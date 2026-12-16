@@ -60,8 +60,18 @@ impl Executable {
         write: impl FnOnce(&mut [u8], &mut [u8]),
     ) -> Result<Executable, SysError> {
         let pg = page()?;
-        let code_pages = code_len.max(1).next_multiple_of(pg);
-        let len = code_pages + data_len.next_multiple_of(pg);
+        // The entire reservation must fit the pointer offsets and slices below.
+        let invalid = SysError {
+            call: "executable layout",
+            errno: i32::from(blaze_sys::Errno::Inval.raw()),
+            at: code_len,
+            len: data_len,
+        };
+        let code_pages = code_len.max(1).checked_next_multiple_of(pg).ok_or(invalid)?;
+        let len = data_len.checked_next_multiple_of(pg)
+            .and_then(|data_pages| code_pages.checked_add(data_pages))
+            .filter(|&total| total <= isize::MAX as usize)
+            .ok_or(invalid)?;
         #[cfg(unix)]
         let at = {
             // SAFETY: anonymous private mapping with no fixed address hint; replaces no existing map.
@@ -401,6 +411,18 @@ mod host_unit {
 #[cfg(test)]
 mod tests {
     use super::Executable;
+
+    #[test]
+    fn executable_rejects_unrepresentable_layouts_before_writing() {
+        let half = 1usize << (usize::BITS - 1);
+        for (code, data) in [(usize::MAX, 1), (1, usize::MAX), (half, half), (1, half)] {
+            let Err(error) = Executable::written(code, data, |_, _| panic!("invalid layout reached writer")) else {
+                panic!("accepted invalid executable layout");
+            };
+            assert_eq!(error.call, "executable layout");
+            assert_eq!((error.at, error.len), (code, data));
+        }
+    }
 
     #[test]
     fn executable_wx_runs_sealed_code_and_keeps_adjacent_data() {

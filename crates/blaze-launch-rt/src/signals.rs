@@ -375,7 +375,7 @@ pub(crate) fn handle_osr_poll_fault(ctx: *mut c_void) {
         }
         let mut regs = crate::poll::ThreadRegs::default();
         #[cfg(target_os = "macos")]
-        {
+        let available = {
             // SAFETY: kernel delivers a live `ucontext_t` to `SA_SIGINFO` handlers on macOS arm64.
             let uc = unsafe { &*(ctx.cast::<os::ucontext_t>()) };
             let mc = uc.uc_mcontext;
@@ -393,21 +393,25 @@ pub(crate) fn handle_osr_poll_fault(ctx: *mut c_void) {
             for i in 0..32 {
                 regs.d[i] = ns.__v[i] as u64;
             }
-        }
+            crate::poll::RegisterSet::Full
+        };
         #[cfg(target_os = "linux")]
-        {
+        let available = {
             // SAFETY: kernel delivers a live `ucontext_t` to `SA_SIGINFO` handlers on Linux aarch64.
             let uc = unsafe { &*(ctx.cast::<os::ucontext_t>()) };
             let mc = &uc.uc_mcontext;
             regs.x = mc.regs;
             regs.sp = mc.sp;
             regs.pc = mc.pc;
-        }
+            // This driver does not transfer Linux's separate FPSIMD context. Keep
+            // the fast frame intact if the transition needs any FP register.
+            crate::poll::RegisterSet::GeneralOnly
+        };
 
         let orig_sp = regs.sp;
         let orig_fp = regs.x[29];
         if let Ok(resume) =
-            crate::poll::on_poll_fault(regs.pc, &mut regs, crate::poll::global_osr_registry())
+            crate::poll::plan_poll_fault(regs.pc, &mut regs, crate::poll::global_osr_registry(), available)
         {
             let mut stack = SignalStack {
                 lo: resume.sp.min(orig_sp),

@@ -38,10 +38,12 @@ use crate::{Nanos, SlotId, ThreadId};
 
 /// Maximum 3-bit V8-style OSR urgency (`0..=7`).
 ///
-/// An OSR request for a loop at nesting depth `loop_depth` dispatches only when
-/// `osr_urgency > loop_depth`: starting at `urgency = 1` prefers OSR'ing outermost
-/// loops (`loop_depth == 0`) first and escalates to inner loops on subsequent heat ticks.
+/// Urgency starts at one for outermost loops. Saturation admits every depth.
 pub const OSR_URGENCY_MAX: u8 = 7;
+
+fn osr_eligible(urgency: u8, loop_depth: u8) -> bool {
+    urgency == OSR_URGENCY_MAX || urgency > loop_depth
+}
 
 /// Identifies one live child process / JIT run managed by [`JitScheduler`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -299,8 +301,8 @@ pub enum JitEvent {
         now: Nanos,
     },
     /// Request mid-loop OSR compilation for loop `header` (at nesting depth `loop_depth`)
-    /// inside hot `(run, slot, symbol)`. Gated by V8's `osr_urgency > loop_depth` rule so
-    /// outermost loops (`depth == 0`) compile first and inner loops escalate on subsequent ticks.
+    /// inside hot `(run, slot, symbol)`. Outermost loops compile first and inner loops
+    /// escalate on subsequent ticks until all depths qualify at maximum urgency.
     RequestOsr {
         run: RunId,
         slot: SlotId,
@@ -1544,29 +1546,21 @@ impl<'a> JitScheduler<'a> {
             }
         };
 
-        if urgency > loop_depth {
-            if let Some(pos) = existing_deferred {
-                self.osr_deferred.remove_swap(pos);
-            }
+        if let Some(pos) = existing_deferred {
+            // A repeat can unlock several depths at saturation. Keep it in the
+            // queue so all newly eligible loops dispatch outermost-first.
+            let entry = &mut self.osr_deferred[pos];
+            entry.slot = slot;
+            entry.loop_depth = entry.loop_depth.min(loop_depth);
+            self.dispatch_eligible_osr_for(job_key, out);
+        } else if osr_eligible(urgency, loop_depth) {
             self.dispatch_osr_job(osr_key, slot, out);
-        } else if let Some(pos) = existing_deferred {
-            if let Some(entry) = self.osr_deferred.get_mut(pos) {
-                entry.slot = slot;
-                if loop_depth < entry.loop_depth {
-                    entry.loop_depth = loop_depth;
-                }
-            }
         } else {
             let max_deferred = self.config.max_tier_up_inflight.max(16);
             if self.osr_deferred.len() < max_deferred {
                 let seq = self.alloc_seq();
                 self.osr_deferred.push(DeferredOsr { key: osr_key, slot, loop_depth, seq });
             }
-        }
-
-        // If urgency escalated, dispatch any newly eligible deferred loops outermost-first.
-        if existing_deferred.is_some() {
-            self.dispatch_eligible_osr_for(job_key, out);
         }
     }
 
@@ -1593,7 +1587,7 @@ impl<'a> JitScheduler<'a> {
             for (idx, d) in self.osr_deferred.iter().enumerate() {
                 if d.key.run == job_key.run
                     && d.key.symbol == job_key.symbol
-                    && urgency > d.loop_depth
+                    && osr_eligible(urgency, d.loop_depth)
                     && (best_idx.is_none()
                         || d.loop_depth < best_depth
                         || (d.loop_depth == best_depth && d.seq < best_seq))
@@ -3512,30 +3506,49 @@ mod tests {
         assert_eq!(sched.osr_inflight(), 0);
         assert!(!sched.has_inflight());
 
-        // 9. Urgency clamps strictly at 3-bit `OSR_URGENCY_MAX = 7` even for `depth = 7`.
-        sched
-            .feed(
-                None,
-                JitEvent::RequestOsr {
-                    run,
-                    slot,
-                    symbol: s,
-                    header: 9,
-                    loop_depth: 7,
-                    now: Nanos(70),
-                },
-                &mut out,
-            )
-            .expect("depth 7 request");
-        for t in 0..10u64 {
-            sched.feed(None, JitEvent::Tick { now: Nanos(80 + t) }, &mut out).expect("clamp tick");
-        }
-        assert_eq!(sched.osr_urgency(run, s), OSR_URGENCY_MAX);
-        assert!(out.is_empty(), "depth 7 never triggers since max urgency is 7 (7 > 7 is false)");
-
-        // 10. `RunEnded` clears all OSR state for `run`.
+        // 9. `RunEnded` clears all OSR state for `run`.
         sched.feed(None, JitEvent::RunEnded { run }, &mut out).expect("run ended");
         assert_eq!(sched.osr_urgency(run, s), 0);
         assert!(!sched.has_inflight());
+    }
+
+    #[test]
+    fn osr_saturation_drains_deep_loops_and_admits_new_requests() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let run = RunId(1);
+        let symbol = sym(42);
+        let slot = SlotId(9);
+        let request = |header, loop_depth, now| JitEvent::RequestOsr { run, slot, symbol, header, loop_depth, now };
+        for last in [JitEvent::Tick { now: Nanos(7) }, request(1, 200, Nanos(7))] {
+            let mut sched = JitScheduler::new(JitConfig::new(2, 1, Nanos(10_000)), alloc).expect("scheduler");
+            let mut out: GuardedVec<'_, JitEffect> = GuardedVec::new_in(alloc);
+            sched.feed(None, request(1, 200, Nanos(0)), &mut out).expect("deep loop");
+            sched.feed(None, request(2, OSR_URGENCY_MAX, Nanos(1)), &mut out).expect("boundary loop");
+            for urgency in 2..OSR_URGENCY_MAX {
+                sched.feed(None, JitEvent::Tick { now: Nanos(u64::from(urgency)) }, &mut out).expect("tick");
+                assert_eq!(sched.osr_urgency(run, symbol), urgency);
+            }
+            assert!(out.is_empty());
+            assert_eq!(sched.osr_deferred.len(), 2);
+            sched.feed(None, last, &mut out).expect("saturate");
+            assert_eq!(sched.osr_urgency(run, symbol), OSR_URGENCY_MAX);
+            assert!(sched.osr_deferred.is_empty());
+            sched.feed(None, request(3, u8::MAX, Nanos(10)), &mut out).expect("already saturated");
+            assert_eq!(
+                out.as_slice(),
+                &[
+                    JitEffect::DispatchOsr { run, slot, symbol, header: 2 },
+                    JitEffect::DispatchOsr { run, slot, symbol, header: 1 },
+                    JitEffect::DispatchOsr { run, slot, symbol, header: 3 },
+                ]
+            );
+            assert_eq!(sched.osr_inflight(), 3);
+            for header in 1..=3 {
+                sched
+                    .feed(None, JitEvent::OsrFinished { run, symbol, header, ok: true, now: Nanos(11) }, &mut out)
+                    .expect("finish");
+            }
+            assert!(!sched.has_inflight());
+        }
     }
 }
