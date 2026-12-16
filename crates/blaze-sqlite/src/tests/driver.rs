@@ -206,14 +206,12 @@ fn verify_after(script: &str) -> Error {
 
 fn assert_schema_error(error: Error, table: &str, want: SchemaDifference) {
     let message = format!("{error}");
-    match error {
-        Error::Schema(SchemaError { table: got_table, difference }) => {
-            assert_eq!(got_table, table, "{message}");
-            assert_eq!(difference, want, "{message}");
-            assert!(message.contains(table), "the message names the table: {message}");
-        }
-        other => panic!("not a schema difference: {other}"),
-    }
+    let Error::Schema(SchemaError { table: got_table, difference }) = error else {
+        panic!("not a schema difference: {message}");
+    };
+    assert_eq!(got_table, table, "{message}");
+    assert_eq!(difference, want, "{message}");
+    assert!(message.contains(table), "the message names the table: {message}");
 }
 
 #[test]
@@ -239,18 +237,17 @@ fn verify_names_a_column_of_another_storage() {
     let error = verify_after(&format!("{}; {maybe};", ddl(&KINDS)));
     let message = format!("{error}");
     // SQLite may give the declared type in another case than it was written in.
-    match error {
-        Error::Schema(SchemaError {
-            table,
-            difference: SchemaDifference::Storage(DeclaredType { column, expected, declared }),
-        }) => {
-            assert_eq!(table, "maybe", "{message}");
-            assert_eq!(column, "ratio", "{message}");
-            assert_eq!(expected, Storage::Real, "{message}");
-            assert!(declared.eq_ignore_ascii_case("text"), "{message}");
-        }
-        other => panic!("not a storage difference: {other}"),
-    }
+    let Error::Schema(SchemaError {
+        table,
+        difference: SchemaDifference::Storage(DeclaredType { column, expected, declared }),
+    }) = error
+    else {
+        panic!("not a storage difference: {message}");
+    };
+    assert_eq!(table, "maybe", "{message}");
+    assert_eq!(column, "ratio", "{message}");
+    assert_eq!(expected, Storage::Real, "{message}");
+    assert!(declared.eq_ignore_ascii_case("text"), "{message}");
 }
 
 #[test]
@@ -346,17 +343,15 @@ fn column_refuses_text_in_an_integer_column_of_a_table_not_strict() {
     let error =
         statement.column(0).err().unwrap_or_else(|| panic!("column read text as an integer"));
     let message = format!("{error}");
-    match error {
-        Error::ColumnType(ColumnTypeError { column, index, expected, got, .. }) => {
-            assert_eq!(column, "n");
-            assert_eq!(index, 0);
-            assert_eq!(expected.storage, Storage::Integer);
-            assert!(!expected.nullable);
-            assert_eq!(got, Found::Text { bytes: 3 });
-            assert!(message.contains("`n`"), "the message names the column: {message}");
-        }
-        other => panic!("not a column type error: {other}"),
-    }
+    let Error::ColumnType(ColumnTypeError { column, index, expected, got, .. }) = error else {
+        panic!("not a column type error: {message}");
+    };
+    assert_eq!(column, "n");
+    assert_eq!(index, 0);
+    assert_eq!(expected.storage, Storage::Integer);
+    assert!(!expected.nullable);
+    assert_eq!(got, Found::Text { bytes: 3 });
+    assert!(message.contains("`n`"), "the message names the column: {message}");
 }
 
 #[test]
@@ -392,10 +387,11 @@ fn bind_refuses_a_value_of_another_storage() {
     let insert = checked(&SCHEMA, INSERT_KINDS);
     let mut statement = ok(connection.prepare(&insert, &[]));
     let k = placeholder(&statement, &insert, "amount");
-    let message = match statement.bind(k, ValueRef::Text("7")) {
-        Err(error @ Error::BindType { .. }) => format!("{error}"),
-        other => panic!("bound text to an integer parameter: {other:?}"),
+    let result = statement.bind(k, ValueRef::Text("7"));
+    let Err(error @ Error::BindType { .. }) = result else {
+        panic!("bound text to an integer parameter: {result:?}");
     };
+    let message = format!("{error}");
     assert!(message.contains("$amount"), "the message names the parameter: {message}");
     let k = placeholder(&statement, &insert, "label");
     assert!(matches!(statement.bind(k, ValueRef::Null), Err(Error::BindType { .. })));
@@ -453,10 +449,11 @@ fn step_refuses_an_unbound_placeholder() {
     let connection = created(&SCHEMA);
     let select = checked(&SCHEMA, SELECT_KINDS);
     let mut statement = ok(connection.prepare(&select, &[]));
-    match statement.step() {
-        Err(Error::Unbound { param, placeholder: 1, .. }) => assert_eq!(param, "id"),
-        other => panic!("stepped with $id unbound: {other:?}"),
-    }
+    let result = statement.step();
+    let Err(Error::Unbound { param, placeholder: 1, .. }) = result else {
+        panic!("stepped with $id unbound: {result:?}");
+    };
+    assert_eq!(param, "id");
 }
 
 /// What the round trip writes: a value of every storage.

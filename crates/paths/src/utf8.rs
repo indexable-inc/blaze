@@ -21,9 +21,7 @@ pub struct Utf8Path(Path);
 
 /// The text of part of a UTF-8 path.
 fn text(part: &OsStr) -> &str {
-    // SAFETY: every `OsStr` this is called on is a part of a `Utf8Path` that std cut at an ASCII
-    // separator or dot, so its bytes are UTF-8 as the whole path's are.
-    unsafe { str::from_utf8_unchecked(part.as_encoded_bytes()) }
+    part.to_str().expect("non-UTF-8 part of a UTF-8 path")
 }
 
 impl Utf8Path {
@@ -39,8 +37,8 @@ impl Utf8Path {
     /// `path`, which the caller knows is UTF-8.
     fn assume_utf8(path: &Path) -> &Utf8Path {
         // SAFETY: `Utf8Path` is `#[repr(transparent)]` over `Path`, so the two share layout and
-        // pointer metadata, and the reference keeps `path`'s lifetime; every caller passes a
-        // path that is UTF-8 (text, or a part of a `Utf8Path`).
+        // pointer metadata. The cast preserves provenance, shared access and the input lifetime.
+        // UTF-8 is a logical invariant only. All conversions to string types check it.
         unsafe { &*(path as *const Path as *const Utf8Path) }
     }
 
@@ -206,8 +204,7 @@ impl Utf8PathBuf {
     }
 
     pub fn into_string(self) -> String {
-        // SAFETY: the bytes of a `Utf8PathBuf` are UTF-8.
-        unsafe { String::from_utf8_unchecked(self.0.into_os_string().into_encoded_bytes()) }
+        self.0.into_os_string().into_string().expect("non-UTF-8 Utf8PathBuf")
     }
 }
 

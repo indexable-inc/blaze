@@ -7,6 +7,7 @@
 //! out of scope, and its paths have no byte form to fall back on.
 
 #![blaze::sans_io]
+#![expect(blaze::std_use, reason = "the `std` feature alone: impls for std's `String`, `Vec` and `PathBuf`")]
 
 extern crate std;
 

@@ -10,7 +10,7 @@
 
 use std::{panic, string::String};
 
-use crate::{Cast, Int, Narrowed, Value, idx, len32};
+use crate::{Cast, Int, Narrowed, Value, len32};
 
 /// The 12 primitive integer types.
 const TYPES: [&str; 12] = ["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize"];
@@ -50,8 +50,11 @@ macro_rules! check_pairs {
     )*) => {
         $(
             $( check_widen!($s, $w); )*
-            $( check_widen!($s, $p); )*
-            $( check_narrow!($s, $n); )*
+            $(
+                #[cfg(any(target_pointer_width = "32", target_pointer_width = "64"))]
+                check_widen!($s, $p);
+            )*
+            $( check_narrow!($s $sign, $n); )*
             $( check_truncate!($s, $t); )*
             let named: &[&str] = &[$(stringify!($w),)* $(stringify!($p),)* $(stringify!($n),)*];
             let narrowed: &[&str] = &[$(stringify!($n),)*];
@@ -76,14 +79,16 @@ macro_rules! check_widen {
 }
 
 macro_rules! check_narrow {
-    ($s:ident, $t:ident) => {
+    (@limit unsigned, $v:ident, $t:ident) => { <$t>::MAX };
+    (@limit signed, $v:ident, $t:ident) => { if $v < 0 { <$t>::MIN } else { <$t>::MAX } };
+    ($s:ident $sign:ident, $t:ident) => {
         let mut failed = false;
         for v in edges!($s, $t) {
             let got = Cast::<$s, $t>::narrow(v);
             let oracle = <$t>::try_from(v).ok();
             assert_eq!(got.ok(), oracle, "{} -> {} narrow of {v} is not `TryFrom`'s", stringify!($s), stringify!($t));
             assert_eq!(v.narrow::<$t>(), got);
-            let clamped = oracle.unwrap_or(if v < 0 { <$t>::MIN } else { <$t>::MAX });
+            let clamped = oracle.unwrap_or(check_narrow!(@limit $sign, v, $t));
             assert_eq!(Cast::<$s, $t>::saturate(v), clamped, "{} -> {} saturate of {v}", stringify!($s), stringify!($t));
             assert_eq!(v.saturate::<$t>(), clamped);
             match got {
@@ -130,7 +135,6 @@ fn each_other_once(source: &str, named: &[&str]) {
 }
 
 #[test]
-#[allow(unused_comparisons, reason = "`v < 0` of an unsigned source, the table's one body for all")]
 fn every_pair_at_its_edges() {
     table!(check_pairs);
 }
@@ -154,12 +158,21 @@ fn conversions_are_const() {
     const WIDE: u64 = Cast::<u32, u64>::widen(u32::MAX);
     const LOW: u8 = Cast::<u32, u8>::truncate(0x1234);
     const CLAMPED: i8 = Cast::<i64, i8>::saturate(-1000);
-    const INDEX: usize = idx(3);
-    const TOO_LONG: Result<u32, Narrowed> = len32(usize::MAX);
-    assert_eq!((NARROWED, WIDE, LOW, CLAMPED, INDEX), (7, 4_294_967_295, 0x34, -128, 3));
-    let e = TOO_LONG.expect_err("usize::MAX is longer than u32::MAX");
-    assert_eq!(e, Narrowed { value: Value::Unsigned(u128::from(u64::MAX)), from: "usize", to: "u32" });
-    assert_eq!(std::format!("{e}"), "the usize 18446744073709551615 does not fit in u32");
+    assert_eq!((NARROWED, WIDE, LOW, CLAMPED), (7, 4_294_967_295, 0x34, -128));
+    #[cfg(any(target_pointer_width = "32", target_pointer_width = "64"))]
+    {
+        const INDEX: usize = crate::idx(3);
+        assert_eq!(INDEX, 3);
+    }
+    const MAX_LEN: Result<u32, Narrowed> = len32(usize::MAX);
+    #[cfg(target_pointer_width = "64")]
+    {
+        let e = MAX_LEN.expect_err("usize::MAX is longer than u32::MAX");
+        assert_eq!(e, Narrowed { value: Value::Unsigned(u128::from(u64::MAX)), from: "usize", to: "u32" });
+        assert_eq!(std::format!("{e}"), "the usize 18446744073709551615 does not fit in u32");
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    assert_eq!(MAX_LEN, Ok(u32::try_from(usize::MAX).unwrap()));
     assert_eq!(len32(5), Ok(5));
     let negative = (-3i64).narrow::<u16>().expect_err("-3 is not a u16");
     assert_eq!(std::format!("{negative}"), "the i64 -3 does not fit in u16");

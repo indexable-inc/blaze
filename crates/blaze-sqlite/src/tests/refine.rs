@@ -825,7 +825,7 @@ fn draw_case(tape: &Tape, shape: Shape) -> Case {
         .map(|at| match (shape, at) {
             (Shape::LeftJoinUnmatched, 0) => 1 + g.below(8),
             (Shape::LeftJoinUnmatched, 1) => 0,
-            _ => g.below(9),
+            (Shape::Any, _) | (Shape::LeftJoinUnmatched, 2..) => g.below(9),
         })
         .collect();
     let inserts: Vec<String> = tables
@@ -942,10 +942,11 @@ impl<'t> Values<'t> {
     }
 
     fn list_len(&mut self) -> u32 {
-        match self.next(Want::ListLen) {
-            Owned::Integer(len) => u32::try_from(len).expect("a list length is drawn in 0..=3"),
-            other => panic!("a list length logged as {other:?}"),
-        }
+        let value = self.next(Want::ListLen);
+        let Owned::Integer(len) = value else {
+            panic!("a list length logged as {value:?}");
+        };
+        u32::try_from(len).expect("a list length is drawn in 0..=3")
     }
 }
 
@@ -1042,7 +1043,7 @@ fn bind(statement: &mut Statement<'_>, bound: &[Bound], context: &str) -> Result
         let value = match *slot {
             Slot::Scalar { param } => match bound.get(param as usize) {
                 Some(Bound::Scalar(value)) => value,
-                other => {
+                other @ (Some(Bound::List(_)) | None) => {
                     return Err(Failure::new(
                         Stage::Bind,
                         context,
@@ -1066,7 +1067,7 @@ fn bind(statement: &mut Statement<'_>, bound: &[Bound], context: &str) -> Result
                         ));
                     }
                 },
-                other => {
+                other @ (Some(Bound::Scalar(_)) | None) => {
                     return Err(Failure::new(
                         Stage::Bind,
                         context,
@@ -1100,7 +1101,11 @@ fn admits(column: &ResultCol<'_>, value: ValueRef<'_>) -> Result<(), String> {
     let fits = match value {
         ValueRef::Null => ty.nullable,
         ValueRef::Integer(0 | 1) if ty.storage == Storage::Boolean => true,
-        other => other.storage() == Some(ty.storage),
+        ValueRef::Boolean(_)
+        | ValueRef::Integer(_)
+        | ValueRef::Real(_)
+        | ValueRef::Text(_)
+        | ValueRef::Blob(_) => value.storage() == Some(ty.storage),
     };
     if fits {
         return Ok(());

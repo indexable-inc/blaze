@@ -85,20 +85,6 @@ enum Describe {
     Error,
 }
 
-impl Describe {
-    /// The error a prepare described so fails with.
-    fn mismatch(self) -> Option<&'static str> {
-        Some(match self {
-            Describe::WrongParam(_) => "ParamType",
-            Describe::WrongColumnType(_) => "ColumnType",
-            Describe::WrongName(_) => "ColumnName",
-            Describe::WrongCount => "ColumnCount",
-            Describe::WrongReturns => "Returns",
-            Describe::Right | Describe::Error => return None,
-        })
-    }
-}
-
 /// How the server's answer to one round reaches the client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cut {
@@ -477,7 +463,15 @@ impl<'p> Peer<'p> {
                 self.stage = PeerStage::Ready;
             }
             (PeerStage::Ready, _) => self.on_round(tag, reader).map_err(bad)?,
-            _ => oracle!("the client sent {:?} where the server did not expect it", tag as char),
+            (
+                PeerStage::Startup
+                | PeerStage::Password
+                | PeerStage::SaslInitial
+                | PeerStage::SaslResponse(_),
+                _,
+            ) => {
+                oracle!("the client sent {:?} where the server did not expect it", tag as char)
+            }
         }
         Ok(())
     }
@@ -709,7 +703,7 @@ fn check_bind(reader: &mut Body<'_>, params: &[ParamType], values: &[Value]) -> 
         let len = reader.i32()?;
         let body = if len < 0 { None } else { Some(reader.take(len as usize)?) };
         let decoded = match (*param, value, body) {
-            (_, Value::Of(Owned::Null), None) => continue,
+            (ParamType::Scalar(_) | ParamType::Array(_), Value::Of(Owned::Null), None) => continue,
             (ParamType::Scalar(storage), Value::Of(want), Some(body)) => {
                 codec::decode(storage, Some(body)).map(|got| Owned::of(got) == *want)
             }
@@ -722,7 +716,11 @@ fn check_bind(reader: &mut Body<'_>, params: &[ParamType], values: &[Value]) -> 
                         && got.iter().zip(items).all(|(got, want)| got.as_ref() == Some(want))
                 })
             }
-            _ => Ok(false),
+            (ParamType::Scalar(_), Value::Array(_), Some(_))
+            | (ParamType::Array(_), Value::Of(_), Some(_))
+            | (ParamType::Scalar(_) | ParamType::Array(_), Value::Of(_) | Value::Array(_), None) => {
+                Ok(false)
+            }
         };
         if decoded != Ok(true) {
             return Err(format!("parameter {index} is not {value:?}: {decoded:?}"));
@@ -773,11 +771,16 @@ fn planned_end(plan: &Plan, round: RoundOf) -> Option<(End, usize)> {
     match round {
         RoundOf::Prepare(k) => {
             let planned = plan.statements.get(k)?;
-            Some(match (planned.describe, planned.describe.mismatch()) {
-                (_, Some(name)) => (End::Mismatch(name), 0),
-                (Describe::Error, None) => (End::Server("42P01".to_string()), 0),
-                _ => (End::Prepared, 0),
-            })
+            let end = match planned.describe {
+                Describe::Right => End::Prepared,
+                Describe::Error => End::Server("42P01".to_string()),
+                Describe::WrongParam(_) => End::Mismatch("ParamType"),
+                Describe::WrongColumnType(_) => End::Mismatch("ColumnType"),
+                Describe::WrongName(_) => End::Mismatch("ColumnName"),
+                Describe::WrongCount => End::Mismatch("ColumnCount"),
+                Describe::WrongReturns => End::Mismatch("Returns"),
+            };
+            Some((end, 0))
         }
         RoundOf::Query(k, j) => {
             let planned = plan.statements.get(k)?;
@@ -1280,7 +1283,7 @@ fn check_ends(run: &Run<'_>) -> Result<(), Broke> {
                     );
                 }
             }
-            _ => {
+            (false, Some(_)) | (_, None) => {
                 // Not answered whole: it failed, by the close, its deadline or its own answer's
                 // failure, with only a prefix of its own rows.
                 let own_failure = expected.as_ref().is_some_and(|(want, _)| {

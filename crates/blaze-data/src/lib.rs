@@ -67,7 +67,6 @@ pub mod pointer;
 pub mod reflect;
 mod traits;
 #[cfg(feature = "std")]
-#[allow(blaze::std_use, reason = "the `std` feature alone: impls for std's `String`, `Vec` and `PathBuf`")]
 mod std_types;
 mod value;
 mod walk;

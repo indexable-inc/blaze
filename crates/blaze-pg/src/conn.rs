@@ -1441,13 +1441,27 @@ impl<A: Allocator + Copy> Connection<A> {
             ) => {
                 return Ok(());
             }
-            _ => {}
+            (
+                Stage::ParseComplete
+                | Stage::ParameterDescription
+                | Stage::RowDescription
+                | Stage::BindComplete
+                | Stage::CloseComplete
+                | Stage::Rows
+                | Stage::ReadyForQuery
+                | Stage::Skipping,
+                _,
+            ) => {}
         }
         match round {
             Round::Prepare(statement) => {
                 self.on_prepare(index, statement, key, stage, tag, from, start, end)
             }
             Round::Query(id) => self.on_query(index, id, key, stage, tag, from, start, end),
+            Round::Close(_) if tag == b'E' => {
+                let fields = self.fields(from, start..end)?;
+                Err(Fail::Fatal(StoredFatal::Server(fields)))
+            }
             Round::Close(_) => match (stage, tag) {
                 (Stage::CloseComplete, b'3') => {
                     Reader::new(body).end()?;
@@ -1468,12 +1482,8 @@ impl<A: Allocator + Copy> Connection<A> {
                     | Stage::Rows
                     | Stage::ReadyForQuery
                     | Stage::Skipping,
-                    b'E',
-                ) => {
-                    let fields = self.fields(from, start..end)?;
-                    Err(Fail::Fatal(StoredFatal::Server(fields)))
-                }
-                _ => Err(What::NotAllowed.into()),
+                    _,
+                ) => Err(What::NotAllowed.into()),
             },
         }
     }
@@ -1492,21 +1502,12 @@ impl<A: Allocator + Copy> Connection<A> {
     ) -> Result<(), Fail> {
         let body = body_of(&self.inbox, start..end);
         let Some(held) = self.statement(key) else { return Err(What::NotAllowed.into()) };
+        if tag == b'E' {
+            let fields = self.fields(from, start..end)?;
+            self.fail(index, from, Stored::Server(fields));
+            return Ok(());
+        }
         match (stage, tag) {
-            (
-                Stage::ParseComplete
-                | Stage::ParameterDescription
-                | Stage::RowDescription
-                | Stage::BindComplete
-                | Stage::CloseComplete
-                | Stage::Rows
-                | Stage::ReadyForQuery
-                | Stage::Skipping,
-                b'E',
-            ) => {
-                let fields = self.fields(from, start..end)?;
-                self.fail(index, from, Stored::Server(fields));
-            }
             (Stage::ParseComplete, b'1') => {
                 Reader::new(body).end()?;
                 self.set_stage(index, Stage::ParameterDescription);
@@ -1547,7 +1548,17 @@ impl<A: Allocator + Copy> Connection<A> {
                 self.push(from, Kind::Prepared { statement, key });
                 self.answered(index);
             }
-            _ => return Err(What::NotAllowed.into()),
+            (
+                Stage::ParseComplete
+                | Stage::ParameterDescription
+                | Stage::RowDescription
+                | Stage::BindComplete
+                | Stage::CloseComplete
+                | Stage::Rows
+                | Stage::ReadyForQuery
+                | Stage::Skipping,
+                _,
+            ) => return Err(What::NotAllowed.into()),
         }
         Ok(())
     }
@@ -1566,21 +1577,12 @@ impl<A: Allocator + Copy> Connection<A> {
     ) -> Result<(), Fail> {
         let body = body_of(&self.inbox, start..end);
         let Some(held) = self.statement(key) else { return Err(What::NotAllowed.into()) };
+        if tag == b'E' {
+            let fields = self.fields(from, start..end)?;
+            self.fail(index, from, Stored::Server(fields));
+            return Ok(());
+        }
         match (stage, tag) {
-            (
-                Stage::ParseComplete
-                | Stage::ParameterDescription
-                | Stage::RowDescription
-                | Stage::BindComplete
-                | Stage::CloseComplete
-                | Stage::Rows
-                | Stage::ReadyForQuery
-                | Stage::Skipping,
-                b'E',
-            ) => {
-                let fields = self.fields(from, start..end)?;
-                self.fail(index, from, Stored::Server(fields));
-            }
             (Stage::BindComplete, b'2') => {
                 Reader::new(body).end()?;
                 self.set_stage(index, Stage::Rows);
@@ -1624,7 +1626,17 @@ impl<A: Allocator + Copy> Connection<A> {
                 self.push(from, Kind::Done { id, changed });
                 self.answered(index);
             }
-            _ => return Err(What::NotAllowed.into()),
+            (
+                Stage::ParseComplete
+                | Stage::ParameterDescription
+                | Stage::RowDescription
+                | Stage::BindComplete
+                | Stage::CloseComplete
+                | Stage::Rows
+                | Stage::ReadyForQuery
+                | Stage::Skipping,
+                _,
+            ) => return Err(What::NotAllowed.into()),
         }
         Ok(())
     }

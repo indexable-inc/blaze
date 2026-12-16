@@ -234,7 +234,7 @@ fn plant_case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     input[len - 1] = b'\n';
     let counted = match plant {
         Plant::DropTailBytes => &input[..len - len % width],
-        _ => &input,
+        Plant::Clean | Plant::CorruptUtf8IdentStop => &input,
     };
     same("newline tail", native::count_newlines(counted), oracle::count_newlines(&input))?;
 
@@ -244,7 +244,7 @@ fn plant_case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         Plant::CorruptUtf8IdentStop => {
             input.iter().take_while(|byte| byte.is_ascii_alphanumeric() || **byte >= 0x80).count()
         }
-        _ => native::scan_ascii_ident_continue(&input),
+        Plant::Clean | Plant::DropTailBytes => native::scan_ascii_ident_continue(&input),
     };
     same("UTF-8 identifier stop", stop, oracle::scan_ascii_ident_continue(&input))
 }

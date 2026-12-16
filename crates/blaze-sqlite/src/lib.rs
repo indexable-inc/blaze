@@ -12,7 +12,8 @@
 //!
 //! A [`Connection`] is one `sqlite3` handle, opened without SQLite's own mutex: it is neither
 //! `Send` nor `Sync`, and every [`Statement`] borrows it, so a statement never outlives the
-//! connection it was prepared on and the connection always closes with none left open.
+//! connection it was prepared on. Deliberately forgetting a statement leaks its SQLite handle
+//! and can keep the connection open.
 //!
 //! Every connection disables double-quoted string literals so an unresolved quoted identifier
 //! fails instead of silently becoming text. It then turns on `pragma case_sensitive_like` and
@@ -58,6 +59,7 @@ use core::ops::Deref;
 use core::ptr::{self, NonNull};
 use core::str::Utf8Error;
 use std::alloc::Global;
+use std::ffi::CString;
 
 use blaze_int::{Int, idx};
 use blaze_sql::Checked;
@@ -93,28 +95,22 @@ mod heap {
 }
 
 /// Owned UTF-8 text: a statement's, a name's or a message's, as the driver keeps it.
-///
-/// # Invariants
-///
-/// `Text::bytes` is UTF-8. Upheld by its constructors (`Text::of`, `Text::empty`,
-/// `Text::lossy`, `Text::from_utf8`) and by `Text::push_str`, the one way it grows, which
-/// appends a whole `str`.
 #[derive(PartialEq, Eq)]
 pub struct Text {
-    bytes: Vec<u8, Global>,
+    text: String,
 }
 
 impl Text {
     /// A copy of `text`.
     pub fn of(text: &str) -> Text {
-        let mut bytes = heap::list(text.len());
-        bytes.extend_from_slice(text.as_bytes());
-        Text { bytes }
+        let mut copy = String::from_utf8(heap::list(text.len())).expect("empty input is UTF-8");
+        copy.push_str(text);
+        Text { text: copy }
     }
 
     /// No text.
     pub fn empty() -> Text {
-        Text { bytes: heap::list(0) }
+        Text::of("")
     }
 
     /// `bytes` as text, each run of bytes that is not UTF-8 written as one U+FFFD, as
@@ -125,10 +121,10 @@ impl Text {
 
     /// `bytes` as text, or `bytes` back with why they are not UTF-8.
     fn from_utf8(bytes: Vec<u8, Global>) -> Result<Text, (Vec<u8, Global>, Utf8Error)> {
-        match core::str::from_utf8(&bytes) {
-            Ok(_) => Ok(Text { bytes }),
-            Err(source) => Err((bytes, source)),
-        }
+        String::from_utf8(bytes).map(|text| Text { text }).map_err(|error| {
+            let source = error.utf8_error();
+            (error.into_bytes(), source)
+        })
     }
 
     /// Another `Text` of the same text.
@@ -138,13 +134,11 @@ impl Text {
 
     /// Appends `text`.
     pub fn push_str(&mut self, text: &str) {
-        self.bytes.extend_from_slice(text.as_bytes());
+        self.text.push_str(text);
     }
 
     pub fn as_str(&self) -> &str {
-        // SAFETY: `Text::bytes` is UTF-8 (the `# Invariants` of [`Text`]); upheld by
-        // `Text::of`, `Text::empty`, `Text::lossy`, `Text::from_utf8` and `Text::push_str`.
-        unsafe { core::str::from_utf8_unchecked(&self.bytes) }
+        self.text.as_str()
     }
 }
 
@@ -528,24 +522,6 @@ struct Raw<'c> {
     text: Text,
 }
 
-/// A copy of bytes for a C call, with a NUL after them.
-///
-/// # Invariants
-///
-/// `CText::bytes` ends in a NUL and holds no other. Upheld by `nul_terminated`, its one
-/// constructor.
-struct CText {
-    bytes: Box<[u8], Global>,
-}
-
-impl CText {
-    fn as_c_str(&self) -> &CStr {
-        // SAFETY: `CText::bytes` ends in its one NUL (the `# Invariants` of [`CText`]); upheld
-        // by `nul_terminated`.
-        unsafe { CStr::from_bytes_with_nul_unchecked(&self.bytes) }
-    }
-}
-
 /// The `pragma` that makes `like` compare ASCII case as Postgres's does.
 const CASE_SENSITIVE_LIKE: &str = "pragma case_sensitive_like = on";
 /// The query that proves [`CASE_SENSITIVE_LIKE`] took: it gives 0 once `like` minds case.
@@ -676,7 +652,7 @@ impl Connection {
         };
         let flags = mode_flags | ffi::SQLITE_OPEN_NOMUTEX | ffi::SQLITE_OPEN_EXRESCODE;
         // SAFETY: `name` is a `CStr`, NUL-terminated (the `# Invariants` of [`CStr`]); upheld by
-        // `CStr::from_bytes_with_nul_unchecked` in `CText::as_c_str` and by the `c""` literal.
+        // `CString::new` in `nul_terminated` and by the `c""` literal.
         // It outlives the call, `db` is a valid place for the handle, and a null VFS name is
         // SQLite's default VFS.
         let code = unsafe { ffi::sqlite3_open_v2(name.as_ptr(), &mut db, flags, ptr::null()) };
@@ -1192,9 +1168,9 @@ impl Drop for Connection {
     #[blaze::nopanic]
     fn drop(&mut self) {
         // SAFETY: `Connection::db` is open and closed only here (the `# Invariants` of
-        // [`Connection`]); upheld by `Connection::open_named`. Every statement borrows the
-        // connection, so none is left unfinalized and `sqlite3_close` does not answer
-        // SQLITE_BUSY; there is no caller to hand any other answer to.
+        // [`Connection`]); upheld by `Connection::open_named`. No statement remains accessible.
+        // A forgotten statement can cause SQLITE_BUSY, leaving the handle allocated. Even
+        // close_v2 would wait for that statement's missing finalize.
         let _ = unsafe { ffi::sqlite3_close(self.db.as_ptr()) };
     }
 }
@@ -1285,7 +1261,7 @@ impl<'c> Raw<'c> {
                 difference: PrepareDifference::TooLong { bytes },
             }));
         };
-        let start = text.as_ptr().cast::<c_char>();
+        let start = input_ptr(text.as_bytes()).cast::<c_char>();
         let mut stmt: *mut ffi::sqlite3_stmt = ptr::null_mut();
         let mut tail: *const c_char = ptr::null();
         // SAFETY: `Connection::db` is open (the `# Invariants` of [`Connection`]); upheld by
@@ -1350,8 +1326,8 @@ impl<'c> Raw<'c> {
         // SAFETY: `Raw::stmt` is live (the `# Invariants` of [`Raw`]); upheld by
         // `Raw::prepare`. It is not mid-step (the callers bind only before the first step);
         // SQLite answers SQLITE_RANGE for a `k` outside its placeholders. A text's or a blob's
-        // pointer is valid for its length for the call, never null (a Rust slice's pointer is
-        // not, even when empty, so an empty one binds as empty, not as null), and
+        // pointer is valid for its length for the call, never null (input_ptr supplies a
+        // static byte for empty values, so they bind as empty, not as null), and
         // SQLITE_TRANSIENT makes SQLite copy the bytes before it returns.
         let code = unsafe {
             match value {
@@ -1362,7 +1338,7 @@ impl<'c> Raw<'c> {
                 ValueRef::Text(text) => ffi::sqlite3_bind_text64(
                     stmt,
                     k,
-                    text.as_ptr().cast::<c_char>(),
+                    input_ptr(text.as_bytes()).cast::<c_char>(),
                     text.len().widen_to::<u64>(),
                     ffi::SQLITE_TRANSIENT(),
                     TEXT_ENCODING,
@@ -1370,7 +1346,7 @@ impl<'c> Raw<'c> {
                 ValueRef::Blob(bytes) => ffi::sqlite3_bind_blob64(
                     stmt,
                     k,
-                    bytes.as_ptr().cast(),
+                    input_ptr(bytes).cast(),
                     bytes.len().widen_to::<u64>(),
                     ffi::SQLITE_TRANSIENT(),
                 ),
@@ -1382,8 +1358,7 @@ impl<'c> Raw<'c> {
         Ok(())
     }
 
-    /// Column `index` of the current row as SQLite holds it. The caller is on a row and
-    /// `index` is below the statement's column count.
+    /// Column `index` of the current row as SQLite holds it.
     fn value(&self, index: u32) -> Result<RawValue<'_>, Error> {
         let at = c_int::try_from(index).map_err(|source| Error::Range {
             statement: self.text.copy(),
@@ -1392,10 +1367,17 @@ impl<'c> Raw<'c> {
             source,
         })?;
         let stmt = self.stmt.as_ptr();
-        // SAFETY: `Raw::stmt` is live (the `# Invariants` of [`Raw`]); upheld by
-        // `Raw::prepare`. It is on a row and `at` is below its column count: upheld by
-        // `Statement::column`, `Raw::text_at` and `Raw::integer_at`, which read only after a
-        // step gave a row, and only columns the statement has.
+        // SAFETY: Raw owns a live statement. data_count returns zero off a row and reflects
+        // the current width even if SQLite automatically recompiled the statement on step.
+        let count = unsafe { ffi::sqlite3_data_count(stmt) };
+        let Ok(width) = usize::try_from(count) else {
+            return Err(self.connection.failure("sqlite3_data_count", ffi::SQLITE_MISUSE, &self.text));
+        };
+        if at >= count {
+            return Err(Error::NoColumn { statement: self.text.copy(), index: idx(index), width });
+        }
+        // SAFETY: 0 <= at < count, so a row exists and the column is in bounds. Stepping,
+        // resetting or finalizing this statement requires exclusive access.
         let class = unsafe { ffi::sqlite3_column_type(stmt, at) };
         match class {
             ffi::SQLITE_NULL => Ok(RawValue::Null),
@@ -1426,7 +1408,9 @@ impl<'c> Raw<'c> {
                 }
                 // SAFETY: The same row and column remain live and the text is already UTF-8.
                 let length = unsafe { ffi::sqlite3_column_bytes(stmt, at) };
-                Ok(RawValue::Text(self.bytes(data.cast(), length, "sqlite3_column_text")?))
+                // SAFETY: The UTF-8 pointer and its byte count describe the same live cell.
+                let bytes = unsafe { self.bytes(data, length, "sqlite3_column_text") }?;
+                Ok(RawValue::Text(bytes))
             }
             ffi::SQLITE_BLOB => {
                 // SAFETY: `Raw::stmt` is live and on a row (the `# Invariants` of [`Raw`]);
@@ -1447,7 +1431,9 @@ impl<'c> Raw<'c> {
                 }
                 // SAFETY: The same row and column remain live and the blob needs no conversion.
                 let length = unsafe { ffi::sqlite3_column_bytes(stmt, at) };
-                Ok(RawValue::Blob(self.bytes(data.cast(), length, "sqlite3_column_blob")?))
+                // SAFETY: The blob pointer and its byte count describe the same live cell.
+                let bytes = unsafe { self.bytes(data.cast(), length, "sqlite3_column_blob") }?;
+                Ok(RawValue::Blob(bytes))
             }
             class => Err(Error::StorageClass {
                 statement: self.text.copy(),
@@ -1458,7 +1444,17 @@ impl<'c> Raw<'c> {
     }
 
     /// The `length` bytes at `data`, which SQLite gave for a column of the current row.
-    fn bytes(&self, data: *const u8, length: c_int, call: &'static str) -> Result<&[u8], Error> {
+    ///
+    /// # Safety
+    /// For non-null `data` and positive `length`, the pointer must identify that many
+    /// initialized bytes in a single SQLite allocation for this statement's current row.
+    /// Obtain the pointer in the cell's own storage class before asking for its byte count.
+    unsafe fn bytes(
+        &self,
+        data: *const u8,
+        length: c_int,
+        call: &'static str,
+    ) -> Result<&[u8], Error> {
         let Ok(length) = usize::try_from(length) else {
             return Err(self.connection.failure(call, ffi::SQLITE_MISUSE, &self.text));
         };
@@ -1470,8 +1466,9 @@ impl<'c> Raw<'c> {
             // A null pointer for a value that is not empty is SQLite out of memory.
             return Err(self.connection.failure(call, ffi::SQLITE_NOMEM, &self.text));
         }
-        // SAFETY: `Raw::stmt` is live (the `# Invariants` of [`Raw`]); upheld by
-        // `Raw::prepare`. SQLite keeps these `length` bytes valid until the statement steps,
+        // SAFETY: The caller supplies one initialized cell, non-null above, aligned for u8.
+        // A positive c_int fits isize on SQLite's 32- and 64-bit targets.
+        // SQLite keeps these `length` bytes valid until the statement steps,
         // resets or is finalized, or the column is read as another type. Stepping and resetting
         // take `&mut` of the statement and finalizing is its drop, so none happens while the
         // `&self` this slice borrows lives; and a column is only ever read in its own storage
@@ -1767,21 +1764,31 @@ impl Statement<'_> {
     }
 }
 
+/// SQLite can call C memcpy even for a zero-byte copy. Give it an actual object in place
+/// of an empty slice's potentially dangling pointer, retaining the original length.
+fn input_ptr(bytes: &[u8]) -> *const u8 {
+    if bytes.is_empty() { b"\0".as_ptr() } else { bytes.as_ptr() }
+}
+
 /// `bytes` and a NUL after them, refusing a NUL among them.
-fn nul_terminated(bytes: &[u8], what: &'static str, shown: &str) -> Result<CText, Error> {
+fn nul_terminated(bytes: &[u8], what: &'static str, shown: &str) -> Result<CString, Error> {
     if let Some(at) = bytes.iter().position(|byte| *byte == 0) {
         return Err(Error::Nul { what, text: Text::of(shown), at });
     }
     let mut text = heap::list(bytes.len() + 1);
     text.extend_from_slice(bytes);
-    text.push(0);
-    Ok(CText { bytes: text.into_boxed_slice() })
+    CString::new(text).map_err(|error| Error::Nul {
+        what,
+        text: Text::of(shown),
+        at: error.nul_position(),
+    })
 }
 
 /// The NUL-terminated string at `text`; `None` for null.
 ///
 /// # Safety
-/// `text` is null or points at a NUL-terminated string that stays valid and unchanged for `'a`.
+/// `text` is null or points at a NUL-terminated string within one allocation, including
+/// the terminator within isize::MAX bytes. It must stay readable and unchanged for `'a`.
 unsafe fn c_text<'a>(text: *const c_char) -> Option<&'a CStr> {
     if text.is_null() {
         return None;
