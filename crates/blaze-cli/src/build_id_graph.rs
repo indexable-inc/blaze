@@ -276,8 +276,10 @@ pub struct WorkspaceGraph {
 
 /// Tokenize a logical assignment or header. Preserve quoted keys (especially
 /// target predicates) as single tokens and join multiline tables and arrays.
-fn statement<'a>(input: &mut &'a str, tokens: &mut Vec<&'a str>) -> Option<()> {
+/// Return the value offset for assignments, or zero for a header or end of input.
+fn statement<'a>(input: &mut &'a str, tokens: &mut Vec<&'a str>) -> Option<usize> {
     tokens.clear();
+    let mut value_start = 0;
     let mut depth = 0usize;
     while !input.is_empty() {
         let source = *input;
@@ -312,10 +314,13 @@ fn statement<'a>(input: &mut &'a str, tokens: &mut Vec<&'a str>) -> Option<()> {
         };
         if first != b'#' && !first.is_ascii_whitespace() {
             tokens.push(&source[..len]);
+            if first == b'=' && value_start == 0 {
+                value_start = tokens.len();
+            }
         }
         *input = &source[len..];
     }
-    (depth == 0).then_some(())
+    (depth == 0).then_some(value_start)
 }
 
 fn bare(token: &str) -> &str {
@@ -337,7 +342,7 @@ fn manifest<'a>(mut input: &'a str, inherited: &BTreeMap<&'a str, &'a str>) -> O
     let mut line = Vec::default();
     let mut table = 0;
     while !input.is_empty() {
-        statement(&mut input, &mut line)?;
+        let value_start = statement(&mut input, &mut line)?;
         if line.is_empty() {
             break;
         }
@@ -347,9 +352,11 @@ fn manifest<'a>(mut input: &'a str, inherited: &BTreeMap<&'a str, &'a str>) -> O
             section.extend(keys.iter().map(|&key| bare(key)));
             continue;
         }
-        let split = line.iter().position(|&token| token == "=")?;
+        if value_start == 0 {
+            return None;
+        }
         let key = bare(line[0]);
-        let value = &line[split + 1..];
+        let value = &line[value_start..];
         let (alias, fields) = match section.as_slice() {
             ["package"] if key == "name" => {
                 result.name = Some(bare(*value.first()?));
