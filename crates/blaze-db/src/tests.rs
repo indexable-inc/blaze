@@ -3,12 +3,16 @@
 
 use core::fmt;
 
+use blaze_own::planted::NoPlant;
 use blaze_own::testing::TestHeap;
 use blaze_own::{Box, Vec};
 use blaze_sim::{Broken, Config, Tape, check, controls, plants};
 use blaze_sql::desc::{Storage, ValueRef};
 use blaze_sql::schema::{Column, Schema, Table};
-use bstd::storage::{BlockDriver, Lba, SimBlockVol};
+use bstd::storage::{
+    BatchDone, Block4K, BlockBatchReq, BlockDriver, BlockSyncReq, BlockTrimReq, IoOp, Lba,
+    SimBlockVol, StorageError,
+};
 
 use crate::btree::{self, KeyBound};
 use crate::error::DbError;
@@ -18,7 +22,7 @@ use crate::record::{
     Value, cmp_value_ref_total, decode_sort_key, encode_composite_index_key, encode_sort_key,
     f64_to_i64, i64_to_f64, split_composite_index_key,
 };
-use crate::{Database, ParamBind};
+use crate::{Database, ParamBind, TxState};
 
 // ============================================================================
 // Test Schemas (Reusing `blaze-sql::schema` directly)
@@ -930,6 +934,272 @@ fn read_all_scores<D: BlockDriver>(
     Ok(out)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    None,
+    DataWrite,
+    SuperblockWrite,
+    Sync(u8),
+    Trim,
+}
+
+struct FaultInjectDriver<D> {
+    inner: D,
+    fault: Fault,
+}
+
+impl<D: BlockDriver> BlockDriver for FaultInjectDriver<D> {
+    fn capacity_blocks(&self) -> u64 {
+        self.inner.capacity_blocks()
+    }
+
+    fn read_block(&self, lba: Lba, dst: &mut Block4K) -> Result<(), StorageError> {
+        self.inner.read_block(lba, dst)
+    }
+
+    fn execute_batch<const CAP: usize>(
+        &mut self,
+        req: BlockBatchReq<CAP>,
+        slots: &mut [Block4K],
+    ) -> Result<BatchDone, StorageError> {
+        let mut superblock = false;
+        let mut has_data_write = false;
+        for op in req.batch().as_slice() {
+            match op {
+                IoOp::Write { lba, .. } if *lba == Lba(0) || *lba == Lba(1) => superblock = true,
+                IoOp::Write { .. } => has_data_write = true,
+                IoOp::Read { .. } | IoOp::Trim { .. } => {}
+            }
+        }
+        if superblock && self.fault == Fault::SuperblockWrite {
+            let _ = req.into_batch();
+            return Err(StorageError::OutOfSpace);
+        }
+        // Fail after staging the data to exercise rollback with outstanding writes.
+        let done = self.inner.execute_batch(req, slots)?;
+        if has_data_write && self.fault == Fault::DataWrite {
+            return Err(StorageError::OutOfSpace);
+        }
+        Ok(done)
+    }
+
+    fn execute_sync(&mut self, req: BlockSyncReq) -> Result<(), StorageError> {
+        if let Fault::Sync(n) = self.fault {
+            if n <= 1 {
+                req.consume();
+                return Err(StorageError::OutOfSpace);
+            }
+            self.fault = Fault::Sync(n - 1);
+        }
+        self.inner.execute_sync(req)
+    }
+
+    fn execute_trim(&mut self, req: BlockTrimReq) -> Result<u32, StorageError> {
+        if self.fault == Fault::Trim {
+            let _ = req.into_parts();
+            return Err(StorageError::OutOfSpace);
+        }
+        self.inner.execute_trim(req)
+    }
+}
+
+const INSERT_SECOND: &str =
+    "insert into users (id, name, dept, score, active) values (2, 'b', 'eng', 20, true)";
+
+fn seeded_db<D: BlockDriver>(
+    driver: D,
+    schema: &Schema<'_>,
+) -> Database<FaultInjectDriver<D>, TestHeap> {
+    let driver = FaultInjectDriver { inner: driver, fault: Fault::None };
+    let mut db = Database::create(driver, TestHeap).expect("format");
+    db.create_schema(schema).expect("schema");
+    db.query_sql(
+        schema,
+        "insert into users (id, name, dept, score, active) values (1, 'a', 'eng', 10, true)",
+        &[],
+    )
+    .expect("seed");
+    db
+}
+
+#[test]
+fn trim_failure_keeps_published_pages_and_catalog_through_next_commit_and_crash() {
+    with_shop_schema(|schema| {
+        for explicit in [false, true] {
+            let mut sim = boxed_sim::<32, 16>(TestHeap);
+            let mut db = seeded_db(DriverRef(&mut *sim), schema);
+            let txg = db.txg() + 1;
+            let stats = db.pager_stats();
+            db.driver_mut().fault = Fault::Trim;
+            let err = if explicit {
+                let mut tx = db.begin().expect("begin");
+                tx.query_sql(schema, INSERT_SECOND, &[]).expect("insert");
+                tx.commit().expect_err("trim")
+            } else {
+                db.query_sql(schema, INSERT_SECOND, &[]).expect_err("trim")
+            };
+            assert_eq!(err, DbError::CommittedWithTrimError {
+                txg,
+                source: StorageError::OutOfSpace,
+            });
+            assert_eq!(db.txg(), txg);
+            assert_eq!(db.pager_stats().commits, stats.commits + 1);
+            assert_eq!(db.pager_stats().rollbacks, stats.rollbacks);
+            assert!(!db.pager.can_rollback());
+            assert!(!db.pager.is_in_tx());
+            assert_eq!(db.rollback_raw(), Err(DbError::NoActiveTransaction));
+            assert!(matches!(db.pager.tx_state(), TxState::Published { txg: g } if *g == txg));
+            let root = db.catalog().find_table("users").expect("users").1.root_pba;
+            assert_eq!(db.committed_catalog.find_table("users").expect("users").1.root_pba, root);
+            assert_eq!(read_all_scores(&mut db, schema).unwrap().as_slice(), &[(1, 10), (2, 20)]);
+
+            db.driver_mut().fault = Fault::None;
+            let sb = db.pager.committed_superblock();
+            db.begin_raw().expect("begin next");
+            db.query_sql_in_raw_tx(
+                schema,
+                "insert into users (id, name, dept, score, active) values (3, 'c', 'eng', 30, true)",
+                &[],
+            )
+            .expect("insert third");
+            // This fixture has one leaf, one catalog page and one bitmap. All stay pinned.
+            let plan = db.prepare_commit().expect("prepare next");
+            for &(pba, _) in plan.pages_to_write() {
+                assert!(![root, sb.catalog_root_pba, sb.free_bitmap_pba].contains(&pba));
+            }
+            for phase in [
+                PagerCommitPhase::SyncDataBarrier,
+                PagerCommitPhase::WriteSuperblock,
+                PagerCommitPhase::SyncSuperblock,
+                PagerCommitPhase::TrimRetired,
+            ] {
+                assert_eq!(db.rollback_raw(), Err(DbError::CommitInProgress));
+                assert_eq!(db.txg(), txg);
+                assert_eq!(db.step_commit_phase(NoPlant), Ok(phase));
+            }
+            assert_eq!(db.txg(), txg + 1);
+            assert_eq!(db.rollback_raw(), Err(DbError::CommitInProgress));
+            let next_root = db.catalog().find_table("users").expect("users").1.root_pba;
+            assert_ne!(next_root, root);
+            assert_eq!(
+                db.committed_catalog.find_table("users").expect("users").1.root_pba,
+                next_root
+            );
+            assert_eq!(db.step_commit_phase(NoPlant), Ok(PagerCommitPhase::Done));
+            let mut tx = db.begin().expect("begin rollback");
+            tx.query_sql(schema, "delete from users where id = 2", &[]).expect("delete");
+            tx.rollback().expect("rollback");
+            let expected = [(1, 10), (2, 20), (3, 30)];
+            assert_eq!(read_all_scores(&mut db, schema).unwrap().as_slice(), &expected);
+            drop(db);
+            let _ = sim.crash(7);
+            let mut db = Database::open(DriverRef(&mut *sim), TestHeap).expect("reopen");
+            assert_eq!(db.txg(), txg + 1);
+            assert_eq!(read_all_scores(&mut db, schema).unwrap().as_slice(), &expected);
+        }
+    });
+}
+
+#[test]
+fn ambiguous_superblock_failure_requires_reopen() {
+    with_shop_schema(|schema| {
+        // The second sync leaves one pending superblock. Seeds 0 and 2 drop and persist it.
+        for (fault, seed, published) in [
+            (Fault::SuperblockWrite, 0, false),
+            (Fault::Sync(2), 0, false),
+            (Fault::Sync(2), 2, true),
+        ] {
+            let mut sim = boxed_sim::<32, 16>(TestHeap);
+            let mut db = seeded_db(DriverRef(&mut *sim), schema);
+            let txg = db.txg();
+            db.driver_mut().fault = fault;
+            let err = db.query_sql(schema, INSERT_SECOND, &[]).expect_err("publication fault");
+            assert_eq!(err, DbError::Storage(StorageError::OutOfSpace));
+            assert!(matches!(db.pager.tx_state(), TxState::ReopenRequired));
+            assert!(!db.pager.can_rollback());
+            assert!(db.pager.requires_reopen());
+            let refused = DbError::ReopenRequired;
+            assert_eq!(db.rollback_raw(), Err(refused));
+            assert_eq!(db.begin_raw(), Err(refused));
+            assert_eq!(db.verify_schema(schema), Err(refused));
+            assert_eq!(read_all_scores(&mut db, schema).err(), Some(refused));
+            assert_eq!(db.query_sql(schema, INSERT_SECOND, &[]).err(), Some(refused));
+            assert_eq!(db.pager.set_catalog_root(2, [0; 32]), Err(refused));
+            assert_eq!(db.pager.alloc_page(), Err(refused));
+            assert_eq!(db.pager.retire_page(2), Err(refused));
+            assert_eq!(db.pager.write_page(2, Block4K::ZERO), Err(refused));
+            assert_eq!(db.pager.read_page(2).err(), Some(refused));
+            assert_eq!(db.prepare_commit().err(), Some(refused));
+            assert_eq!(db.step_commit_phase(NoPlant), Err(refused));
+            assert_eq!(db.commit_planted(NoPlant), Err(refused));
+            drop(db);
+            let report = sim.crash(seed);
+            assert_eq!(report.persisted, usize::from(published));
+            let mut db = Database::open(DriverRef(&mut *sim), TestHeap).expect("reopen");
+            assert_eq!(db.txg(), txg + u64::from(published));
+            let rows = read_all_scores(&mut db, schema).expect("atomic recovery");
+            if published {
+                assert_eq!(rows.as_slice(), &[(1, 10), (2, 20)]);
+            } else {
+                assert_eq!(rows.as_slice(), &[(1, 10)]);
+            }
+        }
+
+        // Reopen without an intervening crash after a failed superblock sync must flush the
+        // selected generation durably so a subsequent power loss cannot lose it.
+        let mut sim = boxed_sim::<32, 16>(TestHeap);
+        let mut db = seeded_db(DriverRef(&mut *sim), schema);
+        let txg = db.txg();
+        db.driver_mut().fault = Fault::Sync(2);
+        assert_eq!(
+            db.query_sql(schema, INSERT_SECOND, &[]).expect_err("sync fault"),
+            DbError::Storage(StorageError::OutOfSpace)
+        );
+        assert!(db.pager.requires_reopen());
+        drop(db);
+        let mut reopened = Database::open(DriverRef(&mut *sim), TestHeap).expect("reopen sync");
+        let reopened_txg = reopened.txg();
+        let reopened_rows = read_all_scores(&mut reopened, schema).expect("reopened rows");
+        drop(reopened);
+        let report = sim.crash(0);
+        assert_eq!(report.dropped, 0);
+        assert_eq!(report.torn, 0);
+        let mut after_crash = Database::open(DriverRef(&mut *sim), TestHeap).expect("post-crash");
+        assert_eq!(after_crash.txg(), reopened_txg);
+        assert_eq!(after_crash.txg(), txg + 1);
+        assert_eq!(
+            read_all_scores(&mut after_crash, schema).expect("durable rows").as_slice(),
+            reopened_rows.as_slice()
+        );
+    });
+}
+
+#[test]
+fn data_write_and_barrier_failures_leave_transaction_rollback_safe() {
+    with_shop_schema(|schema| {
+        for fault in [Fault::DataWrite, Fault::Sync(1)] {
+            let mut sim = boxed_sim::<32, 16>(TestHeap);
+            let mut db = seeded_db(DriverRef(&mut *sim), schema);
+            let txg = db.txg();
+            db.driver_mut().fault = fault;
+            db.begin_raw().expect("begin");
+            assert_eq!(db.step_commit_phase(NoPlant), Err(DbError::CommitNotPrepared));
+            db.query_sql_in_raw_tx(schema, INSERT_SECOND, &[]).expect("insert");
+            assert_eq!(db.commit_planted(NoPlant), Err(DbError::Storage(StorageError::OutOfSpace)));
+            assert!(matches!(db.pager.tx_state(), TxState::Active));
+            assert!(db.pager.can_rollback());
+            db.rollback_raw().expect("rollback");
+            assert!(matches!(db.pager.tx_state(), TxState::Idle));
+            assert_eq!(db.txg(), txg);
+            assert_eq!(read_all_scores(&mut db, schema).unwrap().as_slice(), &[(1, 10)]);
+            db.driver_mut().fault = Fault::None;
+            db.query_sql(schema, INSERT_SECOND, &[]).expect("retry");
+            assert_eq!(db.txg(), txg + 1);
+            assert_eq!(read_all_scores(&mut db, schema).unwrap().as_slice(), &[(1, 10), (2, 20)]);
+        }
+    });
+}
+
 #[test]
 fn crash_and_torn_write_recovery_dst_with_planted_control() {
     controls::<CrashBroken, PagerPlant>(Config::cases(48), |tape: &Tape, plant: PagerPlant| {
@@ -1043,9 +1313,8 @@ fn crash_and_torn_write_recovery_dst_with_planted_control() {
                                     detail: "prepare failed",
                                 })
                             })?;
-                            let pages = prepared.pages_to_write();
-                            let prefix = 1.min(pages.len());
-                            for &(pba, blk) in pages.get(..prefix).unwrap_or(&[]) {
+                            let first = prepared.pages_to_write().first().copied();
+                            if let Some((pba, blk)) = first {
                                 db.driver_mut().0.write_unsynced(Lba(pba), &blk).map_err(|_| {
                                     Broken::Oracle(CrashBroken::CorruptionAfterCrash {
                                         step,
@@ -1057,13 +1326,13 @@ fn crash_and_torn_write_recovery_dst_with_planted_control() {
                         }
                         2 => {
                             // Full data pages written to volatile cache, NO sync, power loss.
-                            let mut prepared = db.prepare_commit().map_err(|_| {
+                            db.prepare_commit().map_err(|_| {
                                 Broken::Oracle(CrashBroken::CorruptionAfterCrash {
                                     step,
                                     detail: "prepare failed",
                                 })
                             })?;
-                            let _ = db.step_commit_phase(&mut prepared, plant).map_err(|_| {
+                            let _ = db.step_commit_phase(plant).map_err(|_| {
                                 Broken::Oracle(CrashBroken::CorruptionAfterCrash {
                                     step,
                                     detail: "phase 1 failed",
@@ -1074,27 +1343,27 @@ fn crash_and_torn_write_recovery_dst_with_planted_control() {
                         3 => {
                             // Data written -> sync barrier (SKIPPED when plant active!) ->
                             // superblock written to volatile cache -> POWER LOSS!
-                            let mut prepared = db.prepare_commit().map_err(|_| {
+                            db.prepare_commit().map_err(|_| {
                                 Broken::Oracle(CrashBroken::CorruptionAfterCrash {
                                     step,
                                     detail: "prepare failed",
                                 })
                             })?;
-                            let p1 = db.step_commit_phase(&mut prepared, plant).map_err(|_| {
+                            let p1 = db.step_commit_phase(plant).map_err(|_| {
                                 Broken::Oracle(CrashBroken::CorruptionAfterCrash {
                                     step,
                                     detail: "phase 1 failed",
                                 })
                             })?;
                             assert_eq!(p1, PagerCommitPhase::SyncDataBarrier);
-                            let p2 = db.step_commit_phase(&mut prepared, plant).map_err(|_| {
+                            let p2 = db.step_commit_phase(plant).map_err(|_| {
                                 Broken::Oracle(CrashBroken::CorruptionAfterCrash {
                                     step,
                                     detail: "phase 2 failed",
                                 })
                             })?;
                             assert_eq!(p2, PagerCommitPhase::WriteSuperblock);
-                            let p3 = db.step_commit_phase(&mut prepared, plant).map_err(|_| {
+                            let p3 = db.step_commit_phase(plant).map_err(|_| {
                                 Broken::Oracle(CrashBroken::CorruptionAfterCrash {
                                     step,
                                     detail: "phase 3 failed",
@@ -1105,14 +1374,14 @@ fn crash_and_torn_write_recovery_dst_with_planted_control() {
                         }
                         _ => {
                             // Superblock durable -> crash BEFORE trim! MUST recover next_oracle.
-                            let mut prepared = db.prepare_commit().map_err(|_| {
+                            db.prepare_commit().map_err(|_| {
                                 Broken::Oracle(CrashBroken::CorruptionAfterCrash {
                                     step,
                                     detail: "prepare failed",
                                 })
                             })?;
                             for _ in 0..4 {
-                                let _ = db.step_commit_phase(&mut prepared, plant).map_err(|_| {
+                                let _ = db.step_commit_phase(plant).map_err(|_| {
                                     Broken::Oracle(CrashBroken::CorruptionAfterCrash {
                                         step,
                                         detail: "phase 1..4 failed",

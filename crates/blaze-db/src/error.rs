@@ -36,6 +36,16 @@ pub enum DbError {
     TransactionAlreadyActive,
     /// `commit_tx` or `rollback_tx` called with no active transaction.
     NoActiveTransaction,
+    /// The transaction is durable. Only reclamation of superseded pages failed.
+    CommittedWithTrimError { txg: u64, source: StorageError },
+    /// A prepared transaction must finish publication before this operation can run.
+    CommitInProgress,
+    /// `step_commit_phase` called on an active transaction before `prepare_commit`.
+    CommitNotPrepared,
+    /// A superblock write or sync had an ambiguous outcome. Reopen to recover the generation.
+    ReopenRequired,
+    /// Storage driver reported fewer completed batch writes than submitted.
+    ShortBatchWrite { expected: usize, completed: u16 },
     /// Encoded B+Tree key exceeded the single-page maximum.
     KeyTooLarge { len: usize, max: usize },
     /// Encoded B+Tree value exceeded the single-page maximum.
@@ -174,6 +184,16 @@ impl fmt::Display for DbError {
             DbError::ReadOnlyVolume => f.write_str("cannot mutate read-only database volume"),
             DbError::TransactionAlreadyActive => f.write_str("transaction already active"),
             DbError::NoActiveTransaction => f.write_str("no active transaction"),
+            DbError::CommittedWithTrimError { txg, source } => {
+                write!(f, "generation {txg} committed, but trimming retired pages failed: ")?;
+                fmt_storage_error(source, f)
+            }
+            DbError::CommitInProgress => f.write_str("commit in progress"),
+            DbError::CommitNotPrepared => f.write_str("commit not prepared"),
+            DbError::ReopenRequired => f.write_str("commit outcome unknown, reopen the database"),
+            DbError::ShortBatchWrite { expected, completed } => {
+                write!(f, "short storage batch write ({completed} of {expected} blocks completed)")
+            }
             DbError::KeyTooLarge { len, max } => {
                 write!(f, "encoded key too large ({len} bytes, max {max})")
             }
