@@ -35,6 +35,7 @@ use crate::slots::Slots;
 
 // ---------------------------------------------------------------- IOSurfaceCreate, by hand (four keys)
 
+// SAFETY: the IOSurface C ABI uses CFStringRef keys, opaque references and size_t dimensions.
 #[link(name = "IOSurface", kind = "framework")]
 unsafe extern "C" {
     #[link_name = "kIOSurfaceWidth"]
@@ -48,8 +49,11 @@ unsafe extern "C" {
     fn IOSurfaceCreate(properties: *const c_void) -> *mut c_void;
     fn IOSurfaceGetWidth(surface: *mut c_void) -> usize;
     fn IOSurfaceGetHeight(surface: *mut c_void) -> usize;
+    fn IOSurfaceGetBytesPerRow(surface: *mut c_void) -> usize;
+    fn IOSurfaceGetAllocSize(surface: *mut c_void) -> usize;
 }
 
+// SAFETY: CFIndex is pointer-sized. Only the addresses of the opaque callback tables are passed.
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     #[link_name = "kCFTypeDictionaryKeyCallBacks"]
@@ -65,6 +69,31 @@ unsafe extern "C" {
 const K_CF_NUMBER_SINT32: isize = 3;
 /// 'BGRA' (kCVPixelFormatType_32BGRA).
 const BGRA: i32 = 0x4247_5241;
+
+/// One non-null Create reference, independent of references held by the dictionary.
+struct CreatedCf(*const c_void);
+
+impl Drop for CreatedCf {
+    fn drop(&mut self) {
+        // SAFETY: each guard owns exactly one checked CF Create result.
+        unsafe { CFRelease(self.0) };
+    }
+}
+
+/// Both dimensions must fit the SInt32 properties, and the packed texture must fit in memory.
+fn bgra_size<T: TryFrom<u32>>(w: u32, h: u32) -> Result<(T, T), GpuError> {
+    if w == 0 || h == 0 {
+        return Err(GpuError::Empty { w, h });
+    }
+    let (Ok(width), Ok(height)) = (T::try_from(w), T::try_from(h)) else {
+        return Err(GpuError::BadSurface { w, h, at: 0 });
+    };
+    let pixels = u64::from(w) * u64::from(h);
+    if i32::try_from(w).is_err() || i32::try_from(h).is_err() || !isize::try_from(pixels).is_ok_and(|n| n <= isize::MAX / 4) {
+        return Err(GpuError::BadSurface { w, h, at: 0 });
+    }
+    Ok((width, height))
+}
 
 /// What the GPU or the surface calls refused, naming the size.
 pub enum GpuError {
@@ -110,27 +139,24 @@ impl Show for GpuError {
 
 /// A new BGRA8 IOSurface `w` by `h`.
 fn create_surface(w: u32, h: u32) -> Result<Surface, GpuError> {
-    // SAFETY: CF calls with live CF objects we create and release here; the dictionary retains what it holds.
+    let (width, height) = bgra_size::<i32>(w, h)?;
+    // SAFETY: framework keys and callbacks are static. CFNumber copies a live i32, the
+    // dictionary retains each number, and Surface takes the checked IOSurfaceCreate +1.
     unsafe {
         let dict = CFDictionaryCreateMutable(core::ptr::null(), 4, &raw const CF_TYPE_DICTIONARY_KEY_CALLBACKS, &raw const CF_TYPE_DICTIONARY_VALUE_CALLBACKS);
         if dict.is_null() {
             return Err(GpuError::NoDictionary);
         }
-        for (key, v) in [(IO_SURFACE_WIDTH, w as i32), (IO_SURFACE_HEIGHT, h as i32), (IO_SURFACE_BYTES_PER_ELEMENT, 4), (IO_SURFACE_PIXEL_FORMAT, BGRA)] {
+        let _dictionary = CreatedCf(dict);
+        for (key, v) in [(IO_SURFACE_WIDTH, width), (IO_SURFACE_HEIGHT, height), (IO_SURFACE_BYTES_PER_ELEMENT, 4), (IO_SURFACE_PIXEL_FORMAT, BGRA)] {
             let n = CFNumberCreate(core::ptr::null(), K_CF_NUMBER_SINT32, (&raw const v).cast());
             if n.is_null() {
-                CFRelease(dict);
                 return Err(GpuError::NoNumber { value: v });
             }
-            CFDictionarySetValue(dict, key, n);
-            CFRelease(n);
+            let number = CreatedCf(n);
+            CFDictionarySetValue(dict, key, number.0);
         }
-        let s = IOSurfaceCreate(dict);
-        CFRelease(dict);
-        if s.is_null() {
-            return Err(GpuError::NoSurface { w, h });
-        }
-        Ok(Surface::from_owned(s))
+        Surface::from_owned(IOSurfaceCreate(dict)).ok_or(GpuError::NoSurface { w, h })
     }
 }
 
@@ -160,9 +186,9 @@ impl Gpu {
         Ok(Self { device, queue })
     }
 
-    fn descriptor(w: u32, h: u32, storage: MTLStorageMode) -> Retained<MTLTextureDescriptor> {
+    fn descriptor(w: usize, h: usize, storage: MTLStorageMode) -> Retained<MTLTextureDescriptor> {
         // SAFETY: a plain 2D descriptor; w and h are checked non-zero by the callers.
-        let d = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(MTLPixelFormat::BGRA8Unorm, w as usize, h as usize, false) };
+        let d = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(MTLPixelFormat::BGRA8Unorm, w, h, false) };
         d.setUsage(MTLTextureUsage::ShaderRead);
         d.setStorageMode(storage);
         d
@@ -171,25 +197,32 @@ impl Gpu {
     /// A texture on IOSurface `surface` (an IOSurfaceRef, BGRA8, `w` by `h`).
     ///
     /// # Safety
-    /// `surface` is a live IOSurfaceRef for as long as the texture is used (see the module doc).
+    /// A non-null `surface` must be a live, packed BGRA8 IOSurfaceRef for as long as the
+    /// texture is used, including GPU execution (see the module doc).
     pub unsafe fn wrap(&self, surface: *mut c_void, w: u32, h: u32) -> Result<Tex, GpuError> {
         if surface.is_null() || w == 0 || h == 0 {
-            return Err(GpuError::BadSurface { w, h, at: surface as usize });
+            return Err(GpuError::BadSurface { w, h, at: surface.addr() });
+        }
+        let (expected_width, expected_height) = bgra_size::<usize>(w, h)?;
+        // SAFETY: the caller keeps this IOSurface live throughout the metadata queries.
+        let (width, height, stride, capacity) = unsafe {
+            (IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface), IOSurfaceGetBytesPerRow(surface), IOSurfaceGetAllocSize(surface))
+        };
+        if width != expected_width || height != expected_height || stride < expected_width * 4 || stride > capacity / expected_height {
+            return Err(GpuError::BadSurface { w, h, at: surface.addr() });
         }
         // SAFETY: the caller's live IOSurfaceRef, viewed as objc2's opaque IOSurfaceRef type.
         let s: &IOSurfaceRef = unsafe { &*surface.cast::<IOSurfaceRef>() };
         // IOSurface-backed textures are managed storage on macOS (as cef-rs's own importer makes them).
         self.device
-            .newTextureWithDescriptor_iosurface_plane(&Self::descriptor(w, h, MTLStorageMode::Managed), s, 0)
+            .newTextureWithDescriptor_iosurface_plane(&Self::descriptor(width, height, MTLStorageMode::Managed), s, 0)
             .ok_or(GpuError::WrapRefused { w, h })
     }
 
     /// A private texture `w` by `h` (a popup's pixels).
     pub fn private(&self, w: u32, h: u32) -> Result<Tex, GpuError> {
-        if w == 0 || h == 0 {
-            return Err(GpuError::Empty { w, h });
-        }
-        self.device.newTextureWithDescriptor(&Self::descriptor(w, h, MTLStorageMode::Private)).ok_or(GpuError::PrivateRefused { w, h })
+        let (width, height) = bgra_size(w, h)?;
+        self.device.newTextureWithDescriptor(&Self::descriptor(width, height, MTLStorageMode::Private)).ok_or(GpuError::PrivateRefused { w, h })
     }
 
     /// Run `copies` in one command buffer and wait for it: well under a millisecond, and required, since a CEF surface
@@ -233,13 +266,18 @@ impl Gpu {
     }
 }
 
-/// An IOSurface's size in pixels.
+/// An IOSurface's size in pixels, or zeroes for a null or unrepresentable surface.
 ///
 /// # Safety
-/// `surface` is a live IOSurfaceRef.
+/// A non-null `surface` must be a live IOSurfaceRef.
 pub unsafe fn surface_size(surface: *mut c_void) -> (u32, u32) {
-    // SAFETY: the caller's.
-    unsafe { (IOSurfaceGetWidth(surface) as u32, IOSurfaceGetHeight(surface) as u32) }
+    if surface.is_null() {
+        return (0, 0);
+    }
+    // SAFETY: the caller keeps this non-null IOSurface live for both queries.
+    let (w, h) = unsafe { (IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface)) };
+    let (Ok(w), Ok(h)) = (u32::try_from(w), u32::try_from(h)) else { return (0, 0) };
+    (w, h)
 }
 
 // ---------------------------------------------------------------- one view's frames

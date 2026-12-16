@@ -18,7 +18,7 @@
 use blaze_own::{Alloc, AllocFailure, DropWith, FixedVec, cap::Vec};
 use blaze_text::{Put, Show, Writes};
 
-use crate::{MAX_BODY, MAX_PORTS};
+use crate::{MAX_BODY, MAX_PORTS, SendError};
 
 /// The message id every harness message carries (`'hbrw'`), checked on receive.
 pub const MSG_ID: i32 = 0x6862_7277;
@@ -41,9 +41,14 @@ fn pad4(n: usize) -> usize {
 
 /// The message to send to `dest` carrying `ports` (copied send rights) and `body`, as `u32`s so it is 4-aligned, in
 /// `alloc` (one block, sized exactly; a refusal is the caller's to report).
-pub fn encode(dest: u32, ports: &[u32], body: &[u8]) -> Result<Vec<u32>, AllocFailure> using alloc: Alloc<'_> {
+pub fn encode(dest: u32, ports: &[u32], body: &[u8]) -> Result<Vec<u32>, SendError> using alloc: Alloc<'_> {
+    // Public callers need not have gone through SendRight::send. Bound both
+    // counts before padding, multiplying or narrowing to Mach's u32 fields.
+    if ports.len() > MAX_PORTS || body.len() > MAX_BODY {
+        return Err(SendError::TooBig { body: body.len(), ports: ports.len() });
+    }
     let size = HEADER + BODY_COUNT + PORT_DESC * ports.len() + LEN + pad4(body.len());
-    let mut words = Vec::try_with_capacity(size / 4)?;
+    let mut words = Vec::try_with_capacity(size / 4).map_err(|why| SendError::NoMemory { why })?;
     let bits = MACH_MSG_TYPE_COPY_SEND | MACH_MSGH_BITS_COMPLEX;
     for w in [bits, size as u32, dest, 0, 0, MSG_ID as u32, ports.len() as u32] {
         words.push(w);
@@ -164,8 +169,10 @@ impl RecvBuf {
     }
 
     fn bytes(&self) -> &[u8] {
-        // SAFETY: a u64 slice viewed as its bytes (u8 has no alignment and every bit pattern is a u8).
-        unsafe { core::slice::from_raw_parts(self.0.as_ptr().cast(), self.0.len() * 8) }
+        let words = self.0.as_slice();
+        // SAFETY: this nonempty initialized slice has no padding. The byte
+        // view spans exactly its allocation's live words and shares its borrow.
+        unsafe { core::slice::from_raw_parts(words.as_ptr().cast(), core::mem::size_of_val(words)) }
     }
 
     /// The message the kernel wrote, or why it is not one of ours (naming the field). On an error the port names it
@@ -282,6 +289,18 @@ mod tests {
             assert_eq!(d.body, body);
             assert_eq!(d.ports.as_slice(), renamed.as_slice());
         }
+    }
+
+    #[test]
+    fn refuses_oversized_messages_before_allocating() {
+        static LARGE: [u8; MAX_BODY + 1] = [0; MAX_BODY + 1];
+        let alloc = blaze_own::testing::heap().alloc();
+        let result = with alloc = alloc { encode(3, &[5; MAX_PORTS + 1], &[]) };
+        let error = result.map(|words| words.drop_with(alloc));
+        assert_eq!(error, Err(SendError::TooBig { body: 0, ports: MAX_PORTS + 1 }));
+        let result = with alloc = alloc { encode(3, &[], &LARGE) };
+        let error = result.map(|words| words.drop_with(alloc));
+        assert_eq!(error, Err(SendError::TooBig { body: LARGE.len(), ports: 0 }));
     }
 
     #[test]

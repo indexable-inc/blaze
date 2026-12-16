@@ -136,17 +136,18 @@ pub async fn stop(a: H) -> Result<()> {
         }
         Err(e) => e,
     };
-    let Some(pid) = s.peer_cred().ok().and_then(|c| c.pid()) else {
+    let Some(pid) = s.peer_cred().context("read daemon peer credentials")?.pid() else {
         return Err(refused.context(format!("stopping harnessd at {}: its pid is unknown, so it cannot be signalled", sock.display())));
     };
-    // SAFETY: kill(2) with a pid and a signal number; no memory is shared.
-    if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
-        let e = std::io::Error::last_os_error();
+    let peer = crate::daemon::SignalTarget::Process(u32::try_from(pid).context("invalid daemon pid")?);
+    if let Err(e) = peer.send(libc::SIGTERM) {
         return Err(refused.context(format!("stopping harnessd pid {pid} ({}): SIGTERM failed: {e}", sock.display())));
     }
     for _ in 0..60 {
-        // SAFETY: signal 0 only checks that the process exists.
-        if unsafe { libc::kill(pid, 0) } != 0 {
+        if let Err(e) = peer.send(0) {
+            if e.raw_os_error() != Some(libc::ESRCH) {
+                return Err(refused.context(format!("checking harnessd pid {pid}: {e}")));
+            }
             println!("stopped harnessd pid {pid} with SIGTERM ({refused:#})");
             return Ok(());
         }
@@ -165,10 +166,14 @@ pub async fn ensure_daemon() -> Result<UnixStream> {
     let log = std::fs::OpenOptions::new().create(true).append(true).open(paths::log())?;
     let mut cmd = std::process::Command::new(std::env::current_exe()?);
     cmd.arg("daemon").stdin(std::process::Stdio::null()).stdout(log.try_clone()?).stderr(log);
+    // SAFETY: the post-fork hook captures nothing and uses only async-signal-safe
+    // setsid and an allocation-free errno read before exec.
     unsafe {
         use std::os::unix::process::CommandExt;
         cmd.pre_exec(|| {
-            libc::setsid();
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
             Ok(())
         });
     }

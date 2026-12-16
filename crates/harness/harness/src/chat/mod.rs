@@ -676,12 +676,7 @@ pub struct PidKiller(pub u32);
 
 impl portable_pty::ChildKiller for PidKiller {
     fn kill(&mut self) -> std::io::Result<()> {
-        // SAFETY: kill(2) on a pid this daemon started; one already reaped fails with ESRCH, reported as an error.
-        if unsafe { libc::kill(self.0 as libc::pid_t, libc::SIGTERM) } == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
+        crate::daemon::SignalTarget::Process(self.0).send(libc::SIGTERM)
     }
 
     fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {

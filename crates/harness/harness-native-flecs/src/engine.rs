@@ -13,10 +13,9 @@ use blaze_ecs::{ComponentId as EcsCompId, EcsError, Entity as EcsEntity, Id as E
 use blaze_own::{Alloc, take_option};
 use core::any::{Any, TypeId};
 use core::cell::RefCell;
-use core::ptr::NonNull;
 use hyperion_layout::layout::{Layout, Recipe};
-use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::{Rc, Weak};
 
 const MAX_OBSERVER_DEPTH: u32 = 32;
 const MAX_ISA_DEPTH: usize = 64;
@@ -51,6 +50,8 @@ pub enum FilterTerm {
     Filter(ResolvedId),
 }
 
+type RemovePairData = fn(&mut blaze_ecs::World<'static>, EcsEntity, EcsEntity, Alloc<'static>);
+
 /// Type-erased metadata and operations for one registered component `T`.
 pub(crate) struct CompEntry {
     pub(crate) name: &'static str,
@@ -59,6 +60,7 @@ pub(crate) struct CompEntry {
     pub(crate) entity: EcsEntity,
     pub(crate) size: usize,
     pub(crate) recipe: &'static Recipe,
+    pub(crate) layout_proven: bool,
     pub(crate) layout_hash: u64,
     pub(crate) host_owned: bool,
     pub(crate) on_instantiate: OnInstantiate,
@@ -66,7 +68,7 @@ pub(crate) struct CompEntry {
     pub(crate) clone_to: fn(&mut blaze_ecs::World<'static>, EcsEntity, EcsEntity, Alloc<'static>) -> bool,
     pub(crate) clone_pair_to:
         fn(&mut blaze_ecs::World<'static>, EcsEntity, EcsEntity, EcsEntity, Alloc<'static>) -> bool,
-    pub(crate) remove_pair_data: fn(&mut blaze_ecs::World<'static>, EcsEntity, EcsEntity, Alloc<'static>),
+    pub(crate) remove_pair_data: RemovePairData,
     pub(crate) set_on_instantiate: fn(&mut blaze_ecs::World<'static>, OnInstantiate, Alloc<'static>),
     pub(crate) mark_sparse: fn(&mut blaze_ecs::World<'static>, Alloc<'static>),
     pub(crate) mark_toggleable: fn(&mut blaze_ecs::World<'static>, Alloc<'static>),
@@ -211,7 +213,8 @@ pub(crate) struct VarEntry {
     pub(crate) type_id: TypeId,
     pub(crate) mutable: bool,
     pub(crate) recipe: &'static Recipe,
-    pub(crate) value: Box<dyn Any>,
+    pub(crate) layout_proven: bool,
+    pub(crate) value: Rc<dyn Any>,
     pub(crate) ptr_fn: fn(&dyn Any) -> *const u8,
     pub(crate) ptr_mut_fn: fn(&mut dyn Any) -> *mut u8,
 }
@@ -235,15 +238,63 @@ pub(crate) struct SystemEntry {
     pub(crate) entity: EcsEntity,
     pub(crate) phase: Phase,
     pub(crate) manual: bool,
-    pub(crate) runner: Rc<RefCell<Box<dyn FnMut(NonNull<WorldCore>, f32)>>>,
+    pub(crate) runner: Rc<RefCell<Box<dyn FnMut(&RefCell<WorldCore>, f32)>>>,
 }
 
-/// Registered observer entry fired synchronously on `OnAdd` / `OnSet` / `OnRemove`.
+pub(crate) type ObserverRunner = dyn Fn(&RefCell<WorldCore>, &PendingObserver);
+
+#[derive(Clone)]
+pub(crate) struct PendingObserver {
+    pub(crate) runner: Weak<ObserverRunner>,
+    pub(crate) entity: EcsEntity,
+    pub(crate) event: Event,
+    pub(crate) target: Option<EcsEntity>,
+    depth: u32,
+}
+
+impl PendingObserver {
+    pub(crate) fn deliver(
+        world: &RefCell<WorldCore>, runner: Weak<ObserverRunner>, entity: EcsEntity,
+        event: Event, target: Option<EcsEntity>,
+    ) {
+        let depth = world.borrow().observer_depth;
+        Self { runner, entity, event, target, depth }.run(world);
+    }
+
+    pub(crate) fn run(self, world: &RefCell<WorldCore>) {
+        // A replacement must never receive events for the old registration.
+        let Some(run) = self.runner.upgrade() else { return };
+        if self.depth >= MAX_OBSERVER_DEPTH {
+            record_error(-1, "observer recursion limit reached");
+            return;
+        }
+        struct Depth<'a>(&'a RefCell<WorldCore>, u32);
+        impl Drop for Depth<'_> {
+            fn drop(&mut self) {
+                self.0.borrow_mut().observer_depth = self.1;
+            }
+        }
+        let previous = core::mem::replace(&mut world.borrow_mut().observer_depth, self.depth + 1);
+        let _depth = Depth(world, previous);
+        run(world, &self);
+    }
+
+    pub(crate) fn enqueue(&self, world: &RefCell<WorldCore>) {
+        let mut core = world.borrow_mut();
+        if !core.ecs().is_deferred() {
+            record_error(-1, "recursive observer outside a row defer scope");
+            return;
+        }
+        core.pending_observers.push_back(self.clone());
+    }
+}
+
+/// Registered observer entry for OnAdd / OnSet / OnRemove.
 pub(crate) struct ObserverEntry {
     pub(crate) entity: EcsEntity,
     pub(crate) events: Vec<Event>,
     pub(crate) trigger_ids: Vec<ResolvedId>,
-    pub(crate) runner: Rc<RefCell<Box<dyn FnMut(NonNull<WorldCore>, EcsEntity, Event, Option<EcsEntity>)>>>,
+    pub(crate) runner: Rc<ObserverRunner>,
 }
 
 /// Heap-pinned ECS world state behind [`crate::World`] and [`WorldRef`].
@@ -274,8 +325,10 @@ pub(crate) struct WorldCore {
     pub(crate) systems: Vec<SystemEntry>,
     pub(crate) observers: Vec<ObserverEntry>,
     pub(crate) observer_depth: u32,
+    pub(crate) pending_observers: VecDeque<PendingObserver>,
+    pub(crate) pending_pair_removals: Vec<(RemovePairData, EcsEntity, EcsEntity)>,
     pending_despawns: HashMap<EcsEntity, EcsEntity>,
-    pub(crate) active_borrows: Vec<(TypeId, EcsEntity, bool)>,
+    pub(crate) active_borrows: Vec<(TypeId, bool)>,
 }
 
 impl Drop for WorldCore {
@@ -295,7 +348,7 @@ impl Drop for WorldCore {
 }
 
 impl WorldCore {
-    pub(crate) fn new(alloc: Alloc<'static>) -> Box<core::cell::UnsafeCell<Self>> {
+    pub(crate) fn new(alloc: Alloc<'static>) -> Box<RefCell<Self>> {
         let ecs = with alloc = alloc {
             blaze_ecs::World::new().expect("blaze-ecs World::new failed")
         };
@@ -321,6 +374,8 @@ impl WorldCore {
             systems: Vec::new(),
             observers: Vec::new(),
             observer_depth: 0,
+            pending_observers: VecDeque::new(),
+            pending_pair_removals: Vec::new(),
             pending_despawns: HashMap::new(),
             active_borrows: Vec::new(),
         };
@@ -336,7 +391,7 @@ impl WorldCore {
         core.aliases.insert("OrderedChildren".to_owned(), b.ordered_children);
         core.aliases.insert("Wildcard".to_owned(), b.wildcard);
         core.aliases.insert("Module".to_owned(), module_tag);
-        Box::new(core::cell::UnsafeCell::new(core))
+        Box::new(RefCell::new(core))
     }
 
     #[inline]
@@ -571,6 +626,7 @@ impl WorldCore {
             entity,
             size: size_of::<T>(),
             recipe: T::RECIPE,
+            layout_proven: crate::__private::layout_proof::<T>().is_some(),
             layout_hash: hash,
             host_owned: true,
             on_instantiate: OnInstantiate::Copy,
@@ -617,15 +673,12 @@ impl WorldCore {
         ResolvedId::Entity(e)
     }
 
-    pub(crate) fn set_component<T: ComponentId>(ptr: NonNull<WorldCore>, entity: EcsEntity, value: T) {
-        let (idx, cid, comp_entity, had) = {
-            // SAFETY: single-threaded world access through WorldRef.
-            let core = unsafe { ptr.as_ref() };
-            if !core.is_alive(entity) {
+    pub(crate) fn set_component<T: ComponentId>(ptr: &RefCell<WorldCore>, entity: EcsEntity, value: T) {
+        let (cid, comp_entity, had) = {
+            let core_mut = &mut *ptr.borrow_mut();
+            if !core_mut.is_alive(entity) {
                 return;
             }
-            // SAFETY: mutable access to WorldCore outside concurrent borrows.
-            let core_mut = unsafe { &mut *ptr.as_ptr() };
             let Some(idx) = core_mut.resolve_comp::<T>() else {
                 return;
             };
@@ -639,7 +692,7 @@ impl WorldCore {
                     return;
                 }
             }
-            (idx, cid, comp_entity, had)
+            (cid, comp_entity, had)
         };
         let resolved = ResolvedId::Component { cid, entity: comp_entity };
         if !had {
@@ -647,17 +700,15 @@ impl WorldCore {
             Self::fire_observers(ptr, entity, Event::OnAdd, resolved, None);
         }
         Self::fire_observers(ptr, entity, Event::OnSet, resolved, None);
-        let _ = idx;
     }
 
     pub(crate) fn set_component_pair<T: ComponentId>(
-        ptr: NonNull<WorldCore>,
+        ptr: &RefCell<WorldCore>,
         entity: EcsEntity,
         target: EcsEntity,
         value: T,
     ) {
-        // SAFETY: single-threaded world access.
-        let core_mut = unsafe { &mut *ptr.as_ptr() };
+        let core_mut = &mut *ptr.borrow_mut();
         if !core_mut.is_alive(entity) || !core_mut.is_alive(target) {
             return;
         }
@@ -714,13 +765,12 @@ impl WorldCore {
         None
     }
 
-    pub(crate) fn add_id(ptr: NonNull<WorldCore>, entity: EcsEntity, id: ResolvedId) {
+    pub(crate) fn add_id(ptr: &RefCell<WorldCore>, entity: EcsEntity, id: ResolvedId) {
         match id {
             ResolvedId::Null => {}
             ResolvedId::Component { cid, entity: comp_entity } => {
                 let had = {
-                    // SAFETY: single-threaded world access.
-                    let core_mut = unsafe { &mut *ptr.as_ptr() };
+                    let core_mut = &mut *ptr.borrow_mut();
                     if !core_mut.is_alive(entity) {
                         return;
                     }
@@ -748,8 +798,7 @@ impl WorldCore {
             ResolvedId::Entity(tag) => {
                 // If `tag` is actually a registered component entity, delegate to Component path.
                 let as_comp = {
-                    // SAFETY: single-threaded world access.
-                    let core = unsafe { ptr.as_ref() };
+                    let core = ptr.borrow();
                     core.comps_by_entity.get(&tag).map(|&idx| ResolvedId::Component {
                         cid: core.comps[idx].cid,
                         entity: tag,
@@ -760,8 +809,7 @@ impl WorldCore {
                     return;
                 }
                 let added = {
-                    // SAFETY: single-threaded world access.
-                    let core_mut = unsafe { &mut *ptr.as_ptr() };
+                    let core_mut = &mut *ptr.borrow_mut();
                     if !core_mut.is_alive(entity) || !core_mut.is_alive(tag) {
                         return;
                     }
@@ -789,8 +837,7 @@ impl WorldCore {
             }
             ResolvedId::Pair(rel, target) => {
                 let (is_child_of, is_isa, added) = {
-                    // SAFETY: single-threaded world access.
-                    let core_mut = unsafe { &mut *ptr.as_ptr() };
+                    let core_mut = &mut *ptr.borrow_mut();
                     if !core_mut.is_alive(entity) || !core_mut.is_alive(rel) || !core_mut.is_alive(target) {
                         return;
                     }
@@ -830,10 +877,9 @@ impl WorldCore {
         }
     }
 
-    fn apply_with_rules(ptr: NonNull<WorldCore>, entity: EcsEntity, trigger: ResolvedId) {
+    fn apply_with_rules(ptr: &RefCell<WorldCore>, entity: EcsEntity, trigger: ResolvedId) {
         let required: Vec<ResolvedId> = {
-            // SAFETY: single-threaded world access.
-            let core = unsafe { ptr.as_ref() };
+            let core = ptr.borrow();
             core.with_rules.get(&trigger).cloned().unwrap_or_default()
         };
         for req in required {
@@ -842,12 +888,12 @@ impl WorldCore {
     }
 
     /// Instantiate a prefab's `OnInstantiate::Copy` components, pairs, and named child hierarchy onto `dst`.
-    pub(crate) fn instantiate_from_prefab(ptr: NonNull<WorldCore>, dst: EcsEntity, prefab: EcsEntity) {
+    pub(crate) fn instantiate_from_prefab(ptr: &RefCell<WorldCore>, dst: EcsEntity, prefab: EcsEntity) {
         Self::instantiate_from_prefab_depth(ptr, dst, prefab, 0);
     }
 
     fn instantiate_from_prefab_depth(
-        ptr: NonNull<WorldCore>,
+        ptr: &RefCell<WorldCore>,
         dst: EcsEntity,
         prefab: EcsEntity,
         depth: usize,
@@ -857,8 +903,7 @@ impl WorldCore {
         }
         // Collect prefab inheritance chain (BFS: nearest ancestor first).
         let chain: Vec<EcsEntity> = {
-            // SAFETY: single-threaded world access.
-            let core = unsafe { ptr.as_ref() };
+            let core = ptr.borrow();
             let is_a = core.ecs().is_a();
             let mut q = Vec::new();
             let mut seen = HashSet::new();
@@ -880,8 +925,7 @@ impl WorldCore {
         // 1. Copy components, tags, and pairs from each prefab in the chain (nearest wins; skip already owned on dst).
         for &src in &chain {
             let (comp_indices, tags_to_add, pairs_to_add, data_pairs_to_copy) = {
-                // SAFETY: single-threaded world access.
-                let core = unsafe { ptr.as_ref() };
+                let core = ptr.borrow();
                 if !core.is_alive(src) || !core.is_alive(dst) {
                     return;
                 }
@@ -925,9 +969,8 @@ impl WorldCore {
 
             for idx in comp_indices {
                 let (cid, comp_entity, copied) = {
-                    // SAFETY: single-threaded world access.
-                    let core_mut = unsafe { &mut *ptr.as_ptr() };
-                    if !core_mut.can_borrow(idx, src, false) {
+                    let core_mut = &mut *ptr.borrow_mut();
+                    if !core_mut.can_borrow(idx, false) {
                         record_error(-1, "cannot copy a mutably borrowed prefab component");
                         return;
                     }
@@ -952,8 +995,7 @@ impl WorldCore {
                 Self::add_id(ptr, dst, ResolvedId::Pair(r, t));
             }
             for (idx, target) in data_pairs_to_copy {
-                // SAFETY: single-threaded world access.
-                let core_mut = unsafe { &mut *ptr.as_ptr() };
+                let core_mut = &mut *ptr.borrow_mut();
                 let already = core_mut
                     .data_pairs
                     .get(&dst)
@@ -975,14 +1017,12 @@ impl WorldCore {
 
         // 2. Instantiate prefab children (from base-most to nearest, preserving child declaration order).
         let dst_is_prefab = {
-            // SAFETY: single-threaded world access.
-            let core = unsafe { ptr.as_ref() };
+            let core = ptr.borrow();
             core.ecs().has_tag(dst, core.ecs().prefab()).unwrap_or(false)
         };
         let mut child_sources: Vec<(String, EcsEntity)> = Vec::new();
         for &src in chain.iter().rev() {
-            // SAFETY: single-threaded world access.
-            let core = unsafe { ptr.as_ref() };
+            let core = ptr.borrow();
             for ch in core.children_of(src) {
                 let name = core.entity_name(ch);
                 child_sources.push((name, ch));
@@ -993,8 +1033,7 @@ impl WorldCore {
                 continue;
             }
             let child_dst = {
-                // SAFETY: single-threaded world access.
-                let core_mut = unsafe { &mut *ptr.as_ptr() };
+                let core_mut = &mut *ptr.borrow_mut();
                 if !name.is_empty() {
                     if let Some(existing) = core_mut.lookup_child(dst, &name) {
                         existing
@@ -1032,13 +1071,12 @@ impl WorldCore {
         }
     }
 
-    pub(crate) fn remove_id(ptr: NonNull<WorldCore>, entity: EcsEntity, id: ResolvedId) {
+    pub(crate) fn remove_id(ptr: &RefCell<WorldCore>, entity: EcsEntity, id: ResolvedId) {
         match id {
             ResolvedId::Null => {}
             ResolvedId::Component { cid, entity: comp_entity } => {
                 let had = {
-                    // SAFETY: single-threaded world access.
-                    let core = unsafe { ptr.as_ref() };
+                    let core = ptr.borrow();
                     core.is_alive(entity)
                         && core
                             .comps_by_cid
@@ -1053,8 +1091,7 @@ impl WorldCore {
                         ResolvedId::Component { cid, entity: comp_entity },
                         None,
                     );
-                    // SAFETY: single-threaded world access.
-                    let core_mut = unsafe { &mut *ptr.as_ptr() };
+                    let core_mut = &mut *ptr.borrow_mut();
                     let alloc = core_mut.alloc;
                     with alloc = alloc {
                         let _ = core_mut.ecs_mut().remove_by_id(entity, cid);
@@ -1063,8 +1100,7 @@ impl WorldCore {
             }
             ResolvedId::Entity(tag) => {
                 let as_comp = {
-                    // SAFETY: single-threaded world access.
-                    let core = unsafe { ptr.as_ref() };
+                    let core = ptr.borrow();
                     core.comps_by_entity.get(&tag).map(|&idx| ResolvedId::Component {
                         cid: core.comps[idx].cid,
                         entity: tag,
@@ -1075,14 +1111,12 @@ impl WorldCore {
                     return;
                 }
                 let had = {
-                    // SAFETY: single-threaded world access.
-                    let core = unsafe { ptr.as_ref() };
+                    let core = ptr.borrow();
                     core.is_alive(entity) && core.ecs().has_tag(entity, tag).unwrap_or(false)
                 };
                 if had {
                     Self::fire_observers(ptr, entity, Event::OnRemove, ResolvedId::Entity(tag), None);
-                    // SAFETY: single-threaded world access.
-                    let core_mut = unsafe { &mut *ptr.as_ptr() };
+                    let core_mut = &mut *ptr.borrow_mut();
                     let alloc = core_mut.alloc;
                     with alloc = alloc {
                         let _ = core_mut.ecs_mut().remove_tag(entity, tag);
@@ -1091,8 +1125,7 @@ impl WorldCore {
             }
             ResolvedId::Pair(rel, target) => {
                 let targets_to_remove: Vec<EcsEntity> = {
-                    // SAFETY: single-threaded world access.
-                    let core = unsafe { ptr.as_ref() };
+                    let core = ptr.borrow();
                     if !core.is_alive(entity) {
                         return;
                     }
@@ -1107,8 +1140,7 @@ impl WorldCore {
                 };
                 for t in targets_to_remove {
                     Self::fire_observers(ptr, entity, Event::OnRemove, ResolvedId::Pair(rel, t), Some(t));
-                    // SAFETY: single-threaded world access.
-                    let core_mut = unsafe { &mut *ptr.as_ptr() };
+                    let core_mut = &mut *ptr.borrow_mut();
                     let child_of = core_mut.ecs().child_of();
                     if rel == child_of {
                         if let Some(name) = core_mut.names.get(&entity).cloned() {
@@ -1123,8 +1155,13 @@ impl WorldCore {
                         let _ = core_mut.ecs_mut().remove_pair(entity, rel, t);
                     }
                     if let Some(&idx) = core_mut.comps_by_entity.get(&rel) {
+                        // Unlike remove_pair, remove_pair_data bypasses ECS deferral.
                         let remove_dp = core_mut.comps[idx].remove_pair_data;
-                        remove_dp(core_mut.ecs_mut(), entity, t, alloc);
+                        if core_mut.can_borrow(idx, true) {
+                            remove_dp(core_mut.ecs_mut(), entity, t, alloc);
+                        } else {
+                            core_mut.pending_pair_removals.push((remove_dp, entity, t));
+                        }
                         if let Some(list) = core_mut.data_pairs.get_mut(&entity) {
                             list.retain(|&(ci, ct)| !(ci == idx && ct == t));
                         }
@@ -1254,9 +1291,8 @@ impl WorldCore {
         }
     }
 
-    pub(crate) fn despawn(ptr: NonNull<WorldCore>, entity: EcsEntity) {
-        // SAFETY: single-threaded world access.
-        let core_mut = unsafe { &mut *ptr.as_ptr() };
+    pub(crate) fn despawn(ptr: &RefCell<WorldCore>, entity: EcsEntity) {
+        let mut core_mut = ptr.borrow_mut();
         if !core_mut.is_alive(entity) {
             return;
         }
@@ -1269,14 +1305,18 @@ impl WorldCore {
             }
         }
         core_mut.pending_despawns.insert(entity, parent);
-        core_mut.reap_despawned(Some(live));
+        let retired = core_mut.reap_despawned(Some(live));
+        drop(core_mut);
+        drop(retired);
     }
 
     // Only the ECS knows the committed cascade, including non-ChildOf relations
     // such as RibbonFrom. A deferred delete can still be refused at flush.
-    pub(crate) fn reap_despawned(&mut self, live_before_single_delete: Option<usize>) {
+    pub(crate) fn reap_despawned(
+        &mut self, live_before_single_delete: Option<usize>,
+    ) -> (Vec<SystemEntry>, Vec<ObserverEntry>) {
         if self.pending_despawns.is_empty() || self.ecs().is_deferred() {
-            return;
+            return (Vec::new(), Vec::new());
         }
         let ecs = self.ecs.as_ref().expect("despawn requires a live world");
         // A single immediate delete can only reduce the live count. During a
@@ -1317,8 +1357,11 @@ impl WorldCore {
             pairs.retain(|&(_, target)| ecs.is_alive(target));
             ecs.is_alive(entity) && !pairs.is_empty()
         });
-        self.systems.retain(|s| ecs.is_alive(s.entity));
-        self.observers.retain(|o| ecs.is_alive(o.entity));
+        // The caller must release the world borrow before dropping captures.
+        (
+            self.systems.extract_if(.., |s| !ecs.is_alive(s.entity)).collect(),
+            self.observers.extract_if(.., |o| !ecs.is_alive(o.entity)).collect(),
+        )
     }
 
     pub(crate) fn matches_filter(&self, entity: EcsEntity, term: FilterTerm) -> bool {
@@ -1389,12 +1432,11 @@ impl WorldCore {
         out
     }
 
-    pub(crate) fn progress_time(ptr: NonNull<WorldCore>, dt: f32) -> bool {
+    pub(crate) fn progress_time(ptr: &RefCell<WorldCore>, dt: f32) -> bool {
         let phases = [Phase::Update, Phase::Layout, Phase::AfterLayout, Phase::Resolve, Phase::Draw];
         for phase in phases {
             let sys_entities: Vec<EcsEntity> = {
-                // SAFETY: single-threaded world access.
-                let core = unsafe { ptr.as_ref() };
+                let core = ptr.borrow();
                 core.systems
                     .iter()
                     .filter(|s| !s.manual && s.phase == phase)
@@ -1405,14 +1447,12 @@ impl WorldCore {
                 Self::run_system(ptr, sys_ent, dt);
             }
         }
-        // SAFETY: single-threaded world access.
-        unsafe { &mut *ptr.as_ptr() }.ecs_mut().advance_tick();
+        ptr.borrow_mut().ecs_mut().advance_tick();
         true
     }
 
-    pub(crate) fn run_system(ptr: NonNull<WorldCore>, sys_ent: EcsEntity, dt: f32) {
-        // SAFETY: clone the handle before a callback can delete or replace its entry.
-        let runner = unsafe { ptr.as_ref() }.systems.iter()
+    pub(crate) fn run_system(ptr: &RefCell<WorldCore>, sys_ent: EcsEntity, dt: f32) {
+        let runner = ptr.borrow().systems.iter()
             .find(|s| s.entity == sys_ent).map(|s| Rc::clone(&s.runner));
         if let Some(handle) = runner {
             // A recursive invocation of the running system is a no-op.
@@ -1423,49 +1463,25 @@ impl WorldCore {
     }
 
     pub(crate) fn fire_observers(
-        ptr: NonNull<WorldCore>,
+        ptr: &RefCell<WorldCore>,
         entity: EcsEntity,
         event: Event,
         changed_id: ResolvedId,
         pair_target: Option<EcsEntity>,
     ) {
-        let matching_obs = {
-            // SAFETY: single-threaded world access.
-            let core_mut = unsafe { &mut *ptr.as_ptr() };
-            if core_mut.observer_depth >= MAX_OBSERVER_DEPTH {
-                return;
-            }
-            let wc = core_mut.ecs().wildcard();
-            let list: Vec<_> = core_mut
-                .observers
-                .iter()
+        let matching_obs: Vec<_> = {
+            let core = ptr.borrow();
+            let wc = core.ecs().wildcard();
+            core.observers.iter()
                 .filter(|o| {
                     o.events.contains(&event)
                         && o.trigger_ids.iter().any(|&tid| Self::trigger_matches(tid, changed_id, wc))
                 })
                 .map(|o| Rc::downgrade(&o.runner))
-                .collect();
-            if list.is_empty() {
-                return;
-            }
-            core_mut.observer_depth += 1;
-            list
+                .collect()
         };
-        struct Depth(NonNull<WorldCore>);
-        impl Drop for Depth {
-            fn drop(&mut self) {
-                // SAFETY: callback borrows have ended, including during unwind.
-                unsafe { &mut *self.0.as_ptr() }.observer_depth -= 1;
-            }
-        }
-        let _depth = Depth(ptr);
-        // Re-registering the same name must not deliver an old event to the new callback.
         for runner in matching_obs {
-            if let Some(handle) = runner.upgrade() {
-                if let Ok(mut run) = handle.try_borrow_mut() {
-                    run(ptr, entity, event, pair_target);
-                }
-            }
+            PendingObserver::deliver(ptr, runner, entity, event, pair_target);
         }
     }
 
@@ -1484,45 +1500,41 @@ impl WorldCore {
         }
     }
 
-    pub(crate) fn define_var<T: Layout + Clone + 'static>(&mut self, name: &str, value: T, mutable: bool) {
+    pub(crate) fn define_var<T: Layout + Clone + 'static>(
+        &mut self, name: &str, value: T, mutable: bool,
+    ) -> Option<VarEntry> {
         self.vars.insert(
             name.to_owned(),
             VarEntry {
                 type_id: TypeId::of::<T>(),
                 mutable,
                 recipe: T::RECIPE,
-                value: Box::new(value),
+                layout_proven: crate::__private::layout_proof::<T>().is_some(),
+                value: Rc::new(value),
                 ptr_fn: var_ptr::<T>,
                 ptr_mut_fn: var_ptr_mut::<T>,
             },
-        );
+        )
     }
 
-    pub(crate) fn try_get_var<T: Clone + 'static>(&self, name: &str) -> Option<T> {
-        let entry = self.vars.get(name)?;
-        entry.value.downcast_ref::<T>().cloned()
-    }
-
-    pub(crate) fn notify_var_changed(ptr: NonNull<WorldCore>, name: &str) {
+    pub(crate) fn notify_var_changed(ptr: &RefCell<WorldCore>, name: &str) {
         struct Listeners<'a> {
-            ptr: NonNull<WorldCore>,
+            ptr: &'a RefCell<WorldCore>,
             name: &'a str,
             callbacks: Vec<Box<dyn FnMut(WorldRef<'_>)>>,
         }
         impl Drop for Listeners<'_> {
             fn drop(&mut self) {
-                // SAFETY: callback borrows have ended, including during unwind.
-                let core = unsafe { &mut *self.ptr.as_ptr() };
+                let mut core = self.ptr.borrow_mut();
                 core.var_listeners.entry(self.name.to_owned()).or_default().append(&mut self.callbacks);
             }
         }
         let callbacks = {
-            // SAFETY: single-threaded world access.
-            let core_mut = unsafe { &mut *ptr.as_ptr() };
+            let core_mut = &mut *ptr.borrow_mut();
             core_mut.var_listeners.remove(name).unwrap_or_default()
         };
         let mut listeners = Listeners { ptr, name, callbacks };
-        let w = WorldRef::from_non_null(ptr);
+        let w = WorldRef::from_cell(ptr);
         for cb in &mut listeners.callbacks {
             cb(w);
         }
@@ -1549,14 +1561,13 @@ impl WorldCore {
     }
 
     pub(crate) fn set_props<'p>(
-        ptr: NonNull<WorldCore>,
+        ptr: &RefCell<WorldCore>,
         entity: EcsEntity,
         template: EcsEntity,
         props: &'p [(&'p str, Prop<'p>)],
     ) -> Result<(), SetPropsError<'p>> {
         let (apply, merged, refused, more) = {
-            // SAFETY: single-threaded world access.
-            let core_mut = unsafe { &mut *ptr.as_ptr() };
+            let core_mut = &mut *ptr.borrow_mut();
             let Some(tmpl) = core_mut.templates.get(&template) else {
                 return Err(SetPropsError::NotTemplate);
             };

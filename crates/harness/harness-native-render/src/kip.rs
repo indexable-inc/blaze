@@ -5,7 +5,7 @@
 //! A picture renders again only when its uniforms change (its pose, its look, its size), so a still Kip costs one quad a
 //! frame and nothing when nothing else draws. The renders go in a command buffer of their own on the frame's queue,
 //! committed just before the frame's, so the frame samples them finished (Metal orders tracked textures on one queue).
-use crate::gpu::{Buf, Dev, PIXEL_FORMAT, Pso, ShaderError, ShaderWhy, Tex, entry, library, slot_index};
+use crate::gpu::{Buf, Dev, PIXEL_FORMAT, Pso, ShaderError, ShaderWhy, Tex, entry, library, slot_index, texture_2d};
 use crate::pack::Frame;
 use harness_native_kip::MascotQuad;
 use harness_native_kip::model::Vertex;
@@ -55,6 +55,7 @@ pub struct Mascots {
 
 fn bytes<T: Pod>(v: &T) -> (NonNull<core::ffi::c_void>, usize) {
     let b = bytemuck::bytes_of(v);
+    assert!(!b.is_empty() && b.len() <= 4096, "Metal inline uniform size");
     (NonNull::new(b.as_ptr().cast_mut().cast()).expect("live bytes"), b.len())
 }
 
@@ -115,11 +116,13 @@ impl Mascots {
     }
 
     fn texture(&self, format: MTLPixelFormat, (w, h): (usize, usize), samples: usize) -> Option<Tex> {
-        // SAFETY: a plain 2D descriptor of a supported format and a positive size.
-        let d = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(format, w.max(1), h.max(1), false) };
+        let d = texture_2d(format, w, h);
         if samples > 1 {
             d.setTextureType(MTLTextureType::Type2DMultisample);
-            // SAFETY: 4 samples, which every Metal GPU supports for these formats.
+            if !self.dev.supportsTextureSampleCount(samples) {
+                return None;
+            }
+            // SAFETY: this multisample texture uses a device-supported count.
             unsafe { d.setSampleCount(samples) };
             d.setUsage(MTLTextureUsage::RenderTarget);
             d.setStorageMode(if self.memoryless { MTLStorageMode::Memoryless } else { MTLStorageMode::Private });
@@ -140,6 +143,9 @@ impl Mascots {
         }
         // SAFETY: the bytes are live for the call and Metal copies them into the new buffer.
         let buf = unsafe { self.dev.newBufferWithBytes_length_options(NonNull::new(bytes.as_ptr().cast_mut().cast())?, bytes.len(), MTLResourceOptions::StorageModeShared) }?;
+        if buf.length() < bytes.len() {
+            return None;
+        }
         self.meshes.insert(q.mesh_key, (buf.clone(), q.mesh.len()));
         Some((buf, q.mesh.len()))
     }

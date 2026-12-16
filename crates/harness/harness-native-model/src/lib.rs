@@ -306,7 +306,7 @@ impl Linger {
 #[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct History(pub Paging);
 
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Layout, Clone, Copy, Default, PartialEq)]
 pub enum Paging {
     #[default]
     AwaitingPoll,

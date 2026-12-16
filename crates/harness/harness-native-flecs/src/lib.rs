@@ -38,8 +38,15 @@ use hyperion_layout::layout::Layout as LayoutTrait;
 pub mod __private {
     pub use crate::migrate::{Golden, GoldenField};
     pub use hyperion_api_layouts::ApiComponent;
-    pub use hyperion_layout::layout::{EnumKind, Field, Form, Layout, Prim, Recipe, Variant, raw_name, serialize};
+    pub use hyperion_layout::layout::{EnumKind, Field, Form, Layout, Prim, Proof, Recipe, Variant, raw_name, serialize};
     pub use inventory;
+
+    pub fn layout_proof<T: Layout>() -> Option<Proof<T>> {
+        // SAFETY: ScriptString's Str recipe describes the whole value. Reflection
+        // reads and replaces it as ScriptString, preserving ownership and validity.
+        let string = unsafe { Proof::<crate::ScriptString>::new() };
+        string.prove::<T>()
+    }
 }
 
 pub mod prelude {
@@ -255,29 +262,28 @@ impl IntoId for Builtin {
 }
 
 impl WorldCore {
-    // The ECS can return a prefab's value for a shared lookup. Without an
-    // owner from that lookup, reserve the type across all possible owners.
-    pub(crate) fn borrow_key(&self, idx: usize, entity: EcsEntity) -> EcsEntity {
-        if (self.comps[idx].has_comp)(self.ecs(), entity) {
-            entity
-        } else {
-            EcsEntity::NULL
-        }
+    // Dense and sparse getters may first borrow the entire column as a slice.
+    // Distinct entities can therefore conflict, even without prefab inheritance.
+    pub(crate) fn can_borrow(&self, idx: usize, mutable: bool) -> bool {
+        self.can_borrow_type(self.comps[idx].type_id, mutable)
     }
 
-    pub(crate) fn can_borrow(&self, idx: usize, entity: EcsEntity, mutable: bool) -> bool {
-        let ty = self.comps[idx].type_id;
-        self.active_borrows.iter().all(|&(other, owner, exclusive)| {
-            ty != other || !(mutable || exclusive)
-                || (!owner.is_null() && owner != entity && (mutable || !self.borrow_key(idx, entity).is_null()))
-        })
+    fn can_borrow_type(&self, ty: core::any::TypeId, mutable: bool) -> bool {
+        self.active_borrows.iter().all(|&(other, exclusive)| ty != other || !(mutable || exclusive))
     }
 }
 
+// Safe callers rely on ptr returning a genuine C and MUT describing out.
+mod sealed {
+    pub trait Access {}
+    impl<T: super::ComponentId> Access for &T {}
+    impl<T: super::ComponentId> Access for &mut T {}
+}
+
 /// Component borrow mode (`&T` or `&mut T`) for `get`, `try_cloned`, queries, systems, and observers.
-pub trait Access {
+pub trait Access: sealed::Access {
     type C: 'static;
-    type Out<'x>;
+    type Out<'x>: ::core::ops::Deref<Target = Self::C>;
     const MUT: bool;
     fn resolved(core: &mut WorldCore) -> ResolvedId;
     fn ptr(core: &mut WorldCore, entity: EcsEntity) -> Option<*mut Self::C>;
@@ -303,15 +309,7 @@ impl<T: ComponentId> Access for &T {
 
     fn ptr(core: &mut WorldCore, entity: EcsEntity) -> Option<*mut T> {
         let idx = core.resolve_comp::<T>()?;
-        if size_of::<T>() == 0 {
-            let has = (core.comps[idx].has_comp)(core.ecs(), entity)
-                || core.has_id(entity, ResolvedId::Component {
-                    cid: core.comps[idx].cid,
-                    entity: core.comps[idx].entity,
-                });
-            return has.then(|| ::core::ptr::NonNull::<T>::dangling().as_ptr());
-        }
-        if !core.can_borrow(idx, entity, false) {
+        if !core.can_borrow(idx, false) {
             return None;
         }
         let p = (core.comps[idx].get_inherited_ptr)(core.ecs(), entity, core.alloc);
@@ -319,7 +317,8 @@ impl<T: ComponentId> Access for &T {
     }
 
     unsafe fn out<'x>(p: *mut T) -> &'x T {
-        // SAFETY: caller's contract.
+        // SAFETY: the caller guarantees an initialized, aligned T that stays
+        // live and shared without conflicting access for 'x.
         unsafe { &*p }
     }
 }
@@ -341,11 +340,7 @@ impl<T: ComponentId> Access for &mut T {
 
     fn ptr(core: &mut WorldCore, entity: EcsEntity) -> Option<*mut T> {
         let idx = core.resolve_comp::<T>()?;
-        if size_of::<T>() == 0 {
-            let has = (core.comps[idx].has_comp)(core.ecs(), entity);
-            return has.then(|| ::core::ptr::NonNull::<T>::dangling().as_ptr());
-        }
-        if !core.can_borrow(idx, entity, true) {
+        if !core.can_borrow(idx, true) {
             return None;
         }
         let p = (core.comps[idx].get_mut_ptr)(core.ecs_mut(), entity);
@@ -353,7 +348,8 @@ impl<T: ComponentId> Access for &mut T {
     }
 
     unsafe fn out<'x>(p: *mut T) -> &'x mut T {
-        // SAFETY: caller's contract.
+        // SAFETY: the caller guarantees an initialized, aligned T with
+        // exclusive access through this pointer for 'x.
         unsafe { &mut *p }
     }
 }

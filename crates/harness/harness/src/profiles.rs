@@ -125,7 +125,7 @@ pub fn launch(kind: &str, ctx: &Ctx) -> Result<Launch> {
         "codex" => codex(ctx, &Note::of(ctx)?)?,
         "cursor" => cursor(ctx, &Note::of(ctx)?)?,
         "shell" => Launch {
-            program: login_shell(),
+            program: login_shell()?,
             args: vec!["-l".into()],
             env: common_env(ctx),
             effort: None,
@@ -478,12 +478,39 @@ fn which(bin: &str) -> Option<String> {
 
 /// The user's login shell from the account database (what Terminal/Ghostty start), not `$SHELL`, which is whatever
 /// shell happened to launch the daemon.
-fn login_shell() -> String {
-    // SAFETY: getpwuid returns a pointer into static storage or null; we copy the string out at once.
-    let from_db = unsafe {
-        let pw = libc::getpwuid(libc::getuid());
-        (!pw.is_null() && !(*pw).pw_shell.is_null())
-            .then(|| std::ffi::CStr::from_ptr((*pw).pw_shell).to_string_lossy().into_owned())
-    };
-    from_db.filter(|s| !s.is_empty()).or_else(|| std::env::var("SHELL").ok()).unwrap_or_else(|| "/bin/zsh".into())
+fn login_shell() -> Result<String> {
+    // Concurrent launches must not borrow the same static passwd record.
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let mut record = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut result = std::ptr::null_mut();
+        // SAFETY: getuid has no preconditions. The record, scratch space and result
+        // are disjoint writable outputs valid for the entire synchronous lookup.
+        let status = unsafe {
+            libc::getpwuid_r(libc::getuid(), record.as_mut_ptr(), buf.as_mut_ptr().cast(), buf.len(), &mut result)
+        };
+        if status == libc::ERANGE && buf.len() < 1024 * 1024 {
+            buf.resize(buf.len() * 2, 0);
+        } else if status != 0 {
+            bail!("look up login shell: {}", std::io::Error::from_raw_os_error(status));
+        } else {
+            if result.is_null() {
+                break;
+            }
+            // SAFETY: success with a non-null result initializes the shell field in record.
+            let shell = unsafe { (*record.as_ptr()).pw_shell };
+            if shell.is_null() {
+                break;
+            }
+            let bytes = shell.addr().checked_sub(buf.as_ptr().addr())
+                .and_then(|offset| buf.get(offset..))
+                .ok_or_else(|| err!("login shell outside passwd buffer"))?;
+            let name = std::ffi::CStr::from_bytes_until_nul(bytes)?;
+            if name.to_bytes().is_empty() {
+                break;
+            }
+            return Ok(name.to_string_lossy().into_owned());
+        }
+    }
+    Ok(std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into()))
 }

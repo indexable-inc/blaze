@@ -42,13 +42,9 @@ fn wasm_panic(_info: &core::panic::PanicInfo<'_>) -> ! {
 // Freestanding `#![no_std]` Module Segregated Free-List Allocator
 // =============================================================================
 
-const HEADER_BYTES: usize = 16;
-// The shipped JSON reader accepts 256 MiB. A payload at that boundary
-// plus its allocation header needs the next class (512 MiB). Classes
-// reserve only a free-list head until a block is actually requested.
+// Classes reserve only a free-list head until a block is requested.
 const NUM_CLASSES: usize = 26;
 const MIN_CLASS_SHIFT: u32 = 4; // 16 bytes
-#[cfg(target_arch = "wasm32")]
 const WASM_PAGE_BYTES: usize = 65_536;
 
 #[repr(C)]
@@ -130,8 +126,7 @@ fn new_arena() -> Option<*mut Registry> {
         }
         let end = base.saturating_add(pages.saturating_mul(WASM_PAGE_BYTES));
         let root_end = base.checked_add(core::mem::size_of::<ArenaRoot>())?;
-        let first_free = align_up(root_end, HEADER_BYTES)?;
-        if first_free > end {
+        if root_end > end {
             return None;
         }
         let root: *mut ArenaRoot = ptr::with_exposed_provenance_mut(base);
@@ -144,7 +139,7 @@ fn new_arena() -> Option<*mut Registry> {
             let erased = &raw mut (*root).erased;
             state.write(ArenaState {
                 free_lists: [ptr::null_mut(); NUM_CLASSES],
-                bump_ptr: first_free,
+                bump_ptr: root_end,
                 bump_end: end,
             });
             let alloc = WasmAlloc(state);
@@ -166,36 +161,51 @@ fn new_arena() -> Option<*mut Registry> {
     }
 }
 
-// SAFETY: returns properly aligned, uniquely owned blocks from linear memory and recycles them
-// into power-of-two size-class free lists.
+// SAFETY: the private constructor gives all copies the same permanent arena.
+// Access serializes calls. Blocks come from disjoint bump ranges or exclusively
+// popped nodes. Returning the exact size makes the fitting layout unique, so
+// deallocation can recover the class without reading before the user's pointer.
 unsafe impl Allocator for WasmAlloc {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        if layout.size() == 0 {
+            // A dangling u8 alone would only guarantee byte alignment.
+            let dangling = NonNull::new(ptr::without_provenance_mut(layout.align()))
+                .ok_or(AllocError)?;
+            return Ok(NonNull::slice_from_raw_parts(dangling, 0));
+        }
         if self.0.is_null() {
             return Err(AllocError);
         }
-        let size = layout.size().max(1);
-        let align = layout.align().max(HEADER_BYTES);
-        // Blocks begin on a HEADER_BYTES boundary. The first aligned address
-        // after the header is therefore at most `align` bytes from the base.
-        let total = size.checked_add(align).ok_or(AllocError)?;
-        let (cls, block_size) = size_to_class(total).ok_or(AllocError)?;
+        let (cls, block_size) = size_to_class(layout.size()).ok_or(AllocError)?;
+        // Natural class alignment costs at most a page of padding for large
+        // buffers. A stronger request must also match the recycled address.
+        let align = layout.align().max(block_size.min(WASM_PAGE_BYTES));
 
         // SAFETY: Access serializes all calls into the module arena.
         let st = unsafe { &mut *self.0 };
-        let head_slot = st.free_lists.get_mut(cls).ok_or(AllocError)?;
-        let raw_block: *mut u8 = if !head_slot.is_null() {
-            let node = *head_slot;
-            // SAFETY: node was placed onto free_lists[cls] by deallocate.
-            *head_slot = unsafe { (*node).next };
+        // The incoming link is either the class head or the previous node's next.
+        let mut link = st.free_lists.get_mut(cls).ok_or(AllocError)?;
+        while !link.is_null() && link.addr() % align != 0 {
+            // SAFETY: each linked node is initialized, exclusive to this free
+            // list, and disjoint from the link that points to it.
+            link = unsafe { &mut (**link).next };
+        }
+        let node = *link;
+        let raw_block: *mut u8 = if !node.is_null() {
+            // SAFETY: deallocate initialized this aligned node at the start
+            // of a whole, currently unowned class block. Unlink and clear
+            // the private link before returning the bytes to the client.
+            *link = unsafe { node.replace(FreeNode { next: ptr::null_mut() }).next };
             node.cast::<u8>()
         } else {
-            let aligned_start = align_up(st.bump_ptr, HEADER_BYTES).ok_or(AllocError)?;
+            let aligned_start = align_up(st.bump_ptr, align).ok_or(AllocError)?;
             let next_end = aligned_start.checked_add(block_size).ok_or(AllocError)?;
             if next_end > st.bump_end {
-                if !grow_arena(st, block_size.saturating_add(HEADER_BYTES)) {
+                let padding = align.saturating_sub(WASM_PAGE_BYTES);
+                if !grow_arena(st, block_size.checked_add(padding).ok_or(AllocError)?) {
                     return Err(AllocError);
                 }
-                let start2 = align_up(st.bump_ptr, HEADER_BYTES).ok_or(AllocError)?;
+                let start2 = align_up(st.bump_ptr, align).ok_or(AllocError)?;
                 let end2 = start2.checked_add(block_size).ok_or(AllocError)?;
                 if end2 > st.bump_end {
                     return Err(AllocError);
@@ -208,44 +218,25 @@ unsafe impl Allocator for WasmAlloc {
             }
         };
 
-        let base_addr = raw_block.addr();
-        let user_addr = align_up(base_addr.checked_add(HEADER_BYTES).ok_or(AllocError)?, align)
-            .ok_or(AllocError)?;
-        if user_addr.checked_add(size).ok_or(AllocError)?
-            > base_addr.checked_add(block_size).ok_or(AllocError)?
-        {
-            return Err(AllocError);
-        }
-        let header_ptr = raw_block.with_addr(user_addr - HEADER_BYTES).cast::<usize>();
-        // SAFETY: HEADER_BYTES precede user_addr inside the allocated block.
-        unsafe {
-            header_ptr.write(base_addr);
-            header_ptr.add(1).write(cls);
-        }
-        let user_ptr = raw_block.with_addr(user_addr);
-        let nn = NonNull::new(user_ptr).ok_or(AllocError)?;
-        Ok(NonNull::slice_from_raw_parts(nn, size))
+        let nn = NonNull::new(raw_block).ok_or(AllocError)?;
+        Ok(NonNull::slice_from_raw_parts(nn, layout.size()))
     }
 
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, _layout: Layout) {
-        if self.0.is_null() {
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        if layout.size() == 0 {
             return;
         }
-        let user_addr = ptr.as_ptr().addr();
-        if user_addr < HEADER_BYTES {
-            return;
-        }
-        let header_ptr = ptr.as_ptr().with_addr(user_addr - HEADER_BYTES).cast::<usize>();
-        // SAFETY: written by `allocate` right before `ptr`.
-        let (base_addr, cls) = unsafe { (header_ptr.read(), header_ptr.add(1).read()) };
-        // SAFETY: single-threaded wasm32 guest; raw block is >= 16 bytes aligned for FreeNode.
+        let Some((cls, _)) = size_to_class(layout.size()) else { return };
+        // SAFETY: a live allocation implies a permanent arena under exclusive Access.
         let st = unsafe { &mut *self.0 };
         let Some(head_slot) = st.free_lists.get_mut(cls) else { return };
-        let node = ptr.as_ptr().with_addr(base_addr).cast::<FreeNode>();
-        // SAFETY: the caller relinquished this aligned block, large enough for a FreeNode.
-        unsafe {
-            (*node).next = *head_slot;
-        }
+        // Recover the full external WASM block, even if the client returned
+        // a pointer reborrowed from a slice shorter than a FreeNode.
+        let node = ptr::with_exposed_provenance_mut::<FreeNode>(ptr.as_ptr().addr());
+        // SAFETY: memory_grow supplies external linear memory. The caller
+        // relinquished this entire class block, at least 16 bytes in both
+        // size and alignment, and no live allocation overlaps it.
+        unsafe { node.write(FreeNode { next: *head_slot }) };
         *head_slot = node;
     }
 }
@@ -260,8 +251,7 @@ unsafe impl Allocator for WasmAlloc {
 struct Slot {
     generation: u16,
     next: Option<usize>,
-    // Owns exactly one raw OwnBox while occupied. Only remove reboxes it.
-    live: Option<*mut Handle>,
+    live: Option<OwnBox<Handle, WasmAlloc>>,
 }
 
 struct Registry {
@@ -290,11 +280,14 @@ impl Registry {
             return ptr::null_mut();
         };
         self.vacant = slot.next.take();
-        slot.live = Some(OwnBox::into_raw_with_allocator(handle).0);
+        slot.live = Some(handle);
         ptr::without_provenance_mut((usize::from(slot.generation) << 16) | index)
     }
 
     fn slot(&mut self, token: *const Handle) -> Option<&mut Slot> {
+        // This is an integer token. Odd slot numbers are valid, and no
+        // address, alignment or provenance is ever taken from the host.
+        if token.is_null() { return None; }
         let slot = self.slots.as_mut_slice().get_mut(token.addr() & 0xffff)?;
         if usize::from(slot.generation) != token.addr() >> 16 {
             return None;
@@ -311,10 +304,7 @@ impl Registry {
             slot.next = vacant;
             self.vacant = Some(token.addr() & 0xffff);
         }
-        // SAFETY: take removed the sole pointer produced by into_raw_with_allocator.
-        // The module allocator is the same one used for every live handle.
-        let boxed = unsafe { OwnBox::from_raw_in(handle, self.alloc) };
-        OwnBox::into_inner(boxed).free();
+        OwnBox::into_inner(handle).free();
     }
 }
 
@@ -350,10 +340,7 @@ impl Access {
     }
 
     fn handle(&mut self, token: *const Handle) -> Option<&mut Handle> {
-        let handle = self.registry().slot(token)?.live?;
-        // SAFETY: the occupied slot owns this allocation. The borrow of Access
-        // prevents removal or a second lookup for the lifetime of the result.
-        Some(unsafe { &mut *handle })
+        self.registry().slot(token)?.live.as_deref_mut()
     }
 }
 
@@ -426,7 +413,8 @@ pub extern "C" fn explorer_new() -> *mut Handle {
 /// Allocate `len` bytes inside `h`'s WASM arena for host-to-guest inputs.
 ///
 /// # Safety
-/// `h` from `explorer_new`.
+/// Use a live token from `explorer_new`. Write only the returned `len` bytes
+/// between guest calls. The range expires on free or handle destruction.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn explorer_alloc(h: *mut Handle, len: usize) -> *mut u8 {
     let Some(mut access) = Access::acquire(false) else { return ptr::null_mut() };
@@ -445,7 +433,8 @@ pub unsafe extern "C" fn explorer_alloc(h: *mut Handle, len: usize) -> *mut u8 {
 /// Free a buffer previously returned by [`explorer_alloc`].
 ///
 /// # Safety
-/// The host must stop accessing the buffer before freeing it.
+/// Use the original live token, pointer and length together. The host
+/// must stop accessing the buffer before freeing it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn explorer_free(h: *mut Handle, ptr: *mut u8, len: usize) {
     let Some(mut access) = Access::acquire(false) else { return };
@@ -461,7 +450,8 @@ pub unsafe extern "C" fn explorer_free(h: *mut Handle, ptr: *mut u8, len: usize)
 /// Destroy an Explorer handle created by [`explorer_new`].
 ///
 /// # Safety
-/// The host must stop accessing all buffers owned by this handle.
+/// Use the live token once. The host must stop accessing all buffers owned
+/// by this handle before destruction.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn explorer_drop(h: *mut Handle) {
     let Some(mut access) = Access::acquire(false) else { return };
@@ -609,7 +599,8 @@ pub unsafe extern "C" fn explorer_wgsl_node(h: *mut Handle) -> usize {
 /// Pointer to the latest rendered UTF-8 output buffer.
 ///
 /// # Safety
-/// `h` from `explorer_new`.
+/// Use a live token. Read only the returned render length, before any
+/// mutation or drop. Reacquire host views after memory growth.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn explorer_out_ptr(h: *const Handle) -> *const u8 {
     let Some(mut access) = Access::acquire(false) else { return ptr::null() };
@@ -797,7 +788,7 @@ pub unsafe extern "C" fn explorer_graph_hover_slot(h: *mut Handle, slot: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{HEADER_BYTES, align_up, exact_slot, size_to_class};
+    use super::{align_up, exact_slot, size_to_class};
 
     #[test]
     fn hover_accepts_only_exact_slot_numbers() {
@@ -810,12 +801,41 @@ mod tests {
     }
 
     #[test]
-    fn arena_covers_snapshot_with_header_and_rejects_overflow() {
+    fn over_aligned_reuse_preserves_skipped_blocks() -> Result<(), core::alloc::LayoutError> {
+        use super::{Allocator, ArenaState, FreeNode, Layout, NUM_CLASSES, WasmAlloc, ptr};
+
+        #[repr(align(32))]
+        struct Pair([u8; 32]);
+        let mut blocks = Pair([0; 32]);
+        let aligned = blocks.0.as_mut_ptr().cast::<FreeNode>();
+        let head = aligned.cast::<u8>().wrapping_add(16).cast::<FreeNode>();
+        // SAFETY: both 16-byte blocks fit and are aligned for FreeNode.
+        unsafe {
+            aligned.write(FreeNode { next: ptr::null_mut() });
+            head.write(FreeNode { next: aligned });
+        }
+        let mut state = ArenaState {
+            free_lists: [ptr::null_mut(); NUM_CLASSES],
+            bump_ptr: 0,
+            bump_end: 0,
+        };
+        state.free_lists[0] = head;
+        let alloc = WasmAlloc(&raw mut state);
+        for (align, expected) in [(32, aligned), (16, head)] {
+            let block = alloc.allocate(Layout::from_size_align(16, align)?);
+            assert!(matches!(block, Ok(p) if p.cast::<FreeNode>().as_ptr() == expected));
+        }
+        assert!(state.free_lists[0].is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn arena_covers_snapshot_and_rejects_overflow() {
         let payload = 256usize << 20;
-        let (_, block) = size_to_class(payload + HEADER_BYTES).expect("snapshot class");
-        assert!(block >= payload + HEADER_BYTES);
+        let (_, block) = size_to_class(payload).expect("snapshot class");
+        assert_eq!(block, payload);
         assert_eq!(size_to_class(usize::MAX), None);
-        assert_eq!(align_up(usize::MAX, HEADER_BYTES), None);
+        assert_eq!(align_up(usize::MAX, 16), None);
     }
 
     #[cfg(target_arch = "wasm32")]

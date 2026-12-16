@@ -6,11 +6,10 @@ use super::font::FontSource;
 use crate::math::PathSeg;
 use objc2_core_foundation::{
     CFArray, CFData, CFDictionary, CFNumber, CFRange, CFRetained, CFString, CFType,
-    CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize,
+    CGFloat, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGColorSpace, CGContext, CGDataProvider, CGFont, CGPath, CGPathElement,
-    CGPathElementType,
+    CGBitmapContextCreate, CGColorSpace, CGContext, CGDataProvider, CGFont,
 };
 use objc2_core_text::{
     CTFont, CTFontDescriptor, CTFontOrientation, CTFontSymbolicTraits, CTFontTableOptions,
@@ -27,12 +26,9 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct Font(CFRetained<CTFont>);
 
-unsafe extern "C-unwind" {
-    fn CFDictionaryGetValue(
-        dict: &CFDictionary,
-        key: *const core::ffi::c_void,
-    ) -> *const core::ffi::c_void;
-}
+// objc2 checks the raw Create/Copy results before constructing CFRetained.
+// Nullable factories return Option; nonnull contracts are checked in the binding.
+// All owners below release through CFRetained, including on unwinding.
 
 /// CoreText's normalized weight of 500 (`NSFontWeightMedium`).
 const MEDIUM_WEIGHT: f32 = 0.23;
@@ -41,32 +37,32 @@ const MEDIUM_WEIGHT: f32 = 0.23;
 const IMAGES: [&[u8; 4]; 8] =
     [b"sbix", b"CBDT", b"CBLC", b"EBDT", b"EBLC", b"bdat", b"bloc", b"SVG "];
 
-/// A CoreText object that is safe to share between threads: a font (Apple: "font objects can be used simultaneously
-/// by multiple operations, work queues, or threads") or an immutable `CFData`. read-fonts asks for both bounds.
-struct Shared<T>(T);
-// SAFETY: see above; only fonts and immutable data are wrapped.
-unsafe impl<T> Send for Shared<T> {}
-// SAFETY: as above.
-unsafe impl<T> Sync for Shared<T> {}
+/// Only a retained font and a table copied by CoreText cross the reader's thread boundary.
+struct SharedFont(CFRetained<CTFont>);
+// SAFETY: CoreText permits CTFont use and release on any thread.
+unsafe impl Send for SharedFont {}
+// SAFETY: CoreText explicitly supports concurrent operations on the same font.
+unsafe impl Sync for SharedFont {}
 
-impl<T> Shared<T> {
-    /// What it shares (a closure that calls this holds the whole `Shared`, not its field).
-    const fn get(&self) -> &T {
+impl SharedFont {
+    /// The reader closure captures the whole SharedFont through this method.
+    const fn get(&self) -> &CFRetained<CTFont> {
         &self.0
     }
 }
 
-impl AsRef<[u8]> for Shared<CFRetained<CFData>> {
+struct SharedTable(CFRetained<CFData>);
+// SAFETY: CTFontCopyTable returns immutable data with thread-independent CF ownership.
+unsafe impl Send for SharedTable {}
+// SAFETY: no mutable alias exists to these table bytes and CF permits concurrent reads.
+unsafe impl Sync for SharedTable {}
+
+impl AsRef<[u8]> for SharedTable {
     fn as_ref(&self) -> &[u8] {
-        // SAFETY: a table CoreText copied out is never changed.
+        // SAFETY: the retained table is immutable for this borrow. objc2 returns
+        // an empty slice for a null CFDataGetBytePtr on an empty table.
         unsafe { self.0.as_bytes_unchecked() }
     }
-}
-
-/// A CoreFoundation object as a `CFType`: every CF type is one.
-fn cf<T>(v: &T) -> &CFType {
-    // SAFETY: only called with CoreFoundation objects, which are all CFTypes.
-    unsafe { &*(core::ptr::from_ref::<T>(v).cast::<CFType>()) }
 }
 
 impl FontSource for Font {
@@ -83,7 +79,7 @@ impl FontSource for Font {
         let name = CFString::from_str(family);
         // SAFETY: a plain read of CoreText's key constant.
         let key = unsafe { objc2_core_text::kCTFontFamilyNameAttribute };
-        let attrs = CFDictionary::<CFType, CFType>::from_slices(&[cf(key)], &[cf(&*name)]);
+        let attrs = CFDictionary::<CFType, CFType>::from_slices(&[key], &[&name]);
         // SAFETY: a dictionary of descriptor attributes.
         let desc = unsafe { CTFontDescriptor::with_attributes(attrs.as_opaque()) };
         // SAFETY: a live descriptor; a null matrix is the identity.
@@ -134,8 +130,8 @@ impl FontSource for Font {
         // SAFETY: plain reads of CoreText's key constants.
         let (weight_key, traits_key) = unsafe { (kCTFontWeightTrait, kCTFontTraitsAttribute) };
         let traits =
-            CFDictionary::<CFType, CFType>::from_slices(&[cf(weight_key)], &[cf(&*weight)]);
-        let attrs = CFDictionary::<CFType, CFType>::from_slices(&[cf(traits_key)], &[cf(&*traits)]);
+            CFDictionary::<CFType, CFType>::from_slices(&[weight_key], &[&weight]);
+        let attrs = CFDictionary::<CFType, CFType>::from_slices(&[traits_key], &[&traits]);
         // SAFETY: a live font and a dictionary of descriptor attributes.
         let desc = unsafe { self.0.font_descriptor().copy_with_attributes(attrs.as_opaque()) };
         // SAFETY: a live descriptor; a null matrix is the identity.
@@ -165,17 +161,17 @@ impl FontSource for Font {
             )
         };
         let aat = CFDictionary::<CFType, CFType>::from_slices(
-            &[cf(type_key), cf(selector_key)],
-            &[cf(&*kind), cf(&*selector)],
+            &[type_key, selector_key],
+            &[&kind, &selector],
         );
         let open_type = CFDictionary::<CFType, CFType>::from_slices(
-            &[cf(tag_key), cf(value_key)],
-            &[cf(&*tag), cf(&*on)],
+            &[tag_key, value_key],
+            &[&tag, &on],
         );
         let settings =
             CFArray::<CFDictionary<CFType, CFType>>::from_retained_objects(&[aat, open_type]);
         let attrs =
-            CFDictionary::<CFType, CFType>::from_slices(&[cf(settings_key)], &[cf(&*settings)]);
+            CFDictionary::<CFType, CFType>::from_slices(&[settings_key], &[&settings]);
         // SAFETY: a live font and a dictionary of descriptor attributes.
         let desc = unsafe { self.0.font_descriptor().copy_with_attributes(attrs.as_opaque()) };
         // SAFETY: a live descriptor; a null matrix is the identity.
@@ -205,12 +201,12 @@ impl FontSource for Font {
             axes.iter().map(|&(t, _)| CFNumber::new_i64(i64::from(t))).collect();
         let values: Vec<CFRetained<CFNumber>> =
             axes.iter().map(|&(_, v)| CFNumber::new_f64(f64::from(v))).collect();
-        let keys: Vec<&CFType> = tags.iter().map(|k| cf(&**k)).collect();
-        let vals: Vec<&CFType> = values.iter().map(|v| cf(&**v)).collect();
+        let keys: Vec<&CFType> = tags.iter().map(|k| AsRef::<CFType>::as_ref(&**k)).collect();
+        let vals: Vec<&CFType> = values.iter().map(|v| AsRef::<CFType>::as_ref(&**v)).collect();
         let variation = CFDictionary::<CFType, CFType>::from_slices(&keys, &vals);
         // SAFETY: a plain read of CoreText's key constant.
         let key = unsafe { kCTFontVariationAttribute };
-        let attrs = CFDictionary::<CFType, CFType>::from_slices(&[cf(key)], &[cf(&*variation)]);
+        let attrs = CFDictionary::<CFType, CFType>::from_slices(&[key], &[&variation]);
         // SAFETY: a dictionary of descriptor attributes.
         let desc = unsafe { CTFontDescriptor::with_attributes(attrs.as_opaque()) };
         // SAFETY: a live font and descriptor; a null matrix is the identity.
@@ -226,7 +222,7 @@ impl FontSource for Font {
     /// This one when it has the text.
     fn fallback(&self, text: &str) -> Self {
         let s = CFString::from_str(text);
-        // SAFETY: a live font, and a range inside the string.
+        // SAFETY: CFString length is the UTF-16 count, exactly the units CFRange requires.
         Self(unsafe { self.0.for_string(&s, CFRange { location: 0, length: s.length() }) })
     }
 
@@ -300,7 +296,7 @@ impl FontSource for Font {
 
     /// Its tables, each read through CoreText when first asked for; the reader may be called from any thread.
     fn source(&self) -> Option<(Source, u32)> {
-        let ct = Shared(self.0.clone());
+        let ct = SharedFont(self.0.clone());
         let tables = move |tag: Tag| -> Option<Blob> {
             if IMAGES.iter().any(|t| Tag::new(t) == tag) {
                 return None;
@@ -309,7 +305,7 @@ impl FontSource for Font {
             let data = unsafe {
                 ct.get().table(u32::from_be_bytes(tag.to_be_bytes()), CTFontTableOptions(0))
             }?;
-            Some(Blob::from(Arc::new(Shared(data)) as Arc<dyn AsRef<[u8]> + Send + Sync>))
+            Some(Blob::from(Arc::new(SharedTable(data)) as Arc<dyn AsRef<[u8]> + Send + Sync>))
         };
         Some((Source::from(Arc::new(tables) as Arc<dyn Fn(Tag) -> Option<Blob> + Send + Sync>), 0))
     }
@@ -323,16 +319,21 @@ impl FontSource for Font {
         let (tag_key, value_key) =
             unsafe { (kCTFontOpenTypeFeatureTag, kCTFontOpenTypeFeatureValue) };
         for i in 0..settings.count() {
-            // SAFETY: the index is in range and every value is a dictionary; a missing key reads as null.
-            unsafe {
-                let dict = &*settings.value_at_index(i).cast::<CFDictionary>();
-                let tag =
-                    CFDictionaryGetValue(dict, core::ptr::from_ref::<CFString>(tag_key).cast())
-                        .cast::<CFString>();
-                let value =
-                    CFDictionaryGetValue(dict, core::ptr::from_ref::<CFString>(value_key).cast())
-                        .cast::<CFNumber>();
-                let (Some(tag), Some(value)) = (tag.as_ref(), value.as_ref()) else { continue };
+            // SAFETY: i is in bounds. The retained settings array owns CF objects,
+            // and each feature dictionary maps CF string keys to CF objects.
+            let dict = unsafe {
+                let entry = settings.value_at_index(i).cast::<CFType>().as_ref();
+                let Some(dict) = entry.and_then(|v| v.downcast_ref::<CFDictionary>()) else {
+                    continue;
+                };
+                dict.cast_unchecked::<CFString, CFType>()
+            };
+            let (Some(tag), Some(value)) = (dict.get(tag_key), dict.get(value_key)) else {
+                continue;
+            };
+            if let (Some(tag), Some(value)) =
+                (tag.downcast_ref::<CFString>(), value.downcast_ref::<CFNumber>())
+            {
                 let tag = tag.to_string();
                 if let (Ok(t), Some(v)) = (<[u8; 4]>::try_from(tag.as_bytes()), value.as_i64()) {
                     out.push((u32::from_be_bytes(t), v as u32));
@@ -347,14 +348,23 @@ impl FontSource for Font {
         let mut out = Vec::new();
         // SAFETY: a plain getter on a live font.
         if let Some(dict) = unsafe { self.0.variation() } {
-            let n = dict.count() as usize;
+            let n = dict.len();
+            if n == 0 {
+                return out;
+            }
             let (mut keys, mut values) = (vec![core::ptr::null(); n], vec![core::ptr::null(); n]);
-            // SAFETY: both buffers hold the dictionary's count; its keys and values are numbers.
+            // SAFETY: both arrays have exactly the immutable dictionary's nonzero count.
             unsafe { dict.keys_and_values(keys.as_mut_ptr(), values.as_mut_ptr()) };
             for (k, v) in keys.into_iter().zip(values) {
-                // SAFETY: as above.
-                let (k, v) = unsafe { (&*k.cast::<CFNumber>(), &*v.cast::<CFNumber>()) };
-                if let (Some(k), Some(v)) = (k.as_i64(), v.as_f64()) {
+                // SAFETY: CTFontCopyVariation owns the CF objects through this loop.
+                let (Some(k), Some(v)) = (unsafe {
+                    (k.cast::<CFType>().as_ref(), v.cast::<CFType>().as_ref())
+                }) else {
+                    continue;
+                };
+                let k = k.downcast_ref::<CFNumber>().and_then(CFNumber::as_i64);
+                let v = v.downcast_ref::<CFNumber>().and_then(CFNumber::as_f64);
+                if let (Some(k), Some(v)) = (k, v) {
                     out.push((k as u32, v as f32));
                 }
             }
@@ -397,10 +407,7 @@ impl FontSource for Font {
         let Some(ctx) = context(buf, w, h, if self.colour() { 4 } else { 1 }) else { return };
         CGContext::translate_ctm(Some(&ctx), -f64::from(x0), -f64::from(y0));
         CGContext::scale_ctm(Some(&ctx), scale, scale);
-        let mut g = glyph;
-        let mut at = CGPoint { x: subx / scale, y: 0.0 };
-        // SAFETY: one glyph and one position; the context is live.
-        unsafe { self.0.draw_glyphs(NonNull::from(&mut g), NonNull::from(&mut at), 1, &ctx) };
+        self.draw_glyph(&ctx, glyph, subx / scale);
     }
 }
 
@@ -426,7 +433,7 @@ impl Font {
         let s = CFString::from_str(text);
         // SAFETY: a plain read of CoreText's key constant.
         let key = unsafe { kCTFontAttributeName };
-        let attrs = CFDictionary::<CFType, CFType>::from_slices(&[cf(key)], &[cf(&*self.0)]);
+        let attrs = CFDictionary::<CFType, CFType>::from_slices(&[key], &[&self.0]);
         // SAFETY: a live string and a dictionary of string attributes.
         let Some(astr) =
             (unsafe { CFAttributedString::new(None, Some(&s), Some(attrs.as_opaque())) })
@@ -439,8 +446,11 @@ impl Font {
         let runs = unsafe { line.glyph_runs() };
         let mut out = Vec::new();
         for i in 0..runs.count() {
-            // SAFETY: the index is in range and every value is a CTRun.
-            let run = unsafe { &*runs.value_at_index(i).cast::<CTRun>() };
+            // SAFETY: i is in range and the retained array owns the CF run objects.
+            let entry = unsafe { runs.value_at_index(i).cast::<CFType>().as_ref() };
+            let Some(run) = entry.and_then(|v| v.downcast_ref::<CTRun>()) else {
+                return Vec::new();
+            };
             // SAFETY: a live run.
             let n = unsafe { run.glyph_count() };
             if n <= 0 {
@@ -450,8 +460,8 @@ impl Font {
             // SAFETY: the buffer holds the run's glyph count.
             unsafe {
                 run.glyphs(
-                    CFRange { location: 0, length: 0 },
-                    NonNull::new_unchecked(glyphs.as_mut_ptr()),
+                    CFRange { location: 0, length: n },
+                    NonNull::from(glyphs.as_mut_slice()).cast(),
                 )
             };
             out.extend(glyphs);
@@ -469,7 +479,6 @@ impl Font {
     /// `glyph` drawn into `buf` (as [`FontSource::draw`]) with its outline scaled `sx` by `sy` pixels a point and its
     /// origin at (`tx`, `ty`) pixels, the bitmap's bottom-left pixel being (`x0`, `y0`): a glyph stretched or moved into
     /// a terminal cell.
-    #[allow(clippy::too_many_arguments)]
     pub fn draw_placed(
         &self,
         glyph: u16,
@@ -486,77 +495,71 @@ impl Font {
         let Some(ctx) = context(buf, w, h, if self.colour() { 4 } else { 1 }) else { return };
         CGContext::translate_ctm(Some(&ctx), tx - f64::from(x0), ty - f64::from(y0));
         CGContext::scale_ctm(Some(&ctx), sx, sy);
-        let mut g = glyph;
-        let mut at = CGPoint { x: 0.0, y: 0.0 };
-        // SAFETY: one glyph and one position; the context is live.
-        unsafe { self.0.draw_glyphs(NonNull::from(&mut g), NonNull::from(&mut at), 1, &ctx) };
+        self.draw_glyph(&ctx, glyph, 0.0);
+    }
+
+    fn draw_glyph(&self, ctx: &Bitmap<'_>, mut glyph: u16, x: f64) {
+        let mut at = CGPoint { x, y: 0.0 };
+        // SAFETY: one glyph and one position remain live for the synchronous draw.
+        // The context holds exclusive access to its checked bitmap.
+        unsafe { self.0.draw_glyphs(NonNull::from(&mut glyph), NonNull::from(&mut at), 1, ctx) };
     }
 }
 
-/// Register the font files at `paths` for this process (`CTFontManagerRegisterFontURLs`, process scope), so CoreText
-/// finds them by name and family like installed ones. Waits for registration to finish; the files that failed, by error.
+/// Register each file synchronously for the process. No escaping block or boolean ABI cast.
 pub fn register_fonts(paths: &[std::path::PathBuf]) -> Result<(), String> {
     use objc2_core_foundation::CFURL;
-    use objc2_core_text::{CTFontManagerRegisterFontURLs, CTFontManagerScope};
+    use objc2_core_text::{CTFontManagerRegisterFontsForURL, CTFontManagerScope};
     let urls: Vec<CFRetained<CFURL>> = paths.iter().filter_map(CFURL::from_file_path).collect();
     if urls.len() != paths.len() {
         return Err(format!("not file paths: {paths:?}"));
     }
-    let array = CFArray::<CFURL>::from_retained_objects(&urls);
-    let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
-    // objc2 has no block encoding for C `bool`; `Bool` is the same one byte on Apple's targets.
-    let handler = block2::RcBlock::new(
-        move |errors: NonNull<CFArray>, done: objc2::runtime::Bool| -> objc2::runtime::Bool {
-            let done = done.as_bool();
-            // SAFETY: CoreText hands a live array of CFErrors for the duration of the call.
-            let n = unsafe { errors.as_ref() }.count();
-            if n > 0 {
-                let _ = tx.send(Err(format!("{n} font file(s) failed to register")));
-            }
-            if done {
-                let _ = tx.send(Ok(()));
-            }
-            objc2::runtime::Bool::YES
-        },
-    );
-    // SAFETY: the same block layout and calling convention; only the declared argument types differ (Bool for bool).
-    let handler: &block2::DynBlock<dyn Fn(NonNull<CFArray>, bool) -> bool> =
-        unsafe { &*core::ptr::from_ref(&*handler).cast() };
-    // SAFETY: an array of file URLs and a handler that only sends on a channel.
-    unsafe {
-        CTFontManagerRegisterFontURLs(
-            array.as_opaque(),
-            CTFontManagerScope::Process,
-            true,
-            Some(&handler),
-        )
-    };
-    let mut errs = Vec::new();
-    loop {
-        match rx.recv_timeout(core::time::Duration::from_secs(5)) {
-            Ok(Ok(())) => break,
-            Ok(Err(e)) => errs.push(e),
-            Err(e) => {
-                errs.push(format!("font registration did not finish: {e}"));
-                break;
-            }
+    let mut failed = Vec::new();
+    for (path, url) in paths.iter().zip(urls) {
+        // SAFETY: the file URL lives through this synchronous call. Passing null
+        // for the optional error out-parameter requests no owned CFError.
+        let registered = unsafe {
+            CTFontManagerRegisterFontsForURL(&url, CTFontManagerScope::Process, core::ptr::null_mut())
+        };
+        if !registered {
+            failed.push(path);
         }
     }
-    if errs.is_empty() { Ok(()) } else { Err(errs.join("; ")) }
+    if failed.is_empty() { Ok(()) } else { Err(format!("font registration failed: {failed:?}")) }
 }
 
 /// A bitmap context over `buf`, `w` by `h` pixels of `px` bytes: device RGB with premultiplied alpha
 /// (`kCGImageAlphaPremultipliedLast`), or alpha only (`kCGImageAlphaOnly`).
-fn context(buf: &mut [u8], w: usize, h: usize, px: usize) -> Option<CFRetained<CGContext>> {
+struct Bitmap<'a> {
+    ctx: CFRetained<CGContext>,
+    _pixels: core::marker::PhantomData<&'a mut [u8]>,
+}
+
+impl core::ops::Deref for Bitmap<'_> {
+    type Target = CGContext;
+
+    fn deref(&self) -> &CGContext {
+        &self.ctx
+    }
+}
+
+fn context(buf: &mut [u8], w: usize, h: usize, px: usize) -> Option<Bitmap<'_>> {
+    let stride = w.checked_mul(px)?;
+    let bytes = stride.checked_mul(h)?;
+    if !matches!(px, 1 | 4) || bytes == 0 || bytes > buf.len() {
+        return None;
+    }
     thread_local! {
         static SPACES: (Option<CFRetained<CGColorSpace>>, Option<CFRetained<CGColorSpace>>) = (CGColorSpace::new_device_rgb(), CGColorSpace::new_device_gray());
     }
     let (space, info) =
         SPACES.with(|(rgb, gray)| if px == 4 { (rgb.clone(), 1) } else { (gray.clone(), 7) });
     let space = space?;
-    // SAFETY: the buffer is w*h*px bytes, px bytes per pixel; callers drop the context before reading the buffer.
+    // SAFETY: the checked, nonempty extent fits the slice. RGB+alpha uses four
+    // bytes and alpha-only uses one. Bitmap keeps the exclusive borrow until
+    // the sole context owner is released, including on an early return.
     let ctx = unsafe {
-        CGBitmapContextCreate(buf.as_mut_ptr().cast(), w, h, 8, w * px, Some(&space), info)
+        CGBitmapContextCreate(buf.as_mut_ptr().cast(), w, h, 8, stride, Some(&space), info)
     }?;
     CGContext::set_should_antialias(Some(&ctx), true);
     CGContext::set_allows_antialiasing(Some(&ctx), true);
@@ -564,12 +567,11 @@ fn context(buf: &mut [u8], w: usize, h: usize, px: usize) -> Option<CFRetained<C
     // with `-webkit-font-smoothing: antialiased`, as the brand site sets it (fed1eb428d:docs/research/colour-pipeline.md).
     CGContext::set_allows_font_smoothing(Some(&ctx), false);
     CGContext::set_should_smooth_fonts(Some(&ctx), false);
-    Some(ctx)
+    Some(Bitmap { ctx, _pixels: core::marker::PhantomData })
 }
 
 /// [`super::font::fill_outline`] with CoreGraphics: a filled outline even-odd, each piece (from one move to the next) on its
 /// own as RaTeX's renderer fills them, or stroked `stroke` ems wide.
-#[allow(clippy::too_many_arguments)]
 pub fn fill_outline(segs: &[PathSeg], fill: bool, stroke: f32, buf: &mut [u8], w: usize, h: usize, x0: i32, y0: i32, s: f64, subx: f64) {
     let Some(ctx) = context(buf, w, h, 1) else { return };
     CGContext::set_gray_fill_color(Some(&ctx), 1.0, 1.0);

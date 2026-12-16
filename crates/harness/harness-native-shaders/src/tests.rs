@@ -72,15 +72,27 @@ fn look() -> Look {
 fn mascot_vs_frames_kip_inside_his_picture() {
     let ch = Character::kip();
     let u = harness_native_kip::uniforms(&ch, &Pose::default(), &look(), 1.0, ch.side());
-    // SAFETY: MascotFrame is Pod and the same size as Uniforms (mascot_layouts_match_the_host), so
-    // its bytes are a MascotFrame; read_unaligned asks nothing of their alignment.
-    let mf: MascotFrame = unsafe { core::ptr::read_unaligned((&raw const u).cast::<MascotFrame>()) };
-    // SAFETY: MascotVertex is Pod with Vertex's size and alignment (both 32-byte structs of 4-byte
-    // fields, checked above), so the mesh's elements are MascotVertexes, as many as it has.
-    let verts: &[MascotVertex] = unsafe { core::slice::from_raw_parts(ch.mesh.as_ptr().cast(), ch.mesh.len()) };
+    // Keep the shader exercise independent of whether the separate layout test runs.
+    let row = |[x, y, z, w]: [f32; 4]| vec4(x, y, z, w);
+    let mf = MascotFrame {
+        parts: core::array::from_fn(|i| row(u.parts[i / 3][i % 3])),
+        normals: core::array::from_fn(|i| row(u.normals[i / 3][i % 3])),
+        inks: u.inks.map(row),
+        key: row(u.key),
+        key_color: row(u.key_color),
+        sky: row(u.sky),
+        ground: row(u.ground),
+        rim: row(u.rim),
+        rim_dir: row(u.rim_dir),
+        shade: row(u.shade),
+    };
+    let verts: Vec<MascotVertex> = ch.mesh.iter().map(|v| {
+        let [x, y, z, w] = v.info;
+        MascotVertex { pos: row(v.pos), info: uvec4(x, y, z, w) }
+    }).collect();
     assert!(!verts.is_empty());
     for vid in 0..verts.len() {
-        let o = mascot::mascot_vs(VertexIndex(vid as u32), &mf, verts);
+        let o = mascot::mascot_vs(VertexIndex(vid as u32), &mf, &verts);
         let p = o.pos.0;
         let inside = p.x.abs() <= 1.0 + 1e-4 && p.y.abs() <= 1.0 + 1e-4 && (-1e-4..=1.0 + 1e-4).contains(&p.z);
         assert!(inside && p.w == 1.0, "vertex {vid} ({:?}) lands at {p:?}, outside his picture", verts[vid]);

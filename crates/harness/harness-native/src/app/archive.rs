@@ -69,12 +69,27 @@ enum ARow {
     More,
 }
 
+/// Shared by the archive, plan and lesson clocks. Only the numeric fields are used.
+pub(super) fn local_time(secs: u64) -> Option<libc::tm> {
+    let Ok(t) = libc::time_t::try_from(secs) else { return None };
+    // SAFETY: Darwin tm contains only integers and a raw pointer, all valid at zero.
+    // The input and exclusive output are distinct and live for the call. Never
+    // inspect a failed conversion or dereference the borrowed zone name.
+    unsafe {
+        let mut tm: libc::tm = core::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            return None;
+        }
+        Some(tm)
+    }
+}
+
 /// Local midnight today (ms since the epoch).
 fn midnight(now: u64) -> u64 {
-    let secs = (now / 1000) as libc::time_t;
-    // SAFETY: localtime_r writes the broken-down time into `tm`, which lives for the call.
-    let mut tm: libc::tm = unsafe { core::mem::zeroed() };
-    unsafe { libc::localtime_r(&secs, &mut tm) };
+    let Some(tm) = local_time(now / 1000) else {
+        eprintln!("harness-native: archive: local midnight unavailable for {now} ms, using UTC");
+        return now - now % DAY;
+    };
     let into = u64::try_from(tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec).unwrap_or(0) * 1000
         + now % 1000;
     now.saturating_sub(into)
@@ -100,10 +115,7 @@ fn fmt_when(ms: u64, today: u64) -> String {
     if ms == 0 {
         return String::new();
     }
-    let secs = (ms / 1000) as libc::time_t;
-    // SAFETY: as in `midnight`.
-    let mut tm: libc::tm = unsafe { core::mem::zeroed() };
-    unsafe { libc::localtime_r(&secs, &mut tm) };
+    let Some(tm) = local_time(ms / 1000) else { return "Unknown time".to_owned() };
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MONTHS: [&str; 12] =
         ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -411,7 +423,7 @@ impl App {
                         foot_seen = matches!((laid, list_rect), (Some(r), Some(l)) if r.h > 0.0 && r.y < l.y + l.h);
                     }
                     ARow::Item { e, depth, kids } => {
-                        self.fill_arch_row(row, e, depth, kids, &looks, step, today)
+                        self.fill_arch_row(row, e, (depth, kids), &looks, step, today)
                     }
                 }
             },
@@ -421,13 +433,11 @@ impl App {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn fill_arch_row(
         &self,
         row: View<'_>,
         e: u64,
-        depth: usize,
-        kids: usize,
+        (depth, kids): (usize, usize),
         looks: &RowLooks,
         step: f32,
         today: u64,
@@ -491,7 +501,7 @@ impl App {
                     .map(|p| format!("in {}", self.name_of(*p.id())))
                     .unwrap_or_default(),
                 (None, _) if kids > 0 => format!("{kids} run{}", if kids == 1 { "" } else { "s" }),
-                _ => String::new(),
+                (Some(_), _) | (None, _) => String::new(),
             };
             p.text(&text);
         }
@@ -512,7 +522,7 @@ impl App {
                 ("pending" | "skipped", _) => {
                     (self.status_of(e).to_owned(), looks.faint, looks.clear)
                 }
-                _ => (String::new(), looks.faint, looks.clear),
+                (_, Some(_) | None) => (String::new(), looks.faint, looks.clear),
             };
             if let Some(t) = b.part("code") {
                 t.text(&text);
@@ -656,7 +666,7 @@ impl App {
     pub(super) fn archive_open_first(&mut self) {
         let first = self.archive_rows().0.into_iter().find_map(|(_, _, r)| match r {
             ARow::Item { e, .. } => Some(e),
-            _ => None,
+            ARow::Section(_) | ARow::More => None,
         });
         if let Some(e) = first {
             self.open_from_archive(e);

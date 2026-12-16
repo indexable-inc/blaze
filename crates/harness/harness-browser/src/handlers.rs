@@ -44,6 +44,7 @@ struct CgRect {
     h: f64,
 }
 
+// SAFETY: CoreGraphics uses u32 display IDs and a four-double CGRect on 64-bit macOS.
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGMainDisplayID() -> u32;
@@ -52,9 +53,16 @@ unsafe extern "C" {
 
 /// The main display's size in points, at the origin. None when Core Graphics names no display (no screen attached).
 fn main_display() -> Option<Rect> {
-    // SAFETY: two Core Graphics calls with no preconditions; CGRect is four doubles (origin, then size).
-    let r = unsafe { CGDisplayBounds(CGMainDisplayID()) };
-    (r.w >= 1.0 && r.h >= 1.0).then(|| Rect { x: 0, y: 0, width: r.w as i32, height: r.h as i32 })
+    // SAFETY: CGMainDisplayID takes no arguments. Only query bounds for a nonzero display ID.
+    let r = unsafe {
+        let display = CGMainDisplayID();
+        if display == 0 {
+            return None;
+        }
+        CGDisplayBounds(display)
+    };
+    ((1.0..=f64::from(i32::MAX)).contains(&r.w) && (1.0..=f64::from(i32::MAX)).contains(&r.h))
+        .then(|| Rect { x: 0, y: 0, width: r.w as i32, height: r.h as i32 })
 }
 
 // ---------------------------------------------------------------- the app and the browser process
@@ -71,66 +79,71 @@ wrap_app! {
 
     impl App {
         fn on_before_command_line_processing(&self, process_type: Option<&CefString>, command_line: Option<&mut CommandLine>) {
-            let is_browser = process_type.is_none_or(|t| t.to_string().is_empty());
-            let Some(cl) = command_line else { return };
-            // Never the login Keychain, in any process (the network service encrypts cookies too): Chromium's cookie
-            // key would be a "Harness Browser Safe Storage" item, and every rebuilt (re-signed) host makes macOS ask the
-            // person for their Keychain password, while cookie access, and so every navigation, waits on the answer.
-            // Chromium on macOS has no file-backed key (`--password-store` is Linux's), so the mock keychain: a fixed
-            // key, the profile protected by `$HARNESS_HOME/browser/` being 0700.
-            cl.append_switch(Some(&CefString::from("use-mock-keychain")));
-            // The rest is the browser process's (no --type); helpers get Chromium's own switches from it.
-            if !is_browser {
-                return;
-            }
-            // No notifications, ever: no Web Notification API for pages, and no macOS notification bridge (the
-            // SystemNotifications and NativeNotifications features route them to UNUserNotificationCenter, whose
-            // first use makes macOS ask the person for permission, once for the host and once for its Alerts helper).
-            cl.append_switch(Some(&CefString::from("disable-notifications")));
-            // UseKeychainKeyProvider: os_crypt_async's Keychain provider, kept off with the mock keychain above. The
-            // fourth is added only with unpacked extensions.
-            let mut off: [&str; 4] = ["SystemNotifications", "NativeNotifications", "UseKeychainKeyProvider", ""];
-            let mut n_off = 3;
-            let alloc = self.alloc;
-            let dirs = match crate::extensions::unpacked_dirs(&mut StdDisk, &self.dir, alloc) {
-                Ok(d) => d,
-                Err(e) => failed(&e),
-            };
-            if !dirs.is_empty() {
-                let mut list = Text::new_in(alloc);
-                for d in dirs.iter() {
-                    let Ok(s) = core::str::from_utf8(d) else { failed(&ExtensionDir::NotUtf8(Lossy(d))) };
-                    if s.contains(',') {
-                        failed(&ExtensionDir::Comma(s));
-                    }
-                    if !list.is_empty() {
-                        list.push_str(",");
-                    }
-                    list.push_str(s);
+            if !crate::callback(false, || {
+                let is_browser = process_type.is_none_or(|t| t.to_string().is_empty());
+                let Some(cl) = command_line else { return true };
+                // Never the login Keychain, in any process (the network service encrypts cookies too): Chromium's cookie
+                // key would be a "Harness Browser Safe Storage" item, and every rebuilt (re-signed) host makes macOS ask the
+                // person for their Keychain password, while cookie access, and so every navigation, waits on the answer.
+                // Chromium on macOS has no file-backed key (`--password-store` is Linux's), so the mock keychain: a fixed
+                // key, the profile protected by `$HARNESS_HOME/browser/` being 0700.
+                cl.append_switch(Some(&CefString::from("use-mock-keychain")));
+                // The rest is the browser process's (no --type); helpers get Chromium's own switches from it.
+                if !is_browser {
+                    return true;
                 }
-                cl.append_switch_with_value(Some(&CefString::from("load-extension")), Some(&CefString::from(list.as_str())));
-                // Chromium 137+ ignores --load-extension unless this feature is off.
-                off[3] = "DisableLoadExtensionCommandLineSwitch";
-                n_off = 4;
-            }
-            // Chromium reads one --disable-features: keep what is there (CEF's or the caller's) and add ours to it.
-            let name = CefString::from("disable-features");
-            // The bindings hand CEF's string over as a std String.
-            let had = CefString::from(&cl.switch_value(Some(&name))).to_string();
-            let mut value = Text::from_str_in(&had, alloc);
-            for f in off.iter().take(n_off).copied() {
-                if !value.as_str().split(',').any(|x| x == f) {
-                    if !value.is_empty() {
-                        value.push_str(",");
+                // No notifications, ever: no Web Notification API for pages, and no macOS notification bridge (the
+                // SystemNotifications and NativeNotifications features route them to UNUserNotificationCenter, whose
+                // first use makes macOS ask the person for permission, once for the host and once for its Alerts helper).
+                cl.append_switch(Some(&CefString::from("disable-notifications")));
+                // UseKeychainKeyProvider: os_crypt_async's Keychain provider, kept off with the mock keychain above. The
+                // fourth is added only with unpacked extensions.
+                let mut off: [&str; 4] = ["SystemNotifications", "NativeNotifications", "UseKeychainKeyProvider", ""];
+                let mut n_off = 3;
+                let alloc = self.alloc;
+                let dirs = match crate::extensions::unpacked_dirs(&mut StdDisk, &self.dir, alloc) {
+                    Ok(d) => d,
+                    Err(e) => failed(&e),
+                };
+                if !dirs.is_empty() {
+                    let mut list = Text::new_in(alloc);
+                    for d in dirs.iter() {
+                        let Ok(s) = core::str::from_utf8(d) else { failed(&ExtensionDir::NotUtf8(Lossy(d))) };
+                        if s.contains(',') {
+                            failed(&ExtensionDir::Comma(s));
+                        }
+                        if !list.is_empty() {
+                            list.push_str(",");
+                        }
+                        list.push_str(s);
                     }
-                    value.push_str(f);
+                    cl.append_switch_with_value(Some(&CefString::from("load-extension")), Some(&CefString::from(list.as_str())));
+                    // Chromium 137+ ignores --load-extension unless this feature is off.
+                    off[3] = "DisableLoadExtensionCommandLineSwitch";
+                    n_off = 4;
                 }
+                // Chromium reads one --disable-features: keep what is there (CEF's or the caller's) and add ours to it.
+                let name = CefString::from("disable-features");
+                // The bindings hand CEF's string over as a std String.
+                let had = CefString::from(&cl.switch_value(Some(&name))).to_string();
+                let mut value = Text::from_str_in(&had, alloc);
+                for f in off.iter().take(n_off).copied() {
+                    if !value.as_str().split(',').any(|x| x == f) {
+                        if !value.is_empty() {
+                            value.push_str(",");
+                        }
+                        value.push_str(f);
+                    }
+                }
+                cl.append_switch_with_value(Some(&name), Some(&CefString::from(value.as_str())));
+                true
+            }) {
+                std::process::exit(1);
             }
-            cl.append_switch_with_value(Some(&name), Some(&CefString::from(value.as_str())));
         }
 
         fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
-            Some(self.process.clone())
+            crate::callback(None, || Some(self.process.clone()))
         }
     }
 }
@@ -144,13 +157,18 @@ wrap_browser_process_handler! {
 
     impl BrowserProcessHandler {
         fn on_context_initialized(&self) {
-            let taken = match self.config.lock() {
-                Ok(mut c) => c.take(),
-                Err(_) => failed(&StartTwice::Poisoned),
-            };
-            match taken {
-                Some(cfg) => host::start(cfg),
-                None => failed(&StartTwice::Again),
+            if !crate::callback(false, || {
+                let taken = match self.config.lock() {
+                    Ok(mut c) => c.take(),
+                    Err(_) => failed(&StartTwice::Poisoned),
+                };
+                match taken {
+                    Some(cfg) => host::start(cfg),
+                    None => failed(&StartTwice::Again),
+                }
+                true
+            }) {
+                std::process::exit(1);
             }
         }
     }
@@ -187,16 +205,18 @@ wrap_task! {
 
     impl Task {
         fn execute(&self) {
-            let cmd = match self.cmd.lock() {
-                Ok(mut pending) => pending.take(),
-                Err(error) => {
-                    eprintln!("harness-browser: UI command lock poisoned: {error}");
-                    return;
+            crate::callback((), || {
+                let cmd = match self.cmd.lock() {
+                    Ok(mut pending) => pending.take(),
+                    Err(error) => {
+                        eprintln!("harness-browser: UI command lock poisoned: {error}");
+                        return;
+                    }
+                };
+                if let Some(cmd) = cmd {
+                    host::drain(cmd);
                 }
-            };
-            if let Some(cmd) = cmd {
-                host::drain(cmd);
-            }
+            })
         }
     }
 }
@@ -206,7 +226,7 @@ wrap_task! {
 
     impl Task {
         fn execute(&self) {
-            host::force_quit();
+            host::shutdown_step(host::force_quit);
         }
     }
 }
@@ -218,7 +238,7 @@ wrap_task! {
 
     impl Task {
         fn execute(&self) {
-            host::repaint(self.view);
+            crate::callback((), || host::repaint(self.view))
         }
     }
 }
@@ -248,23 +268,23 @@ wrap_client! {
 
     impl Client {
         fn render_handler(&self) -> Option<RenderHandler> {
-            Some(self.render.clone())
+            crate::callback(None, || Some(self.render.clone()))
         }
 
         fn display_handler(&self) -> Option<DisplayHandler> {
-            Some(self.display.clone())
+            crate::callback(None, || Some(self.display.clone()))
         }
 
         fn load_handler(&self) -> Option<LoadHandler> {
-            Some(self.load.clone())
+            crate::callback(None, || Some(self.load.clone()))
         }
 
         fn life_span_handler(&self) -> Option<LifeSpanHandler> {
-            Some(self.life.clone())
+            crate::callback(None, || Some(self.life.clone()))
         }
 
         fn request_handler(&self) -> Option<RequestHandler> {
-            Some(self.request.clone())
+            crate::callback(None, || Some(self.request.clone()))
         }
     }
 }
@@ -274,6 +294,15 @@ pub fn view_client(view: u64) -> Client {
     ViewClient::new(ViewRender::new(view), ViewDisplay::new(view), ViewLoad::new(view), ViewLife::new(view), ViewRequest::new(view))
 }
 
+/// Only the accelerated paint callback can lend the host a live CEF surface.
+pub struct Paint<'a>(&'a AcceleratedPaintInfo);
+
+impl Paint<'_> {
+    pub fn info(&self) -> &AcceleratedPaintInfo {
+        self.0
+    }
+}
+
 wrap_render_handler! {
     pub struct ViewRender {
         view: u64,
@@ -281,61 +310,73 @@ wrap_render_handler! {
 
     impl RenderHandler {
         fn view_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) {
-            let Some(rect) = rect else { return };
-            match host::view_rect(self.view) {
-                Some(r) => *rect = r,
-                None => {
-                    // Only when the page is gone (closing) or the host was borrowed (reported by `with`).
-                    eprintln!("harness-browser: CEF asked for view {}'s rect, which the host does not have", self.view);
-                    *rect = Rect { x: 0, y: 0, width: 1, height: 1 };
+            crate::callback((), || {
+                let Some(rect) = rect else { return };
+                *rect = Rect { x: 0, y: 0, width: 1, height: 1 };
+                match host::view_rect(self.view) {
+                    Some(r) => *rect = r,
+                    None => {
+                        // Only when the page is gone (closing) or the host was borrowed (reported by `with`).
+                        eprintln!("harness-browser: CEF asked for view {}'s rect, which the host does not have", self.view);
+                    }
                 }
-            }
+            })
         }
 
         fn screen_point(&self, _browser: Option<&mut Browser>, view_x: c_int, view_y: c_int, screen_x: Option<&mut c_int>, screen_y: Option<&mut c_int>) -> c_int {
-            // An off-screen view has no place on a screen: view points are screen points (menus and tooltips the
-            // page draws itself stay in the view).
-            let (Some(sx), Some(sy)) = (screen_x, screen_y) else { return 0 };
-            *sx = view_x;
-            *sy = view_y;
-            1
+            crate::callback(0, || {
+                // An off-screen view has no place on a screen: view points are screen points (menus and tooltips the
+                // page draws itself stay in the view).
+                let (Some(sx), Some(sy)) = (screen_x, screen_y) else { return 0 };
+                *sx = view_x;
+                *sy = view_y;
+                1
+            })
         }
 
         fn screen_info(&self, _browser: Option<&mut Browser>, screen_info: Option<&mut ScreenInfo>) -> c_int {
-            let Some(si) = screen_info else { return 0 };
-            let Some((scale, rect)) = host::screen(self.view) else { return 0 };
-            si.device_scale_factor = scale;
-            si.depth = 24;
-            si.depth_per_component = 8;
-            si.is_monochrome = 0;
-            // The screen is the Mac's main display, not the view: a page sees a window on a screen (`screen.width`
-            // larger than its `innerWidth`), as in any browser; a screen exactly the size of the viewport is what an
-            // embedded or headless browser looks like. The view's own rect when the display cannot be read.
-            let rect = main_display().unwrap_or(rect);
-            si.rect = rect.clone();
-            si.available_rect = rect;
-            1
+            crate::callback(0, || {
+                let Some(si) = screen_info else { return 0 };
+                let Some((scale, rect)) = host::screen(self.view) else { return 0 };
+                si.device_scale_factor = scale;
+                si.depth = 24;
+                si.depth_per_component = 8;
+                si.is_monochrome = 0;
+                // The screen is the Mac's main display, not the view: a page sees a window on a screen (`screen.width`
+                // larger than its `innerWidth`), as in any browser; a screen exactly the size of the viewport is what an
+                // embedded or headless browser looks like. The view's own rect when the display cannot be read.
+                let rect = main_display().unwrap_or(rect);
+                si.rect = rect.clone();
+                si.available_rect = rect;
+                1
+            })
         }
 
         fn on_popup_show(&self, _browser: Option<&mut Browser>, show: c_int) {
-            host::popup_show(self.view, show != 0);
+            crate::callback((), || host::popup_show(self.view, show != 0))
         }
 
         fn on_popup_size(&self, _browser: Option<&mut Browser>, rect: Option<&Rect>) {
-            if let Some(r) = rect {
-                host::popup_size(self.view, r);
-            }
+            crate::callback((), || {
+                if let Some(r) = rect {
+                    host::popup_size(self.view, r);
+                }
+            })
         }
 
         fn on_accelerated_paint(&self, _browser: Option<&mut Browser>, type_: PaintElementType, _dirty_rects: Option<&[Rect]>, info: Option<&AcceleratedPaintInfo>) {
-            let Some(info) = info else { return };
-            host::paint(self.view, type_ == PaintElementType::POPUP, info.shared_texture_io_surface, info.format);
+            crate::callback((), || {
+                let Some(info) = info else { return };
+                host::paint(self.view, type_ == PaintElementType::POPUP, Paint(info));
+            })
         }
 
         fn on_ime_composition_range_changed(&self, _browser: Option<&mut Browser>, _selected_range: Option<&Range>, character_bounds: Option<&[Rect]>) {
-            if let Some(b) = character_bounds {
-                host::ime_rect(self.view, b);
-            }
+            crate::callback((), || {
+                if let Some(b) = character_bounds {
+                    host::ime_rect(self.view, b);
+                }
+            })
         }
     }
 }
@@ -347,22 +388,28 @@ wrap_display_handler! {
 
     impl DisplayHandler {
         fn on_address_change(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, url: Option<&CefString>) {
-            if frame.is_some_and(|f| f.is_main() == 0) {
-                return;
-            }
-            // The bindings hand CEF's string over as a std String; it is copied into the host's allocator.
-            let url = url.map(ToString::to_string).unwrap_or_default();
-            host::info_changed(self.view, |i, alloc| i.url = Text::from_str_in(&url, alloc));
+            crate::callback((), || {
+                if frame.is_some_and(|f| f.is_main() == 0) {
+                    return;
+                }
+                // The bindings hand CEF's string over as a std String; it is copied into the host's allocator.
+                let url = url.map(ToString::to_string).unwrap_or_default();
+                host::info_changed(self.view, |i, alloc| i.url = Text::from_str_in(&url, alloc));
+            })
         }
 
         fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
-            let title = title.map(ToString::to_string).unwrap_or_default();
-            host::info_changed(self.view, |i, alloc| i.title = Text::from_str_in(&title, alloc));
+            crate::callback((), || {
+                let title = title.map(ToString::to_string).unwrap_or_default();
+                host::info_changed(self.view, |i, alloc| i.title = Text::from_str_in(&title, alloc));
+            })
         }
 
         fn on_cursor_change(&self, _browser: Option<&mut Browser>, _cursor: *mut u8, type_: CursorType, _custom_cursor_info: Option<&CursorInfo>) -> c_int {
-            host::cursor(self.view, cursor_name(type_));
-            1
+            crate::callback(0, || {
+                host::cursor(self.view, cursor_name(type_));
+                1
+            })
         }
     }
 }
@@ -412,11 +459,13 @@ wrap_load_handler! {
 
     impl LoadHandler {
         fn on_loading_state_change(&self, _browser: Option<&mut Browser>, is_loading: c_int, can_go_back: c_int, can_go_forward: c_int) {
-            host::info_changed(self.view, |i, _| {
-                i.loading = is_loading != 0;
-                i.can_back = can_go_back != 0;
-                i.can_forward = can_go_forward != 0;
-            });
+            crate::callback((), || {
+                host::info_changed(self.view, |i, _| {
+                    i.loading = is_loading != 0;
+                    i.can_back = can_go_back != 0;
+                    i.can_forward = can_go_forward != 0;
+                });
+            })
         }
     }
 }
@@ -443,15 +492,17 @@ wrap_life_span_handler! {
             _extra_info: Option<&mut Option<DictionaryValue>>,
             _no_javascript_access: Option<&mut c_int>
         ) -> c_int {
-            // No native window: the page's new window opens as a view of its own (owner popup:<view>); a UI view's goes
-            // to the app as a link instead (host::popup_requested).
-            let url = target_url.map(ToString::to_string).unwrap_or_default();
-            host::popup_requested(self.view, &url);
-            1
+            crate::callback(1, || {
+                // No native window: the page's new window opens as a view of its own (owner popup:<view>); a UI view's goes
+                // to the app as a link instead (host::popup_requested).
+                let url = target_url.map(ToString::to_string).unwrap_or_default();
+                host::popup_requested(self.view, &url);
+                1
+            })
         }
 
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
-            host::closed(self.view);
+            crate::callback((), || host::closed(self.view))
         }
     }
 }
@@ -463,30 +514,36 @@ wrap_request_handler! {
 
     impl RequestHandler {
         fn on_before_browse(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, request: Option<&mut Request>, _user_gesture: c_int, _is_redirect: c_int) -> c_int {
-            // A UI view's top-level navigation outside its origin is cancelled and goes to the app as a link
-            // (host::navigation_refused); its frames (iframes) and every other view navigate freely.
-            if frame.is_none_or(|f| f.is_main() == 0) {
-                return 0;
-            }
-            let Some(r) = request else { return 0 };
-            let url = CefString::from(&r.url()).to_string();
-            c_int::from(host::navigation_refused(self.view, &url))
+            crate::callback(1, || {
+                // A UI view's top-level navigation outside its origin is cancelled and goes to the app as a link
+                // (host::navigation_refused); its frames (iframes) and every other view navigate freely.
+                if frame.is_none_or(|f| f.is_main() == 0) {
+                    return 0;
+                }
+                let Some(r) = request else { return 0 };
+                let url = CefString::from(&r.url()).to_string();
+                c_int::from(host::navigation_refused(self.view, &url))
+            })
         }
 
         fn on_open_urlfrom_tab(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, target_url: Option<&CefString>, _target_disposition: WindowOpenDisposition, _user_gesture: c_int) -> c_int {
-            // A UI view's own page, loaded from the blank page it is made on, comes here too (a cross-process load):
-            // it goes on in the view. Any other url (a middle or cmd click, a new window) goes to the app as a link, as
-            // a navigation out of the page does (host::navigation_refused). Other views keep CEF's own handling.
-            if !host::is_ui(self.view) {
-                return 0;
-            }
-            let url = target_url.map(ToString::to_string).unwrap_or_default();
-            c_int::from(host::navigation_refused(self.view, &url))
+            crate::callback(1, || {
+                // A UI view's own page, loaded from the blank page it is made on, comes here too (a cross-process load):
+                // it goes on in the view. Any other url (a middle or cmd click, a new window) goes to the app as a link, as
+                // a navigation out of the page does (host::navigation_refused). Other views keep CEF's own handling.
+                if !host::is_ui(self.view) {
+                    return 0;
+                }
+                let url = target_url.map(ToString::to_string).unwrap_or_default();
+                c_int::from(host::navigation_refused(self.view, &url))
+            })
         }
 
         fn on_render_process_terminated(&self, _browser: Option<&mut Browser>, status: TerminationStatus, error_code: c_int, error_string: Option<&CefString>) {
-            let words = error_string.map(ToString::to_string).unwrap_or_default();
-            host::renderer_gone(self.view, status, error_code, &words);
+            crate::callback((), || {
+                let words = error_string.map(ToString::to_string).unwrap_or_default();
+                host::renderer_gone(self.view, status, error_code, &words);
+            })
         }
     }
 }
@@ -498,10 +555,12 @@ wrap_dev_tools_message_observer! {
 
     impl DevToolsMessageObserver {
         fn on_dev_tools_message(&self, _browser: Option<&mut Browser>, message: Option<&[u8]>) -> c_int {
-            if let Some(m) = message {
-                host::devtools(self.view, m);
-            }
-            1
+            crate::callback(1, || {
+                if let Some(m) = message {
+                    host::devtools(self.view, m);
+                }
+                1
+            })
         }
     }
 }
@@ -549,24 +608,28 @@ wrap_window_delegate! {
 
     impl WindowDelegate {
         fn on_window_created(&self, window: Option<&mut Window>) {
-            let Some(w) = window else { return };
-            let mut v = View::from(&self.view);
-            w.add_child_view(Some(&mut v));
-            w.set_title(Some(&CefString::from("Harness Browser")));
-            w.center_window(Some(&Size { width: 1200, height: 820 }));
-            w.show();
+            crate::callback((), || {
+                let Some(w) = window else { return };
+                let mut v = View::from(&self.view);
+                w.add_child_view(Some(&mut v));
+                w.set_title(Some(&CefString::from("Harness Browser")));
+                w.center_window(Some(&Size { width: 1200, height: 820 }));
+                w.show();
+            })
         }
 
         fn on_window_destroyed(&self, _window: Option<&mut Window>) {
-            crate::manage::destroyed();
+            crate::callback((), || crate::manage::destroyed())
         }
 
         fn can_close(&self, _window: Option<&mut Window>) -> c_int {
-            // Let the browser run its unload handlers first; the window closes when it is done.
-            match self.view.browser().and_then(|b| b.host()) {
-                Some(h) => h.try_close_browser(),
-                None => 1,
-            }
+            crate::callback(0, || {
+                // Let the browser run its unload handlers first; the window closes when it is done.
+                match self.view.browser().and_then(|b| b.host()) {
+                    Some(h) => h.try_close_browser(),
+                    None => 1,
+                }
+            })
         }
 
         fn window_runtime_style(&self) -> RuntimeStyle {

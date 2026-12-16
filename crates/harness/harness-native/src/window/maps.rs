@@ -43,20 +43,21 @@
 //! MapKit by name: the classes are declared here (`extern_class!`) and messaged with `msg_send!`, the structs with
 //! their Objective-C encodings (`@encode`, checked against the framework on macOS 27), so the app takes no dependency
 //! for them; the framework is linked below.
-use super::{HarnessView, with};
+use super::{HarnessView, callback, with};
 use crate::app::{MapCard, Places};
 use block2::RcBlock;
 use objc2::encode::{Encode, Encoding};
 use objc2::rc::{Allocated, Retained};
-use objc2::runtime::{AnyClass, AnyObject, Sel};
+use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, extern_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
+    NSAppearance, NSAppearanceCustomization,
     NSButton, NSColor, NSPopover, NSPopoverBehavior, NSResponder, NSView, NSViewController, NSWindow,
 };
-use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSRectEdge, NSSize, NSString, ns_string};
+use objc2_foundation::{NSError, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSRectEdge, NSSize, NSString, ns_string};
 use core::cell::{Cell, RefCell};
 
+// SAFETY: link only, no foreign declarations.
 #[link(name = "MapKit", kind = "framework")]
 unsafe extern "C" {}
 
@@ -82,19 +83,35 @@ const POI_SELECTORS: [&core::ffi::CStr; 3] = [c"_setCanSelectPOIs:", c"_selected
 const LABEL_SELECTORS: [&core::ffi::CStr; 3] = [c"hasBusinessID", c"businessID", c"coordinate"];
 
 /// Whether instances of the class named `class` answer every selector of `names`.
+#[cfg(test)]
 fn answers(class: &core::ffi::CStr, names: &[&core::ffi::CStr]) -> bool {
     AnyClass::get(class).is_some_and(|c| names.iter().all(|n| c.responds_to(Sel::register(n))))
 }
 
 /// Whether this system's MapKit lets Apple's points of interest be pressed ([`POI_SELECTORS`], [`LABEL_SELECTORS`]).
 fn pois_pressable() -> bool {
-    answers(c"MKMapView", &POI_SELECTORS) && answers(c"VKLabelMarker", &LABEL_SELECTORS)
+    AnyClass::get(c"MKMapView").is_some_and(map_abi)
+        && AnyClass::get(c"VKLabelMarker").is_some_and(label_abi)
+}
+
+// Private methods can keep their names while changing their calling conventions.
+fn map_abi(class: &AnyClass) -> bool {
+    let [enable, selected, deselect] = POI_SELECTORS.map(Sel::register);
+    class.verify_sel::<(Bool,), ()>(enable).is_ok()
+        && class.verify_sel::<(), *mut AnyObject>(selected).is_ok()
+        && class.verify_sel::<(Bool,), ()>(deselect).is_ok()
+}
+
+fn label_abi(class: &AnyClass) -> bool {
+    let [has, business, coordinate] = LABEL_SELECTORS.map(Sel::register);
+    class.verify_sel::<(), Bool>(has).is_ok()
+        && class.verify_sel::<(), u64>(business).is_ok()
+        && class.verify_sel::<(), LabelAt>(coordinate).is_ok()
 }
 
 /// `CLLocationCoordinate2D`: degrees.
 #[repr(C)]
 #[derive(Clone, Copy)]
-#[allow(dead_code)] // read by MapKit, not here
 struct Coordinate {
     latitude: f64,
     longitude: f64,
@@ -108,7 +125,6 @@ unsafe impl Encode for Coordinate {
 /// `MKCoordinateSpan`: degrees of latitude, then of longitude.
 #[repr(C)]
 #[derive(Clone, Copy)]
-#[allow(dead_code)] // read by MapKit, not here
 struct Span {
     latitude_delta: f64,
     longitude_delta: f64,
@@ -122,7 +138,6 @@ unsafe impl Encode for Span {
 /// `MKCoordinateRegion`: a centre and the span around it.
 #[repr(C)]
 #[derive(Clone, Copy)]
-#[allow(dead_code)] // read by MapKit, not here
 struct Region {
     center: Coordinate,
     span: Span,
@@ -200,13 +215,14 @@ define_class!(
     #[ivars = PinIvars]
     struct MapPin;
 
+    // SAFETY: MKPointAnnotation inherits NSObject's protocol implementation.
     unsafe impl NSObjectProtocol for MapPin {}
 );
 
 impl MapPin {
     fn new(at: [f64; 2], title: &str, subtitle: &str, here: bool, href: &str, place: &str) -> Retained<Self> {
         let this = Self::alloc().set_ivars(PinIvars { here, href: href.to_owned(), place: place.to_owned() });
-        // SAFETY: init is MKPointAnnotation's designated initialiser.
+        // SAFETY: ivars are set before MKPointAnnotation's nonnull designated init. Retained rejects nil.
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         // SAFETY: MKPointAnnotation's own setters: a CLLocationCoordinate2D by value, and NSStrings it copies.
         unsafe {
@@ -247,12 +263,37 @@ enum Want {
     Label { map: Retained<MKMapView>, business: u64 },
 }
 
+// Only the integer token travels in the block. Its final release can happen on
+// another queue, where releasing the map or delegate would violate AppKit rules.
+struct Pending {
+    _request: Retained<AnyObject>,
+    delegate: Retained<MapDelegate>,
+    place: String,
+    want: Want,
+}
+
 thread_local! {
     /// The places being asked of Apple Maps, by token: MapKit does not keep an `MKMapItemRequest` alive itself. Each
     /// is here until its handler ran (MapKit always calls it, with the place or an error).
-    static REQUESTS: RefCell<Vec<(u64, Retained<AnyObject>)>> = const { RefCell::new(Vec::new()) }; // alloc: the few requests under way, each until its answer
+    static REQUESTS: RefCell<Vec<(u64, Pending)>> = const { RefCell::new(Vec::new()) }; // alloc: the few requests under way, each until its answer
     /// The next request's token.
     static NEXT: Cell<u64> = const { Cell::new(0) };
+}
+
+fn take_request(token: u64) -> Option<Pending> {
+    REQUESTS.with_borrow_mut(|r| {
+        let index = r.iter().position(|(t, _)| *t == token)?;
+        Some(r.swap_remove(index).1)
+    })
+}
+
+// A panic during registration must not strand the request in thread-local storage.
+struct Registering(u64);
+
+impl Drop for Registering {
+    fn drop(&mut self) {
+        drop(take_request(self.0));
+    }
 }
 
 define_class!(
@@ -263,76 +304,83 @@ define_class!(
     #[ivars = DelegateIvars]
     struct MapDelegate;
 
+    // SAFETY: NSObject supplies all required methods.
     unsafe impl NSObjectProtocol for MapDelegate {}
 
     impl MapDelegate {
         /// MKMapViewDelegate's: the person's place as the blue dot, a place with a page as a marker whose callout has an
         /// Open button, and any other annotation as MapKit's own (nil).
         #[unsafe(method_id(mapView:viewForAnnotation:))]
-        fn view_for(&self, _map: &MKMapView, annotation: &AnyObject) -> Option<Retained<NSView>> {
-            // In a method of its own: an early return cannot leave the macro's method body.
-            self.annotation_view(annotation)
+        fn view_for(&self, _map: &MKMapView, annotation: &AnyObject) -> Option<Retained<MKAnnotationView>> {
+            callback(|| self.annotation_view(annotation))
         }
 
         /// MKMapViewDelegate's: a pin was pressed. A place of Apple Maps shows its place card.
         #[unsafe(method(mapView:didSelectAnnotationView:))]
         fn did_select(&self, map: &MKMapView, view: &MKAnnotationView) {
-            self.pin_selected(map, view)
+            callback(|| self.pin_selected(map, view))
         }
 
         /// MKMapViewDelegate's: a pin was let go (a press elsewhere on the map). Its place card goes.
         #[unsafe(method(mapView:didDeselectAnnotationView:))]
         fn did_deselect(&self, map: &MKMapView, _view: &MKAnnotationView) {
-            self.pin_deselected(map)
+            callback(|| self.pin_deselected(map))
         }
 
         /// MapKit's own delegate call (private, [`POI_SELECTORS`]): a label Apple drew was pressed.
         #[unsafe(method(mapView:didSelectLabelMarker:))]
-        fn did_select_label(&self, map: &MKMapView, marker: &AnyObject) {
-            self.label_selected(map, marker)
+        fn did_select_label(&self, map: Option<&MKMapView>, marker: Option<&AnyObject>) {
+            callback(|| {
+                if let (Some(map), Some(marker)) = (map, marker) {
+                    self.label_selected(map, marker);
+                }
+            })
         }
 
         /// NSPopoverDelegate's: a place card closed (a press outside it).
         #[unsafe(method(popoverDidClose:))]
         fn popover_did_close(&self, note: &NSNotification) {
-            self.popover_gone(note)
+            callback(|| self.popover_gone(note))
         }
 
         /// MKMapItemDetailViewControllerDelegate's: the place card's own close button.
         #[unsafe(method(mapItemDetailViewControllerDidFinish:))]
         fn card_finished(&self, _card: &NSViewController) {
-            self.dismiss()
+            callback(|| self.dismiss())
         }
 
         /// [`MapDelegate::close_soon_on`]'s: close this place card, if it is still the one up.
         #[unsafe(method(closePlaceCard:))]
         fn close_place_card(&self, popover: &NSPopover) {
-            self.close_if(popover)
+            callback(|| self.close_if(popover))
         }
 
         /// A callout's Open button: its place's page opens as a chat's link does, in the browser pane.
         #[unsafe(method(openPin:))]
         fn open_pin(&self, sender: &NSView) {
-            let Some(href) = sender.toolTip() else { return };
-            let href = href.to_string();
-            with(|st| {
-                st.app.open_target(&href, false);
-                st.link.setPaused(false);
-            });
+            callback(|| {
+                let Some(href) = sender.toolTip() else { return };
+                let href = href.to_string();
+                with(|st| {
+                    st.app.open_target(&href, false);
+                    st.link.setPaused(false);
+                });
+            })
         }
     }
 );
 
 impl MapDelegate {
     /// What `mapView:viewForAnnotation:` answers.
-    fn annotation_view(&self, annotation: &AnyObject) -> Option<Retained<NSView>> {
+    fn annotation_view(&self, annotation: &AnyObject) -> Option<Retained<MKAnnotationView>> {
         let pin = annotation.downcast_ref::<MapPin>()?;
         let mtm = self.mtm();
         let none: Option<&NSString> = None;
         if pin.ivars().here {
             // SAFETY: MKAnnotationView's designated initialiser, with a live annotation and no reuse identifier.
-            let dot: Retained<MKAnnotationView> =
+            let dot: Option<Retained<MKAnnotationView>> =
                 unsafe { msg_send![MKAnnotationView::alloc(mtm), initWithAnnotation: annotation, reuseIdentifier: none] };
+            let dot = dot?;
             dot.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(DOT, DOT)));
             dot.setWantsLayer(true);
             if let Some(l) = dot.layer() {
@@ -341,16 +389,18 @@ impl MapDelegate {
                 l.setBorderColor(Some(&NSColor::whiteColor().CGColor()));
                 l.setBorderWidth(DOT_RING);
             }
-            return Some(dot.into_super());
+            return Some(dot);
         }
         if pin.ivars().href.is_empty() {
             return None;
         }
         // SAFETY: MKAnnotationView's designated initialiser, as above.
-        let marker: Retained<MKMarkerAnnotationView> =
+        let marker: Option<Retained<MKMarkerAnnotationView>> =
             unsafe { msg_send![MKMarkerAnnotationView::alloc(mtm), initWithAnnotation: annotation, reuseIdentifier: none] };
+        let marker = marker?;
         let target: &AnyObject = self;
-        // SAFETY: this delegate implements `openPin:`, taking the button; it outlives every map (Maps holds it).
+        // SAFETY: openPin: takes the sending button. NSControl's zeroing weak target
+        // is safe even if MapKit retains the accessory after Maps drops its delegate.
         let open = unsafe { NSButton::buttonWithTitle_target_action(ns_string!("Open"), Some(target), Some(sel!(openPin:)), mtm) };
         // The page it opens, said under the pointer and read back by `openPin:`.
         open.setToolTip(Some(&NSString::from_str(&pin.ivars().href)));
@@ -359,12 +409,12 @@ impl MapDelegate {
             let _: () = msg_send![&*marker, setCanShowCallout: true];
             let _: () = msg_send![&*marker, setRightCalloutAccessoryView: &*open];
         }
-        Some(marker.into_super().into_super())
+        Some(marker.into_super())
     }
 
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(DelegateIvars { open: RefCell::new(None) });
-        // SAFETY: init is NSObject's designated initialiser.
+        // SAFETY: ivars are set before NSObject's nonnull designated init. Retained rejects nil.
         unsafe { msg_send![super(this), init] }
     }
 
@@ -387,44 +437,56 @@ impl MapDelegate {
             return;
         };
         // SAFETY: MKMapItemRequest's designated initialiser with a live MKMapItemIdentifier.
-        let request: Retained<AnyObject> = unsafe {
+        let request: Option<Retained<AnyObject>> = unsafe {
             let alloc: Allocated<AnyObject> = msg_send![request_class, alloc];
             msg_send![alloc, initWithMapItemIdentifier: &*id]
         };
+        let Some(request) = request else {
+            eprintln!("harness-native: maps: place {place}: MapKit could not create a request");
+            return;
+        };
         let token = NEXT.get();
-        NEXT.set(token + 1);
-        REQUESTS.with_borrow_mut(|r| r.push((token, request.clone())));
-        let (delegate, place) = (self.retain(), place.to_owned());
-        let done = RcBlock::new(move |item: *mut AnyObject, error: *mut AnyObject| {
-            REQUESTS.with_borrow_mut(|r| r.retain(|(t, _)| *t != token));
-            // SAFETY: a live MKMapItem, or null with an NSError (the handler's contract).
-            let Some(item) = (unsafe { Retained::retain(item) }) else {
-                // SAFETY: -[NSError code] is an NSInteger.
-                let code: isize = if error.is_null() { -1 } else { unsafe { msg_send![&*error, code] } };
-                eprintln!("harness-native: maps: place {place}: Apple Maps did not give it (MKError {code}: 4 is no such place, 2 a network failure, 3 its servers'): the map stays as it is");
-                return;
-            };
-            match &want {
-                Want::Pin { card } => {
-                    if with(|st| st.maps.swap(*card, &place, &item)).is_none() {
-                        eprintln!("harness-native: maps: place {place}: its answer came while the window was in use: its pin stays plain");
+        NEXT.set(token.checked_add(1).expect("MapKit request tokens exhausted"));
+        let done = RcBlock::new(move |item: *mut AnyObject, error: *mut NSError| {
+            callback(|| {
+                let Some(pending) = take_request(token) else { return };
+                let place = &pending.place;
+                // SAFETY: MapKit lends both nullable objects through this callback.
+                // The request stays alive and neither borrowed pointer escapes it.
+                let (item, error) = unsafe { (item.as_ref(), error.as_ref()) };
+                let Some(item) = item else {
+                    let code = error.map_or(-1, NSError::code);
+                    eprintln!("harness-native: maps: place {place}: Apple Maps did not give it (MKError {code}: 4 is no such place, 2 a network failure, 3 its servers'): the map stays as it is");
+                    return;
+                };
+                match &pending.want {
+                    Want::Pin { card } => {
+                        if with(|st| st.maps.swap(*card, place, item)).is_none() {
+                            eprintln!("harness-native: maps: place {place}: its answer came while the window was in use: its pin stays plain");
+                        }
                     }
+                    Want::Label { map, business } => pending.delegate.label_resolved(map, *business, item),
                 }
-                Want::Label { map, business } => delegate.label_resolved(map, *business, &item),
-            }
+            });
         });
+        let pending = Pending { _request: request.clone(), delegate: self.retain(), place: place.to_owned(), want };
+        REQUESTS.with_borrow_mut(|r| r.push((token, pending)));
+        let registering = Registering(token);
         // SAFETY: -getMapItemWithCompletionHandler: with a block of (MKMapItem*, NSError*), called once on the main
         // queue; the request is kept in REQUESTS until then.
         let _: () = unsafe { msg_send![&*request, getMapItemWithCompletionHandler: &*done] };
+        core::mem::forget(registering); // The completion now owns removal, even if it ran inline.
     }
 
     /// What `mapView:didSelectAnnotationView:` does: a place of Apple Maps shows its card, pointing at its pin.
     fn pin_selected(&self, map: &MKMapView, view: &MKAnnotationView) {
         // SAFETY: -[MKAnnotationView annotation] is an object or nil.
         let annotation: Option<Retained<AnyObject>> = unsafe { msg_send![view, annotation] };
-        let Some(place) = annotation.and_then(|a| a.downcast::<MKMapItemAnnotation>().ok()) else { return };
-        // SAFETY: -[MKMapItemAnnotation mapItem] is its MKMapItem, never nil.
-        let item: Retained<AnyObject> = unsafe { msg_send![&*place, mapItem] };
+        let Some(annotation) = annotation else { return };
+        let Ok(place) = annotation.downcast::<MKMapItemAnnotation>() else { return };
+        // SAFETY: MKMapItemAnnotation returns its MKMapItem with +0 ownership.
+        let item: Option<Retained<AnyObject>> = unsafe { msg_send![&*place, mapItem] };
+        let Some(item) = item else { return };
         self.present(map, view, view.bounds(), &item, Shown::Pin(place));
     }
 
@@ -440,25 +502,31 @@ impl MapDelegate {
     /// What `mapView:didSelectLabelMarker:` does: a label that is a place of Apple Maps is asked for; its card comes
     /// with the answer ([`MapDelegate::label_resolved`]).
     fn label_selected(&self, map: &MKMapView, marker: &AnyObject) {
-        // SAFETY: a VKLabelMarker, whose `hasBusinessID` is a BOOL and `businessID` an unsigned 64-bit number
-        // (`pois_pressable` was true for this map to hear of a label at all).
-        let (has, business): (bool, u64) = unsafe {
-            let has: bool = msg_send![marker, hasBusinessID];
-            let business: u64 = msg_send![marker, businessID];
-            (has, business)
-        };
-        if has {
-            self.resolve(&format!("I{business:016X}"), Want::Label { map: map.retain(), business });
+        if !map_abi(map.class()) || !label_abi(marker.class()) {
+            eprintln!("harness-native: maps: unsupported private label method signatures");
+            return;
         }
+        // SAFETY: label_abi checked the actual receiver's BOOL and uint64_t getters.
+        let business: u64 = unsafe {
+            let has: bool = msg_send![marker, hasBusinessID];
+            if !has {
+                return;
+            }
+            msg_send![marker, businessID]
+        };
+        self.resolve(&format!("I{business:016X}"), Want::Label { map: map.retain(), business });
     }
 
     /// The label of place `business` on `map`, while it is the one selected.
     fn selected_label(map: &MKMapView, business: u64) -> Option<Retained<AnyObject>> {
-        // SAFETY: `_selectedLabelMarker` is a VKLabelMarker or nil, and its `businessID` an unsigned 64-bit number
-        // ([`POI_SELECTORS`], [`LABEL_SELECTORS`]: only a map that answers them has a label selected).
+        if !map_abi(map.class()) {
+            return None;
+        }
+        // SAFETY: map_abi verified the nullable object result. Check the returned
+        // object's getters before reading its unsigned 64-bit business ID.
         unsafe {
             let marker: Option<Retained<AnyObject>> = msg_send![map, _selectedLabelMarker];
-            marker.filter(|m| {
+            marker.filter(|m| label_abi(m.class())).filter(|m| {
                 let its: u64 = msg_send![&**m, businessID];
                 its == business
             })
@@ -498,7 +566,11 @@ impl MapDelegate {
         // `mapItemDetailViewControllerDidFinish:`.
         let card: Retained<AnyObject> = unsafe {
             let alloc: Allocated<AnyObject> = msg_send![class, alloc];
-            let card: Retained<AnyObject> = msg_send![alloc, initWithMapItem: item, displaysMap: false];
+            let card: Option<Retained<AnyObject>> = msg_send![alloc, initWithMapItem: item, displaysMap: false];
+            let Some(card) = card else {
+                eprintln!("harness-native: maps: MapKit could not create a place card");
+                return;
+            };
             let _: () = msg_send![&*card, setDelegate: self];
             card
         };
@@ -556,8 +628,10 @@ impl MapDelegate {
     fn popover_gone(&self, note: &NSNotification) {
         let Some(gone) = note.object() else { return };
         let ours = self.ivars().open.borrow().as_ref().is_some_and(|o| core::ptr::eq(Retained::as_ptr(&gone), Retained::as_ptr(&o.popover).cast()));
-        if ours && let Some(open) = self.ivars().open.take() {
-            Self::unselect(&open);
+        if ours {
+            if let Some(open) = self.ivars().open.take() {
+                Self::unselect(&open);
+            }
         }
     }
 
@@ -658,7 +732,7 @@ impl Maps {
             let at = match self.cards.iter().position(|c| c.id == m.id) {
                 Some(i) => i,
                 None => {
-                    let card = self.make(host, m.id);
+                    let Some(card) = self.make(host, m.id) else { continue };
                     self.cards.push(card);
                     self.cards.len() - 1
                 }
@@ -692,8 +766,8 @@ impl Maps {
                 card.radius = Some(radius);
             }
             if card.dark != Some(m.dark) {
-                // SAFETY: the appearance names are valid static strings.
-                let name = unsafe { if m.dark { NSAppearanceNameDarkAqua } else { NSAppearanceNameAqua } };
+                let (aqua, dark) = super::appearance_names();
+                let name = if m.dark { dark } else { aqua };
                 card.cut.setAppearance(NSAppearance::appearanceNamed(name).as_deref());
                 card.dark = Some(m.dark);
             }
@@ -710,17 +784,16 @@ impl Maps {
             }
         }
         // The keys stay the app's: should a view inside a map have taken them, the main view has them back.
-        if let Some(first) = window.firstResponder()
-            && let Ok(view) = first.downcast::<NSView>()
-            && self.cards.iter().any(|c| view.isDescendantOf(&c.cut))
-        {
+        let Some(first) = window.firstResponder() else { return };
+        let Ok(view) = first.downcast::<NSView>() else { return };
+        if self.cards.iter().any(|c| view.isDescendantOf(&c.cut)) {
             let main: &NSResponder = &self.main;
             window.makeFirstResponder(Some(main));
         }
     }
 
     /// The views of a card new to the frame, in `host` above the main view: nothing placed or shown yet.
-    fn make(&self, host: &NSView, id: u64) -> Card {
+    fn make(&self, host: &NSView, id: u64) -> Option<Card> {
         let mtm = self.main.mtm();
         let clipping = || {
             let v = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
@@ -733,7 +806,11 @@ impl Maps {
         };
         let (cut, plate) = (clipping(), clipping());
         // SAFETY: initWithFrame: is NSView's designated initialiser, which MKMapView takes.
-        let map: Retained<MKMapView> = unsafe { msg_send![MKMapView::alloc(mtm), initWithFrame: NSRect::ZERO] };
+        let map: Option<Retained<MKMapView>> = unsafe { msg_send![MKMapView::alloc(mtm), initWithFrame: NSRect::ZERO] };
+        let Some(map) = map else {
+            eprintln!("harness-native: maps: card {id}: MapKit could not create a map view");
+            return None;
+        };
         // SAFETY: MKMapView's setters: its delegate (held weakly; Maps keeps it alive) and two BOOLs. A flat map, north
         // up: it pans and zooms, as the card's shape reads.
         unsafe {
@@ -742,8 +819,8 @@ impl Maps {
             let _: () = msg_send![&*map, setRotateEnabled: false];
         }
         // Apple's own points of interest are pressable, for their place cards.
-        if pois_pressable() {
-            // SAFETY: `_setCanSelectPOIs:` takes a BOOL ([`POI_SELECTORS`]; `pois_pressable` saw it answered).
+        if pois_pressable() && map_abi(map.class()) {
+            // SAFETY: map_abi verified void _setCanSelectPOIs:(BOOL) on this receiver.
             let _: () = unsafe { msg_send![&*map, _setCanSelectPOIs: true] };
         } else {
             eprintln!("harness-native: maps: card {id}: this MapKit lacks the private calls that select a point of interest (maps.rs POI_SELECTORS, LABEL_SELECTORS): only the card's own places show a place card");
@@ -752,7 +829,7 @@ impl Maps {
         cut.addSubview(&plate);
         cut.setHidden(true);
         host.addSubview(&cut);
-        Card { id, cut, plate, map, pins: Vec::new(), items: Vec::new(), spec: None, frames: None, radius: None, dark: None } // alloc: a map's pins, set with its places
+        Some(Card { id, cut, plate, map, pins: Vec::new(), items: Vec::new(), spec: None, frames: None, radius: None, dark: None }) // alloc: a map's pins, set with its places
     }
 }
 

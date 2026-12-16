@@ -7,49 +7,51 @@ use crate::system::{ObserverBuilder, SystemBuilder};
 use crate::{Access, ComponentId, Entity, EntityView, Get, IntoId, Query, VarValue, host};
 use blaze_ecs::{Entity as EcsEntity, OnInstantiate};
 use blaze_own::{Alloc, Heap};
-use core::marker::PhantomData;
-use core::ptr::NonNull;
+use core::cell::RefCell;
+use std::rc::Rc;
 
 /// A borrowed handle into a [`World`].
 #[derive(Clone, Copy)]
 pub struct WorldRef<'a> {
-    pub(crate) core: NonNull<WorldCore>,
-    _world: PhantomData<&'a WorldCore>,
+    pub(crate) core: &'a RefCell<WorldCore>,
 }
 
 impl<'a> WorldRef<'a> {
-    pub(crate) fn from_non_null(core: NonNull<WorldCore>) -> Self {
-        Self { core, _world: PhantomData }
+    pub(crate) fn from_cell(core: &'a RefCell<WorldCore>) -> Self {
+        Self { core }
     }
 
     /// Number of live entities in the underlying `blaze-ecs` world.
     #[must_use]
     pub fn alive_count(self) -> usize {
-        // SAFETY: `self.core` is live for `'a`.
-        unsafe { self.core.as_ref() }.ecs().live_count()
+        self.core.borrow().ecs().live_count()
     }
 
     /// Reconstruct a [`WorldRef`] from an opaque pointer handed across the module ABI.
     ///
     /// # Safety
-    /// `p` must be a live pointer returned by [`World::as_ptr`] or [`WorldRef::as_ptr`] for `'a`.
+    /// `p` must be the unchanged pointer from [`World::as_ptr`] or [`WorldRef::as_ptr`]
+    /// with the same runtime layout. Its owner must stay live and shared for `'a`.
+    /// Only the owning thread may use the pointer or the returned handle.
     #[must_use]
     pub unsafe fn from_ptr(p: *mut core::ffi::c_void) -> Self {
-        let core = NonNull::new(p.cast::<WorldCore>()).expect("WorldRef::from_ptr: null pointer");
-        Self::from_non_null(core)
+        let cell = p.cast::<RefCell<WorldCore>>();
+        assert!(!cell.is_null() && cell.is_aligned(), "WorldRef::from_ptr: invalid pointer");
+        // SAFETY: the caller guarantees the original shared cell's provenance,
+        // lifetime and thread affinity. RefCell arbitrates all interior borrows.
+        Self::from_cell(unsafe { &*cell })
     }
 
-    /// Opaque pointer to the underlying `WorldCore` (for module ABI glue).
+    /// Opaque borrowed pointer for module ABI glue. Return only through [`Self::from_ptr`].
     #[must_use]
     pub fn as_ptr(self) -> *mut core::ffi::c_void {
-        self.core.as_ptr().cast()
+        core::ptr::from_ref(self.core).cast_mut().cast()
     }
 
     /// Spawn a new unnamed entity.
     #[must_use]
     pub fn entity(self) -> EntityView<'a> {
-        // SAFETY: single-threaded world access.
-        let id = unsafe { &mut *self.core.as_ptr() }.spawn_entity();
+        let id = self.core.borrow_mut().spawn_entity();
         EntityView::new(self.core, id)
     }
 
@@ -57,8 +59,7 @@ impl<'a> WorldRef<'a> {
     #[must_use]
     pub fn entity_named(self, path: &str) -> EntityView<'a> {
         assert!(!path.as_bytes().contains(&0), "an entity path without NUL");
-        // SAFETY: single-threaded world access.
-        let id = unsafe { &mut *self.core.as_ptr() }.ensure_named_path(path);
+        let id = self.core.borrow_mut().ensure_named_path(path);
         EntityView::new(self.core, id)
     }
 
@@ -88,21 +89,20 @@ impl<'a> WorldRef<'a> {
         apply: TemplateApplyFn,
     ) -> EntityView<'a> {
         assert!(!path.as_bytes().contains(&0), "a template path without NUL");
-        // SAFETY: single-threaded world access.
-        let id = unsafe { &mut *self.core.as_ptr() }.define_template(path, props, apply);
+        let id = self.core.borrow_mut().define_template(path, props, apply);
         EntityView::new(self.core, id)
     }
 
     /// Define an immutable scene variable (`const` / `export const`).
     pub fn define_const<T: VarValue>(self, name: &str, value: T) {
-        // SAFETY: single-threaded world access.
-        unsafe { &mut *self.core.as_ptr() }.define_var(name, value, false);
+        let previous = self.core.borrow_mut().define_var(name, value, false);
+        drop(previous);
     }
 
     /// Define a mutable scene variable (`export mut`, editable live via [`Self::set_var`] / [`Self::set_mut_var`]).
     pub fn define_mut_var<T: VarValue>(self, name: &str, value: T) {
-        // SAFETY: single-threaded world access.
-        unsafe { &mut *self.core.as_ptr() }.define_var(name, value, true);
+        let previous = self.core.borrow_mut().define_var(name, value, true);
+        drop(previous);
     }
 
     /// Read a typed scene variable, panicking with its name if absent or wrong type.
@@ -115,38 +115,32 @@ impl<'a> WorldRef<'a> {
     /// Read a typed scene variable if defined with type `T`.
     #[must_use]
     pub fn try_var<T: VarValue>(self, name: &str) -> Option<T> {
-        // SAFETY: `self.core` is live for `'a`.
-        unsafe { self.core.as_ref() }.try_get_var::<T>(name)
+        // Pin this version across Clone, even if it replaces its own variable.
+        let value = Rc::clone(&self.core.borrow().vars.get(name)?.value);
+        value.downcast_ref::<T>().cloned()
     }
 
     /// Update a mutable scene variable and notify registered [`Self::on_var_changed`] listeners.
     pub fn set_var<T: VarValue>(self, name: &str, value: T) -> bool {
-        let updated = {
-            // SAFETY: single-threaded world access.
-            let core_mut = unsafe { &mut *self.core.as_ptr() };
+        let previous = {
+            let mut core_mut = self.core.borrow_mut();
             let Some(entry) = core_mut.vars.get_mut(name) else {
                 return false;
             };
-            if !entry.mutable {
+            if !entry.mutable || !entry.value.is::<T>() {
                 return false;
             }
-            if let Some(slot) = entry.value.downcast_mut::<T>() {
-                *slot = value;
-                true
-            } else {
-                false
-            }
+            core::mem::replace(&mut entry.value, Rc::new(value))
         };
-        if updated {
-            WorldCore::notify_var_changed(self.core, name);
-        }
-        updated
+        // The old value's destructor may itself use a world handle.
+        drop(previous);
+        WorldCore::notify_var_changed(self.core, name);
+        true
     }
 
     /// Subscribe to live updates of mutable variable `name`.
     pub fn on_var_changed(self, name: &str, f: impl FnMut(WorldRef<'_>) + 'static) {
-        // SAFETY: single-threaded world access.
-        unsafe { &mut *self.core.as_ptr() }
+        self.core.borrow_mut()
             .var_listeners
             .entry(name.to_owned())
             .or_default()
@@ -164,8 +158,7 @@ impl<'a> WorldRef<'a> {
         if path.as_bytes().contains(&0) {
             return None;
         }
-        // SAFETY: `self.core` is live for `'a`.
-        unsafe { self.core.as_ref() }
+        self.core.borrow()
             .lookup_path(path)
             .map(|id| EntityView::new(self.core, id))
     }
@@ -179,11 +172,10 @@ impl<'a> WorldRef<'a> {
 
     /// Register component `T` (idempotent).
     pub fn component<T: ComponentId>(self) -> ComponentView<'a> {
-        // SAFETY: single-threaded world access.
-        let core_mut = unsafe { &mut *self.core.as_ptr() };
+        let mut core_mut = self.core.borrow_mut();
         let idx = core_mut.register_comp::<T>();
         let entity = core_mut.comps[idx].entity;
-        ComponentView { core: self.core, comp_idx: idx, entity, _world: PhantomData }
+        ComponentView { core: self.core, comp_idx: idx, entity }
     }
 
     /// [`component`](Self::component) verifying its world name matches `T::NAME`.
@@ -195,8 +187,7 @@ impl<'a> WorldRef<'a> {
     /// Component entity id for `T` (`Entity(0)` when not registered).
     #[must_use]
     pub fn component_id<T: ComponentId>(self) -> Entity {
-        // SAFETY: single-threaded world access.
-        let core_mut = unsafe { &mut *self.core.as_ptr() };
+        let mut core_mut = self.core.borrow_mut();
         core_mut
             .resolve_comp::<T>()
             .map_or(Entity(0), |idx| Entity(core_mut.comps[idx].entity.raw()))
@@ -253,11 +244,15 @@ impl<'a> WorldRef<'a> {
         raw_http: &[u8],
         alloc: Alloc<'b>,
     ) -> Result<blaze_own::Vec<u8, Alloc<'b>>, blaze_own::AllocFailure> {
-        // SAFETY: single-threaded world access; `self.core` is backed by `UnsafeCell`.
-        let core_mut = unsafe { &mut *self.core.as_ptr() };
-        let w_alloc = core_mut.alloc;
-        let cap = with alloc = w_alloc {
-            blaze_ecs::handle_http_request(core_mut.ecs_mut(), raw_http)?
+        let (w_alloc, cap) = {
+            let mut world = self.core.borrow_mut();
+            // The generic Explorer can access any component outside the typed borrow tracker.
+            assert!(world.active_borrows.is_empty(), "Explorer called during a component borrow");
+            let w_alloc = world.alloc;
+            let cap = with alloc = w_alloc {
+                blaze_ecs::handle_http_request(world.ecs_mut(), raw_http)?
+            };
+            (w_alloc, cap)
         };
         let mut out = blaze_own::Vec::with_capacity_in(cap.len(), alloc);
         out.extend_from_slice(cap.as_slice());
@@ -270,17 +265,15 @@ impl<'a> WorldRef<'a> {
 
 /// A registered component handle for declaring Flecs 4.2 relationship and instantiation traits.
 pub struct ComponentView<'a> {
-    core: NonNull<WorldCore>,
+    core: &'a RefCell<WorldCore>,
     comp_idx: usize,
     entity: EcsEntity,
-    _world: PhantomData<&'a WorldCore>,
 }
 
 impl ComponentView<'_> {
     /// Declare trait `F` on this component/relationship.
     pub fn add_trait<F: FlecsTrait>(self) -> Self {
-        // SAFETY: single-threaded world access.
-        let core_mut = unsafe { &mut *self.core.as_ptr() };
+        let mut core_mut = self.core.borrow_mut();
         let b = core_mut.ecs().builtins();
         let alloc = core_mut.alloc;
         let tag = match F::TRAIT {
@@ -335,9 +328,8 @@ impl ComponentView<'_> {
 
     /// `(With, id)`: adding this component automatically attaches `id`.
     pub fn with(self, id: impl IntoId) -> Self {
-        // SAFETY: single-threaded world access.
-        let core_mut = unsafe { &mut *self.core.as_ptr() };
-        let req = id.into_id(core_mut);
+        let mut core_mut = self.core.borrow_mut();
+        let req = id.into_id(&mut core_mut);
         if req != ResolvedId::Null {
             let cid = core_mut.comps[self.comp_idx].cid;
             let trigger = ResolvedId::Component { cid, entity: self.entity };
@@ -351,9 +343,8 @@ impl ComponentView<'_> {
 
     /// `(OneOf, parent)`: targets of this relationship must be children of `parent`.
     pub fn one_of(self, parent: impl IntoId) -> Self {
-        // SAFETY: single-threaded world access.
-        let core_mut = unsafe { &mut *self.core.as_ptr() };
-        if let Some(scope) = parent.into_id(core_mut).as_entity() {
+        let mut core_mut = self.core.borrow_mut();
+        if let Some(scope) = parent.into_id(&mut core_mut).as_entity() {
             let alloc = core_mut.alloc;
             with alloc = alloc {
                 core_mut.ecs_mut().set_one_of(self.entity, scope).expect("register OneOf scope");
@@ -364,10 +355,9 @@ impl ComponentView<'_> {
 
     /// Make this component a child of `parent` while keeping its bare name resolvable as an alias.
     pub fn child_of_aliased(self, parent: impl IntoId) -> Self {
-        // SAFETY: single-threaded world access.
-        let core_mut = unsafe { &mut *self.core.as_ptr() };
+        let mut core_mut = self.core.borrow_mut();
         let p = parent
-            .into_id(core_mut)
+            .into_id(&mut core_mut)
             .as_entity()
             .expect("child_of_aliased a parent that is not alive");
         assert!(core_mut.is_alive(p), "child_of_aliased a parent that is not alive");
@@ -379,8 +369,7 @@ impl ComponentView<'_> {
 
     /// Register this component's bare name as a root-level alias.
     pub fn aliased(self) -> Self {
-        // SAFETY: single-threaded world access.
-        let core_mut = unsafe { &mut *self.core.as_ptr() };
+        let mut core_mut = self.core.borrow_mut();
         let name = core_mut.comps[self.comp_idx].name;
         core_mut.aliases.insert(name.to_owned(), self.entity);
         self
@@ -388,8 +377,7 @@ impl ComponentView<'_> {
 
     /// `OneOf` self: targets of this relationship must be children of this component entity.
     pub fn one_of_self(self) -> Self {
-        // SAFETY: single-threaded world access.
-        let core_mut = unsafe { &mut *self.core.as_ptr() };
+        let mut core_mut = self.core.borrow_mut();
         let alloc = core_mut.alloc;
         with alloc = alloc {
             core_mut.ecs_mut().set_one_of(self.entity, self.entity).expect("register OneOf self");
@@ -404,8 +392,7 @@ impl ComponentView<'_> {
 
     /// `(OnDeleteTarget, action)` cleanup policy when a relationship target is deleted.
     pub fn on_delete_target(self, action: flecs::Cleanup) -> Self {
-        // SAFETY: single-threaded world access.
-        let core_mut = unsafe { &mut *self.core.as_ptr() };
+        let mut core_mut = self.core.borrow_mut();
         let policy = WorldCore::apply_cleanup(action);
         let alloc = core_mut.alloc;
         with alloc = alloc {
@@ -416,8 +403,7 @@ impl ComponentView<'_> {
 
     /// Allow external/agent world edits to write this component (clears [`crate::HOST_OWNED`]).
     pub fn writable(self) -> Self {
-        // SAFETY: single-threaded world access.
-        let core_mut = unsafe { &mut *self.core.as_ptr() };
+        let mut core_mut = self.core.borrow_mut();
         let host_tag = core_mut.host_owned_tag;
         let alloc = core_mut.alloc;
         with alloc = alloc {
@@ -435,7 +421,7 @@ impl ComponentView<'_> {
 
 /// The owning host ECS world backed by `blaze_ecs::World<'static>`.
 pub struct World {
-    core: Box<core::cell::UnsafeCell<WorldCore>>,
+    core: Box<RefCell<WorldCore>>,
 }
 
 impl World {
@@ -454,8 +440,7 @@ impl World {
 
     #[must_use]
     pub fn world_ref(&self) -> WorldRef<'_> {
-        let ptr = NonNull::new(self.core.get()).expect("UnsafeCell::get is non-null");
-        WorldRef::from_non_null(ptr)
+        WorldRef::from_cell(&self.core)
     }
 }
 
@@ -516,16 +501,12 @@ impl World {
 /// Singletons: stored on their component's own entity.
 impl<R> Get<R> for WorldRef<'_> {
     fn try_get<Q: Access>(self, f: impl FnOnce(Q::Out<'_>) -> R) -> Option<R> {
-        // SAFETY: single-threaded world access.
-        let core_mut = unsafe { &mut *self.core.as_ptr() };
-        let ent = Q::resolved(core_mut).as_entity()?;
+        let ent = Q::resolved(&mut self.core.borrow_mut()).as_entity()?;
         EntityView::new(self.core, ent).try_get::<Q>(f)
     }
 
     fn get<Q: Access>(self, f: impl FnOnce(Q::Out<'_>) -> R) -> R {
-        // SAFETY: single-threaded world access.
-        let core_mut = unsafe { &mut *self.core.as_ptr() };
-        let ent = Q::resolved(core_mut)
+        let ent = Q::resolved(&mut self.core.borrow_mut())
             .as_entity()
             .unwrap_or(EcsEntity::NULL);
         EntityView::new(self.core, ent).get::<Q>(f)

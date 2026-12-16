@@ -40,6 +40,7 @@ fn layout(di: &DeriveInput) -> syn::Result<T2> {
     }
     let name = &di.ident;
     let p = quote!(::harness_native_flecs::__private);
+    let mut proof = Vec::new();
     let recipe = match &di.data {
         Data::Struct(s) => {
             // Opaque field readers form references, so every field must have
@@ -51,6 +52,10 @@ fn layout(di: &DeriveInput) -> syn::Result<T2> {
                 if repr.iter().any(|item| item.path().is_ident("packed")) {
                     return Err(syn::Error::new_spanned(attr, "reflected fields require natural alignment"));
                 }
+            }
+            for field in &s.fields {
+                let ty = &field.ty;
+                proof.push(quote!(#p::layout_proof::<#ty>()?;));
             }
             let fields: Vec<T2> = match &s.fields {
                 Fields::Named(f) => f
@@ -79,19 +84,39 @@ fn layout(di: &DeriveInput) -> syn::Result<T2> {
             quote!(#p::Recipe::Struct { fields: &[#(#fields),*], size: ::core::mem::size_of::<#name>(), align: ::core::mem::align_of::<#name>() })
         }
         Data::Enum(e) if e.variants.iter().all(|v| matches!(v.fields, Fields::Unit)) => {
+            // A Rust discriminant need not be stored as its numeric value.
+            // Even repr(u8, align(4)) includes unreadable trailing padding.
+            let mut width = quote!(0);
+            for attr in di.attrs.iter().filter(|attr| attr.path().is_ident("repr")) {
+                let repr = attr.parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                )?;
+                for item in repr {
+                    if let Some(id) = item.path().get_ident() {
+                        if matches!(id.to_string().as_str(), "u8" | "i8" | "u16" | "i16" | "u32" | "i32" | "u64" | "i64" | "usize" | "isize") {
+                            width = quote!(::core::mem::size_of::<::core::primitive::#id>());
+                        }
+                    }
+                }
+            }
+            proof.push(quote! {
+                if ::core::mem::size_of::<Self>() != #width {
+                    return ::core::option::Option::None;
+                }
+            });
             let consts = e.variants.iter().map(|v| {
                 let vi = &v.ident;
                 let n = vi.to_string();
-                quote!((#n, #name::#vi as i64))
+                quote!((#n, #name::#vi as ::core::primitive::i64))
             });
             quote!(#p::Recipe::Enum {
                 kind: #p::EnumKind::Enum,
                 consts: &[#(#consts),*],
                 tag: match ::core::mem::size_of::<#name>() {
-                    1 => <u8 as #p::Layout>::RECIPE,
-                    2 => <u16 as #p::Layout>::RECIPE,
-                    4 => <u32 as #p::Layout>::RECIPE,
-                    _ => <u64 as #p::Layout>::RECIPE,
+                    1 => <::core::primitive::u8 as #p::Layout>::RECIPE,
+                    2 => <::core::primitive::u16 as #p::Layout>::RECIPE,
+                    4 => <::core::primitive::u32 as #p::Layout>::RECIPE,
+                    _ => <::core::primitive::u64 as #p::Layout>::RECIPE,
                 },
                 size: ::core::mem::size_of::<#name>(),
                 align: ::core::mem::align_of::<#name>(),
@@ -114,18 +139,20 @@ fn layout(di: &DeriveInput) -> syn::Result<T2> {
                 let n = vi.to_string();
                 match &v.fields {
                     Fields::Unit => {
-                        described.push(quote!(#p::Variant { name: #n, data: None }));
+                        described.push(quote!(#p::Variant { name: #n, data: ::core::option::Option::None }));
                         arms.push(quote!(#name::#vi => (#i, ::core::ptr::null())));
                     }
                     Fields::Unnamed(f) if f.unnamed.len() == 1 => {
                         let ty = &f.unnamed[0].ty;
-                        described.push(quote!(#p::Variant { name: #n, data: Some(<#ty as #p::Layout>::RECIPE) }));
+                        proof.push(quote!(#p::layout_proof::<#ty>()?;));
+                        described.push(quote!(#p::Variant { name: #n, data: ::core::option::Option::Some(<#ty as #p::Layout>::RECIPE) }));
                         arms.push(quote!(#name::#vi(x) => (#i, ::core::ptr::from_ref(x).cast())));
                     }
                     Fields::Named(f) if f.named.len() == 1 => {
                         let field = f.named[0].ident.as_ref().expect("named field");
                         let ty = &f.named[0].ty;
-                        described.push(quote!(#p::Variant { name: #n, data: Some(<#ty as #p::Layout>::RECIPE) }));
+                        proof.push(quote!(#p::layout_proof::<#ty>()?;));
+                        described.push(quote!(#p::Variant { name: #n, data: ::core::option::Option::Some(<#ty as #p::Layout>::RECIPE) }));
                         arms.push(quote!(#name::#vi { #field } => (#i, ::core::ptr::from_ref(#field).cast())));
                     }
                     Fields::Named(_) | Fields::Unnamed(_) => {
@@ -141,8 +168,12 @@ fn layout(di: &DeriveInput) -> syn::Result<T2> {
                 form: #p::Form::OneOf {
                     variants: &[#(#described),*],
                     get: {
-                        unsafe fn which(src: *const u8) -> (usize, *const u8) {
-                            // SAFETY: the caller's contract: a live value of the enum.
+                        /// # Safety
+                        /// `src` must address an aligned, live enum shared through
+                        /// the last use of the returned payload pointer.
+                        unsafe fn which(src: *const ::core::primitive::u8) -> (::core::primitive::usize, *const ::core::primitive::u8) {
+                            // SAFETY: the caller lends this enum. Matching a shared
+                            // reference projects only its initialized active payload.
                             match unsafe { &*src.cast::<#name>() } {
                                 #(#arms),*
                             }
@@ -159,6 +190,14 @@ fn layout(di: &DeriveInput) -> syn::Result<T2> {
     Ok(quote! {
         impl #p::Layout for #name {
             const RECIPE: &'static #p::Recipe = &#recipe;
+
+            fn proof() -> ::core::option::Option<#p::Proof<Self>> {
+                #(#proof)*
+                // SAFETY: nonpacked struct offsets come from offset_of! and
+                // all nested recipes are proved. Numeric tags have no padding
+                // or are empty. Data enums use a typed match on the live value.
+                ::core::option::Option::Some(unsafe { #p::Proof::<Self>::new() })
+            }
         }
         #golden
     })

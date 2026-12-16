@@ -171,12 +171,12 @@ fn path() -> std::path::PathBuf {
 /// Today, as days since the Unix epoch in local time (so a day turns at the person's midnight).
 fn today() -> harness_learn::Day {
     let now = model::now_ms() / 1000;
-    // SAFETY: localtime_r writes only the `tm` it is given.
-    let off = unsafe {
-        let t = now as libc::time_t;
-        let mut tm: libc::tm = core::mem::zeroed();
-        libc::localtime_r(&t, &mut tm);
-        tm.tm_gmtoff
+    let off = match super::archive::local_time(now) {
+        Some(tm) => tm.tm_gmtoff,
+        None => {
+            eprintln!("harness-native: learn: local day unavailable for {now} s, using UTC");
+            0
+        }
     };
     ((now as i64 + off as i64).max(0) / 86_400) as harness_learn::Day
 }
@@ -234,7 +234,7 @@ impl Learn {
                 }
                 Some(&mut self.fill)
             }
-            _ => None,
+            (Screen::Step | Screen::Course { .. } | Screen::Making { .. } | Screen::Done { .. }, _) => None,
         }
     }
 
@@ -648,7 +648,11 @@ impl App {
                 match item {
                     model::chat::Item::User { text, .. } => said.push_str(&format!("\nPerson: {}\n", text.trim())),
                     model::chat::Item::Text { text, .. } => said.push_str(&format!("\nAgent: {}\n", text.trim())),
-                    _ => {}
+                    model::chat::Item::Thinking { .. }
+                    | model::chat::Item::Tool { .. }
+                    | model::chat::Item::Note { .. }
+                    | model::chat::Item::Error { .. }
+                    | model::chat::Item::TurnEnd { .. } => {}
                 }
             }
         }
@@ -741,7 +745,7 @@ not the transcript.\n\nThe conversation:\n{}",
                     let free = match (&l.screen, l.run.as_ref().and_then(Run::view)) {
                         (Screen::Step, Some(v)) => v.mark.is_some() || matches!(v.step, Step::Read { .. }),
                         (Screen::Done { .. }, _) => true,
-                        _ => false,
+                        (Screen::Step, None) | (Screen::Home | Screen::Course { .. } | Screen::Making { .. }, _) => false,
                     };
                     if free {
                         me.learn_next(l);
@@ -778,13 +782,13 @@ not the transcript.\n\nThe conversation:\n{}",
                                 }
                                 l.at = to;
                             }
-                            _ => {}
+                            Some(_) | None => {}
                         }
                     }
                 }
                 "back" => match l.screen {
                     Screen::Home => l.draft = Draft::default(),
-                    _ => me.learn_leave(l),
+                    Screen::Step | Screen::Course { .. } | Screen::Making { .. } | Screen::Done { .. } => me.learn_leave(l),
                 },
                 // Backspace under Learn's binding: the field's erase, as the chat input's.
                 "erase" => _ = l.edit(|d| _ = d.edit_line("backspace")),
@@ -821,7 +825,7 @@ not the transcript.\n\nThe conversation:\n{}",
                         Step::Read { .. } | Step::Order { .. } => {}
                     }
                 }
-                _ => {}
+                (Screen::Step, None) | (Screen::Course { .. } | Screen::Making { .. } | Screen::Done { .. }, _) => {}
             }
         }
         self.poke();
@@ -936,7 +940,7 @@ not the transcript.\n\nThe conversation:\n{}",
             (Screen::Making { .. }, _) => ("making", "hn.LearnMaking"),
             (Screen::Done { .. }, _) => ("done", "hn.LearnDone"),
             (Screen::Course { course }, _) if l.course(course).is_some() => ("course", "hn.LearnPath"),
-            _ => ("home", "hn.LearnHome"),
+            (Screen::Home | Screen::Course { .. }, _) | (Screen::Step, None) => ("home", "hn.LearnHome"),
         };
         view::for_each_of(page, [(key, prefab, ())], |v, (), _| match (&l.screen, &l.run) {
             (Screen::Step, Some(run)) => fill_step(v, l, run),
@@ -968,7 +972,7 @@ not the transcript.\n\nThe conversation:\n{}",
                     }
                 }
             }
-            _ => fill_home(v, l),
+            (Screen::Home | Screen::Course { .. }, _) | (Screen::Step, None) => fill_home(v, l),
         });
     }
 }
@@ -1177,7 +1181,7 @@ fn fill_step(v: View<'_>, l: &Learn, run: &Run) {
                     let hint = match (s.mark, s.typed.is_empty()) {
                         (Some(Mark::Wrong), _) => format!("   \u{2192} {answer}"),
                         (None, true) => "Type the missing part".to_owned(),
-                        _ => String::new(),
+                        (Some(Mark::Right), _) | (None, false) => String::new(),
                     };
                     set_text(f, "hint", &hint);
                 });
@@ -1229,7 +1233,7 @@ fn fill_step(v: View<'_>, l: &Learn, run: &Run) {
         let hint = match (s.step, s.mark) {
             (Step::Choice { .. }, None) => "\u{2191}\u{2193} or 1\u{2013}9 to pick \u{b7} return to check",
             (Step::Order { .. }, None) => "\u{2191}\u{2193} to choose \u{b7} shift \u{2191}\u{2193} to move \u{b7} return to check",
-            _ => "return",
+            (Step::Fill { .. } | Step::Read { .. }, None) | (_, Some(_)) => "return",
         };
         if let Some(row) = foot.part("row") {
             set_text(row, "hint", hint);

@@ -453,24 +453,25 @@ fn convert_value<'a>(
     Err(problem(path, Why::NeedsStep { was: old, now: new }, alloc))
 }
 
-// Copy alone permits references, invalid bit patterns and uninitialized padding.
-fn scalar_matches<T: 'static>(kind: Prim) -> bool {
-    use core::any::TypeId;
-    let expected = match kind {
-        Prim::Bool => TypeId::of::<bool>(),
-        Prim::U8 => TypeId::of::<u8>(),
-        Prim::U16 => TypeId::of::<u16>(),
-        Prim::U32 => TypeId::of::<u32>(),
-        Prim::U64 => TypeId::of::<u64>(),
-        Prim::I8 => TypeId::of::<i8>(),
-        Prim::I16 => TypeId::of::<i16>(),
-        Prim::I32 => TypeId::of::<i32>(),
-        Prim::I64 => TypeId::of::<i64>(),
-        Prim::F32 => TypeId::of::<f32>(),
-        Prim::F64 => TypeId::of::<f64>(),
-        Prim::Ptr | Prim::Str => return false,
+// Dispatch only to padding-free numbers with native byte codecs. Copy alone
+// would also permit references and types with uninitialized padding.
+macro_rules! scalar {
+    ($kind:expr, $number:ident, $boolean:expr, $invalid:expr) => {
+        match $kind {
+            Prim::Bool => $boolean,
+            Prim::U8 => $number!(u8),
+            Prim::U16 => $number!(u16),
+            Prim::U32 => $number!(u32),
+            Prim::U64 => $number!(u64),
+            Prim::I8 => $number!(i8),
+            Prim::I16 => $number!(i16),
+            Prim::I32 => $number!(i32),
+            Prim::I64 => $number!(i64),
+            Prim::F32 => $number!(f32),
+            Prim::F64 => $number!(f64),
+            Prim::Ptr | Prim::Str => $invalid,
+        }
     };
-    TypeId::of::<T>() == expected
 }
 
 /// A value of the old layout, read by field name.
@@ -485,15 +486,25 @@ impl OldValue<'_> {
     pub fn get<T: Copy + 'static>(&self, name: &str) -> Option<T> {
         let f = struct_fields(self.recipe)?.iter().find(|f| f.name == name)?;
         let kind = prim_kind(f.ty)?;
-        if !scalar_matches::<T>(kind) || f.ty.size() != size_of::<T>() {
+        if f.ty.size() != size_of::<T>() {
             return None;
         }
-        let bytes = self.bytes.get(f.offset..)?.get(..size_of::<T>())?;
-        if kind == Prim::Bool && *bytes.first()? > 1 {
+        let end = f.offset.checked_add(size_of::<T>())?;
+        if end > self.recipe.size() {
             return None;
         }
-        // SAFETY: the full scalar is present. Numbers accept all bits and bool was validated.
-        Some(unsafe { bytes.as_ptr().cast::<T>().read_unaligned() })
+        let bytes = self.bytes.get(f.offset..end)?;
+        let typed = |v: &dyn core::any::Any| v.downcast_ref::<T>().copied();
+        macro_rules! read {
+            ($ty:ty) => {
+                typed(&<$ty>::from_ne_bytes(bytes.try_into().ok()?))
+            };
+        }
+        scalar!(kind, read, match bytes {
+            [0] => typed(&false),
+            [1] => typed(&true),
+            _ => None,
+        }, None)
     }
 }
 
@@ -513,19 +524,30 @@ impl NewValue<'_> {
         if f.ty.size() != size_of::<T>() {
             return Err(StepError::Size { field: name, field_bytes: f.ty.size(), value_bytes: size_of::<T>() });
         }
-        if !prim_kind(f.ty).is_some_and(scalar_matches::<T>) {
-            return Err(StepError::Type { field: name });
+        let mismatch = StepError::Type { field: name };
+        let kind = prim_kind(f.ty).ok_or(mismatch)?;
+        let value = &v as &dyn core::any::Any;
+        let mut store = |src: &[u8]| {
+            let bytes = f.offset.checked_add(src.len())
+                .filter(|&end| end <= self.recipe.size())
+                .and_then(|end| self.bytes.get_mut(f.offset..end))
+                .ok_or(StepError::Short { field: name })?;
+            bytes.copy_from_slice(src);
+            Ok(())
+        };
+        macro_rules! write_number {
+            ($ty:ty) => {
+                store(&value.downcast_ref::<$ty>().ok_or(mismatch)?.to_ne_bytes())
+            };
         }
-        let bytes = self.bytes.get_mut(f.offset..).and_then(|b| b.get_mut(..size_of::<T>()))
-            .ok_or(StepError::Short { field: name })?;
-        // SAFETY: the full field is writable and T is a padding-free primitive.
-        unsafe { bytes.as_mut_ptr().cast::<T>().write_unaligned(v) };
-        Ok(())
+        scalar!(kind, write_number, store(&[u8::from(*value.downcast_ref::<bool>().ok_or(mismatch)?)]), Err(mismatch))
     }
 }
 
 /// Convert one value from `old` to `new`, the bytes and the report in `alloc`. `default` is the new type's default value
 /// (its bytes), the base the fields only the new type has keep. `steps` run last, in order.
+/// Inputs must be initialized byte buffers, including padding. The output is
+/// data only. It neither transfers ownership nor validates a Rust object.
 ///
 /// # Errors
 /// A [`Problem`] naming the field when a type cannot be mapped or a step fails.

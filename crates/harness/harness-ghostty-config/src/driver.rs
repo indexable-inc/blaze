@@ -406,28 +406,40 @@ impl Appearance {
 
 /// Driver over CoreFoundation's preferences.
 mod mac {
-    use core::ffi::{CStr, c_char, c_void};
+    use core::ffi::{c_char, c_void};
 
     use super::AppearanceError;
 
     type CFStringRef = *const c_void;
+    // SAFETY: CoreFoundation uses pointer-sized CFIndex/CFTypeID and an unsigned byte for Boolean.
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         static kCFPreferencesAnyApplication: CFStringRef;
         fn CFStringCreateWithCString(alloc: *const c_void, s: *const c_char, enc: u32) -> CFStringRef;
-        fn CFStringGetCString(s: CFStringRef, buf: *mut c_char, len: isize, enc: u32) -> bool;
+        fn CFStringGetCString(s: CFStringRef, buf: *mut c_char, len: isize, enc: u32) -> u8;
+        fn CFStringGetLength(s: CFStringRef) -> isize;
         fn CFGetTypeID(v: *const c_void) -> usize;
         fn CFStringGetTypeID() -> usize;
         fn CFPreferencesCopyAppValue(key: CFStringRef, app: CFStringRef) -> *const c_void;
-        fn CFPreferencesAppSynchronize(app: CFStringRef) -> bool;
+        fn CFPreferencesAppSynchronize(app: CFStringRef) -> u8;
         fn CFRelease(v: *const c_void);
     }
     const UTF8: u32 = 0x0800_0100;
 
+    struct OwnedCF(*const c_void);
+
+    impl Drop for OwnedCF {
+        fn drop(&mut self) {
+            // SAFETY: each guard owns one non-null Create or Copy reference.
+            unsafe { CFRelease(self.0) }
+        }
+    }
+
     /// True when the global `AppleInterfaceStyle` is "Dark", false when it is unset (light) or
     /// anything else.
     pub fn interface_style_dark() -> Result<bool, AppearanceError> {
-        // SAFETY: CoreFoundation calls on objects created and released here; the global domain constant is static.
+        // SAFETY: the domain is static and the key is NUL-terminated. Both owned references
+        // stay live through use. Only a CFString is read into the fixed buffer with its exact size.
         unsafe {
             let any = kCFPreferencesAnyApplication;
             CFPreferencesAppSynchronize(any);
@@ -435,17 +447,17 @@ mod mac {
             if key.is_null() {
                 return Err(AppearanceError::KeyString);
             }
-            let v = CFPreferencesCopyAppValue(key, any);
-            CFRelease(key);
+            let key = OwnedCF(key);
+            let v = CFPreferencesCopyAppValue(key.0, any);
             if v.is_null() {
                 return Ok(false);
             }
-            let mut buf = [0 as c_char; 32];
-            let dark = CFGetTypeID(v) == CFStringGetTypeID()
-                && CFStringGetCString(v, buf.as_mut_ptr(), buf.len() as isize, UTF8)
-                && CStr::from_ptr(buf.as_ptr()).to_bytes() == b"Dark";
-            CFRelease(v);
-            Ok(dark)
+            let value = OwnedCF(v);
+            let mut buf = [0u8; 5];
+            Ok(CFGetTypeID(value.0) == CFStringGetTypeID()
+                && CFStringGetLength(value.0) == 4
+                && CFStringGetCString(value.0, buf.as_mut_ptr().cast(), buf.len() as isize, UTF8) != 0
+                && &buf == b"Dark\0")
         }
     }
 }
