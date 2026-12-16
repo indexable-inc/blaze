@@ -32,11 +32,13 @@ use blaze_bootstrap::error::{BootstrapError, fmt_msg};
 use blaze_bootstrap::front::{CompiledProgram, compile_reachable};
 use blaze_bootstrap::graph::{
     ExtraCrateEnvs, StageEnvTable, WorkspaceFs, bin_name_of, bootstrap_crates, build_ask, compute_cli_stage_envs,
-    find_path_lock_id, format_closure, format_missing_packages, select_target_bin, topo_sort, unique_bin_owner,
+    find_path_lock_id, format_closure, format_missing_packages, join_script, script_directory,
+    select_target_bin, topo_sort, unique_bin_owner,
 };
 use blaze_bootstrap::guarded::Buffer;
 use blaze_bootstrap::scope::{crate_index_of_unit, resolve_workspace, verify_workspace_scopes};
 use blaze_bootstrap::target::TargetSpec;
+use blaze_ids::{ContentId, Hasher};
 use blaze_manifest::layout::{Entry as LayoutEntry, Layout, Need, Pass as LayoutPass, Units};
 use blaze_manifest::lock::Lock;
 use blaze_own::{Alloc, Bump, DropWith, Heap, HeapArena, LinearGuard, cap};
@@ -114,13 +116,18 @@ fn drive<'a>(
     };
     let check_items = changes.as_deref().or(args.check_items.as_deref());
 
-    // Read-only probes never emit functions or need a writable cache directory.
+    // Probes validate the same package tree without opening the cache.
+    let cache_dir: Option<&str> = if let Some(dir) = args.cache_dir.as_deref() {
+        Some(dir)
+    } else if let Ok(dir) = std::env::var("BLAZE_BOOTSTRAP_CACHE") {
+        if dir.as_str().is_empty() { None } else { Some(bump.alloc_str(dir.as_str())) }
+    } else {
+        None
+    };
     let fn_cache = if args.print_closure || check_items.is_some() {
         None
-    } else if let Some(dir) = args.cache_dir.as_deref() {
+    } else if let Some(dir) = cache_dir {
         Some(DiskFnCache::open(dir, alloc)?)
-    } else if let Ok(dir) = std::env::var("BLAZE_BOOTSTRAP_CACHE") {
-        if dir.as_str().is_empty() { None } else { Some(DiskFnCache::open(dir.as_str(), alloc)?) }
     } else {
         None
     };
@@ -163,7 +170,7 @@ fn drive<'a>(
     // Stage 2: Offline `Cargo.lock` + unit graph (`blaze-unit-graph`).
     phase("graph")?;
     let lock_path = workspace_root.join("Cargo.lock");
-    let lock_raw = fs::read(&lock_path).map_err(|err| {
+    let lock_raw = stage_bytes(&lock_path).map_err(|err| {
         BootstrapError::Lock(fmt_msg(
             format_args!("could not read {}: {err}", lock_path.display()),
             alloc,
@@ -183,9 +190,10 @@ fn drive<'a>(
         ))
     })?;
 
-    let root_package = match package {
-        Some(_) => package,
-        None => args.bin.as_deref().and_then(|bin: &str| unique_bin_owner(&ws, bin)),
+    let root_package = if let (None, Some(bin)) = (package, args.bin.as_deref()) {
+        Some(unique_bin_owner(&ws, bin, alloc)?)
+    } else {
+        package
     };
     let ask: &'a blaze_unit_graph::Ask<'a> = bump.alloc_val(build_ask(&ws, lock, root_package, alloc)?);
     let target_desc: &'a blaze_unit_graph::TargetDesc<'a> = bump.alloc_val(target.target_desc(alloc));
@@ -193,22 +201,27 @@ fn drive<'a>(
 
     let mut res = Resolution::new(lock, target_desc, host_desc, ask, resolver, alloc);
     let mut members: Vec<Member<'a>> = Vec::new();
-    let mut member_ids = vec![false; lock.packages.len()];
+    let mut member_dirs: Vec<Option<&'a str>> = vec![None; lock.packages.len()];
 
     for m in ws.members.iter().chain(ws.path_packages.iter()) {
         let id = find_path_lock_id(
             lock, m.name.as_str(), m.version.as_ref().map(|v| v.as_str()), alloc,
         )?;
-        if member_ids[id.index()] {
+        if member_dirs[id.index()].is_some() {
             continue;
         }
-        member_ids[id.index()] = true;
         let dir_str: &'a str = bump.alloc_str(m.dir.as_str());
+        member_dirs[id.index()] = Some(dir_str);
         let member = Member::new(id, dir_str).map_err(|err| {
             BootstrapError::Units(fmt_msg(format_args!("{err}"), alloc))
         })?;
         members.push(member);
-        let pkg = Package::from_member(m, alloc);
+        let mut pkg = Package::from_member(m, alloc);
+        // Filter before Resolution assigns UnitIds. A sibling binary must never
+        // become a root for pack loading, module discovery or scope validation.
+        if let Some(wanted) = args.bin.as_deref() {
+            pkg.bins.retain(|bin| bin.name.as_str() == wanted);
+        }
         res.member(id, pkg).map_err(|err| {
             BootstrapError::UnitGraph(fmt_msg(format_args!("{err}"), alloc))
         })?;
@@ -225,13 +238,23 @@ fn drive<'a>(
     let topo = topo_sort(graph, alloc)?;
     let selected_bin = select_target_bin(
         graph,
-        package,
+        root_package,
         args.bin.as_deref(),
         alloc,
     );
 
     if args.print_closure {
-        let closure_text = format_closure(graph, &topo, selected_bin.ok(), target.triple(), alloc);
+        // An unqualified closure may describe a library or several binaries.
+        let marker = if args.bin.is_some() {
+            Some(selected_bin?)
+        } else {
+            match selected_bin {
+                Ok(id) => Some(id),
+                Err(BootstrapError::NoBinary(_)) => None,
+                Err(err) => return Err(err),
+            }
+        };
+        let closure_text = format_closure(graph, lock, &topo, marker, target.triple(), alloc);
         return write_out(closure_text.as_str()).map(|()| 0)
             .map_err(|err| BootstrapError::Io(fmt_msg(format_args!("stdout: {err}"), alloc)));
     }
@@ -263,7 +286,23 @@ fn drive<'a>(
     let mut unit_crates_val = bootstrap_crates(graph, lock, &members, tc_view, target.triple(), bump)?;
     // The scope include resolver derives a member's workspace by stripping its directory
     // from the package folder. UnitCrates initially gives every package a numbered root.
-    for c in unit_crates_val.crates.iter_mut() {
+    let workspace = StageWorkspace { root: &workspace_root, bump };
+    let mut cli: Option<StageEnvTable<'a>> = None;
+    let empty: &'a [(&'a str, &'a str)] = &[];
+    let mut vars: Vec<&'a [(&'a str, &'a str)]> = vec![empty; unit_crates_val.crates.len()];
+    let mut generated: Vec<Option<(String, Generated<'a>)>> = vec![None; unit_crates_val.crates.len()];
+    let mut captures: BTreeMap<(String, ContentId), Capture<'a>> = BTreeMap::new();
+    let build_root = Path::new(out_dir.unwrap_or("target/blaze-bootstrap"));
+    let out_path = match args.out.as_ref() {
+        Some(explicit) => PathBuf::from(explicit.as_str()),
+        None => build_root.join(bin_name),
+    };
+    let inputs = script_inputs(
+        graph, &topo, lock, &member_dirs, &workspace, build_root, &out_path, cache_dir, &mut sources,
+    )?;
+    for index in 0..unit_crates_val.crates.len() {
+        let macro_side = unit_crates_val.macro_side(index);
+        let c = &mut unit_crates_val.crates[index];
         if let blaze_expand::seen::SeenRoot::Member { dir } = c.seen {
             let relative = c.root.as_str().strip_prefix(c.shown_from.as_str()).ok_or_else(|| {
                 BootstrapError::Units(fmt_msg(format_args!("invalid root for {}", c.name), alloc))
@@ -279,12 +318,45 @@ fn drive<'a>(
             c.shown_from = base;
             c.root = root;
         }
+        let Origin::Unit(u) = c.origin else { continue };
+        let unit = &graph.units[u.index()];
+        let Some(script) = unit.build_script else { continue };
+        if unit.name.as_str() == "blaze-cli"
+            && matches!(c.seen, blaze_expand::seen::SeenRoot::Member { dir: "crates/blaze-cli" })
+        {
+            if cli.is_none() {
+                cli = Some(compute_cli_stage_envs(&workspace, bump)?);
+            }
+            vars[index] = cli.as_ref().expect("computed CLI stage environment").vars;
+        } else {
+            let native = if macro_side { None } else if unit.for_host { Some(host) } else { Some(target) };
+            let triple = match native {
+                Some(spec) => spec.triple(),
+                None => blaze_scope::units::MACRO_TARGET,
+            };
+            let script_key = inputs[script.index()].ok_or_else(|| BootstrapError::Units(fmt_msg(
+                format_args!("{}: missing script dependency digest", c.name), alloc,
+            )))?;
+            let dir = script_directory(unit, &graph.units[script.index()], lock, triple, alloc);
+            let locator = (dir.as_str().to_owned(), script_key.digest);
+            let capture = if let Some(&stored) = captures.get(&locator) {
+                stored
+            } else {
+                let stored = read_capture(build_root, dir.as_str(), script_key, bump)?;
+                captures.insert(locator, stored);
+                stored
+            };
+            vars[index] = join_script(c, capture.output, capture.digest, native, bump)?;
+            let mount = format!("{}{}/", c.shown_from.as_str(), blaze_bootstrap::graph::OUT_MOUNT);
+            generated[index] = Some((mount, capture.files));
+        }
+        unit_crates_val.build_scripts -= 1;
     }
+    let extra_envs = ExtraCrateEnvs { by_crate: bump.alloc_slice_copy(&vars) };
     let crates: &'a blaze_scope::units::UnitCrates<'a> = bump.alloc_val(unit_crates_val);
 
     let mut places: Vec<(String, SourcePlace<'a>)> = Vec::with_capacity(crates.crates.len());
     let mut envs: Vec<CrateEnv<'a>> = Vec::with_capacity(crates.crates.len());
-    let mut cli_indices: Vec<usize> = Vec::new();
     let mut loaded_packs: BTreeMap<u32, PackView<'a>> = BTreeMap::new();
     for (index, c) in crates.crates.iter().enumerate() {
         let env = crates.env_of(index, graph, bump).map_err(|err| {
@@ -320,13 +392,32 @@ fn drive<'a>(
                 SourcePlace::Pack(pack_view, String::new())
             }
             Origin::Unit(u) => {
+                // Only captures have a generated mount. CLI stage identities
+                // are computed separately for producers.rs's body macros.
+                // Without CrateEnv::joined, item expansion must either see
+                // the final value or refuse the read (as it does for OUT_DIR).
+                if generated[index].is_some() {
+                    for &(name, _) in extra_envs.vars_of(index) {
+                        let supported = match env.get(name) {
+                            Ok(Some(base)) => {
+                                let value = extra_envs.lookup(index, name).expect("listed script variable");
+                                base == value
+                            }
+                            Ok(None) => false,
+                            Err(_) => name == "OUT_DIR",
+                        };
+                        if !supported {
+                            return Err(BootstrapError::Units(fmt_msg(
+                                format_args!("{}: captured rustc-env {name} unsupported during item expansion", c.name),
+                                alloc,
+                            )));
+                        }
+                    }
+                }
                 envs.push(env);
                 let pkg = graph.units[u.index()].package;
                 match c.seen {
                     blaze_expand::seen::SeenRoot::Member { .. } => {
-                        if graph.units[u.index()].name.as_str() == "blaze-cli" {
-                            cli_indices.push(index);
-                        }
                         SourcePlace::Disk(workspace_root.clone())
                     }
                     blaze_expand::seen::SeenRoot::Package | blaze_expand::seen::SeenRoot::Git { .. } => {
@@ -350,25 +441,10 @@ fn drive<'a>(
         places.push((prefix, place));
     }
 
-    // Supply build-script facts only to workspace units of the CLI package.
-    let workspace = StageWorkspace { root: &workspace_root, bump };
-    let vars: &'a [(&'a str, &'a str)] = if !cli_indices.is_empty()
-        && workspace.file_exists("crates/blaze-cli/Cargo.toml")?
-    {
-        let table: StageEnvTable<'a> = compute_cli_stage_envs(&workspace, bump)?;
-        table.vars
-    } else {
-        &[]
-    };
-    let extra_envs: ExtraCrateEnvs<'a> = ExtraCrateEnvs {
-        cli_indices: bump.alloc_slice_copy(&cli_indices),
-        vars,
-    };
-
     // Stage 4: Offline name resolution + expansion (`blaze-scope`).
     phase("resolve")?;
     let texts = OfflineTexts {
-        places, envs, bump, unread: Cell::new(None),
+        places, generated, envs, bump, unread: Cell::new(None),
     };
     let jobs = workers::jobs();
     let runner = workers::BootstrapPar { heap, jobs };
@@ -423,10 +499,6 @@ fn drive<'a>(
 
     // Stage 7: Write verified executable to `--out` or `<out_dir>/<bin_name>`.
     phase("write")?;
-    let out_path = match args.out.as_ref() {
-        Some(explicit) => PathBuf::from(explicit.as_str()),
-        None => Path::new(out_dir.unwrap_or("target/blaze-bootstrap")).join(bin_name),
-    };
     if let Some(parent) = out_path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|err| {
             BootstrapError::Io(fmt_msg(
@@ -456,6 +528,426 @@ fn drive<'a>(
     phase("done").map(|()| 0)
 }
 
+type Generated<'a> = &'a [(&'a str, &'a [u8])];
+
+#[derive(Clone, Copy)]
+struct Capture<'a> {
+    output: &'a str,
+    files: Generated<'a>,
+    digest: ContentId,
+}
+
+#[derive(Clone, Copy)]
+struct ScriptInputs<'a> {
+    digest: ContentId,
+    // Package-relative paths omitted from hashing and forbidden as rerun inputs.
+    excluded: &'a [&'a str],
+}
+
+fn overlaps_output(path: &str, output: &str) -> bool {
+    path == "." || path == output
+        || path.strip_prefix(output).is_some_and(|rest| rest.starts_with("/"))
+        || output.strip_prefix(path).is_some_and(|rest| rest.starts_with("/"))
+}
+
+// Stage 0 compares slice prefixes as raw bytes. Compare each string by content.
+#[cfg(mblaze)]
+fn path_parts_start_with(path: &[&str], prefix: &[&str]) -> bool {
+    if prefix.len() > path.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < prefix.len() {
+        if path[i] == prefix[i] {
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+// Compare absolute paths once per package. Stage 0 exposes only UTF-8 path
+// strings, without Path::components or canonicalize.
+fn capture_exclusion<'a>(
+    package: &Path, build: &Path, bump: Bump<'a>,
+) -> Result<Option<&'a str>, BootstrapError<'a>> {
+    #[cfg(mblaze)]
+    {
+        let components = |path: &str| -> Vec<&'a str> {
+            let mut parts: Vec<&'a str> = Vec::new();
+            for part in path.split('/') {
+                match part {
+                    "" | "." => {}
+                    ".." => { let _ = parts.pop(); }
+                    name => parts.push(bump.alloc_str(name)),
+                }
+            }
+            parts
+        };
+        let base = components(package.as_os_str());
+        let output = components(build.as_os_str());
+        if path_parts_start_with(base.as_slice(), output.as_slice()) {
+            return Err(BootstrapError::Units(fmt_msg(
+                format_args!("output {} contains package {}", build.display(), package.display()), bump.alloc(),
+            )));
+        }
+        if !path_parts_start_with(output.as_slice(), base.as_slice()) {
+            return Ok(None);
+        }
+        let mut rel = String::new();
+        for part in output[base.len()..].iter() {
+            if !rel.is_empty() { rel.push('/'); }
+            rel.push_str(part);
+        }
+        Ok(Some(bump.alloc_str(&rel)))
+    }
+    #[cfg(not(mblaze))]
+    {
+        let resolve = |path: &Path| fs::canonicalize(path).map_err(|err| BootstrapError::Io(fmt_msg(
+            format_args!("script inputs {}: {err}", path.display()), bump.alloc(),
+        )));
+        let base = resolve(package)?;
+        // The executable and its parents may not exist until the first link.
+        // Resolve the existing prefix, then normalize the missing suffix.
+        let mut parent = build;
+        while !present(parent, bump.alloc())? {
+            parent = parent.parent().ok_or_else(|| BootstrapError::Io(fmt_msg(
+                format_args!("no existing parent for output {}", build.display()), bump.alloc(),
+            )))?;
+        }
+        let mut output = resolve(parent)?;
+        for part in build.strip_prefix(parent).expect("ancestor of output").iter() {
+            if part == ".." {
+                let _ = output.pop();
+            } else {
+                output.push(part);
+            }
+        }
+        if base.starts_with(&output) {
+            return Err(BootstrapError::Units(fmt_msg(
+                format_args!("output {} contains package {}", build.display(), package.display()), bump.alloc(),
+            )));
+        }
+        let Ok(relative) = output.strip_prefix(&base) else { return Ok(None) };
+        let text = relative.to_str().ok_or_else(|| BootstrapError::Io(fmt_msg(
+            format_args!("non-UTF-8 driver output {}", output.display()), bump.alloc(),
+        )))?;
+        Ok(Some(bump.alloc_str(text)))
+    }
+}
+
+// A package tree covers source modules, manifests and package-relative
+// rerun-if-changed inputs (including absent paths becoming present). For out/
+// retain the exact bytes hashed, so a later read cannot switch generations.
+fn capture_tree<'a>(
+    tree: &StageWorkspace<'_, 'a>, outputs: Option<&[PathBuf]>,
+) -> Result<(ScriptInputs<'a>, Generated<'a>), BootstrapError<'a>> {
+    let bump = tree.bump;
+    let mut exclusions: Vec<&'a str> = Vec::new();
+    if let Some(paths) = outputs {
+        exclusions.push(".git");
+        exclusions.push("target");
+        for output in paths.iter() {
+            if let Some(relative) = capture_exclusion(tree.root, output, bump)? {
+                exclusions.push(relative);
+            }
+        }
+    }
+    let excluded: &'a [&'a str] = bump.alloc_slice_copy(&exclusions);
+    let mut pending: Vec<&'a str> = vec![""];
+    let mut rows: Vec<(&'a str, bool)> = Vec::new();
+    while let Some(dir) = pending.pop() {
+        for &(name, directory) in tree.list_dir(dir)? {
+            let path: &'a str = if dir.is_empty() { name } else { bump.alloc_str(&format!("{dir}/{name}")) };
+            if excluded.iter().any(|&output| path == output) {
+                continue;
+            }
+            // Creating parents of --out must not change the tree. Still walk
+            // them so every sibling of the executable contributes its bytes.
+            if !directory || !excluded.iter().any(|&output| overlaps_output(path, output)) {
+                rows.push((path, directory));
+            }
+            if directory {
+                pending.push(path);
+            }
+        }
+    }
+    rows.sort_unstable();
+    let mut key = Hasher::new("blaze-bootstrap capture tree 1");
+    let mut files: Vec<(&'a str, &'a [u8])> = Vec::new();
+    for &(path, directory) in rows.iter() {
+        key.part(path.as_bytes()).part(&[u8::from(directory)]);
+        if !directory {
+            let bytes = tree.read_file(path)?;
+            key.part(&bytes);
+            if outputs.is_none() {
+                files.push((path, bump.alloc_slice_copy(&bytes)));
+            }
+        }
+    }
+    Ok((ScriptInputs { digest: key.finish(), excluded }, bump.alloc_slice_copy(&files)))
+}
+
+// Only visit build-dependency closures. Hash each package once, and fold
+// dependency edges in graph order, including the scripts of build dependencies.
+fn script_inputs<'a, R: Records<'a>>(
+    graph: &blaze_unit_graph::UnitGraph<'a>, topo: &[blaze_unit_graph::UnitId],
+    lock: &Lock<'a>, members: &[Option<&str>], workspace: &StageWorkspace<'_, 'a>,
+    build_root: &Path, out_path: &Path, cache_dir: Option<&str>,
+    sources: &mut StoreSources<'_, 'a, 'a, R>,
+) -> Result<Vec<Option<ScriptInputs<'a>>>, BootstrapError<'a>> {
+    let bump = workspace.bump;
+    let alloc = bump.alloc();
+    let mut needed = vec![false; graph.units.len()];
+    for &id in topo.iter().rev() {
+        let unit = &graph.units[id.index()];
+        if let Some(script) = unit.build_script {
+            if unit.name.as_str() != "blaze-cli" || members[unit.package.index()] != Some("crates/blaze-cli") {
+                needed[script.index()] = true;
+            }
+        }
+        if needed[id.index()] {
+            for dep in unit.deps.iter() {
+                needed[dep.unit.index()] = true;
+            }
+        }
+    }
+    let mut units: Vec<Option<ScriptInputs<'a>>> = vec![None; graph.units.len()];
+    if !needed.iter().any(|&yes| yes) {
+        return Ok(units);
+    }
+    let cwd = std::env::current_dir().map_err(|err| BootstrapError::Io(fmt_msg(
+        format_args!("script inputs current_dir: {err}"), alloc,
+    )))?;
+    let mut outputs: Vec<PathBuf> = vec![cwd.join(build_root), cwd.join(out_path)];
+    if let Some(dir) = cache_dir {
+        outputs.push(cwd.join(dir));
+    }
+    let manifest = ContentId::of("blaze-bootstrap workspace manifest 1", &workspace.read_file("Cargo.toml")?);
+    let mut trees: Vec<Option<ScriptInputs<'a>>> = vec![None; members.len()];
+    for &id in topo {
+        if !needed[id.index()] {
+            continue;
+        }
+        let unit = &graph.units[id.index()];
+        let pkg = unit.package.index();
+        let source = if let Some(source) = trees[pkg] {
+            source
+        } else {
+            let source = if let Some(dir) = members[pkg] {
+                let root = if dir.is_empty() { workspace.root.to_path_buf() } else { workspace.root.join(dir) };
+                capture_tree(&StageWorkspace { root: &root, bump }, Some(outputs.as_slice()))?.0
+            } else {
+                let (pack, dir) = sources.files(unit.package).map_err(|err| BootstrapError::UnitGraph(
+                    fmt_msg(format_args!("script inputs for {}: {err}", unit.name.as_str()), alloc),
+                ))?;
+                let digest = Hasher::new("blaze-bootstrap packed inputs 1").id(&pack.tree().id()).part(dir.as_bytes()).finish();
+                ScriptInputs { digest, excluded: &[] }
+            };
+            trees[pkg] = Some(source);
+            source
+        };
+        let mut key = Hasher::new("blaze-bootstrap script unit 1");
+        key.id(&source.digest).id(&manifest).part(&PINNED.0).part(unit.name.as_bytes()).part(unit.version.as_bytes())
+            .part(lock.package(unit.package).source_text.as_bytes()).part(unit.crate_name.as_bytes())
+            .part(unit.root.as_bytes()).part(&[u8::from(unit.for_host)]);
+        for feature in unit.features.iter() {
+            key.part(b"feature").part(feature.as_bytes());
+        }
+        if matches!(unit.kind, blaze_unit_graph::UnitKind::BuildScript) {
+            let path = unit.root.as_str();
+            if !blaze_expand::is_root_relative(path) {
+                return Err(BootstrapError::Units(fmt_msg(
+                    format_args!("invalid build script path {path} for {}", unit.name.as_str()), alloc,
+                )));
+            }
+            if let Some(dir) = members[pkg] {
+                if source.excluded.iter().any(|&output| overlaps_output(path, output)) {
+                    return Err(BootstrapError::Units(fmt_msg(
+                        format_args!("build script {path} for {} overlaps an excluded path", unit.name.as_str()), alloc,
+                    )));
+                }
+                let root = workspace.root.join(dir);
+                let script = StageWorkspace { root: &root, bump };
+                key.part(&script.read_file(path)?);
+            } else {
+                let (pack, dir) = sources.files(unit.package).map_err(|err| BootstrapError::UnitGraph(
+                    fmt_msg(format_args!("build script for {}: {err}", unit.name.as_str()), alloc),
+                ))?;
+                let file = if dir.is_empty() { path.to_owned() } else { format!("{}/{path}", dir.as_str()) };
+                let entry = pack.find_entry(file.as_str()).ok_or_else(|| BootstrapError::Units(fmt_msg(
+                    format_args!("missing build script {file} for {}", unit.name.as_str()), alloc,
+                )))?;
+                key.id(&entry.blake3.id());
+            }
+        }
+        for atom in unit.cfg.iter() {
+            key.part(b"cfg").part(atom.name.as_bytes()).opt_part(atom.value.as_ref().map(|s| s.as_bytes()));
+        }
+        for dep in unit.deps.iter() {
+            let input = units[dep.unit.index()].ok_or_else(|| BootstrapError::Units(fmt_msg(
+                format_args!("missing script input for {}", dep.name.as_str()), alloc,
+            )))?;
+            key.part(b"dep").part(dep.name.as_bytes()).id(&input.digest);
+        }
+        if let Some(script) = unit.build_script {
+            let script_key = units[script.index()].ok_or_else(|| BootstrapError::Units(fmt_msg(
+                format_args!("missing nested script input for {}", unit.name.as_str()), alloc,
+            )))?;
+            let host = TargetSpec::host_default().triple();
+            let dir = script_directory(unit, &graph.units[script.index()], lock, host, alloc);
+            let capture = read_capture(build_root, dir.as_str(), script_key, bump)?;
+            key.part(b"script").id(&capture.digest);
+        }
+        units[id.index()] = Some(ScriptInputs { digest: key.finish(), excluded: source.excluded });
+    }
+    Ok(units)
+}
+
+#[cfg(not(mblaze))]
+fn require_stage_input(path: &Path, directory: bool) -> io::Result<()> {
+    // A trailing slash or "/." would force symlink_metadata to follow a
+    // directory link. Inspect the final component without that suffix.
+    let kind = fs::symlink_metadata(path.components().as_path())?.file_type();
+    if directory && !kind.is_dir() {
+        return Err(io::Error::other("expected a directory, refusing links and special files"));
+    }
+    if !directory && !kind.is_file() {
+        return Err(io::Error::other("expected a regular file, refusing links and special files"));
+    }
+    Ok(())
+}
+
+#[cfg(mblaze)]
+fn require_capture_input<'a>(path: &Path, directory: bool, alloc: Alloc<'a>) -> Result<(), BootstrapError<'a>> {
+    let is_dir = jit::stage_is_directory(path.as_os_str()).map_err(|why| BootstrapError::Io(fmt_msg(
+        format_args!("stage input {}: {why}", path.display()), alloc,
+    )))?;
+    if is_dir != directory {
+        return Err(BootstrapError::Io(fmt_msg(
+            format_args!("unexpected stage input type: {}", path.display()), alloc,
+        )));
+    }
+    Ok(())
+}
+
+fn stage_text(path: &Path) -> io::Result<String> {
+    #[cfg(not(mblaze))]
+    require_stage_input(path, false)?;
+    fs::read_to_string(path)
+}
+
+fn stage_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    #[cfg(not(mblaze))]
+    require_stage_input(path, false)?;
+    fs::read(path)
+}
+
+fn stage_directory(path: &Path) -> io::Result<fs::ReadDir> {
+    #[cfg(not(mblaze))]
+    require_stage_input(path, true)?;
+    fs::read_dir(path)
+}
+
+fn read_capture<'a>(
+    root: &Path, locator: &str, inputs: ScriptInputs<'a>, bump: Bump<'a>,
+) -> Result<Capture<'a>, BootstrapError<'a>> {
+    let alloc = bump.alloc();
+    let folder = root.join(locator);
+    #[cfg(not(mblaze))]
+    for dir in [root, root.join("build").as_path(), folder.as_path()] {
+        require_stage_input(dir, true).map_err(|err| BootstrapError::Io(fmt_msg(
+            format_args!("capture directory {}: {err}", dir.display()), alloc,
+        )))?;
+    }
+    let path = folder.join("output");
+    #[cfg(mblaze)]
+    {
+        require_capture_input(root, true, alloc)?;
+        require_capture_input(&root.join("build"), true, alloc)?;
+        require_capture_input(&folder, true, alloc)?;
+        require_capture_input(&path, false, alloc)?;
+    }
+    let stdout = stage_text(&path).map_err(|err| BootstrapError::Io(fmt_msg(
+        format_args!("captured build.rs stdout {}: {err}", path.display()), alloc,
+    )))?;
+    let mut key = Hasher::new("blaze-bootstrap capture 1");
+    key.part(locator.as_bytes()).id(&inputs.digest).part(stdout.as_bytes());
+    for line in stdout.lines() {
+        let Some(instruction) = line.strip_prefix("cargo::").or_else(|| line.strip_prefix("cargo:")) else {
+            continue;
+        };
+        if let Some(name) = instruction.strip_prefix("rerun-if-env-changed=") {
+            if name.is_empty() || name.contains('=') || name.contains('\0') {
+                return Err(BootstrapError::Units(fmt_msg(
+                    format_args!("{}: invalid {instruction}", path.display()), alloc,
+                )));
+            }
+            key.part(name.as_bytes());
+            // mb_host_var returns the same unit VarError for absence and invalid
+            // UTF-8. Require a separate presence query before hashing None.
+            #[cfg(mblaze)]
+            let value: Option<String> = match std::env::var(name) {
+                Ok(value) => Some(value),
+                Err(err) => {
+                    let absent = jit::environment_absent(name).map_err(|why| BootstrapError::Units(fmt_msg(
+                        format_args!("{}: cannot verify environment input {name}: {why}", path.display()), alloc,
+                    )))?;
+                    if !absent {
+                        return Err(BootstrapError::Units(fmt_msg(
+                            format_args!("{}: present but unreadable environment input {name}: {err}", path.display()), alloc,
+                        )));
+                    }
+                    None
+                }
+            };
+            #[cfg(not(mblaze))]
+            let value: Option<String> = match std::env::var(name) {
+                Ok(value) => Some(value),
+                Err(std::env::VarError::NotUnicode(_)) => return Err(BootstrapError::Units(fmt_msg(
+                    format_args!("{}: non-UTF-8 environment input {name}", path.display()), alloc,
+                ))),
+                Err(std::env::VarError::NotPresent) => None,
+            };
+            key.opt_part(value.as_ref().map(|text| text.as_bytes()));
+        }
+        if let Some(value) = instruction.strip_prefix("rerun-if-changed=") {
+            let rel = value.strip_prefix("./").unwrap_or(value);
+            for &excluded in inputs.excluded {
+                if overlaps_output(rel, excluded) {
+                    return Err(BootstrapError::Units(fmt_msg(
+                        format_args!("{}: rerun input {value} overlaps excluded path {excluded}", path.display()), alloc,
+                    )));
+                }
+            }
+            if rel != "." && (!blaze_expand::is_root_relative(rel) || rel.contains('\0')) {
+                return Err(BootstrapError::Units(fmt_msg(
+                    format_args!("{}: rerun input outside captured package: {value}", path.display()), alloc,
+                )));
+            }
+        }
+    }
+    let out = folder.join("out");
+    let (tree, files) = capture_tree(&StageWorkspace { root: &out, bump }, None)?;
+    let digest = key.id(&tree.digest).finish();
+    let hex = format!("{}", blaze_hex::Hex(&digest.0));
+    let manifest = folder.join("digest");
+    #[cfg(mblaze)]
+    require_capture_input(&manifest, false, alloc).map_err(|err| BootstrapError::Io(fmt_msg(
+        format_args!("{err}; current build.rs capture digest {hex}"), alloc,
+    )))?;
+    let expected = stage_text(&manifest).map_err(|err| BootstrapError::Io(fmt_msg(
+        format_args!("{}: {err}; current build.rs capture digest {hex}", manifest.display()), alloc,
+    )))?;
+    if expected.trim() != hex.as_str() {
+        return Err(BootstrapError::Units(fmt_msg(
+            format_args!("{}: stale build.rs capture (current digest {hex}); recapture output and out/", manifest.display()), alloc,
+        )));
+    }
+    Ok(Capture { output: bump.alloc_str(&stdout), files, digest })
+}
+
 struct StageWorkspace<'s, 'a> {
     root: &'s Path,
     bump: Bump<'a>,
@@ -466,7 +958,9 @@ impl<'a> WorkspaceFs<'a> for StageWorkspace<'_, 'a> {
 
     fn read_file(&self, path: &str) -> Result<Self::Bytes, BootstrapError<'a>> {
         let full: PathBuf = self.root.join(path);
-        fs::read(&full).map_err(|err| BootstrapError::Io(fmt_msg(
+        #[cfg(mblaze)]
+        require_capture_input(&full, false, self.bump.alloc())?;
+        stage_bytes(&full).map_err(|err| BootstrapError::Io(fmt_msg(
             format_args!("stage input {}: {err}", full.display()), self.bump.alloc(),
         )))
     }
@@ -477,8 +971,24 @@ impl<'a> WorkspaceFs<'a> for StageWorkspace<'_, 'a> {
     }
 
     fn list_dir(&self, path: &str) -> Result<&'a [(&'a str, bool)], BootstrapError<'a>> {
+        // Bound the walk even on filesystems with directory cycles.
+        #[cfg(mblaze)]
+        {
+            let mut depth: usize = 0;
+            for _part in path.split('/') {
+                depth += 1;
+                if depth > 128 {
+                    return Err(BootstrapError::Io(fmt_msg(
+                        format_args!("stage directory depth exceeds 128 (possible link cycle): {}", self.root.join(path).display()),
+                        self.bump.alloc(),
+                    )));
+                }
+            }
+        }
         let full: PathBuf = self.root.join(path);
-        let listing = fs::read_dir(&full).map_err(|err| BootstrapError::Io(fmt_msg(
+        #[cfg(mblaze)]
+        require_capture_input(&full, true, self.bump.alloc())?;
+        let listing = stage_directory(&full).map_err(|err| BootstrapError::Io(fmt_msg(
             format_args!("stage directory {}: {err}", full.display()), self.bump.alloc(),
         )))?;
         let mut rows: Vec<(&'a str, bool)> = Vec::new();
@@ -499,6 +1009,14 @@ impl<'a> WorkspaceFs<'a> for StageWorkspace<'_, 'a> {
             let name = filename.to_str().ok_or_else(|| BootstrapError::Io(fmt_msg(
                 format_args!("non-UTF-8 stage input in {}: {filename:?}", full.display()), self.bump.alloc(),
             )))?;
+            #[cfg(mblaze)]
+            let directory = {
+                let child = full.join(name);
+                jit::stage_is_directory(child.as_os_str()).map_err(|why| BootstrapError::Io(fmt_msg(
+                    format_args!("stage input {}: {why}", child.display()), self.bump.alloc(),
+                )))?
+            };
+            #[cfg(not(mblaze))]
             let kind = entry.file_type().map_err(|err| BootstrapError::Io(fmt_msg(
                 format_args!("stage input {}: {err}", full.join(name).display()), self.bump.alloc(),
             )))?;
@@ -508,7 +1026,9 @@ impl<'a> WorkspaceFs<'a> for StageWorkspace<'_, 'a> {
                     format_args!("invalid stage input type: {}", full.join(name).display()), self.bump.alloc(),
                 )));
             }
-            rows.push((self.bump.alloc_str(name), kind.is_dir()));
+            #[cfg(not(mblaze))]
+            let directory = kind.is_dir();
+            rows.push((self.bump.alloc_str(name), directory));
         }
         Ok(self.bump.alloc_slice_copy(&rows))
     }
@@ -578,7 +1098,7 @@ fn read_workspace_layout<'a>(
             match need {
                 Need::Manifest(rel) => {
                     let path = anchor.join(rel.as_str());
-                    let text = match fs::read_to_string(&path) {
+                    let text = match stage_text(&path) {
                         Ok(text) => Some(text),
                         Err(err) if err.kind() == io::ErrorKind::NotFound => None,
                         Err(err) => return Err(BootstrapError::Io(fmt_msg(
@@ -594,7 +1114,7 @@ fn read_workspace_layout<'a>(
                 }
                 Need::Listing(dir) => {
                     let path = anchor.join(dir.as_str());
-                    let listing = match fs::read_dir(&path) {
+                    let listing = match stage_directory(&path) {
                         Ok(listing) => listing,
                         Err(err) if err.kind() == io::ErrorKind::NotFound => {
                             reader.listing(dir.as_str(), None);
@@ -854,6 +1374,7 @@ impl fmt::Display for ReadFailure<'_> {
 
 struct OfflineTexts<'a> {
     places: Vec<(String, SourcePlace<'a>)>,
+    generated: Vec<Option<(String, Generated<'a>)>>,
     envs: Vec<CrateEnv<'a>>,
     // Item expansion still asks for Option. Keep the original I/O error for the driver.
     unread: Cell<Option<Unread<'a>>>,
@@ -861,6 +1382,17 @@ struct OfflineTexts<'a> {
 }
 
 impl<'a> OfflineTexts<'a> {
+    fn disk_data(&self, dir: &Path, name: &str, path: &str) -> Found<&'a [u8], Unread<'a>> {
+        if !blaze_expand::is_root_relative(name) {
+            return Found::Unknown(self.unread(path, String::from("invalid offline source path")));
+        }
+        match stage_bytes(&dir.join(name)) {
+            Ok(bytes) => Found::Known(self.bump.alloc_slice_copy(&bytes)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Found::Absent,
+            Err(err) => Found::Unknown(self.unread(path, format!("{err}"))),
+        }
+    }
+
     fn check_reads(&self) -> Result<(), BootstrapError<'a>> {
         if let Some(err) = self.unread.get() {
             return Err(BootstrapError::Io(fmt_msg(format_args!("{err}"), self.bump.alloc())));
@@ -882,6 +1414,8 @@ impl<'a> OfflineTexts<'a> {
 }
 
 impl<'a> SourceTexts<'a> for OfflineTexts<'a> {
+    // Captures were checked against this environment before insertion.
+    // Keep build_script set so item OUT_DIR reads fail as BuildScriptOutputs.
     fn crate_env(&self, krate: usize) -> Option<&CrateEnv<'a>> {
         self.envs.get(krate)
     }
@@ -912,22 +1446,29 @@ impl<'a> SourceTexts<'a> for OfflineTexts<'a> {
     }
 
     fn source_data(&self, krate: usize, _from: &str, path: &str) -> Found<&'a [u8], Unread<'a>> {
+        if let Some(Some((mount, files))) = self.generated.get(krate) {
+            if let Some(name) = path.strip_prefix(mount.as_str()) {
+                if !blaze_expand::is_root_relative(name) {
+                    return Found::Unknown(self.unread(path, String::from("invalid generated source path")));
+                }
+                return match files.binary_search_by(|row| row.0.cmp(name)) {
+                    Ok(i) => Found::Known(files[i].1),
+                    Err(_) => Found::Absent,
+                };
+            }
+        }
         let Some((prefix, place)) = self.places.get(krate) else {
             return Found::Unknown(self.unread(path, format!("no offline source for crate {krate}")));
         };
         let Some(rest) = path.strip_prefix(prefix.as_str()) else {
             return Found::Absent;
         };
-        if !blaze_expand::is_root_relative(rest) {
-            return Found::Unknown(self.unread(path, String::from("invalid offline source path")));
-        }
         match place {
-            SourcePlace::Disk(dir) => match fs::read(dir.join(rest)) {
-                Ok(bytes) => Found::Known(self.bump.alloc_slice_copy(&bytes)),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => Found::Absent,
-                Err(err) => Found::Unknown(self.unread(path, format!("{err}"))),
-            },
+            SourcePlace::Disk(dir) => self.disk_data(dir, rest, path),
             SourcePlace::Pack(view, dir) => {
+                if !blaze_expand::is_root_relative(rest) {
+                    return Found::Unknown(self.unread(path, String::from("invalid offline source path")));
+                }
                 let alloc = self.bump.alloc();
                 let mut full = LinearGuard::new(
                     with alloc = alloc { cap::String::with_capacity(dir.len() + rest.len()) },
@@ -986,7 +1527,50 @@ mod run_tests {
     }
 
     #[test]
-    fn lazy_run_reuses_disk_records_and_skips_the_cold_branch() {
+    fn capture_excludes_driver_files_but_preserves_siblings_and_rejects_overlap() {
+        let root = std::env::temp_dir().join(format!("bootstrap-inputs-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let workspace = Workspace(root);
+        let root = &workspace.0;
+        let arena = HeapArena::new();
+        let bump = arena.bump();
+        let tree = StageWorkspace { root, bump };
+        let outputs = [root.join("records"), root.join("bin/app"), root.join("cache")];
+        let before = capture_tree(&tree, Some(&outputs)).unwrap().0;
+        fs::create_dir_all(outputs[0].join("build/pkg")).unwrap();
+        fs::create_dir(root.join("bin")).unwrap();
+        fs::write(&outputs[1], b"image").unwrap();
+        fs::create_dir(&outputs[2]).unwrap();
+        fs::write(outputs[2].join("entry"), b"cached").unwrap();
+        for input in [".", "records/build", "bin", "./bin/app", "cache/entry"] {
+            fs::write(outputs[0].join("build/pkg/output"), format!("cargo:rerun-if-changed={input}\n")).unwrap();
+            let result = read_capture(&outputs[0], "build/pkg", before, bump);
+            assert!(matches!(result, Err(BootstrapError::Units(msg)) if msg.contains("overlaps")));
+        }
+        assert_eq!(before.digest, capture_tree(&tree, Some(&outputs)).unwrap().0.digest);
+        fs::write(root.join("bin/app.rs"), b"source").unwrap();
+        assert_ne!(before.digest, capture_tree(&tree, Some(&outputs)).unwrap().0.digest);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_rejects_links_and_special_files() {
+        // Keep the socket path within the platform's sockaddr_un limit.
+        let root = PathBuf::from(format!("/tmp/bootstrap-special-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let workspace = Workspace(root);
+        let arena = HeapArena::new();
+        let tree = StageWorkspace { root: &workspace.0, bump: arena.bump() };
+        let path = tree.root.join("entry");
+        std::os::unix::fs::symlink(".", &path).unwrap();
+        assert!(matches!(capture_tree(&tree, None), Err(BootstrapError::Io(_))));
+        fs::remove_file(&path).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        assert!(matches!(capture_tree(&tree, None), Err(BootstrapError::Io(_))));
+    }
+
+    #[test]
+    fn lazy_run_reuses_disk_records_skips_cold_code_and_matches_native_status() {
         let root = std::env::temp_dir().join(format!("bootstrap-jit-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let workspace = Workspace(root);
@@ -1042,5 +1626,111 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
             assert_eq!(stats.cache_hits, hits);
             assert_eq!(stats.cache_misses, 3 - hits);
         }
+
+        // Reuse the selected target and cache. The sibling's missing import
+        // must never enter scope verification. Foreign names must bind to
+        // guest storage, even before the uncalled owner's body is lowered.
+        fs::create_dir(root.join("src/bin")).unwrap();
+        fs::write(root.join("src/bin/unrelated.rs"), "use nonexistent::Thing; fn main() {}").unwrap();
+        let static_guest = r#"
+#![no_std]
+#[no_mangle]
+static SEED_BASE: i32 = 17;
+#[export_name = "seed_count"]
+static mut COUNT: i32 = 24;
+extern "C" {
+    #[link_name = "SEED_BASE"]
+    static BASE_ALIAS: i32;
+    #[link_name = "seed_count"]
+    static mut COUNT_ALIAS: i32;
+    #[link_name = "seed_local"]
+    static LOCAL_ALIAS: i32;
+}
+static BASE_PTR: &i32 = unsafe { &BASE_ALIAS };
+fn main() -> i32 {
+    // SAFETY: single-threaded guest. The aliases name COUNT and LOCAL.
+    unsafe {
+        COUNT_ALIAS += 1;
+        *BASE_PTR + COUNT + LOCAL_ALIAS
+    }
+}
+fn uncalled() {
+    #[export_name = "seed_local"]
+    static LOCAL: i32 = 11;
+}
+"#;
+
+        // Keep the JIT cases together because the resolver records process-wide
+        // statistics. Rebuild the same target so stale entry shims are visible.
+        let executable = root.join("native");
+        let CliAction::Build(build) = parse_args(&[
+            "build", "--manifest-path", manifest.to_str().unwrap(), "--bin", "seed",
+            "--out", executable.to_str().unwrap(), "--cache-dir", cache.to_str().unwrap(),
+        ], heap.alloc()).unwrap() else { panic!("expected build") };
+        let cases: &[(&str, i32)] = &[
+            (static_guest, 53),
+            (r#"#![no_std]
+              extern "C" {
+                  #[link_name = "seed_early"]
+                  static EARLY_ALIAS: i32;
+              }
+              macro_rules! emit { () => {
+                  #[export_name = "seed_early"]
+                  static EARLY: i32 = 41;
+              } }
+              fn uncalled() { emit!(); }
+              macro_rules! emit { () => {} }
+              // SAFETY: the first emit! defines the immutable i32 named by the alias.
+              fn main() -> i32 { unsafe { EARLY_ALIAS } }"#, 41),
+            ("#![no_std]
+              macro_rules! output { () => { i32 } }
+              fn earlier() -> output!() { 29 }
+              macro_rules! output { () => { bool } }
+              fn later() -> output!() { true }
+              fn main() -> i32 { if later() { earlier() } else { 0 } }", 29),
+            ("fn main() -> () { () }", 0),
+            ("fn main() -> i32 { 37 }", 37),
+            ("fn main() -> std::process::ExitCode { std::process::ExitCode::from(23u8) }", 23),
+            ("fn main() -> Result<(), u8> { Ok(()) }", 0),
+            ("fn main() -> Result<(), u8> { Err(9) }", 1),
+            ("fn main() -> impl std::process::Termination { std::process::ExitCode::from(63u8) }", 63),
+            ("#![no_std]
+              trait Output { type Value; }
+              impl Output for () { type Value = i32; }
+              fn main() -> <() as Output>::Value { 17 }", 17),
+            ("#![no_std]
+              trait Output { type Value; }
+              impl Output for () { type Value = (); }
+              fn main() -> <() as Output>::Value { () }", 0),
+        ];
+        for &(source, expected) in cases {
+            fs::write(root.join("src/main.rs"), source).unwrap();
+            {
+                let arena = HeapArena::new();
+                let code = drive(&command.build, Some(&command), &arena, heap).unwrap();
+                assert_eq!(code, expected, "JIT: {source}");
+            }
+            {
+                let arena = HeapArena::new();
+                assert_eq!(drive(&build, None, &arena, heap).unwrap(), 0, "build: {source}");
+            }
+            let status = std::process::Command::new(&executable).status().unwrap();
+            assert_eq!(status.code(), Some(expected), "AOT: {source}");
+        }
+
+        fs::write(root.join("src/main.rs"), r#"
+#![no_std]
+#[export_name = "seed_collision"]
+pub extern "C" fn function() {}
+fn uncalled() {
+    #[export_name = "seed_collision"]
+    static DATA: i32 = 3;
+}
+fn main() {}
+"#).unwrap();
+        let arena = HeapArena::new();
+        let result = drive(&build, None, &arena, heap);
+        assert!(matches!(result, Err(BootstrapError::Front(msg))
+            if msg.contains("duplicate native export") && msg.contains("seed_collision")));
     }
 }

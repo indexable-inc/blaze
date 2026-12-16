@@ -136,6 +136,7 @@ pub struct CompiledStatic<'a> {
     pub space: Space,
     pub item: ItemKey,
     pub symbol: Symbol,
+    pub export_c_name: Option<&'a str>,
     pub bytes: Buffer<'a, u8>,
     pub align: u32,
     pub mutable: bool,
@@ -241,6 +242,127 @@ fn signature_start(text: &str, edition: blaze_surface::Edition, alloc: Alloc<'_>
     Some(places.get(at)?.0)
 }
 
+/// One linker spelling for diagnostics, alias binding and both image writers.
+/// The LLVM literal-name marker suppresses the platform prefix.
+pub(crate) fn native_name<'a>(darwin: bool, name: &'a str, bump: Bump<'a>) -> &'a str {
+    if let Some(literal) = name.strip_prefix('\x01') {
+        return literal;
+    }
+    if darwin {
+        let prefixed = fmt_msg(format_args!("_{name}"), bump.alloc());
+        return bump.alloc_str(prefixed.as_str());
+    }
+    name
+}
+
+struct NativeName<'a> {
+    raw: &'a str,
+    symbol: Symbol,
+}
+
+fn export_spelling(text: &str) -> bool {
+    text.contains("no_mangle") || text.contains("export_name")
+}
+
+/// A declarative expansion must get the attribute from its input, a transcriber
+/// or included text. Propagate transcriber and proc-macro sources through the
+/// nameable graph, including re-exports and dependencies deferred for linking.
+fn export_macro_users<'s>(names: &Names<'_>, units: &[CodeCrate<'_>], work: Alloc<'s>) -> Buffer<'s, bool> {
+    use blaze_scope::task::MacroBody;
+    let mut users: Buffer<'s, Buffer<'s, usize>> = Buffer::with_capacity_in(units.len(), work);
+    let mut pending: Buffer<'s, usize> = Buffer::new_in(work);
+    for (i, krate) in names.crates().iter().enumerate() {
+        users.push(Buffer::new_in(work));
+        if krate.implicit.proc_macro || krate.tables.macros.values().any(|mac| match mac.body {
+            MacroBody::Rules(body) | MacroBody::Macro2 { body, .. } => {
+                export_spelling(body) || (body.contains("include") && body.contains('!'))
+            }
+            MacroBody::Proc { .. } => true,
+            MacroBody::BuiltinFn(_) | MacroBody::BuiltinDerive { .. } | MacroBody::BuiltinOther(_) => false,
+        }) {
+            pending.push(i);
+        }
+    }
+    for (i, unit) in units.iter().enumerate() {
+        for &dep in unit.links.iter() {
+            users[dep].push(i);
+        }
+    }
+    let mut active = Buffer::from_elem_in(false, units.len(), work);
+    while let Some(i) = pending.pop() {
+        if !active[i] {
+            active[i] = true;
+            pending.extend_from_slice(&users[i]);
+        }
+    }
+    active
+}
+
+/// Only a bare call reads the owner's textual prefix. Qualified paths and
+/// transcribers' `$crate` paths still read path bindings in the named module.
+struct ExportSurface<'n, 's> {
+    names: &'n Names<'n>,
+    scratch: Alloc<'s>,
+    module: ScopeItemKey,
+    cut: Option<u32>,
+    uncertain: core::cell::Cell<bool>,
+}
+
+impl ExportSurface<'_, '_> {
+    fn resolve(&self, module: ScopeItemKey, ns: Namespace, path: Written<'_, &str>) -> Option<ScopeItemKey> {
+        match self.names.item_at(module, ns, path, self.scratch) {
+            Ok(found) => Some(found.def.key),
+            Err(_) => {
+                self.uncertain.set(true);
+                None
+            }
+        }
+    }
+}
+
+impl<'n> blaze_scope::macro_effect::EffectNames<'n> for ExportSurface<'n, '_> {
+    fn root_of(&self, def: ScopeItemKey) -> Option<ScopeItemKey> {
+        Some(self.names.root(self.names.crate_of(def)?))
+    }
+
+    fn lookup(&self, module: ScopeItemKey, ns: Namespace, name: &'n str) -> Option<ScopeItemKey> {
+        self.resolve(module, ns, Written { kind: PathKind::SelfMod, segments: &[name] })
+    }
+
+    fn source(&self, def: ScopeItemKey) -> Option<blaze_scope::task::MacroSrc<'n>> {
+        self.names.macro_src(def)
+    }
+}
+
+impl<'n> blaze_scope::surface::BodyNames<'n> for ExportSurface<'n, '_> {
+    fn macro_in(&self, module: ScopeItemKey, kind: PathKind, segments: &[&'n str]) -> Option<ScopeItemKey> {
+        // This is the same walk as Scoped::for_body. A missing cut must
+        // never turn into a lookup at the end of the module. The surface
+        // pass can join a failed lookup with a block import as if absent,
+        // so remember uncertainty independently of the returned effect.
+        let cut = if module == self.module { self.cut } else { None };
+        let path = Written { kind, segments };
+        let found = match blaze_scope::names::body_macro_path(self.names, module, cut, path, self.scratch) {
+            Ok(found) => found.whole(segments.len()),
+            Err(_) => None,
+        };
+        if let Some(def) = found {
+            if matches!(def.kind, DefKind::Macro(shapes) if shapes.accepts(blaze_surface::CallShape::FnLike))
+                && !segments.iter().any(|s| s.starts_with("r#"))
+            {
+                return Some(def.key);
+            }
+        }
+        self.uncertain.set(true);
+        None
+    }
+
+    fn module_in(&self, module: ScopeItemKey, kind: PathKind, segments: &[&'n str]) -> Option<ScopeItemKey> {
+        if segments.is_empty() { return None; }
+        self.resolve(module, Namespace::Types, Written { kind, segments })
+    }
+}
+
 struct LoweredFnSig<'a> {
     parent_count: u32,
     own_count: u32,
@@ -257,10 +379,9 @@ struct LoweredFnSig<'a> {
     is_intrinsic: bool,
     is_nounwind: bool,
     is_track_caller: bool,
-    no_mangle: bool,
-    /// Delay a bad attribute until this declaration is reachable. Never
+    /// Delay a bad foreign attribute until its declaration is reachable. Never
     /// substitute the source name for an explicit but unresolved link name.
-    symbol: Result<Option<&'a str>, Text<'a>>,
+    symbol: Result<Option<&'a NativeName<'a>>, Text<'a>>,
     fn_attrs: FnAttrs,
 }
 
@@ -287,7 +408,6 @@ impl<'a> LoweredFnSig<'a> {
             is_intrinsic: false,
             is_nounwind: false,
             is_track_caller: false,
-            no_mangle: false,
             symbol: Ok(None),
             fn_attrs: FnAttrs::default(),
         }
@@ -473,6 +593,7 @@ impl<M: core::ops::Deref<Target = [Option<ScopeItemKey>]>> BlockText<'_, M> {
 /// Calls and value paths can see imports in both written and macro-generated blocks.
 struct BodyScopes<'s, 'n> {
     scope: Scoped<'n, 'n>,
+    held: Option<crate::scope::OwnerScope<'n, 'n>>,
     krate: &'n blaze_scope::resolve::CrateNames<'n>,
     hand: Option<BlockText<'n, &'s [Option<ScopeItemKey>]>>,
     expanded: core::cell::RefCell<Buffer<'n, BlockText<'n>>>,
@@ -490,6 +611,12 @@ impl<'n> BodyScopes<'_, 'n> {
         if world.enclosing_blocks.get(&owner).is_none() {
             return Some(info.scope_key);
         }
+        Self::rendered_value(world, info)
+    }
+
+    fn rendered_value(world: &BootstrapWorld<'_, 'n>, info: IndexedItem<'n>) -> Option<ScopeItemKey> {
+        let module = world.names.krate(info.krate).made.get(&info.module)?;
+        if !module.origin.is_block() { return None; }
         let name = blaze_scope::task::unraw(info.name?);
         let written = Written { kind: PathKind::Plain, segments: &[name] };
         let found = world.names.path(info.module, Namespace::Values, written, world.alloc).ok()?.whole(1)?;
@@ -627,6 +754,12 @@ impl<'d, 'n: 'd> MacroNames<'d> for BodyScopes<'_, 'n> {
                 module = block;
             } else if let Some(call) = at.written {
                 module = self.module_at(call.start, call.end);
+            }
+        }
+        if module == self.scope.module {
+            if let Some(held) = &self.held {
+                let body: &crate::scope::OwnerScope<'d, 'n> = held;
+                return body.resolve(path, at, kind, alloc);
             }
         }
         let scoped: Scoped<'d, 'n> = Scoped {
@@ -1061,6 +1194,9 @@ struct BootstrapWorld<'s, 'n> {
     /// Maps constructor fn key (tuple struct or tuple enum variant) -> `(adt_key, variant_idx)`.
     ctor_fns: Map<ItemKey, (ItemKey, u32), FixedState, Alloc<'n>>,
     statics: Map<ItemKey, StaticItem, FixedState, Alloc<'n>>,
+    darwin: bool,
+    exports: Map<Symbol, ItemKey, FixedState, Alloc<'n>>,
+    export_roots: Option<&'n [ItemKey]>,
     buckets: ImplBuckets<'n>,
     langs_by_name: Map<&'n str, ItemKey, FixedState, Alloc<'n>>,
     receivers: ReceiverItems,
@@ -1101,7 +1237,7 @@ struct BootstrapWorld<'s, 'n> {
     block_values: Map<(ItemKey, u32, Name), ItemKey, FixedState, Alloc<'n>>,
     block_value_names: Map<Name, &'n str, FixedState, Alloc<'n>>,
     // A module's own scope includes its implicit prelude. Glob exports exclude it.
-    module_traits: Map<(ScopeItemKey, bool), &'n [ItemKey], FixedState, Alloc<'n>>,
+    module_traits: Map<(ScopeItemKey, Option<ScopeItemKey>), &'n [ItemKey], FixedState, Alloc<'n>>,
     // Each scope inherits its parent's sorted set until an import or trait adds to it.
     block_traits: Map<ItemKey, Buffer<'n, &'n [ItemKey]>, FixedState, Alloc<'n>>,
     block_imports: Map<ItemKey, Buffer<'n, &'n [BlockImport<'n>]>, FixedState, Alloc<'n>>,
@@ -2144,6 +2280,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             struct_ctors,
             ctor_fns: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(512) }),
             statics: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(128) }),
+            darwin: names.krate(bin_krate).cfg.atoms().binary_search(&("target_os", Some("macos"))).is_ok(),
+            exports: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            export_roots: None,
             buckets: ImplBuckets::new_in(alloc),
             langs_by_name,
             receivers,
@@ -3663,10 +3802,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 self.runtime_declarations.insert(tc_key, name);
             }
         }
-        let symbol = match meta.symbol {
-            Some((attr, written)) => self.symbol_value(tc_key, info, attr, written).map(Some),
-            None => Ok(None),
-        };
+        let symbol = self.declaration_symbol(tc_key, info, &meta, has_body)?;
         let legacy_const_generics = legacy_const_positions(&view, self.alloc).map_err(|why| {
             BootstrapError::Front(fmt_msg(
                 format_args!("legacy const arguments of {:?}: {why:?}", info.name), self.alloc,
@@ -3768,7 +3904,6 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                     && (!has_body || info.name.is_some_and(|n| BuiltinIntrinsic::named(n).is_ok())),
                 is_nounwind: meta.is_nounwind || abi == blaze_typeck::Abi::LlvmIntrinsic,
                 is_track_caller: meta.is_track_caller,
-                no_mangle: meta.no_mangle,
                 symbol,
                 fn_attrs: meta.fn_attrs,
             },
@@ -3791,6 +3926,49 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             _ => name,
         };
         self.runtime_definitions.get(target).copied()
+    }
+
+    fn declaration_symbol(
+        &mut self,
+        key: ItemKey,
+        info: IndexedItem<'n>,
+        meta: &crate::lower::ParsedFnMeta<'_>,
+        has_body: bool,
+    ) -> Result<Result<Option<&'n NativeName<'n>>, Text<'n>>, BootstrapError<'n>> {
+        let foreign = info.foreign_abi.is_some();
+        let raw = match meta.symbol {
+            Some((attr, written)) if foreign || attr == "export_name" => {
+                match self.symbol_value(key, info, attr, written) {
+                    Ok(name) => name,
+                    Err(why) if foreign => return Ok(Err(why)),
+                    Err(why) => return Err(BootstrapError::Front(why)),
+                }
+            }
+            Some(_) | None => {
+                if !foreign && !meta.no_mangle { return Ok(Ok(None)); }
+                let Some(name) = info.name else { return Ok(Ok(None)); };
+                blaze_scope::task::unraw(name)
+            }
+        };
+        // Compute the lookup key on the coordinator. Frozen workers never allocate
+        // in the shared arena when selecting a foreign call's local definition.
+        let native = native_name(self.darwin, raw, self.bump);
+        let symbol = Symbol::of_name(native);
+        if !foreign && has_body {
+            if self.export_roots.is_some() && !self.exports.contains_key(&symbol) {
+                return Err(BootstrapError::Front(fmt_msg(
+                    format_args!("native export {native:?} discovered after binding began in {key:?}"), self.alloc,
+                )));
+            }
+            let first = *self.exports.entry(symbol).or_insert(key);
+            if first != key {
+                return Err(BootstrapError::Front(fmt_msg(
+                    format_args!("duplicate native export {native:?} from {first:?} and {key:?}"), self.alloc,
+                )));
+            }
+        }
+        let name: &'n NativeName<'n> = self.bump.alloc_val(NativeName { raw, symbol });
+        Ok(Ok(Some(name)))
     }
 
     fn symbol_value(
@@ -4032,10 +4210,8 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let flags = view.head[head::FLAGS];
         let mutable = (flags & sig::MUT) != 0;
         let has_body = (flags & sig::HAS_BODY) != 0;
-        let symbol = match parse_fn_meta(&view, flags).symbol {
-            Some((attr, written)) => self.symbol_value(tc_key, info, attr, written).map(Some),
-            None => Ok(None),
-        };
+        let meta = parse_fn_meta(&view, flags);
+        let symbol = self.declaration_symbol(tc_key, info, &meta, has_body)?;
         let mut thread_local = false;
         let mut extern_weak = false;
         if let Ok(rows) = view.rows(view.list(head::ATTRS)) {
@@ -4212,6 +4388,10 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             let name = blaze_scope::task::unraw(spelling);
             let text = block.get(child.range.start as usize..child.range.end as usize).ok_or_else(malformed)?;
             let key = anon_const_key(block_key, 11, child.range.start);
+            if self.items.get(&key).is_some() {
+                // The export pass filed this declaration and its lexical binding.
+                continue;
+            }
             let decl = IndexedItem {
                 scope_key,
                 krate: info.krate,
@@ -4249,17 +4429,16 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
     fn module_traits(
         &mut self,
         module: ScopeItemKey,
-        include_prelude: bool,
+        glob_caller: Option<ScopeItemKey>,
         scratch: Alloc<'_>,
     ) -> Result<&'n [ItemKey], blaze_scope::names::PathError> {
-        let key = (module, include_prelude);
+        let key = (module, glob_caller);
         if let Some(&traits) = self.module_traits.get(&key) {
             return Ok(traits);
         }
-        let scope_keys = if include_prelude {
-            self.names.traits_in_scope(module, scratch)?
-        } else {
-            self.names.traits_exported(module, scratch)?
+        let scope_keys = match glob_caller {
+            None => self.names.traits_in_scope(module, scratch)?,
+            Some(caller) => self.names.traits_exported_for(module, caller, scratch)?,
         };
         let mut traits = Buffer::with_capacity_in(scope_keys.len(), scratch);
         for &item in scope_keys.iter() {
@@ -4297,7 +4476,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             outer_imports = *self.block_imports.get(&outer)
                 .and_then(|sets| sets.get(block.0 as usize)).ok_or_else(invalid)?;
         }
-        let traits = self.module_traits(info.module, true, scratch).map_err(|why| {
+        let traits = self.module_traits(info.module, None, scratch).map_err(|why| {
             BootstrapError::Front(fmt_msg(
                 format_args!("traits in module of {:?}: {why:?}", info.name), alloc,
             ))
@@ -4369,6 +4548,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                     } else if matches!(form, UseForm::Glob) {
                         globs.push(import);
                     }
+                    // An alias can change the path's starting module, but the
+                    // importing block is still the caller for visibility.
+                    let caller = site;
                     let site = import.site;
                     let written = Written { kind: import.kind, segments: import.segments };
                     let resolved = match self.names.path(site, Namespace::Types, written, scratch) {
@@ -4388,13 +4570,19 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                     if resolved.def.kind == DefKind::Enum { continue; }
                     let def = resolved.whole(import.segments.len()).ok_or_else(invalid)?;
                     match (form, def.kind) {
-                        (blaze_surface::UseForm::Named { .. }, DefKind::Trait) => added.push(to_tc_key(def.key)),
-                        (blaze_surface::UseForm::Glob, DefKind::Module) => {
-                            let exported = self.module_traits(def.key, false, scratch).map_err(|_| invalid())?;
+                        (UseForm::Named { .. }, DefKind::Trait) => added.push(to_tc_key(def.key)),
+                        (UseForm::Glob, DefKind::Module) => {
+                            let exported = self.module_traits(def.key, Some(caller), scratch).map_err(|why| {
+                                BootstrapError::Front(fmt_msg(
+                                    format_args!("trait exports for {text:?} in {:?}: {why:?}", info.name), alloc,
+                                ))
+                            })?;
                             added.extend_from_slice(exported);
                         }
-                        (blaze_surface::UseForm::Glob, _) => return Err(invalid()),
-                        (blaze_surface::UseForm::Named { .. }, _) => {}
+                        (UseForm::Glob, DefKind::Enum | DefKind::Trait | DefKind::Macro(_) | DefKind::Other) => {
+                            return Err(invalid());
+                        }
+                        (UseForm::Named { .. }, DefKind::Module | DefKind::Enum | DefKind::Macro(_) | DefKind::Other) => {}
                     }
                 }
             }
@@ -4616,7 +4804,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             )));
         }
         self.active_checking.insert(item, ());
-        let mut res = self.ensure_body_checked_inner(item, ground, layouts, codes);
+        let mut res = self.lower_body(item, ground, layouts, codes, None);
         self.active_checking.remove(&item);
         if let Err(BootstrapError::Typeck(message)) = &mut res {
             if self.is_checkable_function(item) {
@@ -4625,6 +4813,20 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             }
         }
         res
+    }
+
+    /// Retry grounding only when checking a new owner can publish missing facts.
+    fn unchecked_owner<T>(&self, result: &Result<T, BuildError>) -> Option<ItemKey> {
+        if let Err(BuildError::OpaqueOwnerUnchecked { owner, .. }
+            | BuildError::CoroutineOwnerUnchecked { owner, .. }) = result
+        {
+            if self.checked_bodies.get(owner).is_none()
+                && self.fn_sigs.get(owner).is_some_and(|sig| sig.has_body)
+            {
+                return Some(*owner);
+            }
+        }
+        None
     }
 
     fn crate_cfg(&self, krate: usize) -> CrateCfg<'n> {
@@ -4792,10 +4994,14 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         &mut self,
         owner: IndexedItem<'n>,
         view: &ZirBodyView<'_>,
-        key: ItemKey,
-        module: ScopeItemKey,
+        parent_item: ItemKey,
+        block: ScopeId,
+        modules: &[ScopeItemKey],
         local: form::LocalItem,
-    ) -> Result<(), BootstrapError<'n>> {
+    ) -> Result<ItemKey, BootstrapError<'n>> {
+        let module = modules[block.0 as usize];
+        let key = local_value_key(parent_item, local);
+        if self.items.get(&key).is_some() { return Ok(key); }
         let alloc = self.alloc;
         let invalid = |stage: &str| BootstrapError::Front(fmt_msg(
             format_args!("invalid local item ({stage}) in {:?} at {:?}", owner.name, local.range), alloc,
@@ -4834,6 +5040,19 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             local_marks,
             local_location,
         };
+        // A rendered block already supplied this head during the module pass.
+        // Its source occurrence and the module copy denote one definition.
+        let parent = view.scope(block).map_err(|_| invalid("block"))?.parent;
+        let inherited = parent.map_or(owner.module, |id| modules[id.0 as usize]);
+        if module != inherited {
+            if let Some(rendered) = BodyScopes::rendered_value(self, info) {
+                let filed = to_tc_key(rendered);
+                if self.items.get(&filed).is_some() {
+                    return Ok(filed);
+                }
+            }
+        }
+        self.enclosing_blocks.insert(key, (parent_item, block));
         let mut scope = ParamScope::empty(alloc);
         if matches!(row.detail, ItemDetail::Fn { .. }) {
             self.lower_fn_head(key, info, &mut scope, &[])?;
@@ -4843,18 +5062,102 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             self.lower_const_head(key, info, &mut scope, &[])?;
         }
         self.items.insert(key, info);
-        Ok(())
+        Ok(key)
     }
 
-    fn ensure_body_checked_inner(
+    /// Scope indexes rendered modules, but a plain block (including one inside
+    /// an expression macro) is private to ZIR. Expand potential item writers
+    /// before binding any foreign references, even in unreachable functions.
+    fn index_block_exports(
+        &mut self,
+        ground: &mut PortableTys<'n>,
+        layouts: &mut Layouts<Alloc<'n>>,
+        codes: &mut Codes<Alloc<'n>>,
+        work: Alloc<'_>,
+    ) -> Result<&'n [ItemKey], BootstrapError<'n>> {
+        use blaze_scope::surface::{BodyAt, Plant, file_surface};
+        let macro_users = export_macro_users(self.names, &self.code_crates, work);
+        let mut pending: Buffer<'_, ItemKey> = Buffer::new_in(work);
+        for (&item, info) in self.items.iter() {
+            if matches!(info.detail, ItemDetail::Fn { .. } | ItemDetail::Const { .. } | ItemDetail::Static { .. })
+                && (export_spelling(info.text)
+                    || ((macro_users[info.krate] || info.text.contains("include")) && info.text.contains('!')))
+                && self.fn_sigs.get(&item).is_some_and(|sig| sig.has_body)
+            {
+                pending.push(item);
+            }
+        }
+        pending.sort_unstable();
+        let mut visited: Set<ItemKey, FixedState, Alloc<'_>> =
+            Set::new(SetOpts { hasher: FixedState, alloc: work, capacity: None });
+        let mut scratch = blaze_own::HeapArena::new();
+        while let Some(item) = pending.pop() {
+            if !visited.insert(item) { continue; }
+            let info = self.items[&item];
+            let text = info.text;
+            scratch.reset();
+            let krate = self.names.krate(info.krate);
+            let owner = BodyScopes::block_owner(self, item, info);
+            // BodyNames has neither the call range needed to select a
+            // rendered block nor the hygiene marks of generated tokens.
+            // In those cases only BodyScopes can answer at the actual site.
+            let rendered = owner.is_some_and(|key| {
+                krate.expansions.get(&blaze_scope::task::key_of(krate.key, key, "blocks", "", 0)).is_some()
+            });
+            if rendered || owner.is_none() || self.item_marks(info)?.is_some() {
+                self.lower_body(item, ground, layouts, codes, Some(&mut pending))?;
+                continue;
+            }
+            let cut = owner.and_then(|key| {
+                match krate.bodies.binary_search_by_key(&key, |body| body.src.key) {
+                    Ok(i) if krate.bodies[i].src.module == info.module => krate.bodies[i].cut,
+                    Ok(_) | Err(_) => None,
+                }
+            });
+            let read = ExportSurface {
+                names: self.names, scratch: scratch.alloc(), module: info.module, cut,
+                uncertain: core::cell::Cell::new(false),
+            };
+            let len = u32::try_from(text.len()).map_err(|_| BootstrapError::Front(fmt_msg(
+                format_args!("export scan exceeds the source range for {item:?}"), self.alloc,
+            )))?;
+            let body = BodyAt { range: blaze_surface::Range::new(0, len), module: info.module };
+            let surface = file_surface(&read, self.names.root(info.krate), text, &[body], Plant::None, scratch.alloc());
+            if read.uncertain.get() || surface.is_surface(0) {
+                self.lower_body(item, ground, layouts, codes, Some(&mut pending))?;
+            }
+        }
+        // Replay of a settled head may confirm an existing name, but cannot
+        // introduce a new definition after an alias could have been bound.
+        for (_, &item) in self.exports.iter() {
+            pending.push(item);
+        }
+        pending.sort_unstable();
+        for &item in pending.iter() {
+            let sig = &self.fn_sigs[&item];
+            if sig.parent_count != 0 || sig.own_count != 0 {
+                return Err(BootstrapError::Front(fmt_msg(
+                    format_args!("generic item {item:?} has no single native export"), self.alloc,
+                )));
+            }
+        }
+        let roots: &'n [ItemKey] = self.bump.alloc_slice_copy(&pending);
+        self.export_roots = Some(roots);
+        Ok(roots)
+    }
+
+    fn lower_body(
         &mut self,
         item: ItemKey,
         ground: &mut PortableTys<'n>,
         layouts: &mut Layouts<Alloc<'n>>,
         codes: &mut Codes<Alloc<'n>>,
+        mut declarations: Option<&mut Buffer<'_, ItemKey>>,
     ) -> Result<(), BootstrapError<'n>> {
 
-        self.settle_signature(item, ground, layouts, codes)?;
+        if declarations.is_none() {
+            self.settle_signature(item, ground, layouts, codes)?;
+        }
         let (owner, source) = match self.anon_consts.get(&item) {
             Some(&(owner, source)) => (owner, Some(source)),
             None => (item, None),
@@ -4907,8 +5210,14 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         } else {
             None
         };
+        let scope = Scoped { names: self.names, module, prepared: Some(self.prepared) };
+        let macro_owner = Some(written.unwrap_or(info.scope_key));
+        let held = crate::scope::held_scope(&scope, macro_owner).map_err(|why| {
+            BootstrapError::Front(fmt_msg(format_args!("macro scope of {display_name}: {why:?}"), self.alloc))
+        })?;
         let scoped = BodyScopes {
-            scope: Scoped { names: self.names, module, prepared: Some(self.prepared) },
+            scope,
+            held,
             krate: names,
             hand,
             expanded: core::cell::RefCell::new(Buffer::new_in(self.alloc)),
@@ -5026,6 +5335,32 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 format_args!("body lowering failed in `{display_name}`: {diag:?}"), self.alloc,
             )));
         }
+        let alloc = self.alloc;
+        let bad_block = || BootstrapError::Front(fmt_msg(
+            format_args!("invalid block in {display_name}"), alloc,
+        ));
+        if declarations.is_some() {
+            // A macro's conservative surface effect often yields only expressions.
+            // Leave their trait lookup and expression diagnostics demand-driven.
+            let mut candidate = false;
+            for i in 0..view.scopes.len() {
+                let scope = view.scope(ScopeId(i as u32)).map_err(|_| bad_block())?;
+                for &row in view.rows(scope.items).map_err(|_| bad_block())? {
+                    let local = view.local_item(row).map_err(|_| bad_block())?;
+                    if matches!(blaze_zir::syntax_kind(local.syntax),
+                        parser::SyntaxKind::CONST | parser::SyntaxKind::FN | parser::SyntaxKind::STATIC)
+                    {
+                        let value = view.text_at(local.range).map_err(|_| bad_block())?;
+                        if export_spelling(value) || value.contains('!') {
+                            candidate = true;
+                            break;
+                        }
+                    }
+                }
+                if candidate { break; }
+            }
+            if !candidate { return Ok(()); }
+        }
         if let Some(form) = view.unhandled().next() {
             return Err(BootstrapError::Front(fmt_msg(
                 format_args!(
@@ -5043,10 +5378,6 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         self.index_block_imports(item, info, &modules, &view, &mut uses)?;
         // A block item's initializer can refer to a sibling or outer item
         // even when the enclosing function never refers to it directly.
-        let alloc = self.alloc;
-        let bad_block = || BootstrapError::Front(fmt_msg(
-            format_args!("invalid block in {display_name}"), alloc,
-        ));
         let mut has_items = false;
         for (i, &site) in modules.iter().enumerate() {
             let id = ScopeId(i as u32);
@@ -5073,9 +5404,10 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                     continue;
                 }
                 let name = Name(view.name(idx).map_err(|_| bad_block())?);
-                let key = local_value_key(item, local);
-                self.enclosing_blocks.insert(key, (item, id));
-                self.register_local_value(info, &view, key, site, local)?;
+                let key = self.register_local_value(info, &view, item, id, &modules, local)?;
+                if let Some(pending) = &mut declarations {
+                    pending.push(key);
+                }
                 let spelling = self.items[&key].name.ok_or_else(bad_block)?;
                 self.block_value_names.insert(name, blaze_scope::task::unraw(spelling));
                 self.block_values.insert((item, id.0, name), key);
@@ -5090,6 +5422,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             }
             self.block_parents.insert(item, parents);
         }
+        if declarations.is_some() { return Ok(()); }
         let mut body_tys = PortableTys::new_in(self.alloc);
         // A converted body survives checks for missing facts, but a deferred
         // constant invalidates it. Solver and checker state last one round.
@@ -5156,6 +5489,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             }
             let mut param_scope = self.build_param_scope_for(item, &mut body_tys)?;
             param_scope.body_owner = Some(item);
+            param_scope.macro_owner = macro_owner;
             param_scope.body_modules.extend_from_slice(&modules);
             let zir_view = zir_body.view();
             let mut adapter = BodyTypesAdapter {
@@ -6747,13 +7081,12 @@ impl<'n> BootstrapWorld<'_, 'n> {
     fn declared_path(&self, item: ItemKey, path: &mut Text<'_>) -> bool {
         let Some(info) = self.items.get(&item) else { return false };
         let Some(name) = info.name else { return false };
-        let Some(module) = self.names.krate(info.krate).path_of(info.module) else { return false };
-        for part in module.split("::") {
-            if !part.is_empty() && !blaze_scope::blocks::is_block_module(part) {
+        if crate::scope::named_module_parts(self.names.krate(info.krate), info.module, |part| {
+            if !part.is_empty() {
                 path.push_str(blaze_scope::task::unraw(part));
                 path.push_str("::");
             }
-        }
+        }).is_none() { return false; }
         path.push_str(blaze_scope::task::unraw(name));
         true
     }
@@ -7221,7 +7554,7 @@ impl Adts for BodyBuildAdts<'_, '_, '_, '_, '_> {
         let sig = self.world.fn_sigs.get(&item)?;
         if sig.header.abi == blaze_typeck::Abi::LlvmIntrinsic {
             let &Ok(Some(symbol)) = &sig.symbol else { return None };
-            return blaze_build::intrinsics::target::named(symbol).ok().map(BuildIntrinsic::Target);
+            return blaze_build::intrinsics::target::named(symbol.raw).ok().map(BuildIntrinsic::Target);
         }
         if !sig.is_intrinsic {
             return None;
@@ -8489,6 +8822,12 @@ pub trait LazyFront<'a> {
     fn lower_one(&mut self, symbol: Symbol) -> Result<LazyBody<'a>, BootstrapError<'a>>;
 }
 
+#[derive(Clone, Copy)]
+enum MainStatus {
+    I32,
+    Report(ItemKey),
+}
+
 struct Lowering<'s, 'a> {
     world: BootstrapWorld<'s, 'a>,
     scratch_arena: blaze_own::HeapArena,
@@ -8496,6 +8835,7 @@ struct Lowering<'s, 'a> {
     layouts: Layouts<Alloc<'a>>,
     codes: Codes<Alloc<'a>>,
     entry_instance: Instance,
+    status: Option<MainStatus>,
     entry_symbol: Symbol,
     entry_kind: EntryKind,
     seen: Reachability<'s, 'a>,
@@ -8578,7 +8918,8 @@ impl<'s, 'a, R: BodyRunner> LazyFront<'a> for OnDemand<'s, 'a, R> {
             for &item in keys {
                 let name = state.seen_statics.names[&item];
                 if let Named::Symbol(symbol) = name {
-                    items.push((symbol, item));
+                    let owner = state.world.exports.get(&symbol).copied().unwrap_or(item);
+                    items.push((symbol, owner));
                 }
                 directory.push(name);
             }
@@ -8653,7 +8994,7 @@ impl<'a> Reachability<'_, 'a> {
             return Ok(local);
         }
         let name = match &sig.symbol {
-            Ok(explicit) => explicit.or(info.name).ok_or_else(missing)?,
+            Ok(explicit) => explicit.ok_or_else(missing)?.raw,
             Err(why) => return Err(BootstrapError::Front(Text::from_str_in(why.as_str(), world.alloc))),
         };
         if sig.header.abi == blaze_typeck::Abi::LlvmIntrinsic || BuildAbi::from_typeck(sig.header.abi).is_none() {
@@ -8753,27 +9094,89 @@ fn prepare_lowering<'s, 'a>(
         return Ok(None);
     }
 
+    let export_roots = world.index_block_exports(&mut ground_tys, &mut layouts, &mut codes, work)?;
     world.buckets.freeze_object_shapes(world.tys.view());
     let empty_args = ground_tys.intern_list(&[]).map_err(|e| {
         BootstrapError::Build(fmt_msg(format_args!("intern empty args: {e:?}"), alloc))
     })?;
     let entry_instance = Instance { item: main_item, args: empty_args };
+    // Keep the user function callable with its original ABI. Only the process
+    // entry gets the C signature, shared by the image writer and lazy loader.
+    let status = if entry_kind == EntryKind::RustMain {
+        world.settle_signature(main_item, &mut ground_tys, &mut layouts, &mut codes)?;
+        let sig = &world.fn_sigs[&main_item];
+        if !sig.inputs.is_empty() || sig.own_count != 0 || !sig.using_params.is_empty()
+            || sig.is_track_caller || sig.sig_meta().c_variadic.is_some()
+        {
+            return Err(BootstrapError::Front(fmt_msg(format_args!("expected a monomorphic main() without parameters"), alloc)));
+        }
+        // Checking the defining body publishes the hidden type of `impl Termination`.
+        // Ground projections exactly as the report shim and ordinary calls do.
+        world.ensure_body_checked(main_item, &mut ground_tys, &mut layouts, &mut codes)?;
+        let output_ty = loop {
+            let facts = WorldLayoutFacts::new(&world, work);
+            let result = blaze_build::instance::ground(
+                world.tys.view(), world.fn_sigs[&main_item].output, &[], &mut ground_tys, work, &facts,
+            );
+            if let Some(owner) = world.unchecked_owner(&result) {
+                world.ensure_body_checked(owner, &mut ground_tys, &mut layouts, &mut codes)?;
+                continue;
+            }
+            break result.map_err(|err| BootstrapError::Build(fmt_msg(
+                format_args!("grounding main return type: {err:?}"), alloc,
+            )))?;
+        };
+        let output = ground_tys.view().node(output_ty).map_err(|err| {
+            BootstrapError::Front(fmt_msg(format_args!("main return type: {err:?}"), alloc))
+        })?;
+        if matches!(output, PNode::Never) || matches!(output, PNode::Tuple(fields) if fields == List::EMPTY) {
+            None
+        } else if matches!(output, PNode::Int(blaze_typeck::IntTy::I32)) {
+            Some(MainStatus::I32)
+        } else {
+            let report = world.langs_by_name.get("termination")
+                .and_then(|tr| world.buckets.assoc_items.get(&(*tr, Name::of("report"))))
+                .map(|method| method.item).ok_or_else(|| BootstrapError::Front(fmt_msg(
+                    format_args!("main returning {output:?} requires Termination::report"), alloc,
+                )))?;
+            world.settle_signature(report, &mut ground_tys, &mut layouts, &mut codes)?;
+            Some(MainStatus::Report(report))
+        }
+    } else {
+        None
+    };
+    let (root, entry_kind) = match status {
+        None => (entry_instance, entry_kind),
+        Some(_) => (Instance { item: anon_const_key(main_item, 14, 0), args: empty_args }, EntryKind::CMain),
+    };
     // Reserve from callable declarations, excluding module and type rows.
     // Stay on the vector's doubling sequence to avoid a larger final allocation.
     let instance_capacity = if lazy { 1 } else { world.fn_sigs.len().next_power_of_two() };
     let mut seen = with alloc = work { Reachability::new(instance_capacity) };
-    let entry_key = instance_key(item_symbol_id(main_item), empty_args, ground_tys.view(), work)
+    let entry_key = instance_key(item_symbol_id(root.item), empty_args, ground_tys.view(), work)
         .map_err(|e| BootstrapError::Build(fmt_msg(format_args!("entry key: {e:?}"), alloc)))?;
     let entry_symbol = Symbol(entry_key.0.0);
-    seen.keys.insert(entry_instance, entry_key);
-    seen.discover(&world.items, entry_key, entry_instance, alloc)?;
-    let seen_statics = ReachedStatics {
+    seen.keys.insert(root, entry_key);
+    seen.discover(&world.items, entry_key, root, alloc)?;
+    let mut seen_statics = ReachedStatics {
         names: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(128) }),
         definitions: Buffer::new_in(work),
     };
+    // A native consumer can be the only reference to either kind of definition.
+    if !lazy {
+        for &item in export_roots {
+            if world.statics.get(&item).is_some() {
+                seen_statics.reach(&world, item, alloc)?;
+            } else {
+                let instance = Instance { item, args: empty_args };
+                let key = seen.key(instance, ground_tys.view(), alloc)?;
+                seen.discover(&world.items, key, instance, alloc)?;
+            }
+        }
+    }
 
     Ok(Some(Lowering {
-        world, ground_tys, layouts, codes, entry_instance, entry_symbol, entry_kind, seen, seen_statics,
+        world, ground_tys, layouts, codes, entry_instance, status, entry_symbol, entry_kind, seen, seen_statics,
         scratch_arena: blaze_own::HeapArena::new(),
         tables: Tables::new(alloc, work),
         functions: Buffer::with_capacity_in(instance_capacity, alloc),
@@ -8795,6 +9198,7 @@ fn walk<'a>(
     work: Alloc<'_>,
 ) -> Result<(), BootstrapError<'a>> {
     let entry_instance = state.entry_instance;
+    let status = state.status;
     let Lowering {
         world, ground_tys, layouts, codes, seen, seen_statics, functions, statics, tables, scratch_arena, ..
     } = state;
@@ -8805,7 +9209,7 @@ fn walk<'a>(
     let mut pointer_candidates = Map::new(MapOpts { hasher: FixedState, alloc: work, capacity: None });
     let mut pointer_templates: Map<ItemKey, usize, FixedState, _> =
         Map::new(MapOpts { hasher: FixedState, alloc: work, capacity: None });
-    let mut static_records: Buffer<'_, (ItemKey, RecordKey, Symbol)> = Buffer::new_in(work);
+    let mut static_records: Buffer<'_, RecordKey> = Buffer::new_in(work);
     // A lazy walk processes one function. Allocate optional directories only
     // if that function needs a numbered name or a static function relocation.
     let mut numbered_names: Map<(&str, u32), &'a str, FixedState, _> = Map::new(MapOpts {
@@ -8868,9 +9272,9 @@ fn walk<'a>(
                 batch.invalidate();
                 // Relocations in a static begin a new discovery path.
                 seen.current = usize::MAX;
-                let (item, symbol) = seen_statics.definitions[static_records.len()];
+                let (item, _, _) = seen_statics.definitions[static_records.len()];
                 let key = world.eval_const_settled(item, List::EMPTY, ground_tys, layouts, codes)?;
-                static_records.push((item, key, symbol));
+                static_records.push(key);
                 let callees = Callees::new(scratch);
                 let record = &world.const_store.records[&key];
                 for data in record.data.allocs.iter() {
@@ -8926,6 +9330,66 @@ fn walk<'a>(
                 ), alloc)));
             }
 
+            // The synthetic root is always row zero. Discover the real main
+            // and the selected report implementation through ordinary edges.
+            if let Some(wrapper) = status.filter(|_| cursor == 0) {
+                let main = entry_instance.item;
+                match wrapper {
+                    MainStatus::I32 => {
+                        use blaze_lir::builder::{Param, Variadic};
+                        use blaze_lir::func::{Conv, RefKind};
+                        use blaze_lir::{BlockKind, Builder, Flags, Full, Ty};
+                        let mut b = Builder::<_, Full>::new_in(64, scratch);
+                        let ret = [Param::of(Ty::I32)];
+                        let own = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32), Param::of(Ty::PTR)], &ret);
+                        let callee = b.sig(Conv::C, Variadic::No, &[], &ret);
+                        b.set_signature(own);
+                        let block = b.create_block(BlockKind::Normal);
+                        b.begin(block);
+                        let _argc = b.param(Ty::I32);
+                        let _argv = b.param(Ty::PTR);
+                        let target = b.reference(RefKind::Func, 0);
+                        let result = b.call(Flags::NONE, target, callee, &[]);
+                        b.ret(&[result]);
+                        let raw = b.finish_verified().map_err(|err| BootstrapError::Build(fmt_msg(
+                            format_args!("main status wrapper: {err:?}"), alloc,
+                        )))?;
+                        let (func, traps) = seen.prepare_edges(raw.verified(), &[], "main status", bump, 1, |seen, _| {
+                            let key = seen.key(entry_instance, ground_tys.view(), alloc)?;
+                            seen.discover(&world.items, key, entry_instance, alloc)
+                        })?;
+                        seen.finish_local(functions, CompiledFn {
+                            symbol: Symbol(stable.0.0), display_name: "main status", export_c_name: None,
+                            func, traps, statics: &[], thread_locals: &[], vtables: &[], foreign: &[],
+                        });
+                    }
+                    MainStatus::Report(report) => loop {
+                        let sig = world.fn_sig_view(main).expect("resolved main signature");
+                        let report_sig = world.fn_sig_view(report).ok_or_else(|| BootstrapError::Front(fmt_msg(
+                            format_args!("missing Termination::report signature"), alloc,
+                        )))?;
+                        let pre_eval = Map::new(MapOpts { hasher: FixedState, alloc: scratch, capacity: Some(0) });
+                        let adts = BodyBuildAdts::new(world, main, None, &pre_eval, scratch_bump);
+                        let mut subst = Subst { args: &[], ground: ground_tys, scratch };
+                        let result = blaze_build::build_test_report_shim(
+                            main, &sig, report, &report_sig, &mut subst, &adts, scratch,
+                        );
+                        if let Some(owner) = world.unchecked_owner(&result) {
+                            batch.invalidate();
+                            world.ensure_body_checked(owner, ground_tys, layouts, codes)?;
+                            continue;
+                        }
+                        let body = result.map_err(|err| BootstrapError::Build(fmt_msg(
+                            format_args!("main Termination::report wrapper: {err:?}"), alloc,
+                        )))?;
+                        let built = adts.finish(body);
+                        seen.finish_fn(world, ground_tys, seen_statics, functions, &built, "main status", None)?;
+                        break;
+                    },
+                }
+                continue;
+            }
+
             // Only the FIFO head may publish IDs, names, edges or diagnostics.
             // A failed worker left its overlay private. Retry on the coordinator.
             // First checks can publish opaque types and run CTFE. Settle only
@@ -8947,11 +9411,10 @@ fn walk<'a>(
                         let info = &world.items[&instance.item];
                         let sig = &world.fn_sigs[&instance.item];
                         let name = info.name.unwrap_or("<anon>");
-                        let explicit = match &sig.symbol {
-                            Ok(symbol) => *symbol,
+                        export = match &sig.symbol {
+                            Ok(symbol) => symbol.map(|name| name.raw),
                             Err(why) => return Err(BootstrapError::Front(Text::from_str_in(why.as_str(), alloc))),
                         };
-                        export = explicit.or(sig.no_mangle.then_some(name));
                         *display_names.entry(instance.item).or_insert_with(|| {
                             let krate = names.krate(info.krate).name;
                             bump.alloc_str(fmt_msg(format_args!("{krate}::{name}"), scratch).as_str())
@@ -9252,7 +9715,7 @@ fn walk<'a>(
 
             let fn_name = info.name.unwrap_or("<anon>");
             let explicit = match &fn_sig_owned.symbol {
-                Ok(symbol) => *symbol,
+                Ok(symbol) => symbol.map(|name| name.raw),
                 Err(why) => return Err(BootstrapError::Front(Text::from_str_in(why.as_str(), alloc))),
             };
             if fn_sig_owned.header.abi == blaze_typeck::Abi::LlvmIntrinsic {
@@ -9284,7 +9747,7 @@ fn walk<'a>(
                 with alloc = seen.storage { seen.bindings.push(Binding::Foreign(explicit.unwrap_or(fn_name))); }
                 continue;
             }
-            let export_c_name = explicit.or(fn_sig_owned.no_mangle.then_some(fn_name));
+            let export_c_name = explicit;
 
             // Check body once (cached across all monomorphizations of this generic function).
             world.ensure_body_checked(instance.item, ground_tys, layouts, codes)?;
@@ -9337,14 +9800,10 @@ fn walk<'a>(
                 }
                 // An impl's opaque return can first become reachable while
                 // grounding its caller, before the call has been enqueued.
-                if let Err(BuildError::OpaqueOwnerUnchecked { owner, .. }
-                    | BuildError::CoroutineOwnerUnchecked { owner, .. }) = &result {
-                    if world.checked_bodies.get(owner).is_none()
-                        && world.fn_sigs.get(owner).is_some_and(|sig| sig.has_body) {
-                        batch.invalidate();
-                        world.ensure_body_checked(*owner, ground_tys, layouts, codes)?;
-                        continue;
-                    }
+                if let Some(owner) = world.unchecked_owner(&result) {
+                    batch.invalidate();
+                    world.ensure_body_checked(owner, ground_tys, layouts, codes)?;
+                    continue;
                 }
                 let body = result.map_err(|err| {
                     if let BuildError::NoLangFn { name, .. } = &err {
@@ -9455,7 +9914,8 @@ fn walk<'a>(
 
     // Emit every sub-allocation (`Local(n > 0)`) as its own `Space::Static` datum so pointers
     // inside `&str` / `&[T]` statics resolve to their real backing bytes.
-    for &(st_item, rkey, root_symbol) in static_records.iter() {
+    for (index, &(st_item, root_symbol, export_c_name)) in seen_statics.definitions.iter().enumerate() {
+        let rkey = static_records[index];
         let Some(rec) = world.const_store.records.get(&rkey) else {
             return Err(BootstrapError::Front(fmt_msg(
                 format_args!("missing evaluated record for static {:032x}", st_item.0),
@@ -9533,6 +9993,7 @@ fn walk<'a>(
                 space: if alloc_idx == 0 { root_space } else { Space::Static },
                 item: st_item,
                 symbol: sub_symbols[alloc_idx],
+                export_c_name: if alloc_idx == 0 { export_c_name } else { None },
                 bytes,
                 align,
                 mutable,
@@ -9591,6 +10052,18 @@ fn resolve_callee(
         })?;
         return Ok(Instance { item: *handler, args: List::EMPTY });
     }
+    if world.items.get(&callee.item).is_some_and(|info| info.foreign_abi.is_some()) {
+        let sig = world.fn_sigs.get(&callee.item).ok_or(BuildError::MissingRecord { item: callee.item })?;
+        // Failed attributes have their original diagnostic at the import sink.
+        if let Ok(Some(name)) = &sig.symbol {
+            if let Some(&item) = world.exports.get(&name.symbol) {
+                if world.statics.get(&item).is_some() {
+                    return Err(BuildError::Malformed { what: "foreign function names an exported static" });
+                }
+                return Ok(Instance { item, args: List::EMPTY });
+            }
+        }
+    }
     let Some(parent) = world.buckets.assoc_parents.get(&callee.item) else {
         return Ok(callee);
     };
@@ -9627,11 +10100,11 @@ fn resolve_callee(
     }
 }
 
-/// A foreign static names storage supplied by the loader. Only Rust definitions
-/// enter the initializer queue, whether reached from code or another datum.
+/// Bind foreign aliases to local exports before asking the loader for storage.
+/// Only definitions enter the initializer queue, including through data edges.
 struct ReachedStatics<'s, 'a> {
     names: Map<ItemKey, Named<'a>, FixedState, Alloc<'a>>,
-    definitions: Buffer<'s, (ItemKey, Symbol)>,
+    definitions: Buffer<'s, (ItemKey, Symbol, Option<&'a str>)>,
 }
 
 impl<'s, 'a> ReachedStatics<'s, 'a> {
@@ -9647,27 +10120,39 @@ impl<'s, 'a> ReachedStatics<'s, 'a> {
         let missing = || BootstrapError::Build(fmt_msg(format_args!("missing static declaration {item:?}"), alloc));
         let info = world.items.get(&item).ok_or_else(missing)?;
         let facts = world.statics.get(&item).ok_or_else(missing)?;
+        let sig = world.fn_sigs.get(&item).ok_or_else(missing)?;
+        let explicit = match &sig.symbol {
+            Ok(name) => *name,
+            Err(why) => return Err(BootstrapError::Front(Text::from_str_in(why.as_str(), alloc))),
+        };
         let target = if info.foreign_abi.is_some() {
             if facts.thread_local {
                 return Err(BootstrapError::Build(fmt_msg(
                     format_args!("foreign thread-local static {:?} is unsupported", info.name), alloc,
                 )));
             }
-            let sig = world.fn_sigs.get(&item).ok_or_else(missing)?;
-            let name = match &sig.symbol {
-                Ok(Some(name)) => *name,
-                Ok(None) => info.name.ok_or_else(missing)?,
-                Err(why) => return Err(BootstrapError::Front(Text::from_str_in(why.as_str(), alloc))),
-            };
-            if facts.extern_weak { Named::WeakC(name) } else { Named::C(name) }
+            let link = explicit.ok_or_else(missing)?;
+            let name = link.raw;
+            if let Some(&owner) = world.exports.get(&link.symbol) {
+                let definition = world.statics.get(&owner).ok_or_else(|| BootstrapError::Build(fmt_msg(
+                    format_args!("foreign static {name:?} names an exported function"), alloc,
+                )))?;
+                if definition.thread_local {
+                    return Err(BootstrapError::Build(fmt_msg(
+                        format_args!("non-TLS declaration of thread-local static {name:?}"), alloc,
+                    )));
+                }
+                self.reach(world, owner, alloc)?;
+                self.names[&owner]
+            } else if facts.extern_weak { Named::WeakC(name) } else { Named::C(name) }
         } else {
             if facts.extern_weak {
                 return Err(BootstrapError::Build(fmt_msg(
                     format_args!("extern_weak requires a foreign static: {:?}", info.name), alloc,
                 )));
             }
-            let symbol = Symbol(item_symbol_id(item).0);
-            self.definitions.push((item, symbol));
+            let symbol = explicit.map_or_else(|| Symbol(item_symbol_id(item).0), |name| name.symbol);
+            self.definitions.push((item, symbol, explicit.map(|name| name.raw)));
             Named::Symbol(symbol)
         };
         self.names.insert(item, target);
@@ -10253,6 +10738,7 @@ impl<'s, 'a> Tables<'s, 'a> {
             item: table.principal,
             space: Space::Vtable,
             symbol: self.symbols[&table],
+            export_c_name: None,
             bytes,
             align: 8,
             mutable: false,

@@ -15,7 +15,7 @@ use blaze_unit_graph::{Ask, Scratch, Unit, UnitGraph, UnitId, UnitKind};
 use crate::error::{BootstrapError, fmt_msg};
 
 /// Scope derives syntax and implicit dependencies from the full pinned package edition.
-/// Only bootstrap-specific library cfgs and their keys need adjustment here.
+/// Validate script dependencies before joining captures and adjust library cfgs and keys.
 pub fn bootstrap_crates<'a>(
     graph: &'a UnitGraph<'_>,
     lock: &'a Lock<'_>,
@@ -25,6 +25,32 @@ pub fn bootstrap_crates<'a>(
     bump: Bump<'a>,
 ) -> Result<UnitCrates<'a>, BootstrapError<'a>> {
     let alloc = bump.alloc();
+    // DEP_* comes from the consumer's active normal dependencies, absent
+    // from the build-script unit's own build-dependency edges. Check the
+    // resolved graph before scope drops build-only units. Until the capture
+    // binds each producer's links name and target-specific output digest,
+    // accepting even a previously empty metadata set could hide a new key.
+    for consumer in graph.units.iter() {
+        if consumer.build_script.is_none() {
+            continue;
+        }
+        for dep in consumer.deps.iter() {
+            let producer = &graph.units[dep.unit.index()];
+            // A binary's edge to its own library supplies no DEP_*.
+            if producer.package == consumer.package {
+                continue;
+            }
+            if let Some(links) = producer.links.as_ref() {
+                return Err(BootstrapError::Units(fmt_msg(
+                    format_args!(
+                        "{} build.rs: bootstrap cannot verify DEP_* metadata from {} (links = \"{}\")",
+                        consumer.name.as_str(), producer.name.as_str(), links.as_str(),
+                    ),
+                    alloc,
+                )));
+            }
+        }
+    }
     let mut result = unit_crates(graph, lock, members, pinned, triple, alloc)
         .map_err(|err| BootstrapError::Units(fmt_msg(format_args!("{err}"), alloc)))?;
     for c in &mut result.crates[..result.toolchain] {
@@ -92,21 +118,27 @@ pub fn find_path_lock_id<'a>(
     }))
 }
 
-/// Narrow feature unification only when the manifest layout identifies one owner.
-/// Leave missing and ambiguous binaries to `select_target_bin` for diagnostics.
-pub fn unique_bin_owner<'w>(ws: &'w Units<'_>, bin: &str) -> Option<&'w str> {
+/// Resolve an unqualified --bin before unrelated members can unify features.
+pub fn unique_bin_owner<'w, 'a>(
+    ws: &'w Units<'_>, bin: &str, alloc: Alloc<'a>,
+) -> Result<&'w str, BootstrapError<'a>> {
     let mut owner: Option<&'w str> = None;
     for member in ws.members.iter() {
         for target in member.bins.iter() {
             if target.name.as_str() == bin {
-                if owner.is_some() {
-                    return None;
+                if let Some(first) = owner {
+                    return Err(BootstrapError::NoBinary(fmt_msg(
+                        format_args!("binary `{bin}` belongs to both `{first}` and `{}`, pass -p <package>",
+                            member.name.as_str()), alloc,
+                    )));
                 }
                 owner = Some(member.name.as_str());
             }
         }
     }
-    owner
+    owner.ok_or_else(|| BootstrapError::NoBinary(fmt_msg(
+        format_args!("no workspace member owns binary `{bin}`"), alloc,
+    )))
 }
 
 /// Builds the [`Ask`] selecting root packages for `blaze-unit-graph::Resolution`.
@@ -323,6 +355,7 @@ pub fn bin_name_of<'g>(graph: &'g UnitGraph<'_>, unit: UnitId) -> Option<&'g str
 /// Formats the topological unit closure for `--print-closure`.
 pub fn format_closure<'a>(
     graph: &UnitGraph<'_>,
+    lock: &Lock<'_>,
     topo: &[UnitId],
     selected_bin: Option<UnitId>,
     triple: &str,
@@ -355,6 +388,17 @@ pub fn format_closure<'a>(
             None => write!(out, "{}", unit.edition.syntax).expect("formatting into Text cannot fail"),
         }
         write!(out, ", root={})", unit.root.as_str()).expect("formatting into Text cannot fail");
+        if let Some(script) = unit.build_script {
+            let effective = if unit.for_host { crate::target::TargetSpec::host_default().triple() } else { triple };
+            let path = script_directory(unit, &graph.units[script.index()], lock, effective, alloc);
+            write!(out, " build-script={path}/output").expect("formatting into Text cannot fail");
+            // The closure probe precedes toolchain loading. A member macro's
+            // dependency can also be instantiated on the WASI side.
+            if unit.for_host {
+                let wasm = script_directory(unit, &graph.units[script.index()], lock, blaze_scope::units::MACRO_TARGET, alloc);
+                write!(out, " macro-build-script={wasm}/output").expect("formatting into Text cannot fail");
+            }
+        }
         if !unit.deps.is_empty() {
             out.push_str(" -> [");
             for (di, dep) in unit.deps.iter().enumerate() {
@@ -418,13 +462,12 @@ pub struct StageEnvTable<'a> {
 }
 
 pub struct ExtraCrateEnvs<'a> {
-    pub cli_indices: &'a [usize],
-    pub vars: &'a [(&'a str, &'a str)],
+    pub by_crate: &'a [&'a [(&'a str, &'a str)]],
 }
 
 impl<'a> ExtraCrateEnvs<'a> {
     pub fn lookup(&self, krate: usize, name: &str) -> Option<&'a str> {
-        for &(key, value) in self.vars_of(krate) {
+        for &(key, value) in self.vars_of(krate).iter().rev() {
             if key == name {
                 return Some(value);
             }
@@ -433,8 +476,98 @@ impl<'a> ExtraCrateEnvs<'a> {
     }
 
     pub fn vars_of(&self, krate: usize) -> &[(&'a str, &'a str)] {
-        if self.cli_indices.contains(&krate) { self.vars } else { &[] }
+        self.by_crate[krate]
     }
+}
+
+/// Locator only. The required digest beside output binds the actual contents.
+/// Library and binaries share the same capture, independent of UnitId numbering.
+pub fn script_directory<'a>(
+    unit: &Unit<'_>, script: &Unit<'_>, lock: &Lock<'_>, triple: &str, alloc: Alloc<'a>,
+) -> Text<'a> {
+    let mut key = blaze_ids::Hasher::new("blaze-bootstrap script locator 2");
+    key.part(triple.as_bytes()).part(crate::target::TargetSpec::host_default().triple().as_bytes());
+    key.part(&[u8::from(unit.for_host)]);
+    key.part(unit.name.as_bytes()).part(unit.version.as_bytes());
+    key.part(lock.package(unit.package).source_text.as_bytes()).part(script.root.as_bytes());
+    for feature in script.features.iter() {
+        key.part(feature.as_bytes());
+    }
+    fmt_msg(format_args!("build/{}", blaze_hex::Hex(&key.finish().0)), alloc)
+}
+
+/// Virtual child of each package, visible through scope's normal include resolver.
+pub const OUT_MOUNT: &str = ".blaze-out";
+
+/// Stage 0 has no build-script runner or native archive linker. Consume
+/// precomputed Cargo instructions, refusing anything we cannot apply.
+pub fn join_script<'a>(
+    krate: &mut blaze_scope::units::UnitCrate<'a>, output: &'a str,
+    capture: blaze_ids::ContentId, target: Option<crate::target::TargetSpec>, bump: Bump<'a>,
+) -> Result<&'a [(&'a str, &'a str)], BootstrapError<'a>> {
+    use crate::target::TargetSpec;
+    let alloc = bump.alloc();
+    let mut vars: Buffer<'a, (&'a str, &'a str)> = Buffer::new_in(alloc);
+    let out = fmt_msg(format_args!("{}/{OUT_MOUNT}", krate.seen), alloc);
+    // Match CrateEnv::joined. Later rustc-env pairs can override OUT_DIR,
+    // but the verified generated files stay mounted under the package root.
+    vars.push(("OUT_DIR", bump.alloc_str(out.as_str())));
+    for (i, line) in output.lines().enumerate() {
+        let Some(directive) = line.strip_prefix("cargo::").or_else(|| line.strip_prefix("cargo:")) else {
+            continue;
+        };
+        let invalid = |why: &str| BootstrapError::Units(fmt_msg(
+            format_args!("{} build.rs output line {}: {why}: {directive}", krate.name, i + 1), alloc,
+        ));
+        let (kind, value) = directive.split_once('=').ok_or_else(|| invalid("missing '='"))?;
+        match kind {
+            "rustc-env" => {
+                let (name, val) = value.split_once('=').ok_or_else(|| invalid("expected NAME=value"))?;
+                if name.is_empty() || value.contains('\0') {
+                    return Err(invalid("invalid environment assignment"));
+                }
+                vars.push((name, val));
+            }
+            "rustc-cfg" => {
+                let (name, val) = blaze_manifest::rustflags::cfg_spec(value, alloc)
+                    .map_err(|_| invalid("invalid cfg atom"))?;
+                let value: Option<&'a str> = match val {
+                    Some(v) => Some(bump.alloc_str(v.as_str())),
+                    None => None,
+                };
+                let atom: (&'a str, Option<&'a str>) = (bump.alloc_str(name.as_str()), value);
+                if !krate.cfg.contains(&atom) {
+                    krate.cfg.push(atom);
+                }
+            }
+            // Capture validation covers reruns. bootstrap_crates rejects
+            // consumers of links metadata before any outputs are joined.
+            "rerun-if-changed" | "rerun-if-env-changed" | "metadata" | "rustc-check-cfg" => {}
+            "rustc-link-lib" => {
+                // The native exporter already loads these libraries for every
+                // image. Other libraries need native inputs unavailable here.
+                let lib = value.strip_prefix("dylib=").unwrap_or(value);
+                let loaded = match target {
+                    Some(TargetSpec::MacosArm64) => matches!(lib, "System" | "c" | "m" | "pthread"),
+                    // blaze-native/src/libraries.rs LINUX, restricted to the
+                    // three base sonames loaded by blaze-export without native.
+                    Some(TargetSpec::LinuxArm64 | TargetSpec::LinuxX86_64) => {
+                        matches!(lib, "c" | "pthread" | "dl" | "rt" | "util" | "m" | "gcc_s")
+                    }
+                    None => false,
+                };
+                if !loaded {
+                    return Err(invalid("native library unavailable to bootstrap"));
+                }
+            }
+            _unsupported => return Err(invalid("unsupported build directive")),
+        }
+    }
+    krate.cfg.sort_unstable();
+    let mut key = blaze_ids::Hasher::new("blaze-bootstrap script outputs 2");
+    key.id(&krate.key.0).part(out.as_bytes()).id(&capture);
+    krate.key = blaze_id::CrateItemKey(key.finish());
+    Ok(bump.alloc_slice_copy(vars.as_slice()))
 }
 
 // The CLI's dependency-free build script and the offline bootstrap have

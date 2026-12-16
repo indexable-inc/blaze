@@ -12,11 +12,13 @@ use blaze_own::{Alloc, Bump};
 use crate::guarded::{Buffer, Text};
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_scope::crate_roots::Copied;
+use blaze_scope::body_macros::{BodyScoped, Scoped};
 use blaze_scope::resolve::{At, CrateNames, Found, Names, SourceFile, SourceTexts, resolve_crates};
 use blaze_scope::task::{Loc, Member, Par};
 use blaze_scope::units::{Origin, UnitCrates};
 use blaze_surface::{PathKind, ScopeError, Site};
 use blaze_unit_graph::UnitId;
+use blaze_zir::body::by_name::{MacroNames, NoMacro, PathAt, Resolved};
 
 use crate::error::{BootstrapError, fmt_msg};
 use crate::graph::ExtraCrateEnvs;
@@ -144,7 +146,93 @@ impl<'a> BodyLocations<'a> {
     }
 }
 
-/// Body macros read the same unit environment, source tree and cfg as item expansion.
+/// Two representations of the same textual cut. Scope's cells/write.rs
+/// records a mark for each outer block using the same textual_cuts query
+/// that supplies HeldBody::cut in a separate body solve.
+pub(crate) enum OwnerScope<'d, 'p: 'd> {
+    Held(BodyScoped<'d, 'p>),
+    Head(Scoped<'d, 'p>),
+}
+
+impl<'d, 'p: 'd> MacroNames<'d> for OwnerScope<'d, 'p> {
+    fn resolve<'a>(
+        &self, path: &str, at: PathAt, kind: blaze_expand::ProcKind, alloc: Alloc<'a>,
+    ) -> Result<Resolved<'d, 'a>, NoMacro<'a>> where 'd: 'a {
+        match self {
+            Self::Held(body) => body.resolve(path, at, kind, alloc),
+            Self::Head(head) => head.resolve(path, at, kind, alloc),
+        }
+    }
+
+    fn local_site(&self) -> Option<blaze_expand::DefSite> {
+        match self {
+            Self::Held(body) => body.local_site(),
+            Self::Head(head) => head.local_site(),
+        }
+    }
+}
+
+pub(crate) fn held_scope<'d, 'p: 'd>(
+    scope: &Scoped<'d, 'p>,
+    owner: Option<ItemKey>,
+) -> Result<Option<OwnerScope<'d, 'p>>, blaze_scope::names::PathError> {
+    use blaze_scope::names::{PathError, Unheld, Why};
+    let Some(key) = owner else { return Ok(None) };
+    let missing = PathError {
+        module: scope.module, at: 0, why: Why::NotRead { module: key, layer: Unheld::Step },
+    };
+    let krate = scope.names.crate_of(key).ok_or(missing)?;
+    let c = scope.names.krate(krate);
+    if let Ok(i) = c.bodies.binary_search_by_key(&key, |body| body.src.key) {
+        let body = &c.bodies[i];
+        if body.src.module != scope.module {
+            // An inner block has its own bindings. Never lose a missing cut
+            // by switching to an unrelated or unmarked module.
+            if body.cut.is_none() || !c.chains.get(&scope.module)
+                .is_some_and(|chain| chain.contains(&body.src.module))
+            {
+                return Err(missing);
+            }
+            return Ok(None);
+        }
+        let scoped = Scoped { names: scope.names, module: scope.module, prepared: scope.prepared };
+        return scoped.for_body(key).map(|held| Some(OwnerScope::Held(held)));
+    }
+    // Bootstrap keeps block modules for local items and impls. Braced calls
+    // already enter their block via BodyScopes. Unbraced calls (including
+    // signature macros) must likewise enter the owner's synthetic head.
+    // The lexical walk refuses an anonymous child without its parent mark.
+    let module = blaze_scope::blocks::head_call_module(c.key, key);
+    let Some(head) = c.made.get(&module) else { return Ok(None) };
+    if !head.origin.is_block() {
+        return Err(missing);
+    }
+    if head.chain.get(1) != Some(&scope.module) {
+        return Ok(None);
+    }
+    Ok(Some(OwnerScope::Head(Scoped { names: scope.names, module, prepared: scope.prepared })))
+}
+
+/// Pair each path segment with its actual module, including named modules
+/// whose spellings happen to coincide with the block renderer's.
+pub(crate) fn named_module_parts(
+    names: &CrateNames<'_>,
+    module: ItemKey,
+    mut emit: impl FnMut(&str),
+) -> Option<()> {
+    let mut parts = names.path_of(module)?.split("::");
+    for key in names.chains.get(&module)?.iter().rev() {
+        let part = parts.next()?;
+        if !names.made.get(key).is_some_and(|made| made.origin.is_block()) {
+            emit(part);
+        }
+    }
+    if parts.next().is_some() { return None; }
+    Some(())
+}
+
+/// Body macros share item expansion's source tree and cfg, and apply captured
+/// OUT_DIR and rustc-env overrides on top of the base item environment.
 pub(crate) struct BodyHost<'s, 'a> {
     sources: &'s dyn SourceTexts<'a>,
     extra_envs: &'s ExtraCrateEnvs<'a>,
@@ -189,64 +277,19 @@ impl<'s, 'a> BodyHost<'s, 'a> {
         self.names.files.get(loc.file as usize).copied()
     }
 
-    fn synthetic_block(&self, key: ItemKey, name: &str) -> Option<bool> {
-        if !blaze_scope::blocks::is_block_module(name) {
-            return Some(false);
-        }
-        let Some(module) = self.names.made.get(&key) else { return Some(false) };
-        let (At::Expansion(call), Some(index)) = (module.at, module.item) else {
-            return Some(false);
-        };
-        let (text, outline) = self.names.outline_at(module.at)?;
-        let item = outline.item(index);
-        if self.names.tables.calls.contains_key(&call) {
-            // A statement expansion tags its wrappers with the writing call's key.
-            let Some((_, suffix)) = name.rsplit_once('_') else { return Some(false) };
-            let Ok(ordinal) = suffix.parse::<u32>() else { return Some(false) };
-            let expected = blaze_scope::expanded_blocks::expansion_block_name(call, ordinal, self.alloc);
-            if name != expected.as_str() {
-                return Some(false);
-            }
-        } else if item.parent.is_none() {
-            // A body fragment has only synthetic modules at its top level.
-            return Some(true);
-        }
-        // make_modules gives a block its parent's path_dir. A copied inline
-        // module adds its own directory unless an explicit path overrides it.
-        let parent = module.info.parent?;
-        let path_dir = match self.names.made.get(&parent) {
-            Some(made) => made.path_dir,
-            None => self.names.tree.modules[*self.names.tree.by_key.get(&parent)?].path_dir.as_str(),
-        };
-        if module.dir != path_dir {
-            return Some(false);
-        }
-        let attrs = blaze_scope::task::item_attrs(&self.names.cfg, outline, item, text, self.alloc);
-        Some(attrs.path.is_none() && attrs.path_call.is_none())
-    }
-
     fn written_module_path(&self) -> Option<&str> {
-        let path = self.names.path_of(self.module)?;
-        if !path.contains(blaze_scope::blocks::BLOCK_MODULE) {
-            return Some(path);
+        if self.names.tree.by_key.get(&self.module).is_some() {
+            return self.names.path_of(self.module);
         }
         let shown = self.module_path.get_or_init(|| {
-            let chain = self.names.chains.get(&self.module)?;
-            let mut parts = path.split("::");
-            let mut out = Text::from_str_in(parts.next()?, self.alloc);
-            for &key in chain.iter().rev().skip(1) {
-                let name = parts.next()?;
-                if !self.synthetic_block(key, name)? {
-                    out.push_str("::");
-                    out.push_str(name);
-                }
-            }
-            if parts.next().is_some() {
-                return None;
-            }
+            let mut out = Text::new_in(self.alloc);
+            named_module_parts(self.names, self.module, |part| {
+                if !out.as_str().is_empty() { out.push_str("::"); }
+                out.push_str(part);
+            })?;
             Some(out)
         });
-        Some(shown.as_ref().map(Text::as_str).unwrap_or(path))
+        shown.as_ref().map(Text::as_str)
     }
 
     fn resolve_place(&self, what: PlaceOf, call: Option<u32>) -> Result<Place<'_>, HostError> {
@@ -283,8 +326,10 @@ fn refused(ask: HostAsk) -> HostError {
 impl ExpandCx for BodyHost<'_, '_> {
     fn env(&self, name: &str) -> Result<Option<&str>, HostError> {
         let env = self.sources.crate_env(self.krate).ok_or(refused(HostAsk::Env))?;
-        let value: Option<&str> = env.get(name).map_err(|_| refused(HostAsk::Env))?
-            .or_else(|| self.extra_envs.lookup(self.krate, name));
+        if let Some(value) = self.extra_envs.lookup(self.krate, name) {
+            return Ok(Some(value));
+        }
+        let value = env.get(name).map_err(|_| refused(HostAsk::Env))?;
         // Pinned std asks for this target fact through its build environment.
         if value.is_none() && name == "STD_ENV_ARCH" && self.names.name == "std" {
             return Ok(self.names.cfg.atoms().iter().find_map(|&(k, v)| {
@@ -490,6 +535,9 @@ fn format_scope_error(
         ScopeError::Ambiguous { ns, name, kind, .. } => writeln!(out, ": ambiguous {ns:?} `{name}` ({kind:?})"),
         ScopeError::Inconsistent { ns, name, .. } => writeln!(out, ": inconsistent {ns:?} resolution for `{name}`"),
         ScopeError::RecursionLimit { .. } => writeln!(out, ": macro recursion limit exceeded"),
+        ScopeError::Refused { why: blaze_surface::RefusedWhy::BuildScriptOutputs, .. } => {
+            writeln!(out, ": item macro expansion cannot read OUT_DIR in bootstrap. Captured build-script variables are available only during body expansion.")
+        }
         ScopeError::Refused { call, name, why } => {
             use blaze_scope::resolve::{ExpandNote, NamesNote};
             let failure = c.notes.iter().find_map(|note: &NamesNote<'_>| match note {
