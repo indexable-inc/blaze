@@ -92,8 +92,9 @@ pub struct ConnId(pub u64);
 /// What every request of a [`Client`] shares.
 #[derive(Clone, Debug)]
 pub struct Config<'a> {
-    /// The TLS of every `https` connection: its roots, versions and crypto. No ALPN is asked
-    /// for: this client speaks HTTP/1.1 only.
+    /// HTTPS over TCP offers `http/1.1` and accepts that selection or omitted ALPN.
+    /// Any other selection fails. QUIC requires ALPN and reports `0x0178` if no
+    /// protocol is negotiated (RFC 9001 §8.1).
     pub tls: Tls,
     pub user_agent: &'a str,
     /// How long a connection or a transfer may go without a byte, cargo's `http.timeout`.
@@ -1107,7 +1108,12 @@ impl<'a> Client<'a> {
             }
         }
         let bytes = after.as_deref().unwrap_or(bytes);
+        let handshaking = conn.session.handshaking();
         if bytes.is_empty() {
+            if handshaking {
+                let why = IoWhy::Tls(TlsError::Tls(blaze_tls::TlsError::ConnectionClosed));
+                return self.conn_failed(id, Step::Tls, why);
+            }
             // A transport EOF cannot authenticate the end of a close-delimited TLS
             // response. A clean close_notify arrives through Session::received below.
             if matches!(conn.session, Session::Tls(_)) && matches!(conn.work, Work::Body { .. }) {
@@ -1120,7 +1126,7 @@ impl<'a> Client<'a> {
             match conn.session.received(bytes, &mut conn.plain) {
                 Ok(closed) => conn.eof |= closed,
                 Err(why) => {
-                    let step = if conn.session.handshaking() {
+                    let step = if handshaking {
                         Step::Tls
                     } else {
                         match conn.work {

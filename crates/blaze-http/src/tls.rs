@@ -14,6 +14,8 @@ use blaze_tls::{ClientEntropy, RECORD_HEADER_LEN, ServerName, TlsClientConfig, T
 
 use crate::roots::RootCertStore;
 
+pub(crate) const HTTP_11: &[u8] = b"http/1.1";
+
 pub(crate) struct TlsInner {
     pub(crate) roots: RootCertStore,
     pub(crate) client: TlsClientConfig,
@@ -227,6 +229,15 @@ impl<'a> Session<'a> {
             input = &input[taken..];
             loop {
                 let state = conn.process_new_packets(&tls.0.roots)?;
+                // Check before exposing any coalesced plaintext or letting outgoing
+                // release the queued request after Finished.
+                if conn.is_handshaking() {
+                    if state.peer_has_closed() {
+                        return Err(blaze_tls::TlsError::ConnectionClosed.into());
+                    }
+                } else if matches!(conn.negotiated_alpn(), Some(proto) if proto != HTTP_11) {
+                    return Err(blaze_tls::TlsError::Handshake(blaze_tls::HandshakeError::InvalidAlpn).into());
+                }
                 let ready = state.plaintext_bytes_to_read();
                 if ready > 0 {
                     let at = plain.len();

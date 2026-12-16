@@ -457,6 +457,22 @@ fn a_datagram_crosses_with_its_session() {
 }
 
 #[test]
+fn clean_connection_close_before_connect_answer_fails_the_session() {
+    let mut pair = Pair::new();
+    let client = pair.client.connect(SERVER, URL, &[]).unwrap();
+    pair.settle();
+    assert!(pair.server_events.iter().any(|it| matches!(it, Event::SessionRequest { .. })));
+    pair.server.close_all(0, "");
+    pair.set(pair.now);
+    pair.settle();
+    assert!(pair.client_events.iter().any(|it| matches!(
+        it,
+        Event::SessionClosed { session, closed: Closed::Failed(error) }
+            if *session == client && error.step == Step::Connect
+    )), "{:?}", pair.client_events);
+}
+
+#[test]
 fn a_refused_session_ends_with_its_status() {
     let mut pair = Pair::new();
     let client = pair.client.connect(SERVER, "https://localhost:4433/elsewhere", &[]).unwrap();

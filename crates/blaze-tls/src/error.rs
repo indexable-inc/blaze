@@ -365,6 +365,16 @@ pub enum HandshakeError {
     BufferTooSmall,
 }
 
+impl HandshakeError {
+    /// QUIC requires a transport protocol violation at a CRYPTO level boundary (§4.1.3).
+    pub const QUIC_TRAILING_CRYPTO: Self =
+        Self::MalformedMessage("trailing CRYPTO bytes at level change");
+
+    /// QUIC tickets must use the early-data sentinel (RFC 9001 §4.6.1).
+    pub const QUIC_INVALID_EARLY_DATA_SIZE: Self =
+        Self::MalformedMessage("QUIC NST max_early_data_size != 0xffffffff");
+}
+
 impl fmt::Display for HandshakeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {

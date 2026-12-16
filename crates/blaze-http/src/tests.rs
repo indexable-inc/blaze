@@ -89,8 +89,8 @@ fn sent(client: &mut Client<'static>, conn: ConnId) -> Vec<u8, A> {
     panic!("the client kept sending on {conn:?}");
 }
 
-/// Starts `request` as `id` on a new plain connection, connected and its request sent: the
-/// connection, and the request as written.
+/// Starts `request` as `id` and returns the connection and first flight (the request
+/// for plain HTTP or the ClientHello for HTTPS).
 fn open(client: &mut Client<'static>, id: u64, request: Request<'static>) -> (ConnId, Vec<u8, A>) {
     client.request(RequestId(id), request).unwrap();
     let Some(Io::Connect { conn, .. }) = client.next_io() else { panic!("no connect asked") };
@@ -608,7 +608,7 @@ fn a_slow_asker_holds_the_transfer_back() {
     assert!(matches!(got.last(), Some(Event::Done { .. })), "{got:?}");
 }
 
-/// The answer's events, and what the server read, for `url` asked of an in-memory rustls server
+/// The answer's events, and what the server read, for `url` asked of an in-memory TLS server
 /// holding a self-signed certificate for `localhost` that the client trusts as its one root.
 fn tls_exchange(url: &str) -> (Vec<Event<'static>, A>, Vec<u8, A>) {
     tls_exchange_trusting(url, true)
@@ -623,11 +623,24 @@ fn throwaway_root() -> (std::vec::Vec<u8>, std::vec::Vec<u8>) {
 /// [`tls_exchange`], the client's one root given as DER ([`crate::roots::with_der`]): the
 /// server's own when `trusted`, else another throwaway root.
 fn tls_exchange_trusting(url: &str, trusted: bool) -> (Vec<Event<'static>, A>, Vec<u8, A>) {
+    tls_response(url, trusted, true, None)
+}
+
+/// `close` selects a close-delimited answer with a TLS close_notify or a raw EOF.
+fn tls_response(
+    url: &str,
+    trusted: bool,
+    negotiate: bool,
+    close: Option<bool>,
+) -> (Vec<Event<'static>, A>, Vec<u8, A>) {
     let (key, der) = throwaway_root();
     let other = throwaway_root().1;
     let root: &[u8] = if trusted { &der } else { &other };
     let mut client = Client::new(config(crate::roots::with_der([root].into_iter()).unwrap()));
-    let server_cfg = blaze_tls::TlsServerConfig::new(&der, &key).unwrap();
+    let mut server_cfg = blaze_tls::TlsServerConfig::new(&der, &key).unwrap();
+    if negotiate {
+        assert!(server_cfg.alpn.push(b"http/1.1"));
+    }
     let mut server =
         blaze_tls::TlsServerConnection::new(&server_cfg, blaze_tls::ServerEntropy::from_seed([0x6b; 64]));
 
@@ -659,9 +672,16 @@ fn tls_exchange_trusting(url: &str, trusted: bool) -> (Vec<Event<'static>, A>, V
             asked.extend_from_slice(&plain[..n]);
         }
         if !answered && asked.windows(4).any(|it| it == b"\r\n\r\n") {
-            let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret";
+            let resp: &[u8] = if close.is_some() {
+                b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nsecret"
+            } else {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret"
+            };
             let w = server.write_plaintext(resp).unwrap();
             assert_eq!(w, resp.len());
+            if close == Some(true) {
+                server.send_close_notify().unwrap();
+            }
             answered = true;
         }
         let mut out = std::vec::Vec::new();
@@ -673,6 +693,9 @@ fn tls_exchange_trusting(url: &str, trusted: bool) -> (Vec<Event<'static>, A>, V
         }
         if !out.is_empty() {
             client.received(conn, &out);
+            if answered && close == Some(false) {
+                client.received(conn, &[]);
+            }
         }
         got.extend(events(&mut client));
         if got.iter().any(Event::ends) {
@@ -680,6 +703,50 @@ fn tls_exchange_trusting(url: &str, trusted: bool) -> (Vec<Event<'static>, A>, V
         }
     }
     panic!("no end after 64 rounds: {got:?}");
+}
+
+#[test]
+fn https_accepts_omitted_alpn() {
+    let (got, asked) = tls_response("https://localhost/secret", true, false, None);
+    assert!(asked.starts_with(b"GET /secret HTTP/1.1\r\n"));
+    assert_answer(&got, 200, b"secret");
+}
+
+#[test]
+fn h2_only_server_rejects_client_hello_before_http11_request() {
+    let (key, der) = throwaway_root();
+    let mut server_cfg = blaze_tls::TlsServerConfig::new(&der, &key).unwrap();
+    assert!(server_cfg.alpn.push(b"h2"));
+    let mut server =
+        blaze_tls::TlsServerConnection::new(&server_cfg, blaze_tls::ServerEntropy::from_seed([0x6b; 64]));
+    let tls = crate::roots::with_der([der.as_slice()].into_iter()).unwrap();
+    let mut client = Client::new(config(tls));
+    let (conn, flight) = open(&mut client, 1, get("https://localhost/secret"));
+    // The server stops at the rejected ClientHello. Check for trailing records here.
+    let len = usize::from(u16::from_be_bytes([flight[3], flight[4]]));
+    assert_eq!(flight.len(), blaze_tls::RECORD_HEADER_LEN + len);
+    assert_eq!(server.read_tls(&flight).unwrap(), flight.len());
+    assert!(matches!(
+        server.process_new_packets(),
+        Err(blaze_tls::TlsError::AlertReceived {
+            level: 2,
+            description: blaze_tls::AlertDescription::NoApplicationProtocol,
+        })
+    ));
+    assert_eq!(server.plaintext_bytes_available(), 0);
+    assert!(sent(&mut client, conn).is_empty());
+}
+
+#[test]
+fn close_delimited_https_requires_authenticated_eof() {
+    let (got, _) = tls_response("https://localhost/secret", true, true, Some(true));
+    assert_answer(&got, 200, b"secret");
+    let (got, _) = tls_response("https://localhost/secret", true, true, Some(false));
+    assert!(matches!(&failed(&got).kind, Kind::Io {
+        step: Step::Body,
+        why: IoWhy::Tls(crate::TlsError::Tls(blaze_tls::TlsError::ConnectionClosed)),
+        ..
+    }));
 }
 
 /// TLS through `blaze-tls`'s sans-IO connection: the handshake against an in-memory `blaze-tls`
@@ -1063,7 +1130,8 @@ fn tls_defaults_negotiate_x25519_mlkem768_and_256bit_cipher_suite() {
     roots.add_der(&der).unwrap();
 
     let client_cfg = crate::roots::with_roots(roots).unwrap();
-    let server_cfg = blaze_tls::TlsServerConfig::new(&der, &key).unwrap();
+    let mut server_cfg = blaze_tls::TlsServerConfig::new(&der, &key).unwrap();
+    assert!(server_cfg.alpn.push(b"http/1.1"));
 
     let mut client = new_test_tls_client(&client_cfg, "localhost");
     let mut server = blaze_tls::TlsServerConnection::new(
@@ -1072,6 +1140,7 @@ fn tls_defaults_negotiate_x25519_mlkem768_and_256bit_cipher_suite() {
     );
     drive_tls_handshake(&mut client, &client_cfg.0.roots, &mut server).unwrap();
 
+    assert_eq!(client.negotiated_alpn(), Some(&b"http/1.1"[..]));
     assert_eq!(client.protocol_version(), Some(blaze_tls::ProtocolVersion::Tls13));
     assert_eq!(client.negotiated_group(), Some(blaze_tls::NamedGroup::X25519MlKem768));
     assert_eq!(server.negotiated_group(), Some(blaze_tls::NamedGroup::X25519MlKem768));
@@ -1096,6 +1165,7 @@ fn post_quantum_required_refuses_classical_only_server() {
     let client_cfg =
         crate::roots::with_roots_policy(roots, crate::TlsPolicy::PostQuantumRequired).unwrap();
     let mut server_cfg = blaze_tls::TlsServerConfig::new(&der, &key).unwrap();
+    assert!(server_cfg.alpn.push(b"http/1.1"));
     server_cfg.policy = crate::TlsPolicy::ClassicalOnly;
 
     let mut client = new_test_tls_client(&client_cfg, "localhost");
@@ -1120,7 +1190,8 @@ fn blaze_client_and_blaze_server_negotiate_pq_256bit_tls13() {
     roots.add_der(&der).unwrap();
 
     let client_cfg = crate::roots::with_roots(roots).unwrap();
-    let server_cfg = blaze_tls::TlsServerConfig::new(&der, &key).unwrap();
+    let mut server_cfg = blaze_tls::TlsServerConfig::new(&der, &key).unwrap();
+    assert!(server_cfg.alpn.push(b"http/1.1"));
 
     let mut client = new_test_tls_client(&client_cfg, "localhost");
     let mut server = blaze_tls::TlsServerConnection::new(

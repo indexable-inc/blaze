@@ -497,7 +497,7 @@ pub(crate) fn parse_client_hello<'a>(
     let mut best_rank = groups.len();
     let mut has_signature_algorithms = false;
     let mut offered_sig_schemes = 0u8;
-    let mut client_alpn_bytes: Option<&'a [u8]> = None;
+    let mut negotiated_alpn: Option<&'a [u8]> = None;
     let mut sni: Option<&'a str> = None;
     let mut quic_transport_params: Option<&'a [u8]> = None;
     let mut has_early_data = false;
@@ -585,7 +585,22 @@ pub(crate) fn parse_client_hello<'a>(
                 let mut ar = Reader::new(ext_data);
                 let list = ar.read_vec_u16("ALPN list")?;
                 ar.expect_empty("ALPN trailing")?;
-                client_alpn_bytes = Some(list);
+                // Validate the entire list, even after a match or when TLS ALPN is disabled.
+                if list.is_empty() {
+                    return Err(HandshakeError::MalformedMessage("empty ALPN list").into());
+                }
+                let mut entries = Reader::new(list);
+                let mut rank = server_alpn.len();
+                while !entries.is_empty() {
+                    let offered = entries.read_vec_u8("ALPN entry")?;
+                    if offered.is_empty() {
+                        return Err(HandshakeError::MalformedMessage("empty ALPN entry").into());
+                    }
+                    if let Some(idx) = (0..rank).find(|&i| server_alpn.get(i) == Some(offered)) {
+                        negotiated_alpn = Some(offered);
+                        rank = idx;
+                    }
+                }
             }
             EXT_SERVER_NAME => {
                 let mut sr = Reader::new(ext_data);
@@ -699,37 +714,12 @@ pub(crate) fn parse_client_hello<'a>(
         return Err(HandshakeError::MissingExtension(EXT_PRE_SHARED_KEY).into());
     }
 
-    // Negotiate ALPN if server specifies ALPN protocols.
-    let negotiated_alpn = if !server_alpn.is_empty() {
-        let client_list = client_alpn_bytes.ok_or(TlsError::AlertReceived {
+    if !server_alpn.is_empty() && negotiated_alpn.is_none() {
+        return Err(TlsError::AlertReceived {
             level: 2,
             description: AlertDescription::NoApplicationProtocol,
-        })?;
-        let mut chosen: Option<&'a [u8]> = None;
-        for idx in 0..server_alpn.len() {
-            let Some(wanted) = server_alpn.get(idx) else { continue };
-            let mut ar = Reader::new(client_list);
-            while !ar.is_empty() {
-                let offered = ar.read_vec_u8("ALPN entry")?;
-                if offered == wanted {
-                    chosen = Some(offered);
-                    break;
-                }
-            }
-            if chosen.is_some() {
-                break;
-            }
-        }
-        let Some(proto) = chosen else {
-            return Err(TlsError::AlertReceived {
-                level: 2,
-                description: AlertDescription::NoApplicationProtocol,
-            });
-        };
-        Some(proto)
-    } else {
-        None
-    };
+        });
+    }
 
     let (group, peer_key_share) = chosen_group.ok_or(HandshakeError::UnsupportedGroup(0))?;
 

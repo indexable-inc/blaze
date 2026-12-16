@@ -56,7 +56,8 @@ pub use key_schedule::{
 pub use quic_keys::{
     MAX_QUIC_TRANSPORT_PARAMS_LEN, MAX_SERIALIZED_TICKET_LEN, QUIC_V1_INITIAL_SALT,
     QuicEncryptionLevel, QuicKeyPair, QuicPacketKeys, QuicTicketData, QuicTlsClient,
-    QuicTlsOutput, QuicTlsServer, derive_initial_keys, derive_initial_secrets, update_quic_secret,
+    QuicTlsOutput, QuicTlsServer, compute_quic_retry_integrity_tag, derive_initial_keys,
+    derive_initial_secrets, update_quic_secret, verify_quic_retry_integrity_tag,
 };
 pub use record::{
     AEAD_TAG_LEN, CipherSuite, ContentType, MAX_CIPHERTEXT_LEN, MAX_PLAINTEXT_LEN,

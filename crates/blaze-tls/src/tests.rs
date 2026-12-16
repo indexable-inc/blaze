@@ -2047,3 +2047,41 @@ mod handshake_validation {
         ));
     }
 }
+
+#[test]
+fn quic_v1_retry_integrity_rfc9001_appendix_a4() {
+    use crate::{compute_quic_retry_integrity_tag, verify_quic_retry_integrity_tag};
+
+    let mut odcid = decode_hex::<8>(b"8394c8f03e515708");
+    let mut packet = decode_hex::<20>(b"ff000000010008f067a5502a4262b5746f6b656e");
+    let tag = decode_hex::<16>(b"04a265ba2eff4d829058fb3f0f2496ba");
+    assert_eq!(compute_quic_retry_integrity_tag(&odcid, &packet), Some(tag));
+    assert!(verify_quic_retry_integrity_tag(&odcid, &packet, &tag));
+    for i in 0..tag.len() {
+        let mut altered = tag;
+        altered[i] ^= 1;
+        assert!(!verify_quic_retry_integrity_tag(&odcid, &packet, &altered));
+    }
+    assert!(!verify_quic_retry_integrity_tag(&odcid, &packet, &tag[..15]));
+    assert_eq!(compute_quic_retry_integrity_tag(&[0; 21], &packet), None);
+    assert!(!verify_quic_retry_integrity_tag(&[0; 21], &packet, &tag));
+    odcid[0] ^= 1;
+    assert!(!verify_quic_retry_integrity_tag(&odcid, &packet, &tag));
+    odcid[0] ^= 1;
+    packet[0] ^= 1; // Even the unused low bits are covered.
+    assert!(!verify_quic_retry_integrity_tag(&odcid, &packet, &tag));
+    packet[0] ^= 1;
+    packet[19] ^= 1;
+    assert!(!verify_quic_retry_integrity_tag(&odcid, &packet, &tag));
+}
+
+#[test]
+fn quic_v1_retry_integrity_input_bounds() {
+    use crate::compute_quic_retry_integrity_tag;
+
+    let packet = [0u8; 65_527 - crate::AEAD_TAG_LEN + 1];
+    let odcid = [0u8; 20];
+    assert!(compute_quic_retry_integrity_tag(&odcid, &packet[..1_500]).is_some());
+    assert!(compute_quic_retry_integrity_tag(&odcid, &packet[..packet.len() - 1]).is_some());
+    assert_eq!(compute_quic_retry_integrity_tag(&odcid, &packet), None);
+}

@@ -1,0 +1,47 @@
+{
+  "crate": "blaze-quic",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3957,
+  "fixed": [
+    {
+      "pr": 3913,
+      "lane": "H47",
+      "severity": "P0",
+      "summary": "Harden RFC 9000/9001/9002 QUIC packet-number bounds, anti-replay, reassembly, loss recovery, and CID/amplification checks",
+      "mechanism": "Enforced RFC 9000 Appendix A.3 packet-number boundaries and binary-searched bounded anti-replay, restricted state/activity/key updates to authenticated packets, hardened header/token/Retry/Initial-padding/amplification checks, added checked CRYPTO/STREAM reassembly with conflict detection, indexed RFC 9002 ACK/loss recovery with bounded PTO/idle timers, and enforced CID collision and fail-closed replay tracking.",
+      "files": [
+        "crates/blaze-quic/src/config.rs",
+        "crates/blaze-quic/src/conn.rs",
+        "crates/blaze-quic/src/endpoint.rs",
+        "crates/blaze-quic/src/tests.rs",
+        "crates/blaze-quic/src/types.rs",
+        "crates/blaze-quic/src/wire.rs"
+      ]
+    },
+    {
+      "pr": 3957,
+      "lane": "H79",
+      "severity": "P0",
+      "summary": "Wire real RFC 9001 §5.8 Retry Integrity Tag AEAD verification and close (blaze-tls, blaze-quic) seam invariants",
+      "mechanism": "Wired blaze_tls::verify_quic_retry_integrity_tag over the exact raw Retry wire bytes and original DCID before any connection mutation, added RFC 9001 Appendix A.4 and forged/late/duplicate Retry regressions, enforced SCID!=ODCID and retry_source_connection_id validation, token-aware Initial serialization, Initial key rederivation, and ClientHello retransmission; preserved exact RFC 8446 AlertDescription -> QUIC CRYPTO_ERROR (0x0100|alert) mappings including forbidden vs unsolicited EncryptedExtensions, enforced strict QUIC ALPN (0x0178) and epoch-level CRYPTO checks, retained server 0-RTT keys until authenticated 1-RTT while advancing phase floor, tracked active_connection_id_limit across 0-RTT resumption checks, and emitted pre-confirmation CONNECTION_CLOSE across available encryption levels with RFC 9000 §10.2.3 sanitization.",
+      "files": [
+        "crates/blaze-quic/src/conn.rs",
+        "crates/blaze-quic/src/tests.rs",
+        "crates/blaze-quic/src/wire.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained #![no_std] #![forbid(unsafe_code)] sans-IO RFC 9000/9001/9002/9221 QUIC core over blaze-tls, blaze-sha256, and blaze-own; clean after #3913 (H47) and #3957 (H79)."
+  },
+  "conclusions": [
+    "Forged QUIC Retry packets are rejected by construction via RFC 9001 §5.8 AES-128-GCM Retry Integrity Tag verification before any state mutation, verified against RFC 9001 Appendix A.4 (#3957).",
+    "TLS alerts map losslessly into QUIC CRYPTO_ERROR (0x0100 + alert), QUIC enforces mandatory ALPN (0x0178), and pre-confirmation CONNECTION_CLOSE transmits across available encryption levels (#3957).",
+    "Server 0-RTT key retention until first authenticated 1-RTT packet and active_connection_id_limit resumption checks enforce RFC 9001 §4.9.3 and RFC 9000 §7.4.1 (#3957).",
+    "Zero open P0/P1 issues remain after #3913 and #3957."
+  ]
+}

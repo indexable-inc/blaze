@@ -1,0 +1,45 @@
+{
+  "crate": "blaze-h2",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3957,
+  "fixed": [
+    {
+      "pr": 3913,
+      "lane": "H47",
+      "severity": "P0",
+      "summary": "Harden RFC 9113 HTTP/2 framing, HPACK bounds/decoding, stream state machine, and queue/DoS limits",
+      "mechanism": "Enforced HPACK dynamic-table pending-shrink rules, bounded literal retention, rejected redundant integer encodings and unchecked table offsets, enforced RFC 9113 header/authority/Content-Length/pseudo-header validation, strict stream ordering and final-response sequencing, intermediate window limits, bounded event/decoded-header/ACK/reset queues, and exhaustive stream state transitions.",
+      "files": [
+        "crates/blaze-h2/src/conn.rs",
+        "crates/blaze-h2/src/frame.rs",
+        "crates/blaze-h2/src/head.rs",
+        "crates/blaze-h2/src/hpack/decoder.rs",
+        "crates/blaze-h2/src/hpack/encoder.rs",
+        "crates/blaze-h2/src/hpack/huffman.rs",
+        "crates/blaze-h2/src/hpack/int.rs",
+        "crates/blaze-h2/src/hpack/table.rs",
+        "crates/blaze-h2/src/lib.rs",
+        "crates/blaze-h2/src/settings.rs",
+        "crates/blaze-h2/src/stream.rs",
+        "crates/blaze-h2/src/tests/attacks.rs",
+        "crates/blaze-h2/src/tests/conn_props.rs",
+        "crates/blaze-h2/src/tests/frames.rs",
+        "crates/blaze-h2/src/tests/hpack_props.rs",
+        "crates/blaze-h2/src/tests/hpack_rfc.rs",
+        "crates/blaze-h2/src/tests/mod.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained #![no_std] #![blaze::sans_io] #![forbid(unsafe_code)] RFC 9113 HTTP/2 + RFC 7541 HPACK sans-IO machine over blaze-own; hardened in #3913 (H47) and verified clean in #3957 (H79)."
+  },
+  "conclusions": [
+    "HPACK dynamic-table shrink enforcement, redundant integer rejection, and bounded queues close HPACK bomb and Rapid Reset/control-frame DoS vectors (#3913).",
+    "Exhaustive stream state transitions and strict pseudo-header/Content-Length validation enforce RFC 9113 conformance (#3913).",
+    "Ledger recorded and verified clean with zero open P0/P1 findings (#3957)."
+  ]
+}

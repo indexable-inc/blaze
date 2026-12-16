@@ -688,6 +688,34 @@ fn long_types(mut datagram: &[u8]) -> Vec<u8, Shared> {
 }
 
 #[test]
+fn persisted_tickets_do_not_bypass_new_pins_or_a_new_name() {
+    let mut world = World::new(4, false);
+    first_connection(&mut world, false);
+    let ticket = world.tickets.first().expect("server issued a ticket");
+    let mut changed = world.pin;
+    changed[0] ^= 1;
+    let make = |pin| super::super::config::client(
+        &ClientConfig { trust: pinned(pin), transport: Transport::default() },
+        alloc(),
+    ).unwrap().tickets;
+    let mut tickets = make(changed);
+    tickets.add(ticket, alloc()).unwrap();
+    assert!(tickets.take(NAME).is_none());
+
+    let mut tickets = make(world.pin);
+    let mut renamed = ticket.clone();
+    renamed.server_name = text("other.test");
+    tickets.add(&renamed, alloc()).unwrap();
+    assert!(tickets.take("other.test").is_none());
+    let mut legacy = ticket.clone();
+    legacy.bytes = Vec::from_slice_in(&ticket.bytes[36..], alloc());
+    tickets.add(&legacy, alloc()).unwrap();
+    assert!(tickets.take(NAME).is_none());
+    tickets.add(ticket, alloc()).unwrap();
+    assert!(tickets.take(NAME).is_some());
+}
+
+#[test]
 fn a_resumed_connection_sends_its_first_get_as_0rtt_before_hearing_the_server() {
     let mut world = World::new(4, false);
     first_connection(&mut world, false);

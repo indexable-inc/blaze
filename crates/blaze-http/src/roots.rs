@@ -3,7 +3,7 @@
 //!
 //! Defaults to `TlsPolicy::HybridPostQuantumPreferred` (`X25519MLKEM768` + `X25519` on flight 1,
 //! 256-bit TLS 1.3 cipher suites preferred), verifying servers strictly against the roots passed
-//! in (rule 75), with no client certificate and no ALPN (HTTP/1.1 only).
+//! in (rule 75), with no client certificate and only HTTP/1.1 in ALPN.
 
 use core::fmt;
 
@@ -91,6 +91,11 @@ impl RootCertStore {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.anchors.is_empty()
+    }
+
+    #[cfg(feature = "h3")]
+    pub(crate) fn certificate_hashes(&self) -> impl Iterator<Item = &[u8; 32]> {
+        self.anchors.iter().map(|anchor| &anchor.cert_sha256)
     }
 }
 
@@ -199,10 +204,9 @@ pub fn with_roots(roots: RootCertStore) -> Result<Tls, TlsSetup> {
 /// Native `blaze-tls` configured with an explicit [`TlsPolicy`] (for example
 /// [`TlsPolicy::PostQuantumRequired`] to refuse classical-only servers with zero fallback).
 pub fn with_roots_policy(roots: RootCertStore, policy: TlsPolicy) -> Result<Tls, TlsSetup> {
-    Ok(Tls(std::sync::Arc::new(TlsInner {
-        roots,
-        client: TlsClientConfig::with_policy(policy),
-    })))
+    let mut client = TlsClientConfig::with_policy(policy);
+    assert!(client.alpn.push(crate::tls::HTTP_11), "http/1.1 fits an empty ALPN list");
+    Ok(Tls(std::sync::Arc::new(TlsInner { roots, client })))
 }
 
 /// Host OS boundary: gather 32 bytes of CSPRNG entropy (CID seed / ephemeral ticket key).

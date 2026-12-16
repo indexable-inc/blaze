@@ -1,0 +1,32 @@
+{
+  "crate": "blaze-h1",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3957,
+  "fixed": [
+    {
+      "pr": 3913,
+      "lane": "H47",
+      "severity": "P0",
+      "summary": "Harden HTTP/1.1 framing, chunked/TE+CL smuggling checks, checked arithmetic, and redirect/request validation",
+      "mechanism": "Enforced strict CRLF/chunked/Transfer-Encoding+Content-Length smuggling rejection, checked chunk-size and Content-Range arithmetic, bounded trailers with terminal parser failure state, validated request targets/authorities and proxy Host consistency, and restricted redirect schemes with HTTPS downgrade refusal.",
+      "files": [
+        "crates/blaze-h1/src/redirect.rs",
+        "crates/blaze-h1/src/request.rs",
+        "crates/blaze-h1/src/response.rs",
+        "crates/blaze-h1/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained #![no_std] #![blaze::sans_io] #![forbid(unsafe_code)] HTTP/1.1 core over blaze-own; hardened in #3913 (H47) and verified clean in #3957 (H79)."
+  },
+  "conclusions": [
+    "Strict CRLF, chunked, and TE+CL request/response smuggling checks and terminal parser failure states close framing desync bugs by construction (#3913).",
+    "Redirect scheme restrictions and HTTPS downgrade refusal enforce transport security invariants (#3913).",
+    "Ledger recorded and verified clean with zero open P0/P1 findings (#3957)."
+  ]
+}

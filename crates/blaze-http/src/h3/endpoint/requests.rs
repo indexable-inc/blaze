@@ -570,7 +570,8 @@ impl<'a> Endpoint<'a> {
         })
     }
 
-    /// A ticket a driver kept: connections to its server made from now on resume with it.
+    /// Import a saved ticket. Legacy tickets and tickets from a different server name
+    /// or trust policy are treated as expired, so they cannot enable early data.
     pub fn add_ticket(&mut self, ticket: &Ticket<'_>) -> Result<(), Error<'a>> {
         let Some(client) = self.client.as_mut() else {
             return Err(error(

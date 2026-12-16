@@ -183,10 +183,43 @@ impl LoopbackPair {
     }
 
     fn pump(&mut self) {
-        self.pump_with_drop(0);
+        self.pump_with_network(0, false);
     }
 
-    fn pump_with_drop(&mut self, drop_every_n: usize) {
+    fn deliver_to_client(&mut self, packet: &[u8]) {
+        let Some(DatagramEvent::ConnectionEvent(handle, event)) =
+            self.client_ep.handle(self.now, SERVER_ADDR, packet)
+        else {
+            panic!("expected routed client packet");
+        };
+        assert_eq!(handle, self.client_handle);
+        self.client_conn.handle_event(event);
+    }
+
+    fn route_to_server(&mut self, packet: &[u8]) -> Option<crate::ConnectionEvent<'static>> {
+        match self.server_ep.handle(self.now, CLIENT_ADDR, packet)? {
+            DatagramEvent::NewConnection(inc) => {
+                let mut resp = Vec::new_in(alloc());
+                let (sh, sc) = self
+                    .server_ep
+                    .accept(inc, self.now, [0x44; 64], NOW_UNIX_S, &mut resp)
+                    .unwrap();
+                self.server_handle = Some(sh);
+                self.server_conn = Some(sc);
+                None
+            }
+            DatagramEvent::ConnectionEvent(handle, ev) => {
+                assert_eq!(Some(handle), self.server_handle);
+                Some(ev)
+            }
+        }
+    }
+
+    fn pump_with_network(&mut self, drop_every_n: usize, delay_early_data: bool) {
+        use crate::wire::{LongPacketType, PacketHeader, inspect_packet};
+
+        let mut delayed = None;
+        let mut delivered_late = false;
         let mut pkt_counter = 0usize;
         for _ in 0..256 {
             let mut moved = false;
@@ -203,22 +236,23 @@ impl LoopbackPair {
                 if drop_every_n > 0 && pkt_counter.is_multiple_of(drop_every_n) {
                     continue;
                 }
-                match self.server_ep.handle(self.now, CLIENT_ADDR, &buf) {
-                    Some(DatagramEvent::NewConnection(inc)) => {
-                        let mut resp = Vec::new_in(alloc());
-                        let (sh, sc) = self
-                            .server_ep
-                            .accept(inc, self.now, [0x44; 64], NOW_UNIX_S, &mut resp)
-                            .unwrap();
-                        self.server_handle = Some(sh);
-                        self.server_conn = Some(sc);
+                if let Some(ev) = self.route_to_server(&buf) {
+                    let sc = self.server_conn.as_mut().unwrap();
+                    if delay_early_data && matches!(
+                        inspect_packet(&buf, 0),
+                        Ok(PacketHeader::Long { ty: LongPacketType::ZeroRtt, .. })
+                    ) {
+                        assert!(sc.is_handshaking());
+                        assert!(delayed.replace(ev).is_none());
+                        continue;
                     }
-                    Some(DatagramEvent::ConnectionEvent(_h, ev)) => {
-                        if let Some(sc) = self.server_conn.as_mut() {
-                            sc.handle_event(ev);
+                    sc.handle_event(ev);
+                    if !sc.is_handshaking() {
+                        if let Some(early) = delayed.take() {
+                            sc.handle_event(early);
+                            delivered_late = true;
                         }
                     }
-                    None => {}
                 }
             }
 
@@ -272,6 +306,7 @@ impl LoopbackPair {
                 break;
             }
         }
+        assert_eq!(delivered_late, delay_early_data);
     }
 
     fn advance(&mut self, delta: Duration) {
@@ -354,8 +389,8 @@ fn transport_parameters_reject_duplicate_ids_and_invalid_limits() {
     assert!(TransportParams::decode(&[0x21, 0, 0x40, 0x21, 0]).is_err());
     assert!(TransportParams::decode(&[0x0e, 1, 1]).is_err());
     assert!(TransportParams::decode(&[0x0e, 1, 2]).is_ok());
-    assert!(TransportParams::decode_for_peer(&[0, 0], crate::Side::Server).is_err());
-    assert!(TransportParams::decode_for_peer(&[0x10, 0], crate::Side::Client).is_err());
+    assert!(TransportParams::decode_for_peer(&[0, 0], crate::Side::Server, None).is_err());
+    assert!(TransportParams::decode_for_peer(&[0x10, 0], crate::Side::Client, None).is_err());
 }
 
 #[test]
@@ -400,6 +435,40 @@ fn failed_authentication_does_not_consume_datagram_packet_number() {
         }
     }
     assert!(server.datagrams().pop_received().is_none());
+}
+
+#[test]
+fn closing_before_server_flight_sends_one_datagram_per_level() {
+    use crate::wire::{LongPacketType, PacketHeader, inspect_packet};
+
+    let mut pair = LoopbackPair::new();
+    let mut buf = Vec::new_in(alloc());
+    while let Some(tx) = pair.client_conn.poll_transmit(pair.now, 1, &mut buf) {
+        if let Some(ev) = pair.route_to_server(&buf[..tx.size]) {
+            pair.server_conn.as_mut().unwrap().handle_event(ev);
+        }
+        buf.clear();
+    }
+
+    let server = pair.server_conn.as_mut().unwrap();
+    assert!(server.is_handshaking());
+    server.close(pair.now, VarInt::from_u32(42), b"bye");
+    assert!(server.poll_transmit(pair.now, 0, &mut buf).is_none());
+    assert!(buf.is_empty());
+    for expected in [Some(LongPacketType::Initial), Some(LongPacketType::Handshake), None] {
+        let start = buf.len();
+        let tx = server.poll_transmit(pair.now, 1, &mut buf).unwrap();
+        let packet = &buf[start..];
+        assert_eq!(tx.size, packet.len());
+        assert!(tx.size <= 1200);
+        let (level, end) = match inspect_packet(packet, crate::DEFAULT_CID_LEN).unwrap() {
+            PacketHeader::Long { ty, packet_end, .. } => (Some(ty), packet_end),
+            PacketHeader::Short { packet_end, .. } => (None, packet_end),
+        };
+        assert_eq!(level, expected);
+        assert_eq!(end, tx.size);
+    }
+    assert!(server.poll_transmit(pair.now, 1, &mut buf).is_none());
 }
 
 #[test]
@@ -506,7 +575,8 @@ fn zero_rtt_ticket_acceptance_and_fresh_server_refusal() {
     let early_sid = resumed.client_conn.streams().open(Dir::Bi).expect("0-RTT stream open");
     resumed.client_conn.send_stream(early_sid).write(b"early-get").unwrap();
     resumed.client_conn.send_stream(early_sid).finish().unwrap();
-    resumed.pump();
+    // Let client Finished overtake the original-DCID 0-RTT packet.
+    resumed.pump_with_network(0, true);
     assert!(resumed.client_conn.accepted_0rtt(), "same server accepted 0-RTT");
     assert!(resumed.server_conn.as_ref().unwrap().accepted_0rtt());
     let sc = resumed.server_conn.as_mut().unwrap();
@@ -569,7 +639,7 @@ fn loss_recovery_delivers_stream_under_packet_drops() {
     pair.client_conn.send_stream(sid).finish().unwrap();
 
     // Drop every 3rd packet initially, then advance timers to trigger loss/PTO recovery.
-    pair.pump_with_drop(3);
+    pair.pump_with_network(3, false);
     for _ in 0..8 {
         pair.advance(Duration::from_millis(400));
     }
@@ -620,13 +690,157 @@ fn initial_padding_and_exhausted_clock() {
     assert!(pair.client_conn.is_drained());
 }
 
+fn retry_packet(odcid: &[u8], dcid: &[u8], scid: &[u8], token: &[u8]) -> std::vec::Vec<u8> {
+    let mut packet = std::vec::Vec::from([0xff, 0, 0, 0, 1]);
+    for cid in [dcid, scid] {
+        packet.push(u8::try_from(cid.len()).unwrap());
+        packet.extend_from_slice(cid);
+    }
+    packet.extend_from_slice(token);
+    let tag = blaze_tls::compute_quic_retry_integrity_tag(odcid, &packet).unwrap();
+    packet.extend_from_slice(&tag);
+    packet
+}
+
 #[test]
-fn retry_requires_token_and_integrity_tag() {
-    let mut retry = [0u8; 24];
-    retry[0] = 0xf0;
-    retry[4] = 1;
-    assert!(crate::wire::inspect_packet(&retry[..23], 0).is_err());
-    assert!(crate::wire::inspect_packet(&retry, 0).is_ok());
+fn retry_rfc9001_appendix_a4() {
+    use crate::wire::{LongPacketType, PacketHeader, inspect_packet};
+
+    let odcid = 0x8394_c8f0_3e51_5708u64.to_be_bytes();
+    let source = 0xf067_a550_2a42_62b5u64.to_be_bytes();
+    let packet = retry_packet(&odcid, &[], &source, b"token");
+    assert_eq!(packet.as_slice(), &[
+        0xff, 0, 0, 0, 1, 0, 8, 0xf0, 0x67, 0xa5, 0x50, 0x2a, 0x42, 0x62, 0xb5,
+        0x74, 0x6f, 0x6b, 0x65, 0x6e, 0x04, 0xa2, 0x65, 0xba, 0x2e, 0xff, 0x4d,
+        0x82, 0x90, 0x58, 0xfb, 0x3f, 0x0f, 0x24, 0x96, 0xba,
+    ]);
+    let PacketHeader::Long { ty: LongPacketType::Retry, scid, pn_offset, packet_end, .. } =
+        inspect_packet(&packet, 0).unwrap()
+    else {
+        panic!("expected Retry");
+    };
+    assert_eq!(scid.as_bytes(), &source);
+    let (aad_packet, tag) = packet.split_at(packet_end - 16);
+    assert_eq!(&aad_packet[pn_offset..], b"token");
+    assert!(blaze_tls::verify_quic_retry_integrity_tag(&odcid, aad_packet, tag));
+    assert!(inspect_packet(&retry_packet(&odcid, &[], &source, b""), 0).is_err());
+}
+
+#[test]
+fn only_first_authenticated_retry_rekeys_and_replays_client_hello() {
+    use crate::wire::{
+        Frame, LongPacketType, PacketHeader, decode_frame, initial_token, inspect_packet,
+        unprotect_and_open,
+    };
+
+    let mut pair = LoopbackPair::new();
+    let mut packet = Vec::new_in(alloc());
+    let mut hello = std::vec::Vec::new();
+    let mut next_pn = 0;
+    let mut ids = None;
+    let retry_scid = b"retrycid";
+    for token in [b"".as_slice(), b"token".as_slice()] {
+        let mut flight = std::vec::Vec::new();
+        loop {
+            packet.clear();
+            let Some(tx) = pair.client_conn.poll_transmit(pair.now, 1, &mut packet) else {
+                break;
+            };
+            packet.truncate(tx.size);
+            let PacketHeader::Long { ty: LongPacketType::Initial, dcid, scid, pn_offset, .. } =
+                inspect_packet(&packet, 0).unwrap()
+            else {
+                panic!("expected Initial");
+            };
+            let (original, local) = *ids.get_or_insert((dcid, scid));
+            assert_eq!(scid, local);
+            if token.is_empty() {
+                assert_eq!(dcid, original);
+            } else {
+                assert_eq!(dcid.as_bytes(), retry_scid);
+            }
+            assert_eq!(initial_token(&packet).unwrap(), token);
+            let keys = blaze_tls::derive_initial_keys(dcid.as_bytes(), false);
+            let opened = unprotect_and_open(&mut packet, pn_offset, true, None, &keys.remote).unwrap();
+            assert_eq!(opened.pn, next_pn);
+            next_pn += 1;
+            let payload = &packet[opened.payload_start..opened.payload_end];
+            let (Frame::Crypto { offset, data }, _) = decode_frame(payload, alloc()).unwrap() else {
+                panic!("expected ClientHello CRYPTO");
+            };
+            assert_eq!(offset, flight.len() as u64);
+            flight.extend_from_slice(data);
+        }
+        assert!(!flight.is_empty());
+        if !token.is_empty() {
+            assert_eq!(flight, hello);
+            // An exact replay after the second flight must not rewind CRYPTO either.
+            let (original, local) = ids.unwrap();
+            let replay = retry_packet(original.as_bytes(), local.as_bytes(), retry_scid, token);
+            pair.deliver_to_client(&replay);
+            assert!(pair.client_conn.poll_transmit(pair.now, 1, &mut packet).is_none());
+            break;
+        }
+        hello = flight;
+        let (original, local) = ids.unwrap();
+        let odcid = original.as_bytes();
+        let dcid = local.as_bytes();
+        let mut forged = retry_packet(odcid, dcid, retry_scid, b"forged");
+        *forged.last_mut().unwrap() ^= 1;
+        let mut modified = retry_packet(odcid, dcid, retry_scid, b"modified");
+        modified[0] ^= 1; // Even the unused Retry bits are covered by the tag.
+        for bytes in [
+            forged,
+            modified,
+            retry_packet(b"wrongcid", dcid, retry_scid, b"wrong"),
+            retry_packet(odcid, dcid, odcid, b"same"),
+            retry_packet(odcid, dcid, retry_scid, b"token"),
+            retry_packet(odcid, dcid, b"othercid", b"second"),
+        ] {
+            pair.deliver_to_client(&bytes);
+        }
+    }
+}
+
+#[test]
+fn authenticated_server_initial_precludes_retry_even_with_matching_scid() {
+    use crate::wire::{
+        FRAME_PING, Frame, LongPacketType, PacketHeader, decode_frame, initial_token,
+        inspect_packet, unprotect_and_open, write_long_packet,
+    };
+
+    let mut pair = LoopbackPair::new();
+    let mut packet = Vec::new_in(alloc());
+    pair.client_conn.poll_transmit(pair.now, 1, &mut packet).unwrap();
+    let PacketHeader::Long { dcid: original, scid: local, .. } = inspect_packet(&packet, 0).unwrap()
+    else {
+        panic!("expected client Initial");
+    };
+    let server = crate::ConnectionId::from_slice(b"serverid").unwrap();
+    let keys = blaze_tls::derive_initial_keys(original.as_bytes(), false);
+    packet.clear();
+    write_long_packet(
+        LongPacketType::Initial, &local, &server, 0, &[FRAME_PING as u8], 1200,
+        &keys.local, &mut packet,
+    );
+    pair.deliver_to_client(&packet);
+    pair.deliver_to_client(&retry_packet(
+        original.as_bytes(), local.as_bytes(), server.as_bytes(), b"late",
+    ));
+
+    // The PING must be ACKed with the original keys and no Retry token.
+    packet.clear();
+    pair.client_conn.poll_transmit(pair.now, 1, &mut packet).unwrap();
+    let PacketHeader::Long { ty: LongPacketType::Initial, dcid, pn_offset, .. } =
+        inspect_packet(&packet, 0).unwrap()
+    else {
+        panic!("expected client Initial ACK");
+    };
+    assert_eq!(dcid, server);
+    assert!(initial_token(&packet).unwrap().is_empty());
+    let opened = unprotect_and_open(&mut packet, pn_offset, true, None, &keys.remote).unwrap();
+    let payload = &packet[opened.payload_start..opened.payload_end];
+    assert!(matches!(decode_frame(payload, alloc()), Ok((Frame::Ack(_), _))));
 }
 
 #[test]

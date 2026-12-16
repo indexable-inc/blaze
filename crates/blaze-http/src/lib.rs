@@ -94,6 +94,7 @@
 #![no_std]
 #![feature(register_tool, custom_inner_attributes, allocator_api, btreemap_alloc)]
 #![register_tool(blaze)]
+#![forbid(unsafe_code)]
 
 // The drivers' and the third-party boundary's (above); no core module names it.
 extern crate std;

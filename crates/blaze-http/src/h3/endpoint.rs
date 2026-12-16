@@ -23,7 +23,7 @@ use std::time::Instant;
 use blaze_own::{BTreeMap, SharedAlloc, String, Vec, VecDeque, format_in};
 use blaze_quic::{
     ConnectionError, ConnectionHandle, DatagramEvent, Dir, EndpointConfig, FinishError, ReadError,
-    Side, StreamEvent, StreamId, VarInt, WriteError,
+    Side, StreamEvent, StreamId, TransportErrorCode, VarInt, WriteError,
 };
 
 use super::{
@@ -1142,7 +1142,18 @@ impl<'a> Conn<'a> {
     fn end_sessions(&mut self, closed: &Closed<'a>, cx: &mut Cx<'_, 'a>) {
         let sessions = Vec::from_iter_in(self.sessions.keys().copied(), self.alloc);
         for sid in sessions {
-            self.end_session(sid, closed.clone(), cx);
+            // A clean connection close cannot complete a pending CONNECT.
+            let outcome = if matches!(closed, Closed::ByPeer { .. })
+                && self.sessions.get(&sid).is_some_and(|s| !matches!(s.state, State::Open))
+            {
+                Closed::Failed(self.error(
+                    Step::Connect,
+                    format_args!("the connection closed before CONNECT completed"),
+                ))
+            } else {
+                closed.clone()
+            };
+            self.end_session(sid, outcome, cx);
         }
     }
 
@@ -1316,20 +1327,23 @@ impl<'a> Conn<'a> {
                 }
             }
             blaze_quic::Event::ConnectionLost { reason } => {
+                // A timeout during QUIC draining must not replace the original cause.
+                self.settings_due = None;
+                self.linger = None;
                 let clean = match &reason {
                     ConnectionError::LocallyClosed => self.failed.is_none(),
                     ConnectionError::ApplicationClosed(close) => {
-                        close.error_code.into_inner() == code::H3_NO_ERROR
+                        self.connected && close.error_code.into_inner() == code::H3_NO_ERROR
+                    }
+                    ConnectionError::ConnectionClosed(close) => {
+                        self.connected && close.error_code == TransportErrorCode::NO_ERROR
                     }
                     ConnectionError::VersionMismatch
                     | ConnectionError::TransportError(_)
-                    | ConnectionError::ConnectionClosed(_)
                     | ConnectionError::TimedOut
                     | ConnectionError::Reset => false,
                 };
                 if clean {
-                    // The peer closed the connection with no error and no capsule first: its
-                    // sessions end as a close with code 0 would end them.
                     let closed = Closed::ByPeer { code: 0, reason: String::new_in(self.alloc) };
                     self.end_sessions(&closed, cx);
                     let error = self.error(
