@@ -1508,8 +1508,20 @@ fn eval_const_scalar<F: EffectFacts>(
                         }
                         BinOp::BitOr => l.zip(r).map(|(a, b)| a | b),
                         BinOp::BitXor => l.zip(r).map(|(a, b)| a ^ b),
-                        BinOp::Eq => l.zip(r).map(|(a, b)| u128::from(a == b)),
-                        BinOp::Ne => l.zip(r).map(|(a, b)| u128::from(a != b)),
+                        BinOp::Eq | BinOp::Ne => l.zip(r).and_then(|(a, b)| {
+                            // Raw bits disagree with float equality for signed zero and NaN.
+                            let ty = operand_ty(body, lhs);
+                            let can_compare_bits = facts.int_width(ty).is_some()
+                                || matches!(
+                                    body.tys.get(ty),
+                                    Some(PortableTy::Bool | PortableTy::Char)
+                                );
+                            if !can_compare_bits {
+                                return None;
+                            }
+                            let result = if matches!(bop, BinOp::Eq) { a == b } else { a != b };
+                            Some(u128::from(result))
+                        }),
                         BinOp::Lt => l.zip(r).and_then(|(a, b)| {
                             let (signed, bits) = facts.int_width(operand_ty(body, lhs))?;
                             Some(u128::from(cmp_ints(a, b, signed, bits).is_lt()))

@@ -162,6 +162,11 @@ impl<A: Allocator + Copy> OutTargets<A> {
         let locals = usize::try_from(flow.locals).unwrap_or(0);
         let mut targets = Vec::with_capacity_in(locals, alloc);
         targets.resize(locals, OUT_NONE);
+        for arg in 1..=flow.args {
+            if let Some(slot) = targets.get_mut(arg as usize) {
+                *slot = OUT_AMBIG;
+            }
+        }
         let has_out = flow.loans.iter().any(|l| l.kind == BorrowKind::Out);
         if !has_out {
             return Self { targets };
@@ -173,37 +178,104 @@ impl<A: Allocator + Copy> OutTargets<A> {
                 *slot = OUT_AMBIG;
             }
         };
+        let mut edges: Vec<(Local, Local), A> = Vec::new_in(alloc);
+        let mut offsets = Vec::with_capacity_in(locals + 1, alloc);
+        offsets.resize(locals + 1, 0usize);
         for row in flow.stmts.iter() {
-            if let StmtKind::Assign { dest, value: Value::Borrow { kind: BorrowKind::Out, place, .. } } = row.kind {
-                let drow = flow.place(dest);
-                if drow.parent.is_none() {
-                    if let Some(slot) = targets.get_mut(drow.local.index()) {
-                        merge(slot, place);
+            match row.kind {
+                StmtKind::Assign { dest, value } => {
+                    if let Value::Borrow {
+                        kind: BorrowKind::Mut | BorrowKind::TwoPhase | BorrowKind::Out,
+                        place,
+                        ..
+                    } = value
+                    {
+                        // A write through this borrow can replace the local's reference.
+                        let borrowed = flow.place(place);
+                        if borrowed.parent.is_none() {
+                            if let Some(slot) = targets.get_mut(borrowed.local.index()) {
+                                *slot = OUT_AMBIG;
+                            }
+                        }
                     }
-                }
-            }
-        }
-        // Bounded propagation across simple local-to-local moves/copies (`let r = &out x; f(r)`).
-        let max_passes = locals.min(8);
-        for _ in 0..max_passes {
-            let mut changed = false;
-            for row in flow.stmts.iter() {
-                if let StmtKind::Assign { dest, value: Value::Use(Operand::Move(src) | Operand::Copy(src)) } = row.kind {
-                    let (drow, srow) = (flow.place(dest), flow.place(src));
-                    if drow.parent.is_none() && srow.parent.is_none() {
-                        let st = targets.get(srow.local.index()).copied().unwrap_or(OUT_NONE);
-                        if st < OUT_AMBIG {
-                            if let Some(slot) = targets.get_mut(drow.local.index()) {
-                                let prev = *slot;
-                                merge(slot, Place(st));
-                                changed |= *slot != prev;
+                    let d = flow.place(dest);
+                    if d.parent.is_none() {
+                        let d_idx = d.local.index();
+                        if d_idx < locals {
+                            let slot = &mut targets[d_idx];
+                            match value {
+                                Value::Borrow { kind: BorrowKind::Out, place, .. } => merge(slot, place),
+                                Value::Use(Operand::Move(src) | Operand::Copy(src)) => {
+                                    let s = flow.place(src);
+                                    let s_idx = s.local.index();
+                                    if s.parent.is_none() && s_idx < locals {
+                                        edges.push((s.local, d.local));
+                                        offsets[s_idx] += 1;
+                                    } else {
+                                        *slot = OUT_AMBIG;
+                                    }
+                                }
+                                Value::Use(Operand::Const) | Value::Aggregate(_) | Value::Borrow { .. } => {
+                                    *slot = OUT_AMBIG;
+                                }
                             }
                         }
                     }
                 }
+                StmtKind::Call { dest, .. } => {
+                    let d = flow.place(dest);
+                    if d.parent.is_none() {
+                        if let Some(slot) = targets.get_mut(d.local.index()) {
+                            *slot = OUT_AMBIG;
+                        }
+                    }
+                }
+                StmtKind::StorageLive(_)
+                | StmtKind::StorageDead(_)
+                | StmtKind::Drop(_)
+                | StmtKind::Activate(_)
+                | StmtKind::Mention(_)
+                | StmtKind::Goto(_)
+                | StmtKind::Switch { .. }
+                | StmtKind::Return
+                | StmtKind::Unreachable
+                | StmtKind::Suspend { .. } => {}
             }
-            if !changed {
-                break;
+        }
+        // Count to row ends, then fill backwards to recover the CSR starts.
+        let mut queue = Vec::with_capacity_in(locals, alloc);
+        let mut end = 0usize;
+        for l in 0..locals {
+            end += offsets[l];
+            offsets[l] = end;
+            if targets[l] != OUT_NONE {
+                queue.push(l);
+            }
+        }
+        offsets[locals] = end;
+        let mut readers = Vec::with_capacity_in(end, alloc);
+        readers.resize(end, Local(0));
+        for &(src, dst) in edges.iter().rev() {
+            offsets[src.index()] -= 1;
+            readers[offsets[src.index()]] = dst;
+        }
+        // Each local enters the FIFO at most twice: NONE -> unique -> AMBIG.
+        let mut head = 0usize;
+        while head < queue.len() {
+            let src = queue[head];
+            head += 1;
+            let target = targets[src];
+            for dst in &readers[offsets[src]..offsets[src + 1]] {
+                let slot = &mut targets[dst.index()];
+                let prev = *slot;
+                if target == OUT_AMBIG {
+                    *slot = OUT_AMBIG;
+                } else {
+                    merge(slot, Place(target));
+                }
+                if *slot != prev {
+                    queue.push(dst.index());
+                }
             }
         }
         Self { targets }
@@ -345,16 +417,6 @@ impl<A: Allocator> LocalMods<A> {
     }
 }
 
-/// Whether place `q` starts initialized at function entry: arguments (`1..=flow.args`) start
-/// initialized, EXCEPT dereferenced pointees (`parent.is_some()`) of `&out T` parameters, which
-/// start uninitialized until written by the callee.
-#[inline]
-fn starts_init<B: Allocator>(flow: &Flow<B>, q: usize) -> bool {
-    let row = flow.places[q];
-    let l = row.local.0;
-    l >= 1 && l <= flow.args && !(row.parent.is_some() && flow.is_out_param(row.local))
-}
-
 /// Encoded per-place tracking class in [`Inits::place_slot`]:
 /// - `SLOT_DEFAULT`: place never exits any reachable block (with successors) in a non-default
 ///   state, so its entry state at every reachable block is `(is_arg, !is_arg)`.
@@ -400,7 +462,7 @@ impl<A: Allocator> Inits<A> {
         if !self.reached.get(b.index()).copied().unwrap_or(false) {
             return (false, false);
         }
-        let is_arg = starts_init(flow, q.index());
+        let is_arg = flow.is_entry_initialized(q);
         let slot = self.place_slot.get(q.index()).copied().unwrap_or(SLOT_DEFAULT);
         if slot == SLOT_DEFAULT {
             return (is_arg, !is_arg);
@@ -981,7 +1043,7 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
             let qi = q as usize;
             let eff = last_eff[qi];
             last_eff[qi] = 0;
-            let is_arg = starts_init(flow, qi);
+            let is_arg = flow.is_entry_initialized(Place(q));
             let to_non_default = (eff == 1) != is_arg;
             let ms = &mut mod_state[qi];
             if *ms == MOD_NONE {
@@ -1100,7 +1162,7 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
                     let qi = q as usize;
                     let slot = place_slot[qi];
                     if slot < SLOT_SINGLE_BASE {
-                        let is_arg = starts_init(flow, qi);
+                        let is_arg = flow.is_entry_initialized(Place(q));
                         let on = is_init != is_arg;
                         bits::put(cur_alt, slot as usize, on);
                         bits::put(cur_killed, slot as usize, on);
@@ -1197,7 +1259,7 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
                 last_eff[qi] = 0;
                 let slot = place_slot[qi];
                 if slot < SLOT_SINGLE_BASE {
-                    let is_arg = starts_init(flow, qi);
+                    let is_arg = flow.is_entry_initialized(Place(q));
                     let to_non_default = (eff == 1) != is_arg;
                     eff_entries.push((slot << 1) | u32::from(to_non_default));
                 }

@@ -38,6 +38,7 @@ const SHARED_WORD: AirTy = AirTy(11);
 const ATOMIC: AirTy = AirTy(12);
 const SHARED_ATOMIC: AirTy = AirTy(13);
 const BOOL: AirTy = AirTy(14);
+const FLOAT: AirTy = AirTy(15);
 
 const KEYS: &[u128] = &[
     0x03, 0x04, 0x10, 0x11, 0x12, 0x18, 0x19, 0x1a, 0x1b, 0x20, 0x21, 0x30, 0x31, 0x40, 0x50, 0x60,
@@ -74,6 +75,7 @@ fn fixture(inst: u128) -> AirBody using alloc: Alloc<'_> {
         PortableTy::Adt { item: item(0x04), args: Range::EMPTY },
         PortableTy::SharedRef(ATOMIC),
         PortableTy::Bool,
+        PortableTy::F32,
     ] {
         tys.push(ty);
     }
@@ -251,6 +253,25 @@ fn fixture(inst: u128) -> AirBody using alloc: Alloc<'_> {
                 next: Block(2),
                 unwind: Unwind::Unreachable,
             }, (2, 3));
+        }
+        0x78 | 0x79 => {
+            // Both comparisons are true, but comparing the encodings gives false.
+            let (op, a, b): (BinOp, u128, u128) = if inst == 0x78 {
+                (BinOp::Eq, 0, 0x8000_0000) // 0.0 == -0.0
+            } else {
+                (BinOp::Ne, 0x7fc0_0000, 0x7fc0_0000) // NaN != NaN
+            };
+            let lhs = f.constant(FLOAT, ConstKind::Scalar { bits: a });
+            let rhs = f.constant(FLOAT, ConstKind::Scalar { bits: b });
+            let cond = f.local(BOOL, LocalKind::Temp(0));
+            f.assign(cond, Value::Binary { op, lhs, rhs }, (0, 1));
+            f.body.cases.push(SwitchCase { value: 1, target: Block(1) });
+            let cases = Range { start: 0, end: 1 };
+            f.stmt(
+                StmtKind::SwitchInt { on: Operand::Copy(cond), cases, otherwise: Block(2) },
+                (1, 2),
+            );
+            f.call(0x50, &[], (2, 3));
         }
         _ => panic!("no body k{inst:x}"),
     }
@@ -551,6 +572,12 @@ fn pure(root: u128) -> Result<(), crate::check::Violation<u128>> {
 fn assert_folding_keeps_the_definition_of_a_temp_dropped_at_scope_exit() {
     assert!(!judged(0x76).row.contains(EffectSet::PANIC));
     assert!(judged(0x77).row.contains(EffectSet::PANIC));
+}
+
+#[test]
+fn float_comparisons_keep_reachable_allocation_effects() {
+    assert!(judged(0x78).row.contains(EffectSet::ALLOC));
+    assert!(judged(0x79).row.contains(EffectSet::ALLOC));
 }
 
 /// The bodies a refusal's chain walks for `word` (index into `EffectSet::WORDS`).

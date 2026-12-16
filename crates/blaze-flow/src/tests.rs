@@ -2802,6 +2802,73 @@ fn twenty_thousand_branch_flow_stays_under_32_mib() {
 }
 
 #[test]
+fn future_out_borrow_does_not_retarget_a_parameter() {
+    let a = crate::test_alloc();
+    let mut b = FlowBuilder::new_in(4, 1, a);
+    let entry = b.block();
+    let origin = b.origin(false);
+    let r = Place(1);
+    let x = Place(2);
+    b.start(entry);
+    b.call(&[Operand::Move(r)], Place(3), S);
+    b.assign(Place(0), Operand::Copy(x), S);
+    b.borrow(r, BorrowKind::Out, x, origin, S);
+    b.ret(S);
+    let flow = b.finish().expect("valid parameter flow");
+    let findings = check_moves(&flow, a).expect("move check");
+    assert!(findings.iter().any(|f| f.kind == MoveFindingKind::UseOfMoved && f.place == x));
+}
+
+#[test]
+fn parameter_copy_invalidates_a_local_out_target() {
+    let a = crate::test_alloc();
+    let mut b = FlowBuilder::new_in(5, 1, a);
+    let entry = b.block();
+    let origin = b.origin(false);
+    let x = Place(2);
+    let r = Place(3);
+    b.start(entry);
+    b.borrow(r, BorrowKind::Out, x, origin, S);
+    b.assign(r, Operand::Copy(Place(1)), S);
+    b.call(&[Operand::Move(r)], Place(4), S);
+    b.assign(Place(0), Operand::Copy(x), S);
+    b.ret(S);
+    let flow = b.finish().expect("valid copy flow");
+    let findings = check_moves(&flow, a).expect("move check");
+    assert!(findings.iter().any(|f| f.kind == MoveFindingKind::UseOfMoved && f.place == x));
+}
+
+#[test]
+fn out_borrow_reaches_the_end_of_a_reverse_order_alias_chain() {
+    let a = crate::test_alloc();
+    let mut b = FlowBuilder::new_in(16, 0, a);
+    let entry = b.block();
+    let first = b.block();
+    let origin = b.origin(false);
+    let x = Place(1);
+    b.start(entry);
+    b.borrow(Place(2), BorrowKind::Out, x, origin, S);
+    b.goto(first, S);
+
+    // Emit the twelve edges in reverse storage order. Execution still moves 2 -> 3 -> ... -> 14.
+    let mut next = b.block();
+    b.start(next);
+    b.call(&[Operand::Move(Place(14))], Place(15), S);
+    b.assign(Place(0), Operand::Move(x), S);
+    b.ret(S);
+    for src in (2u32..14).rev() {
+        let block = if src == 2 { first } else { b.block() };
+        b.start(block);
+        b.assign(Place(src + 1), Operand::Move(Place(src)), S);
+        b.goto(next, S);
+        next = block;
+    }
+    let flow = b.finish().expect("valid alias chain");
+    let findings = check_moves(&flow, a).expect("move check");
+    assert!(findings.is_empty(), "unexpected move findings: {findings:?}");
+}
+
+#[test]
 fn out_ref_caller_and_callee_definite_init_moves() {
     let a = crate::test_alloc();
 
@@ -3357,4 +3424,64 @@ fn shallow_fake_borrow_allows_pattern_ref_mut_but_blocks_guard_writes() {
         assert!(!rec.borrows.is_empty(), "NEGATIVE 2: Switch on *self while payload is mutably borrowed must fail");
         assert!(with alloc = alloc { crate::cert::certify_flow(&flow).is_err() }, "NEGATIVE 2: TCB verifier must reject");
     }
+}
+
+#[test]
+fn flow_certificate_requires_a_write_before_reading_an_out_pointee() {
+    use crate::cert::{FlowCertError, certify_flow, verify_safety_witness};
+
+    let alloc = crate::test_alloc();
+    for write_first in [false, true] {
+        let mut b = FlowBuilder::new_in(2, 1, alloc);
+        b.mark_out_param(Local(1));
+        let pointee = b.project(Place(1), Proj::Deref);
+        let bb = b.block();
+        b.start(bb);
+        if write_first {
+            b.assign(pointee, Operand::Const, S);
+        }
+        let read = b.assign(Place(0), Operand::Copy(pointee), S);
+        b.ret(S);
+        let flow = b.finish().expect("valid out parameter flow");
+        let result = with alloc = alloc { certify_flow(&flow) };
+        if write_first {
+            let (mut witness, _proof) = result.expect("write initializes the pointee");
+            assert!(!witness.is_place_uninit(flow.entry(), Place(1)));
+            assert!(witness.is_place_uninit(flow.entry(), pointee));
+            assert!(!witness.is_place_uninit(read, pointee));
+
+            witness.set_place_uninit(flow.entry(), pointee, false);
+            assert_eq!(
+                verify_safety_witness(&flow, &witness),
+                Err(FlowCertError::EntryInvariantViolated { local: 1 })
+            );
+        } else {
+            assert_eq!(result.err(), Some(FlowCertError::UseAfterMoveOrUninit { point: read.0, local: 1 }));
+        }
+    }
+}
+
+#[test]
+fn flow_certificate_applies_storage_dead_after_all_places_are_initialized() {
+    use crate::cert::{certify_flow, verify_safety_witness};
+
+    let alloc = crate::test_alloc();
+    let mut b = FlowBuilder::new_in(2, 1, alloc);
+    let bb0 = b.block();
+    let bb1 = b.block();
+    let bb2 = b.block();
+    b.start(bb0);
+    b.assign(Place(0), Operand::Const, S);
+    b.switch(Place(1), &[bb1, bb2], S);
+    b.start(bb1);
+    b.stmt(StmtKind::StorageDead(Local(1)), S);
+    let dead = b.ret(S);
+    b.start(bb2);
+    let live = b.ret(S);
+    let flow = b.finish().expect("valid branching flow");
+
+    let (witness, proof) = with alloc = alloc { certify_flow(&flow) }.expect("both branches certify");
+    assert!(witness.is_place_uninit(dead, Place(1)));
+    assert!(!witness.is_place_uninit(live, Place(1)));
+    assert_eq!(verify_safety_witness(&flow, &witness), Ok(proof));
 }

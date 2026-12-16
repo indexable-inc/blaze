@@ -260,7 +260,7 @@ fn float_in(f: FloatTy, a: u128) -> Result<f64, Refusal<'static>> {
 
 /// `as` between scalar types (the Reference, "Type cast expressions"), on bits: integers
 /// (sign-extended or cut), floats (a float to an integer saturates, NaN to 0), `u8` to `char`,
-/// and an integer to a raw pointer (its bits). `bits` is the value of type `from`; the result
+/// and an integer to a raw pointer (as through `usize`). `bits` is the value of type `from`; the result
 /// is of type `to`. A pointer, reference or enum source is the caller's (it is no number).
 pub fn num_cast(from: PNode, to: PNode, bits: u128) -> Result<u128, Refusal<'static>> {
     let malformed = |what: &'static str| Refusal::Malformed { what };
@@ -310,7 +310,11 @@ pub fn num_cast(from: PNode, to: PNode, bits: u128) -> Result<u128, Refusal<'sta
             }
             a
         }
-        (_, PNode::Ptr(..)) => a,
+        (_, PNode::Ptr(..)) => {
+            let (fbits, fsigned) = int_info(from).ok_or(malformed("a cast from this type"))?;
+            let wide = if fsigned { sext(a, fbits) as u128 } else { a };
+            mask(wide, 64)
+        }
         _ => {
             let (fbits, fsigned) = int_info(from).ok_or(malformed("a cast from this type"))?;
             let (tbits, _) = int_info(to).ok_or(malformed("a cast to this type"))?;

@@ -474,6 +474,14 @@ impl<A: Allocator> Flow<A> {
         self.out_params.iter().any(|&x| x == l)
     }
 
+    /// Arguments arrive initialized, except for projections through an `&out` parameter.
+    #[inline]
+    pub fn is_entry_initialized(&self, place: Place) -> bool {
+        let row = self.place(place);
+        let l = row.local.0;
+        l >= 1 && l <= self.args && !(row.parent.is_some() && self.is_out_param(row.local))
+    }
+
     pub fn stmt(&self, s: Stmt) -> StmtRow {
         self.stmts[s.index()]
     }
