@@ -280,7 +280,7 @@ fn match_ptr_step_shift(view: &View<'_>, step_v: u32, ptr_iv: u32) -> Option<u32
     if at(view.extra, idx) != ptr_iv {
         return None;
     }
-    match ZeroIndex.const_u64(view, to_idx(at(view.extra, idx + 1)))? {
+    match super::decode::const_i64(view, to_idx(at(view.extra, idx + 1)))? {
         1 => Some(0),
         2 => Some(1),
         4 => Some(2),
@@ -324,8 +324,8 @@ fn is_stride_aligned_end(view: &View<'_>, iv_init: u32, bound: u32, elem_shift: 
         return false;
     };
     let oi = to_idx(off_v);
-    if let Some(c) = ZeroIndex.const_u64(view, oi) {
-        return (c & (elem_bytes - 1)) == 0;
+    if let Some(c) = super::decode::const_i64(view, oi) {
+        return (c.cast_unsigned() & (elem_bytes - 1)) == 0;
     }
     match view.op(oi) {
         Op::Shl => {
@@ -789,14 +789,11 @@ fn match_ptr_iv_addr(
         if view.op(ci) == Op::PtrAdd {
             let pos = to_idx(at(view.data, ci));
             let (base, by) = (at(view.extra, pos), at(view.extra, pos + 1));
-            if let Some(c) = ZeroIndex.const_u64(view, to_idx(by))
-                && let Ok(c32) = i32::try_from(c.cast_signed())
-                && let Some(sum) = total_off.checked_add(c32)
-            {
-                cur = base;
-                total_off = sum;
-                continue;
-            }
+            let c = super::decode::const_i64(view, to_idx(by))?;
+            let Ok(delta) = i32::try_from(c) else { return None };
+            total_off = total_off.checked_add(delta)?;
+            cur = base;
+            continue;
         }
         break;
     }
@@ -821,7 +818,9 @@ fn match_unit_stride_addr(
     let idx = to_idx(at(view.data, pi));
     let base = at(view.extra, idx);
     let by = at(view.extra, idx + 1);
-    if is_loop_block(at(inst_block, to_idx(base))) {
+    // Both preheaders zero-extend a counted i32 IV before scaling. A narrow
+    // offset would wrap first and PtrAdd would then sign-extend the result.
+    if Ty(at(view.tys, to_idx(by))) != Ty::I64 || is_loop_block(at(inst_block, to_idx(base))) {
         return None;
     }
     let is_iv = |v: u32| -> bool {
@@ -848,7 +847,7 @@ fn match_unit_stride_addr(
     // Only move a byte displacement outside pointer-width arithmetic. The
     // remaining producer must still match the exact element stride below.
     let (by, extra_off) = if view.op(to_idx(by)) == Op::Or {
-        if view.head.ptr_bits != 64 || Ty(at(view.tys, to_idx(by))) != Ty::I64 {
+        if view.head.ptr_bits != 64 {
             return None;
         }
         let (scaled, field) = disjoint_or_const(view, to_idx(by))?;
@@ -1438,25 +1437,173 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
                         }
                     }
                 }
-                Op::Call
-                | Op::CallIndirect
+                // Parameters and the terminator are checked by recognize_header.
+                // Only scalar computations analyzed below may disappear here.
+                Op::Iconst
+                | Op::IconstWide
+                | Op::Fconst
+                | Op::FconstWide
+                | Op::Add
+                | Op::Sub
+                | Op::Mul
+                | Op::And
+                | Op::Or
+                | Op::Xor
+                | Op::Not
+                | Op::Shl
+                | Op::Lshr
+                | Op::Umin
+                | Op::Umax
+                | Op::Smin
+                | Op::Smax
+                | Op::Popcnt
+                | Op::Icmp
+                | Op::Select
+                | Op::Zext
+                | Op::Sext
+                | Op::Trunc
+                | Op::Fadd
+                | Op::Fsub
+                | Op::Fmul
+                | Op::Fma
+                | Op::Fmuladd
+                | Op::PtrAdd
+                | Op::PtrAddr => {
+                    if !Ty(at(view.tys, inst)).is_scalar() {
+                        bad_body = true;
+                        break;
+                    }
+                }
+                Op::Param
+                | Op::Vconst
+                | Op::Null
+                | Op::Uninit
+                | Op::Neg
+                | Op::Udiv
+                | Op::Sdiv
+                | Op::Urem
+                | Op::Srem
+                | Op::Ashr
+                | Op::Rotl
+                | Op::Rotr
+                | Op::Umulhi
+                | Op::Smulhi
+                | Op::UaddSat
+                | Op::SaddSat
+                | Op::UsubSat
+                | Op::SsubSat
+                | Op::UaddOverflow
+                | Op::SaddOverflow
+                | Op::UsubOverflow
+                | Op::SsubOverflow
+                | Op::UmulOverflow
+                | Op::SmulOverflow
+                | Op::Clz
+                | Op::Ctz
+                | Op::Bswap
+                | Op::Bitrev
+                | Op::Fcmp
+                | Op::Fpext
+                | Op::Fptrunc
+                | Op::FptoUi
+                | Op::FptoSi
+                | Op::UitoFp
+                | Op::SitoFp
+                | Op::Bitcast
+                | Op::Fdiv
+                | Op::Frem
+                | Op::FminNum
+                | Op::FmaxNum
+                | Op::Fminimum
+                | Op::Fmaximum
+                | Op::Fcopysign
+                | Op::Fneg
+                | Op::Fabs
+                | Op::Sqrt
+                | Op::Floor
+                | Op::Ceil
+                | Op::Ftrunc
+                | Op::Nearest
+                | Op::Fround
+                | Op::Freeze
+                | Op::Assume
+                | Op::Expose
+                | Op::FromExposed
+                | Op::PtrWithAddr
+                | Op::FuncAddr
+                | Op::DataAddr
+                | Op::TlsAddr
+                | Op::SlotAddr
+                | Op::SlotLive
+                | Op::SlotDead
+                | Op::Memcpy
+                | Op::Memmove
+                | Op::Memset
+                | Op::Memcmp
                 | Op::AtomicLoad
                 | Op::AtomicStore
                 | Op::AtomicRmw
                 | Op::Cmpxchg
                 | Op::Fence
-                | Op::Memcpy
-                | Op::Memmove
-                | Op::Memset
+                | Op::Splat
+                | Op::Extract
+                | Op::Insert
+                | Op::Shuffle
+                | Op::Swizzle
+                | Op::ReduceAdd
+                | Op::ReduceMul
+                | Op::ReduceAnd
+                | Op::ReduceOr
+                | Op::ReduceXor
+                | Op::ReduceUmin
+                | Op::ReduceUmax
+                | Op::ReduceSmin
+                | Op::ReduceSmax
+                | Op::ReduceFadd
+                | Op::ReduceFmul
+                | Op::ReduceFmin
+                | Op::ReduceFmax
+                | Op::Bitmask
+                | Op::MaskedLoad
+                | Op::MaskedStore
+                | Op::Gather
+                | Op::Scatter
+                | Op::Call
+                | Op::CallIndirect
+                | Op::TargetIntrinsic
+                | Op::Asm
+                | Op::Project
+                | Op::FrameAddress
+                | Op::ReturnAddress
+                | Op::StackPointer
+                | Op::Jump
+                | Op::Br
+                | Op::Switch
+                | Op::Return
+                | Op::Unreachable
                 | Op::Trap
-                | Op::Udiv
-                | Op::Sdiv
-                | Op::Urem
-                | Op::Srem => {
+                | Op::Resume
+                | Op::Invoke
+                | Op::InvokeIndirect
+                | Op::TailCall
+                | Op::TailCallIndirect
+                | Op::AsmBr
+                | Op::Suspend
+                | Op::Cancelled
+                | Op::AddrSpaceCast
+                | Op::GpuBarrier
+                | Op::SubgroupOp
+                | Op::GpuBuiltin
+                | Op::GpuDiscard
+                | Op::GpuDeriv
+                | Op::TexSample
+                | Op::RayQuery
+                | Op::DynAlloca
+                | Op::StackSave
+                | Op::StackRestore => {
                     bad_body = true;
                     break;
                 }
-                _ => {}
             }
         }
         if bad_body {
@@ -1704,7 +1851,8 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
                     acc_ty: p_ty,
                     init_val: at(&pre_args, pos),
                     op: red_op,
-                    flags: bflags,
+                    // Partial signed sums can overflow even when every scalar prefix fits.
+                    flags: if elem_ty.is_int() { bflags.without(Flags::NSW) } else { bflags },
                     update_inst: back_v,
                     input: red_input,
                 });
@@ -2336,13 +2484,15 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
 }
 
 // Low-level LIR instruction emission helpers directly on `Func<A>`.
-fn push_fconst_zero<A: Allocator>(func: &mut Func<A>, ty: Ty) -> u32 {
+fn push_fadd_identity<A: Allocator>(func: &mut Func<A>, ty: Ty, flags: Flags) -> u32 {
+    // -0 + -0 preserves the sign. Both formats carry the sign in the high word.
+    let high = if flags.contains(Flags::NSZ) { 0 } else { 0x8000_0000 };
     if ty == Ty::F32 {
-        push_inst(func, Op::Fconst, Flags::NONE, Ty::F32, 0, 0)
+        push_inst(func, Op::Fconst, Flags::NONE, Ty::F32, high, 0)
     } else {
         let idx = to_u32(func.extra.len());
         func.extra.push(0);
-        func.extra.push(0);
+        func.extra.push(high);
         push_inst(func, Op::FconstWide, Flags::NONE, Ty::F64, idx, 0)
     }
 }
@@ -2902,6 +3052,8 @@ fn emit_prefix_scan_loop<A: Allocator + Copy>(
                     let start_ptr = if iv_starts_zero {
                         eff_base
                     } else {
+                        // As in vec_pre, scale only after widening. Prefix scans
+                        // have i32 or i64 elements, so the shift is always 2 or 3.
                         let iv0_64 = if iv_ty == Ty::I32 {
                             let zdata = emit_data_val(func.ops.len(), iv_init_emit, &mut fixups);
                             EmitVal::New(push_inst(&mut func, Op::Zext, Flags::NONE, Ty::I64, zdata, 0))
@@ -3910,8 +4062,8 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
 
             let mut red_id_splats: Vec<EmitVal, A> = Vec::with_capacity_in(plan.reductions.len(), alloc);
             for red in &plan.reductions {
-                if matches!(red.input, ReductionInput::OrderedFadd { .. }) {
-                    // Strict-IEEE ordered reduction carries a scalar accumulator directly from `init_val`.
+                if matches!(red.input, ReductionInput::OrderedFadd { .. }) || (needs_chunk && is_minmax_op(red.op)) {
+                    // Ordered sums carry a scalar. Chunked extrema splat their carry in vec_chunk.
                     red_id_splats.push(EmitVal::resolve(&val_map, red.init_val));
                     continue;
                 }
@@ -3924,7 +4076,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                 let id_scalar = if is_minmax_op(red.op) {
                     map_data_val(func.ops.len(), &val_map, red.init_val, &mut fixups)
                 } else if plan.elem_ty.is_float() {
-                    push_fconst_zero(&mut func, plan.elem_ty)
+                    push_fadd_identity(&mut func, plan.elem_ty, red.flags)
                 } else if red.op == Op::And {
                     push_iconst(&mut func, plan.elem_ty, u64::MAX)
                 } else {
@@ -4006,11 +4158,16 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                 for &cp in &chunk_ptrs {
                     vloop_args.push(EmitVal::New(cp));
                 }
-                for (ridx, red) in plan.reductions.iter().enumerate() {
+                for ((red, &carry), &identity) in plan.reductions.iter().zip(chunk_accs.iter()).zip(red_id_splats.iter())
+                {
                     if matches!(red.input, ReductionInput::OrderedFadd { .. }) {
-                        vloop_args.push(EmitVal::New(at(&chunk_accs, ridx)));
+                        vloop_args.push(EmitVal::New(carry));
                     } else {
-                        let sp = red_id_splats.get(ridx).copied().unwrap_or(EmitVal::New(NONE));
+                        let sp = if is_minmax_op(red.op) && red.acc_ty == plan.elem_ty {
+                            EmitVal::New(push_inst(&mut func, Op::Splat, Flags::NONE, plan.vec_ty, carry, 0))
+                        } else {
+                            identity
+                        };
                         for _ in 0..unroll {
                             vloop_args.push(sp);
                         }
@@ -4028,8 +4185,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                 } else {
                     vec_init_args.push(iv_init_emit);
                 }
-                for (ridx, red) in plan.reductions.iter().enumerate() {
-                    let init_v = red_id_splats.get(ridx).copied().unwrap_or(EmitVal::New(NONE));
+                for (red, &init_v) in plan.reductions.iter().zip(red_id_splats.iter()) {
                     if matches!(red.input, ReductionInput::OrderedFadd { .. }) {
                         vec_init_args.push(init_v);
                     } else {
@@ -4482,7 +4638,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                     } else {
                         push_inst(&mut func, Op::Zext, Flags::NONE, red.acc_ty, r_lane, 0)
                     };
-                    if is_minmax_op(red.op) {
+                    if is_minmax_op(red.op) && !needs_chunk {
                         r_wide
                     } else {
                         push_bin_emit(&mut func, red.op, Flags::NONE, red.acc_ty, init_new, EmitVal::New(r_wide), &mut fixups)
@@ -5678,6 +5834,198 @@ mod tests {
         builder::{Builder, Full, MemAttrs, Param, Variadic},
         func::Conv,
     };
+
+    #[test]
+    fn pointer_displacements_are_signed_and_counted_indices_widen_before_scaling() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I32)], &[Param::of(Ty::PTR)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let ptr = b.param(Ty::PTR);
+        let i = b.param(Ty::I32);
+        let minus_four = b.iconst(Ty::I32, 0xffff_fffc);
+        let prev = b.ptr_add(Flags::NONE, ptr, minus_four);
+        let two = b.iconst(Ty::I32, 2);
+        let narrow = b.binary(Op::Shl, Flags::NONE, i, two);
+        let bad = b.ptr_add(Flags::NONE, ptr, narrow);
+        let wide_i = b.convert(Op::Zext, Flags::NONE, Ty::I64, i);
+        let two64 = b.iconst(Ty::I64, 2);
+        let wide = b.binary(Op::Shl, Flags::NONE, wide_i, two64);
+        let good = b.ptr_add(Flags::NONE, ptr, wide);
+        b.ret(&[good]);
+        let func = b.finish_checked().unwrap();
+        let view = func.view();
+        let blocks = filled(view.len(), 0u32, &TestHeap);
+        let address = |p| match_unit_stride_addr(&view, p, 0, i.0, 2, |_| false, &blocks);
+        assert_eq!(address(bad.0), None);
+        assert_eq!(address(good.0), Some((ptr.0, 0, None)));
+        assert_eq!(match_ptr_iv_addr(&view, prev.0, 1, ptr.0, ptr.0, 2, 2, &[]), Some((ptr.0, -3, None)));
+    }
+
+    fn vectorize_sum(ty: Ty, flags: Flags, effect: Option<Op>) -> VectorizeOutput<TestHeap> {
+        use crate::{Scalar, flags::Ordering, gpu_barrier};
+
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I64)], &[Param::of(ty)]);
+        b.set_signature(sig);
+        let [entry, header, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let ptr = b.param(Ty::PTR);
+        let n = b.param(Ty::I64);
+        let zero = b.iconst(Ty::I64, 0);
+        let one = b.iconst(Ty::I64, 1);
+        let shift = b.iconst(Ty::I64, u128::from(elem_shift_of(ty).unwrap()));
+        let init = if ty.is_float() { b.fconst(ty, 0) } else { b.iconst(ty, 0) };
+        // Keep vector operands outside the loop so only the effect can block vectorization.
+        let stores = effect.filter(|op| matches!(*op, Op::MaskedStore | Op::Scatter)).map(|op| {
+            let yes = b.iconst(Ty::I1, 1);
+            let mask = b.convert(Op::Splat, Flags::NONE, Ty::vector(Scalar::I1, 2).unwrap(), yes);
+            let value = b.convert(Op::Splat, Flags::NONE, Ty::vector(Scalar::I64, 2).unwrap(), zero);
+            let dst = if op == Op::Scatter {
+                b.convert(Op::Splat, Flags::NONE, Ty::vector(Scalar::Ptr, 2).unwrap(), ptr)
+            } else {
+                ptr
+            };
+            (op, value, dst, mask)
+        });
+        b.jump((header, &[zero, init]));
+        b.begin(header);
+        let i = b.param(Ty::I64);
+        let acc = b.param(ty);
+        let keep = b.icmp(IntCond::Ult, i, n);
+        b.br(Flags::NONE, keep, (body, &[]), (exit, &[]));
+        b.begin(body);
+        let off = b.binary(Op::Shl, Flags::NONE, i, shift);
+        let p = b.ptr_add(Flags::NONE, ptr, off);
+        let x = b.load(ty, Flags::NONE, p, 0, MemAttrs::default());
+        if let Some((op, value, dst, mask)) = stores {
+            b.masked_store(op, value, dst, mask, MemAttrs::default());
+        } else if effect == Some(Op::GpuBarrier) {
+            b.gpu_barrier(Flags::NONE.with_ordering(Ordering::AcqRel), gpu_barrier::SCOPE_WORKGROUP);
+        } else if effect == Some(Op::Asm) {
+            let asm = b.asm_block(&[], &[], 0, "");
+            b.asm(asm, Ty::NONE, &[]);
+        }
+        let sum = b.binary(if ty.is_float() { Op::Fadd } else { Op::Add }, flags, acc, x);
+        let next = b.binary(Op::Add, Flags::NONE, i, one);
+        b.jump((header, &[next, sum]));
+        b.begin(exit);
+        b.ret(&[acc]);
+        let func = b.finish_checked().unwrap();
+        let out = auto_vectorize_loops(func.view(), TestHeap).unwrap();
+        verify(out.func.view()).unwrap();
+        out
+    }
+
+    #[test]
+    fn scalar_loop_effects_cannot_disappear() {
+        assert_eq!(vectorize_sum(Ty::I32, Flags::NONE, None).stats.loops_vectorized, 1);
+        for op in [Op::MaskedStore, Op::Scatter, Op::GpuBarrier, Op::Asm] {
+            let out = vectorize_sum(Ty::I32, Flags::NONE, Some(op));
+            assert_eq!(out.stats.loops_vectorized, 0, "{op:?}");
+            let v = out.func.view();
+            assert!((0..v.len()).any(|k| v.op(k) == op));
+        }
+    }
+
+    #[test]
+    fn reassociated_sums_drop_nsw_and_preserve_signed_zero() {
+        let out = vectorize_sum(Ty::I32, Flags::NSW, None);
+        assert_eq!(out.stats.loops_vectorized, 1);
+        let v = out.func.view();
+        let mut adds = 0;
+        for k in 0..v.len() {
+            if v.op(k) == Op::Add && Ty(v.tys[k]).is_vector() {
+                adds += 1;
+                assert!(!v.flags(k).contains(Flags::NSW));
+            }
+        }
+        assert!(adds > 0);
+        for ty in [Ty::F32, Ty::F64] {
+            for (flags, high) in [(Flags::REASSOC, 0x8000_0000u32), (Flags::REASSOC | Flags::NSZ, 0)] {
+                let out = vectorize_sum(ty, flags, None);
+                assert_eq!(out.stats.loops_vectorized, 1);
+                let v = out.func.view();
+                let splat = (0..v.len()).find(|&k| v.op(k) == Op::Splat && Ty(v.tys[k]).lane() == ty).unwrap();
+                let scalar = to_idx(v.data[splat]);
+                if ty == Ty::F32 {
+                    assert_eq!(v.op(scalar), Op::Fconst);
+                    assert_eq!(v.data[scalar], high);
+                } else {
+                    assert_eq!(v.op(scalar), Op::FconstWide);
+                    let pos = to_idx(v.data[scalar]);
+                    assert_eq!(&v.extra[pos..pos + 2], &[0, high]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn widening_count_carries_both_byte_extrema_across_chunks() {
+        use crate::{
+            eval::{self, Outcome, Val},
+            func::SlotKind,
+            legalize::legalize,
+        };
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut b = Builder::<blaze_own::Alloc<'static>, Full>::new_in(64, alloc);
+        let sig = b.sig(
+            Conv::C,
+            Variadic::No,
+            &[],
+            &[Param::of(Ty::I8), Param::of(Ty::I8), Param::of(Ty::I64)],
+        );
+        b.set_signature(sig);
+        let slot = b.slot(256, 3, SlotKind::Temp);
+        let [entry, header, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let base = b.slot_addr(slot);
+        let ones = b.iconst(Ty::I64, 0x0101_0101_0101_0101);
+        for k in 0..32 {
+            b.store(Flags::NONE, ones, base, k * 8, MemAttrs::default());
+        }
+        // A byte count needs multiple chunks for 256 elements. Only the first
+        // chunk sees either extremum and every subsequent byte equals one.
+        let lo = b.iconst(Ty::I8, 0);
+        let hi = b.iconst(Ty::I8, 255);
+        b.store(Flags::NONE, lo, base, 0, MemAttrs::default());
+        b.store(Flags::NONE, hi, base, 1, MemAttrs::default());
+        let zero = b.iconst(Ty::I64, 0);
+        let one = b.iconst(Ty::I64, 1);
+        let n = b.iconst(Ty::I64, 256);
+        b.jump((header, &[zero, hi, lo, zero]));
+        b.begin(header);
+        let i = b.param(Ty::I64);
+        let min = b.param(Ty::I8);
+        let max = b.param(Ty::I8);
+        let count = b.param(Ty::I64);
+        let keep = b.icmp(IntCond::Ult, i, n);
+        b.br(Flags::NONE, keep, (body, &[]), (exit, &[]));
+        b.begin(body);
+        let p = b.ptr_add(Flags::NONE, base, i);
+        let x = b.load(Ty::I8, Flags::NONE, p, 0, MemAttrs::default());
+        let min_next = b.binary(Op::Umin, Flags::NONE, min, x);
+        let max_next = b.binary(Op::Umax, Flags::NONE, max, x);
+        let nonzero = b.icmp(IntCond::Ne, x, lo);
+        let inc = b.convert(Op::Zext, Flags::NONE, Ty::I64, nonzero);
+        let count_next = b.binary(Op::Add, Flags::NONE, count, inc);
+        let next = b.binary(Op::Add, Flags::NONE, i, one);
+        b.jump((header, &[next, min_next, max_next, count_next]));
+        b.begin(exit);
+        b.ret(&[min, max, count]);
+        let func = b.finish_checked().unwrap();
+        let mut out = auto_vectorize_loops(func.view(), alloc).unwrap();
+        assert_eq!(out.stats.loops_vectorized, 1);
+        legalize(&mut out.func, &NoRoutines, alloc).unwrap();
+        for view in [func.view(), out.func.view()] {
+            let Outcome::Returned(result) = eval::run_in(view, &[], 200_000, TestHeap).unwrap() else {
+                panic!("byte reductions did not return");
+            };
+            assert_eq!(result.as_slice(), &[Val::Int(0), Val::Int(255), Val::Int(255)]);
+        }
+    }
 
     #[test]
     fn unit_stride_or_preserves_displacement_and_rejects_overlap() {
