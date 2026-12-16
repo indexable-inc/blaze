@@ -395,6 +395,71 @@ pub(crate) fn emit<'a>(
 }
 
 
+/// Convert xmm0 to R10. The common store masks the result to the destination
+/// width. Compare against exact powers of two, since MAX may round up in FP.
+fn float_to_integer(code: &mut Code<'_>, double: bool, signed: bool, bits: u32, in_range: bool) {
+    let load_limit = |code: &mut Code<'_>, exponent: u32| {
+        let limit = if double {
+            u64::from(1023 + exponent) << 52
+        } else {
+            u64::from(127 + exponent) << 23
+        };
+        x64::mov_imm64(code, R11, limit);
+        x64::mov_gpr_to_xmm(code, double, 1, R11);
+    };
+    let high_done = if !signed && bits == 64 {
+        // Split before CVTT so valid u64 inputs never trigger invalid conversion.
+        // Subtraction is exact in [2^63, 2^64). Restore bit 63 after truncation.
+        load_limit(code, 63);
+        x64::ucomis(code, double, 0, 1);
+        let low = x64::jcc_rel32(code, Cc::B);
+        x64::fp_bin(code, double, 0x5c, 0, 1);
+        x64::cvtts2si(code, double, true, R10, 0);
+        x64::mov_imm64(code, R11, 1u64 << 63);
+        x64::alu_rr(code, true, 0x09, R10, R11);
+        if !in_range {
+            x64::mov_imm64(code, R11, u64::MAX);
+            x64::ucomis(code, double, 0, 1);
+            x64::cmovcc(code, true, Cc::Ae, R10, R11);
+        }
+        let done = x64::jmp_rel32(code);
+        let start = code.len();
+        patch_rel32(code, low, start);
+        Some(done)
+    } else {
+        None
+    };
+    x64::cvtts2si(code, double, true, R10, 0);
+    if !in_range {
+        // CVTT returns i64::MIN on overflow of either sign. Clamp negative
+        // overflow here and fix positive overflow with the upper bound below.
+        if signed && bits < 64 {
+            x64::mov_imm64(code, R11, u64::MAX << (bits - 1));
+            x64::alu_rr(code, true, 0x39, R10, R11);
+            x64::cmovcc(code, true, Cc::L, R10, R11);
+        }
+        x64::mov_imm64(code, R11, 0);
+        if signed {
+            x64::ucomis(code, double, 0, 0);
+        } else {
+            x64::mov_gpr_to_xmm(code, double, 1, R11);
+            x64::ucomis(code, double, 0, 1);
+        }
+        // Unordered sets PF and CF. Unsigned destinations also clamp x <= 0.
+        x64::cmovcc(code, true, if signed { Cc::P } else { Cc::Be }, R10, R11);
+    }
+    if let Some(done) = high_done {
+        let end = code.len();
+        patch_rel32(code, done, end);
+    } else if !in_range {
+        let exponent = if signed { bits - 1 } else { bits };
+        load_limit(code, exponent);
+        x64::mov_imm64(code, R11, (1u64 << exponent) - 1);
+        x64::ucomis(code, double, 0, 1);
+        x64::cmovcc(code, true, Cc::Ae, R10, R11);
+    }
+}
+
 /// Inputs are zero-extended bit patterns, including sub-word ints and f32.
 /// The result is always deposited from R10, so bitcasts and selects do not
 /// cross register classes. Only xmm0..2 are used, volatile on both ABIs.
@@ -408,6 +473,13 @@ fn scalar<'a>(
     let data = view.data[i];
     let arg = |k: usize| view.extra[to_idx(data) + k];
     let ty_of = |v: u32| Ty(view.tys[to_idx(v)]);
+    let memory_width = |ty: Ty| {
+        if ty == Ty::I1 {
+            Ok(1)
+        } else {
+            mem_bytes_of(ty).map(|(bytes, _)| bytes).ok_or(Bail::Unsupported(op))
+        }
+    };
     let get = |code: &mut Code<'_>, reg: XReg, v: u32| x64::load_disp(code, 8, reg, RBP, home(v));
     let binary = |code: &mut Code<'_>| {
         get(code, R10, arg(0));
@@ -459,12 +531,15 @@ fn scalar<'a>(
             sign_extend(code, R10, ty_of(data).bits(64));
         }
         Op::Load => {
-            let (bytes, _) = mem_bytes_of(ty).ok_or(Bail::Unsupported(op))?;
+            let bytes = memory_width(ty)?;
             get(code, R11, arg(0));
             x64::load_disp(code, bytes, R10, R11, arg(1).cast_signed());
+            if ty == Ty::I1 {
+                X64EmitCtx::narrow_x64(code, R10, 1);
+            }
         }
         Op::Store => {
-            let (bytes, _) = mem_bytes_of(ty_of(arg(0))).ok_or(Bail::Unsupported(op))?;
+            let bytes = memory_width(ty_of(arg(0)))?;
             binary(code);
             x64::store_disp(code, bytes, R10, R11, arg(2).cast_signed());
             return Ok(());
@@ -517,6 +592,68 @@ fn scalar<'a>(
         Op::Mul => {
             binary(code);
             x64::imul_rr(code, wide, R10, R11);
+        }
+        Op::Umulhi | Op::Smulhi => {
+            let signed = op == Op::Smulhi;
+            get(code, RAX, arg(0));
+            get(code, R11, arg(1));
+            if wide {
+                if signed {
+                    x64::imul_1op_r64(code, R11);
+                } else {
+                    x64::mul_r64(code, R11);
+                }
+                x64::mov_rr(code, true, R10, RDX);
+            } else {
+                if signed {
+                    sign_extend(code, RAX, bits);
+                    sign_extend(code, R11, bits);
+                }
+                x64::imul_rr(code, true, RAX, R11);
+                x64::shift_ri(code, true, 5, RAX, u8::try_from(bits).expect("scalar width"));
+                x64::mov_rr(code, false, R10, RAX);
+            }
+        }
+        Op::Umin | Op::Umax | Op::Smin | Op::Smax => {
+            binary(code);
+            let signed = matches!(op, Op::Smin | Op::Smax);
+            if signed && bits < 32 {
+                sign_extend(code, R10, bits);
+                sign_extend(code, R11, bits);
+            }
+            let replace = match (signed, matches!(op, Op::Umin | Op::Smin)) {
+                (true, true) => Cc::G,
+                (true, false) => Cc::L,
+                (false, true) => Cc::A,
+                (false, false) => Cc::B,
+            };
+            x64::alu_rr(code, wide, 0x39, R10, R11);
+            x64::cmovcc(code, wide, replace, R10, R11);
+        }
+        Op::UaddSat | Op::UsubSat | Op::SaddSat | Op::SsubSat => {
+            binary(code);
+            let signed = matches!(op, Op::SaddSat | Op::SsubSat);
+            let add = matches!(op, Op::UaddSat | Op::SaddSat);
+            // Align the high bit so OF/CF describe overflow at the LIR width.
+            let shift = u8::try_from(64 - bits).expect("scalar width");
+            if !wide {
+                x64::shift_ri(code, true, 4, R10, shift);
+                x64::shift_ri(code, true, 4, R11, shift);
+            }
+            if signed {
+                // Overflow saturates toward the sign of the first operand.
+                x64::mov_rr(code, true, RAX, R10);
+                x64::shift_ri(code, true, 7, RAX, 63);
+                x64::mov_imm64(code, RDX, i64::MAX.cast_unsigned());
+                x64::alu_rr(code, true, 0x31, RAX, RDX);
+            } else {
+                x64::mov_imm64(code, RAX, if add { u64::MAX } else { 0 });
+            }
+            x64::alu_rr(code, true, if add { 0x01 } else { 0x29 }, R10, R11);
+            x64::cmovcc(code, true, if signed { Cc::O } else { Cc::B }, R10, RAX);
+            if !wide {
+                x64::shift_ri(code, true, 5, R10, shift);
+            }
         }
         Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem => {
             get(code, RAX, arg(0));
@@ -594,6 +731,36 @@ fn scalar<'a>(
         Op::Fsub => fp_binary(code, 0x5c),
         Op::Fmul => fp_binary(code, 0x59),
         Op::Fdiv => fp_binary(code, 0x5e),
+        Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum => {
+            let min = matches!(op, Op::FminNum | Op::Fminimum);
+            let opcode = if min { 0x5d } else { 0x5f };
+            x64::load_fp_disp(code, wide, 0, RBP, home(arg(0)));
+            x64::load_fp_disp(code, wide, 1, RBP, home(arg(1)));
+            if matches!(op, Op::FminNum | Op::FmaxNum) {
+                // SSE selects its second input on unordered comparisons.
+                x64::ucomis(code, wide, 1, 1);
+                let keep_first = x64::jcc_rel32(code, Cc::P);
+                x64::fp_bin(code, wide, opcode, 0, 1);
+                let end = code.len();
+                patch_rel32(code, keep_first, end);
+            } else {
+                x64::ucomis(code, wide, 0, 1);
+                let unordered = x64::jcc_rel32(code, Cc::P);
+                // SSE takes the second operand on ties, so combine both
+                // orders to choose -0 for minimum and +0 for maximum.
+                x64::movfp_rr(code, wide, 2, 0);
+                x64::fp_bin(code, wide, opcode, 0, 1);
+                x64::fp_bin(code, wide, opcode, 1, 2);
+                x64::fp_bitwise(code, wide, if min { 0x56 } else { 0x54 }, 0, 1);
+                let done = x64::jmp_rel32(code);
+                let propagate = code.len();
+                patch_rel32(code, unordered, propagate);
+                x64::fp_bin(code, wide, 0x58, 0, 1);
+                let end = code.len();
+                patch_rel32(code, done, end);
+            }
+            x64::mov_xmm_to_gpr(code, wide, R10, 0);
+        }
         Op::Fma | Op::Fmuladd => {
             x64::load_fp_disp(code, wide, 0, RBP, home(arg(0)));
             x64::load_fp_disp(code, wide, 1, RBP, home(arg(1)));
@@ -648,27 +815,41 @@ fn scalar<'a>(
         Op::SitoFp | Op::UitoFp => {
             let n = ty_of(data).bits(64);
             get(code, R10, data);
-            if op == Op::SitoFp {
-                sign_extend(code, R10, n);
-            } else if n == 64 {
-                return Err(Bail::Unsupported(op));
+            if op == Op::UitoFp && n == 64 {
+                x64::test_rr(code, true, R10, R10);
+                let high = x64::jcc_rel32(code, Cc::S);
+                x64::cvtsi2s(code, wide, true, 0, R10);
+                let done = x64::jmp_rel32(code);
+                let start = code.len();
+                patch_rel32(code, high, start);
+                // Preserve the sticky bit when halving to fit a signed i64.
+                // The final doubling is exact in both precisions.
+                x64::mov_rr(code, false, R11, R10);
+                x64::alu_ri(code, false, 4, R11, 1);
+                x64::shift_ri(code, true, 5, R10, 1);
+                x64::alu_rr(code, true, 0x09, R10, R11);
+                x64::cvtsi2s(code, wide, true, 0, R10);
+                x64::fp_bin(code, wide, 0x58, 0, 0);
+                let end = code.len();
+                patch_rel32(code, done, end);
+            } else {
+                // Every unsigned frame home <= 32 bits already fits in i64.
+                if op == Op::SitoFp {
+                    sign_extend(code, R10, n);
+                }
+                x64::cvtsi2s(code, wide, true, 0, R10);
             }
-            x64::cvtsi2s(code, wide, true, 0, R10);
             x64::mov_xmm_to_gpr(code, wide, R10, 0);
         }
         Op::FptoSi | Op::FptoUi => {
-            // Saturation and the unsigned 2^63 correction use the full selector.
-            if !view.flags(i).contains(blaze_lir::Flags::IN_RANGE) || (wide && op == Op::FptoUi) {
-                return Err(Bail::Unsupported(op));
-            }
             let double = ty_of(data) == Ty::F64;
             x64::load_fp_disp(code, double, 0, RBP, home(data));
-            x64::cvtts2si(code, double, true, R10, 0);
+            let in_range = view.flags(i).contains(blaze_lir::Flags::IN_RANGE);
+            float_to_integer(code, double, op == Op::FptoSi, bits, in_range);
         }
-        Op::Param | Op::Vconst | Op::Umulhi | Op::Smulhi | Op::UaddSat | Op::SaddSat | Op::UsubSat
-        | Op::SsubSat | Op::Umin | Op::Umax | Op::Smin | Op::Smax | Op::UaddOverflow | Op::SaddOverflow
+        Op::Param | Op::Vconst | Op::UaddOverflow | Op::SaddOverflow
         | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow | Op::Frem
-        | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum | Op::Assume | Op::FuncAddr
+        | Op::Assume | Op::FuncAddr
         | Op::DataAddr | Op::TlsAddr | Op::SlotAddr | Op::SlotLive | Op::SlotDead
         | Op::Memmove | Op::Memcmp | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw
         | Op::Cmpxchg | Op::Fence | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle
@@ -713,6 +894,186 @@ mod tests {
 
         fn routines(&self) -> RoutinePlaces {
             RoutinePlaces::NONE
+        }
+    }
+
+    #[test]
+    fn scalar_numeric_conversions_emit_on_both_abis() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let check = |op: Op, from: Ty, to: Ty, flags: Flags| {
+            for conv in [Conv::SysV64, Conv::Win64] {
+                let mut b = Builder::<_, Full>::new_in(64, alloc);
+                let sig = b.sig(conv, Variadic::No, &[Param::of(from)], &[Param::of(to)]);
+                b.set_signature(sig);
+                let entry = b.create_block(BlockKind::Normal);
+                b.begin(entry);
+                let input = b.param(from);
+                let value = b.convert(op, flags, to, input);
+                b.ret(&[value]);
+                let func = b.finish_verified().unwrap();
+                let out = emit(func.verified(), &Callee, BASELINE, CallMode::DirectBl, alloc)
+                    .unwrap_or_else(|err| panic!("{conv:?} {op:?} {from:?} -> {to:?} {flags:?}: {err:?}"));
+                assert!(out.is_x86_64 && out.relocs.is_empty() && out.traps.is_empty());
+                // The parameter, conversion and terminator each have an eight-byte home.
+                assert_eq!(out.frame, 32);
+                let code = out.code.as_slice();
+                assert!(code.starts_with(&[0x55, 0x48, 0x89, 0xe5]));
+                assert!(code.ends_with(&[0x5d, 0xc3]));
+                // Check the SSE precision prefix and register form on non-x86 hosts too.
+                let prefix = if from == Ty::F64 || (from.is_int() && to == Ty::F64) { 0xf2 } else { 0xf3 };
+                if matches!(op, Op::SitoFp | Op::UitoFp | Op::FptoSi | Op::FptoUi) {
+                    let opcode = if from.is_int() { 0x2a } else { 0x2c };
+                    assert!(code.windows(5).any(|w| {
+                        w[0] == prefix && w[1] & 0xf8 == 0x48 && w[2..4] == [0x0f, opcode] && w[4] >= 0xc0
+                    }), "{op:?} {from:?} -> {to:?} {flags:?}");
+                } else if matches!(op, Op::Fpext | Op::Fptrunc) {
+                    assert!(code.windows(4).any(|w| w == [prefix, 0x0f, 0x5a, 0xc0]));
+                }
+                if op == Op::UitoFp && from == Ty::I64 {
+                    // The high half needs exact doubling after the signed conversion.
+                    assert!(code.windows(4).any(|w| w == [prefix, 0x0f, 0x58, 0xc0]));
+                }
+                if op == Op::FptoUi && to == Ty::I64 {
+                    // IN_RANGE still needs the subtraction of 2^63.
+                    assert!(code.windows(4).any(|w| w == [prefix, 0x0f, 0x5c, 0xc1]));
+                }
+                if matches!(op, Op::FptoSi | Op::FptoUi) && flags == Flags::NONE {
+                    // The saturation path must test the original input for NaN and overflow.
+                    let lower = if op == Op::FptoSi { 0xc0 } else { 0xc1 };
+                    assert!(code.windows(3).any(|w| w == [0x0f, 0x2e, lower]));
+                    assert!(code.windows(2).filter(|w| *w == [0x0f, 0x2e]).count() >= 2);
+                }
+            }
+        };
+        let ints = [Ty::I1, Ty::I8, Ty::I16, Ty::I32, Ty::I64];
+        for int in ints {
+            check(Op::Bitcast, int, int, Flags::NONE);
+            for wider in ints {
+                if wider.bits(64) > int.bits(64) {
+                    check(Op::Sext, int, wider, Flags::NONE);
+                    check(Op::Zext, int, wider, Flags::NONE);
+                    check(Op::Trunc, wider, int, Flags::NONE);
+                }
+            }
+            for float in [Ty::F32, Ty::F64] {
+                check(Op::SitoFp, int, float, Flags::NONE);
+                check(Op::UitoFp, int, float, Flags::NONE);
+                for flags in [Flags::NONE, Flags::IN_RANGE] {
+                    check(Op::FptoSi, float, int, flags);
+                    check(Op::FptoUi, float, int, flags);
+                }
+                if int.bits(64) == float.bits(64) {
+                    check(Op::Bitcast, int, float, Flags::NONE);
+                    check(Op::Bitcast, float, int, Flags::NONE);
+                    check(Op::Bitcast, float, float, Flags::NONE);
+                }
+            }
+        }
+        check(Op::Fpext, Ty::F32, Ty::F64, Flags::NONE);
+        check(Op::Fptrunc, Ty::F64, Ty::F32, Flags::NONE);
+        // LIR requires the dedicated provenance operations for pointers.
+        check(Op::PtrAddr, Ty::PTR, Ty::I64, Flags::NONE);
+        check(Op::Expose, Ty::PTR, Ty::I64, Flags::NONE);
+        check(Op::FromExposed, Ty::I64, Ty::PTR, Flags::NONE);
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn scalar_numeric_conversions_match_eval_at_boundaries() {
+        use blaze_lir::eval::{self, Outcome, Val};
+        let alloc = blaze_own::testing::heap().alloc();
+        for int in [Ty::I1, Ty::I8, Ty::I16, Ty::I32, Ty::I64] {
+            for float in [Ty::F32, Ty::F64] {
+                for op in [Op::SitoFp, Op::UitoFp, Op::FptoSi, Op::FptoUi] {
+                    let to_float = matches!(op, Op::SitoFp | Op::UitoFp);
+                    let (from, to) = if to_float { (int, float) } else { (float, int) };
+                    let mut b = Builder::<_, Full>::new_in(64, alloc);
+                    let word = [Param::of(Ty::I64)];
+                    let sig = b.sig(Conv::SysV64, Variadic::No, &word, &word);
+                    b.set_signature(sig);
+                    let entry = b.create_block(BlockKind::Normal);
+                    b.begin(entry);
+                    let mut x = b.param(Ty::I64);
+                    if from.bits(64) < 64 {
+                        x = b.convert(Op::Trunc, Flags::NONE, if to_float { int } else { Ty::I32 }, x);
+                    }
+                    if !to_float {
+                        x = b.convert(Op::Bitcast, Flags::NONE, float, x);
+                    }
+                    let mut result = b.convert(op, Flags::NONE, to, x);
+                    if to_float {
+                        let bits = if float == Ty::F64 { Ty::I64 } else { Ty::I32 };
+                        result = b.convert(Op::Bitcast, Flags::NONE, bits, result);
+                    }
+                    if to.bits(64) < 64 {
+                        result = b.convert(Op::Zext, Flags::NONE, Ty::I64, result);
+                    }
+                    b.ret(&[result]);
+                    let func = b.finish_verified().unwrap();
+                    let out = emit(func.verified(), &Callee, BASELINE, CallMode::DirectBl, alloc).unwrap();
+                    assert!(out.relocs.is_empty());
+                    let exec = blaze_launch_rt::exec::Executable::new(&out.code, 0).unwrap();
+                    // SAFETY: the live mapping holds the complete SysV u64 -> u64 leaf above.
+                    let run: extern "C" fn(u64) -> u64 = unsafe { exec.as_fn() };
+                    let check = |input: u64| {
+                        let args = [Val::Int(u128::from(input))];
+                        let Outcome::Returned(vals) = eval::run_in(func.view(), &args, crate::tests::FUEL, alloc).unwrap()
+                        else { panic!("expected a conversion result") };
+                        assert_eq!(vals.as_slice(), &[Val::Int(u128::from(run(input)))], "{op:?} {int:?} {float:?} {input:#x}");
+                    };
+                    if to_float {
+                        // Both halfway cases at 2^63, plus one sticky bit.
+                        for x in [0, 1, u64::from(u32::MAX), 1 << 63, (1 << 63) + 1025, (1 << 63) + (1 << 39) + 1, u64::MAX] {
+                            check(x);
+                        }
+                    } else {
+                        for x in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -129.5, -1.0, -0.0, 1.0, 127.5, 256.0, 65536.0] {
+                            check(if float == Ty::F64 { f64::from(x).to_bits() } else { u64::from(x.to_bits()) });
+                        }
+                        for exp in [31, 32, 63, 64] {
+                            let power = if float == Ty::F64 { (1023u64 + exp) << 52 } else { (127u64 + exp) << 23 };
+                            for bits in [power - 1, power, power + 1] {
+                                check(bits);
+                                check(bits | (1 << (float.bits(64) - 1)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_extrema_saturation_and_high_product_use_baseline() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let check = |ty: Ty, op: Op| {
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::SysV64, Variadic::No, &[Param::of(ty); 2], &[Param::of(ty)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let a = b.param(ty);
+            let c = b.param(ty);
+            let value = b.binary(op, Flags::NONE, a, c);
+            b.ret(&[value]);
+            let func = b.finish_verified().unwrap();
+            let out = emit(func.verified(), &Callee, BASELINE, CallMode::DirectBl, alloc)
+                .unwrap_or_else(|err| panic!("{op:?} {ty:?}: {err:?}"));
+            assert!(out.relocs.is_empty() && out.traps.is_empty());
+            assert!(out.code.ends_with(&[0x5d, 0xc3]));
+        };
+        for int in [Ty::I1, Ty::I8, Ty::I16, Ty::I32, Ty::I64] {
+            for op in [
+                Op::Umulhi, Op::Smulhi, Op::UaddSat, Op::SaddSat, Op::UsubSat, Op::SsubSat,
+                Op::Umin, Op::Umax, Op::Smin, Op::Smax,
+            ] {
+                check(int, op);
+            }
+        }
+        for float in [Ty::F32, Ty::F64] {
+            for op in [Op::FminNum, Op::FmaxNum, Op::Fminimum, Op::Fmaximum] {
+                check(float, op);
+            }
         }
     }
 

@@ -33,7 +33,7 @@ use crate::scalar::{to_idx, trunc_u32, u8_of, u16_of, u32_of};
 use super::CallMode;
 use super::mfunc::{
     AddrMode, DEFAULT_RET_LIVE_GPRS, FpAluOp, LogicalKind, MBlock, MCond, MExt, MFunc, MFuncOpts,
-    MInst, MInstFlags, MNoteKind, MOp, MReg, MShift, MemSize, PReg, VReg, VRegClass, mencode_preverified,
+    MInst, MInstFlags, MNoteKind, MOp, MReg, MShift, MemSize, PReg, VReg, VRegClass, VecAluOp, mencode_preverified,
     mverify,
 };
 use super::misel::{
@@ -61,8 +61,8 @@ use super::misel::{
     SplatKind, emit_q128_select_raw, emit_vec_alu_raw, emit_vec_bitmask_raw,
     emit_vec_extract_raw, emit_vec_icmp_raw, emit_vec_insert_raw, emit_vec_minmax64_raw,
     emit_vec_mul64_raw, emit_vec_shuffle_raw,
-    emit_vec_splat_raw, is_q128_ty, is_supported_value_ty, is_vec128,
-    materialize_vec16_bytes_raw, splat_kind_for_ty, vec128_alu_op, vec_alu_is_unary, vec_mask_elem_size,
+    emit_vec_splat_raw, is_vec128,
+    materialize_vec16_bytes_raw, vec128_alu_op, vec_alu_is_unary, vec_mask_elem_size,
 };
 use super::mra::mra_fast::{allocate_mfunc_fast_with_traffic, allocate_mfunc_tpde_forward};
 
@@ -82,25 +82,24 @@ pub fn cold_direct_op(op: Op) -> bool {
 enum DirectOpRule {
     Supported,
     Unsupported,
+    Constant,
+    Atomic,
     Param,
     IntAlu,
     NarrowIntAlu,
-    FloatAlu,
+    FloatSpecial,
+    FloatAlu(FpAluOp),
     Load,
     Store,
     Select,
-    IntExtend,
-    IntTruncate,
-    IntToFloat,
-    FloatToInt,
-    FloatConvert,
-    Bitcast,
+    Conversion,
     IntCompare,
     FloatCompare,
     Overflow,
     AtomicStore,
     CompareExchange,
     Freeze,
+    Return,
     ScalarIdentity,
     PtrAdd,
     BulkMemory,
@@ -109,6 +108,9 @@ enum DirectOpRule {
     Tls,
     VectorResult,
     VectorLanes,
+    VectorSwizzle,
+    IntReduce(Op),
+    FloatReduce(FpAluOp),
     VectorShuffle,
     VectorExtract,
     VectorMask,
@@ -119,16 +121,13 @@ fn direct_op_rule(op: Op) -> DirectOpRule {
         Op::Load => DirectOpRule::Load,
         Op::Store => DirectOpRule::Store,
         Op::Select => DirectOpRule::Select,
-        Op::Zext | Op::Sext => DirectOpRule::IntExtend,
-        Op::Trunc => DirectOpRule::IntTruncate,
-        Op::UitoFp | Op::SitoFp => DirectOpRule::IntToFloat,
-        Op::FptoUi | Op::FptoSi => DirectOpRule::FloatToInt,
-        Op::Fpext | Op::Fptrunc => DirectOpRule::FloatConvert,
-        Op::Bitcast => DirectOpRule::Bitcast,
+        Op::Zext | Op::Sext | Op::Trunc | Op::UitoFp | Op::SitoFp | Op::FptoUi | Op::FptoSi
+        | Op::Fpext | Op::Fptrunc | Op::Bitcast => DirectOpRule::Conversion,
         Op::Icmp => DirectOpRule::IntCompare,
         Op::Fcmp => DirectOpRule::FloatCompare,
         Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow
             | Op::UmulOverflow | Op::SmulOverflow => DirectOpRule::Overflow,
+        Op::AtomicLoad | Op::AtomicRmw => DirectOpRule::Atomic,
         Op::AtomicStore => DirectOpRule::AtomicStore,
         Op::Cmpxchg => DirectOpRule::CompareExchange,
         Op::Freeze => DirectOpRule::Freeze,
@@ -141,40 +140,151 @@ fn direct_op_rule(op: Op) -> DirectOpRule {
         Op::Vconst => DirectOpRule::VectorResult,
         Op::Splat | Op::Insert => DirectOpRule::VectorLanes,
         Op::Shuffle => DirectOpRule::VectorShuffle,
+        Op::Swizzle => DirectOpRule::VectorSwizzle,
+        Op::ReduceAdd => DirectOpRule::IntReduce(Op::Add),
+        Op::ReduceMul => DirectOpRule::IntReduce(Op::Mul),
+        Op::ReduceAnd => DirectOpRule::IntReduce(Op::And),
+        Op::ReduceOr => DirectOpRule::IntReduce(Op::Or),
+        Op::ReduceXor => DirectOpRule::IntReduce(Op::Xor),
+        Op::ReduceUmin => DirectOpRule::IntReduce(Op::Umin),
+        Op::ReduceUmax => DirectOpRule::IntReduce(Op::Umax),
+        Op::ReduceSmin => DirectOpRule::IntReduce(Op::Smin),
+        Op::ReduceSmax => DirectOpRule::IntReduce(Op::Smax),
+        Op::ReduceFadd => DirectOpRule::FloatReduce(FpAluOp::Add),
+        Op::ReduceFmul => DirectOpRule::FloatReduce(FpAluOp::Mul),
+        Op::ReduceFmin => DirectOpRule::FloatReduce(FpAluOp::FminNm),
+        Op::ReduceFmax => DirectOpRule::FloatReduce(FpAluOp::FmaxNm),
         Op::Extract => DirectOpRule::VectorExtract,
         Op::Bitmask => DirectOpRule::VectorMask,
         Op::Param => DirectOpRule::Param,
-        Op::Iconst | Op::IconstWide | Op::Add | Op::Sub | Op::Mul | Op::Neg
+        Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide => DirectOpRule::Constant,
+        Op::Add | Op::Sub | Op::Mul | Op::Neg
             | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr | Op::Ashr
             | Op::Rotl | Op::Rotr | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap
             | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem
             | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat
-            | Op::Bitrev => DirectOpRule::IntAlu,
-        Op::Umulhi | Op::Smulhi | Op::Umin | Op::Umax | Op::Smin | Op::Smax
-            | Op::AtomicLoad | Op::AtomicRmw
-            => DirectOpRule::NarrowIntAlu,
-        Op::Fconst | Op::FconstWide | Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv
-            | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum
-            | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil
-            | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd
-            => DirectOpRule::FloatAlu,
+            | Op::Bitrev | Op::Umin | Op::Umax | Op::Smin | Op::Smax => DirectOpRule::IntAlu,
+        Op::Umulhi | Op::Smulhi => DirectOpRule::NarrowIntAlu,
+        Op::Frem | Op::Fcopysign => DirectOpRule::FloatSpecial,
+        Op::Fadd => DirectOpRule::FloatAlu(FpAluOp::Add),
+        Op::Fsub => DirectOpRule::FloatAlu(FpAluOp::Sub),
+        Op::Fmul => DirectOpRule::FloatAlu(FpAluOp::Mul),
+        Op::Fdiv => DirectOpRule::FloatAlu(FpAluOp::Div),
+        Op::FminNum => DirectOpRule::FloatAlu(FpAluOp::FminNm),
+        Op::FmaxNum => DirectOpRule::FloatAlu(FpAluOp::FmaxNm),
+        Op::Fminimum => DirectOpRule::FloatAlu(FpAluOp::Fmin),
+        Op::Fmaximum => DirectOpRule::FloatAlu(FpAluOp::Fmax),
+        Op::Fneg => DirectOpRule::FloatAlu(FpAluOp::Neg),
+        Op::Fabs => DirectOpRule::FloatAlu(FpAluOp::Abs),
+        Op::Sqrt => DirectOpRule::FloatAlu(FpAluOp::Sqrt),
+        Op::Floor => DirectOpRule::FloatAlu(FpAluOp::RintM),
+        Op::Ceil => DirectOpRule::FloatAlu(FpAluOp::RintP),
+        Op::Ftrunc => DirectOpRule::FloatAlu(FpAluOp::RintZ),
+        Op::Nearest => DirectOpRule::FloatAlu(FpAluOp::RintN),
+        Op::Fround => DirectOpRule::FloatAlu(FpAluOp::RintA),
+        Op::Fma | Op::Fmuladd => DirectOpRule::FloatAlu(FpAluOp::Madd),
         Op::TargetIntrinsic | Op::FrameAddress | Op::ReturnAddress
             | Op::StackPointer | Op::DynAlloca | Op::Asm | Op::AsmBr | Op::Invoke
             | Op::InvokeIndirect | Op::Resume | Op::Suspend | Op::Cancelled
-            | Op::Swizzle | Op::MaskedLoad | Op::MaskedStore | Op::Gather
-            | Op::Scatter | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd
-            | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax
-            | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul
-            | Op::ReduceFmin | Op::ReduceFmax | Op::AddrSpaceCast | Op::GpuBarrier
+            | Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter
+            | Op::AddrSpaceCast | Op::GpuBarrier
             | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv
             | Op::TexSample | Op::RayQuery => DirectOpRule::Unsupported,
         Op::Null | Op::Uninit | Op::Assume
             | Op::PtrWithAddr | Op::FuncAddr | Op::DataAddr | Op::SlotAddr
             | Op::SlotLive | Op::SlotDead | Op::Fence | Op::Call | Op::CallIndirect
-            | Op::Project | Op::Jump | Op::Br | Op::Return
+            | Op::Project | Op::Jump | Op::Br
             | Op::Unreachable | Op::TailCall | Op::TailCallIndirect
             | Op::StackSave | Op::StackRestore => DirectOpRule::Supported,
+        Op::Return => DirectOpRule::Return,
     }
+}
+
+// An i1 lane occupies its share of a full comparison mask, not one packed bit.
+fn direct_mask_size(ty: Ty) -> Option<u8> {
+    if ty.form() == blaze_lir::ty::Form::Vector && ty.lane() == Ty::I1 && ty.lanes() == 1 {
+        Some(3)
+    } else {
+        vec_mask_elem_size(ty)
+    }
+}
+
+// Partial vectors still need Q registers for lane inserts and table lookups.
+fn direct_vector_kind(ty: Ty) -> Option<SplatKind> {
+    if ty.form() != blaze_lir::ty::Form::Vector || ty.bits(64) > 128 || ty.lanes() > 16 {
+        return None;
+    }
+    let lane = ty.lane();
+    if lane == Ty::I1 {
+        let elem_size = direct_mask_size(ty)?;
+        Some(SplatKind::Int { elem_size })
+    } else if lane == Ty::I128 {
+        Some(SplatKind::Identity128)
+    } else if is_scalar_fp(lane) {
+        Some(SplatKind::Float { elem_size: if lane == Ty::F64 { 3 } else { 2 } })
+    } else if is_scalar_int_or_ptr(lane) {
+        Some(SplatKind::Int { elem_size: u8_of(int_bits(lane).trailing_zeros() - 3)? })
+    } else {
+        None
+    }
+}
+
+fn direct_value_class(ty: Ty) -> Option<VRegClass> {
+    if ty.is_vector() {
+        direct_vector_kind(ty).map(|_| VRegClass::Vec128)
+    } else {
+        vreg_class_for_ty(ty)
+    }
+}
+
+fn conversion_supported(op: Op, src: Ty, dst: Ty) -> bool {
+    if direct_value_class(src).is_none() || direct_value_class(dst).is_none() {
+        return false;
+    }
+    if op == Op::Bitcast {
+        return src.bits(64) == dst.bits(64)
+            && (src == dst || !(src.is_vector() && src.lane() == Ty::I1
+                || dst.is_vector() && dst.lane() == Ty::I1));
+    }
+    if src.form() != dst.form() || src.lanes() != dst.lanes() {
+        return false;
+    }
+    let (a, b) = (src.lane(), dst.lane());
+    if matches!(op, Op::Sext | Op::Zext | Op::Trunc) {
+        return (a.is_int() || a == Ty::PTR) && (b.is_int() || b == Ty::PTR)
+            && if op == Op::Trunc { a.bits(64) > b.bits(64) } else { a.bits(64) < b.bits(64) };
+    }
+    if matches!(op, Op::SitoFp | Op::UitoFp) {
+        return a.is_int() && is_scalar_fp(b);
+    }
+    if matches!(op, Op::FptoSi | Op::FptoUi) {
+        return is_scalar_fp(a) && b.is_int();
+    }
+    matches!((op, a, b), (Op::Fpext, Ty::F32, Ty::F64) | (Op::Fptrunc, Ty::F64, Ty::F32))
+}
+
+fn canonical_mask_lane(mfunc: &mut MFunc<'_>, src: MReg, elem_size: u8) -> MReg {
+    emit_sign_extend_raw(mfunc, src, 1, elem_size == 3)
+}
+
+// Every byte of a predicate lane is identical. Replicate its first byte
+// when changing between packed arithmetic and full-width predicate lanes.
+fn resize_mask(mfunc: &mut MFunc<'_>, src: MReg, lanes: u32, from_size: u8, to_size: u8) -> MReg {
+    if from_size == to_size {
+        return src;
+    }
+    let mut indices = [0xff; 16];
+    for lane in 0..to_idx(lanes) {
+        indices[lane << to_size..(lane + 1) << to_size]
+            .fill(u8::try_from(lane << from_size).expect("mask fits Q"));
+    }
+    let idx = materialize_vec16_bytes_raw(mfunc, indices);
+    let dst = MReg::V(mfunc.alloc_vreg(VRegClass::Vec128));
+    mfunc.push_inst(
+        MOp::VecAlu { op: VecAluOp::Tbl1, dst, rn: src, rm: Some(MReg::V(idx)), elem_size: 0 },
+        MInstFlags::NONE,
+    );
+    dst
 }
 
 /// Shared operation admission for direct selection.
@@ -187,84 +297,178 @@ pub fn direct_op_admission(
     let operand_ty = |index: usize| extra.get(index).map_or(Ty::NONE, |&word| value_ty(Value(word)));
     let data_ty = || value_ty(Value(data));
     let check = |admitted: bool, what| admitted.then_some(()).ok_or(what);
-    let vector_alu = || vec128_alu_op(op, ty).is_some() || is_direct_vec64_alu(op, ty);
+    let vector_alu = || direct_vec_alu(op, ty).is_some() || is_direct_vec64_alu(op, ty);
     match direct_op_rule(op) {
         DirectOpRule::Supported => Ok(()),
+        DirectOpRule::Constant => check(
+            (op == Op::Iconst && ty.is_scalar() && ty.is_int())
+                || (op == Op::IconstWide && matches!(ty, Ty::I64 | Ty::I128))
+                || (op == Op::Fconst && ty == Ty::F32)
+                || (op == Op::FconstWide && ty == Ty::F64),
+            "constant type does not match encoding",
+        ),
+        DirectOpRule::Atomic => {
+            check(is_scalar_int_or_ptr(ty), "unsupported atomic type")?;
+            check(op != Op::AtomicRmw || extra.first().is_some_and(|&kind| AtomicRmw::from_word(kind).is_some()),
+                "invalid atomic_rmw kind")
+        }
         DirectOpRule::Trap => check(data < BRK_DIV_ZERO, "trap code in reserved range"),
         DirectOpRule::Unsupported => Err("outside DirectFastIselSink cold scalar subset"),
-        DirectOpRule::Param => check(is_supported_value_ty(ty)
-            || vreg_class_for_ty(ty) == Some(VRegClass::Vec128), "unsupported block parameter type"),
+        DirectOpRule::Param => check(direct_value_class(ty).is_some(), "unsupported block parameter type"),
+        DirectOpRule::Return => {
+            let Some((&count, words)) = extra.split_first() else { return Err("missing return count") };
+            check(to_idx(count) == words.len(), "mismatched return count")?;
+            direct_return_masks(words.iter().map(|&w| value_ty(Value(w)))).map(|_| ())
+        }
         DirectOpRule::IntAlu => check(is_scalar_int_or_ptr(ty) || ty == Ty::I128 || vector_alu(), "unsupported integer operation type"),
-        DirectOpRule::NarrowIntAlu => check(is_scalar_int_or_ptr(ty) || vector_alu(), "unsupported narrow integer operation type"),
-        DirectOpRule::FloatAlu => check(is_scalar_fp(ty) || vector_alu(), "unsupported float operation type"),
-        DirectOpRule::Load => check(is_supported_value_ty(ty), "non-scalar load"),
-        DirectOpRule::Store => check(is_supported_value_ty(operand_ty(0)), "non-scalar store"),
+        DirectOpRule::NarrowIntAlu => check((is_scalar_int_or_ptr(ty) && ty != Ty::PTR) || vector_alu(), "unsupported narrow integer operation type"),
+        DirectOpRule::FloatSpecial => check(is_scalar_fp(ty)
+            || (op == Op::Fcopysign && matches!(direct_vector_kind(ty), Some(SplatKind::Float { .. }))),
+            "unsupported float operation type"),
+        DirectOpRule::FloatAlu(_) => check(is_scalar_fp(ty)
+            || matches!(direct_vector_kind(ty), Some(SplatKind::Float { .. })), "unsupported float operation type"),
+        DirectOpRule::Load => check(direct_mem_ty(ty).is_some(), "unsupported load type"),
+        DirectOpRule::Store => check(direct_mem_ty(operand_ty(0)).is_some(), "unsupported store type"),
         DirectOpRule::Select => {
-            check(operand_ty(0) == Ty::I1, "select requires a scalar predicate")?;
-            check(is_supported_value_ty(ty), "unsupported select result type")
+            let cond = operand_ty(0);
+            check(operand_ty(1) == ty && operand_ty(2) == ty, "select operand types differ")?;
+            check(direct_value_class(ty).is_some(), "unsupported select result type")?;
+            check(cond == Ty::I1 || (direct_mask_size(cond).is_some()
+                && cond.lanes() == ty.lanes() && direct_vector_kind(ty).is_some()),
+                "select requires i1 or a matching lane mask")
         }
-        DirectOpRule::IntExtend => check(is_scalar_int_or_ptr(data_ty())
-            && (is_scalar_int_or_ptr(ty) || ty == Ty::I128), "unsupported integer extension"),
-        DirectOpRule::IntTruncate => check(is_scalar_int_or_ptr(ty)
-            && (is_scalar_int_or_ptr(data_ty()) || data_ty() == Ty::I128), "unsupported integer truncation"),
-        DirectOpRule::IntToFloat => check(
-            ((is_scalar_int_or_ptr(data_ty()) && data_ty() != Ty::PTR) || data_ty() == Ty::I128)
-                && is_scalar_fp(ty),
-            "non-scalar int-to-fp",
-        ),
-        DirectOpRule::FloatToInt => check(
-            is_scalar_fp(data_ty()) && matches!(ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::I128),
-            "non-scalar fp-to-int",
-        ),
-        DirectOpRule::FloatConvert => check(
-            matches!((op, data_ty(), ty), (Op::Fpext, Ty::F32, Ty::F64) | (Op::Fptrunc, Ty::F64, Ty::F32)),
-            "non-f32/f64 fpext/fptrunc",
-        ),
-        DirectOpRule::Bitcast => {
-            let src = data_ty();
-            check((is_supported_scalar(src) && is_supported_scalar(ty)) || (is_q128_ty(src) && is_q128_ty(ty)),
-                "unsupported bitcast types")
-        }
+        DirectOpRule::Conversion => check(conversion_supported(op, data_ty(), ty), "unsupported conversion types"),
         DirectOpRule::IntCompare => {
             let src = operand_ty(1);
-            check(is_scalar_int_or_ptr(src) || src == Ty::I128
-                || (is_vec128(src) && vec_mask_elem_size(ty).is_some()), "unsupported icmp operand type")
+            check(extra.first().is_some_and(|&w| IntCond::from_word(w).is_some()), "invalid icmp condition")?;
+            check(src == operand_ty(2) && ty == src.with_elem(blaze_lir::ty::Scalar::I1)
+                && (is_scalar_int_or_ptr(src) || src == Ty::I128
+                    || (matches!(direct_vector_kind(src), Some(SplatKind::Int { .. }))
+                        && direct_mask_size(ty).is_some())), "unsupported icmp operand type")
         }
-        DirectOpRule::FloatCompare => check(is_scalar_fp(operand_ty(1)), "non-f32/f64 fcmp"),
+        DirectOpRule::FloatCompare => {
+            let src = operand_ty(1);
+            check(extra.first().is_some_and(|&w| FloatCond::from_word(w).is_some()), "invalid fcmp condition")?;
+            check(src == operand_ty(2) && ty == src.with_elem(blaze_lir::ty::Scalar::I1)
+                && (is_scalar_fp(src) || (matches!(direct_vector_kind(src), Some(SplatKind::Float { .. }))
+                    && direct_mask_size(ty).is_some())), "unsupported fcmp operand type")
+        }
         DirectOpRule::Overflow => {
             let src = operand_ty(0);
             check(is_scalar_int_or_ptr(src) || src == Ty::I128, "non-scalar overflow arithmetic")
         }
         DirectOpRule::AtomicStore => check(is_scalar_int_or_ptr(operand_ty(0)), "non-scalar-64 atomic_store"),
         DirectOpRule::CompareExchange => check(is_scalar_int_or_ptr(operand_ty(1)), "non-scalar-64 cmpxchg"),
-        DirectOpRule::Freeze => check(is_supported_value_ty(ty)
-            || vreg_class_for_ty(ty) == Some(VRegClass::Vec128), "unsupported freeze type"),
+        DirectOpRule::Freeze => check(direct_value_class(ty).is_some(), "unsupported freeze type"),
         DirectOpRule::ScalarIdentity => check(is_supported_scalar(ty), "unsupported pointer cast type"),
         DirectOpRule::PtrAdd => check(ty == Ty::PTR && is_scalar_int_or_ptr(operand_ty(1)), "unsupported ptr_add operands"),
-        DirectOpRule::BulkMemory => check(is_scalar_int_or_ptr(operand_ty(2)), "unsupported bulk memory length"),
+        DirectOpRule::BulkMemory => {
+            check(op != Op::Memcmp || ty == Ty::I32, "unsupported memcmp return type")?;
+            check(is_scalar_int_or_ptr(operand_ty(2)), "unsupported bulk memory length")
+        }
         DirectOpRule::Switch => {
             let src = operand_ty(0);
             check(is_scalar_int_or_ptr(src) || src == Ty::I128, "non-integer switch")
         }
         DirectOpRule::Tls => check(has_tls, "TLS symbol resolution is unavailable"),
-        DirectOpRule::VectorResult => check(is_vec128(ty), "expected a 128-bit vector result"),
-        DirectOpRule::VectorLanes => check(splat_kind_for_ty(ty).is_some(), "unsupported vector lanes"),
+        DirectOpRule::VectorResult => check(direct_vector_kind(ty).is_some()
+            && extra.len() == to_idx(ty.const_words()), "unsupported vector constant"),
+        DirectOpRule::VectorLanes => {
+            check(direct_vector_kind(ty).is_some(), "unsupported vector lanes")?;
+            if op == Op::Insert {
+                check(operand_ty(0) == ty && operand_ty(1) == ty.lane()
+                    && extra.get(2).is_some_and(|&lane| lane < ty.lanes()), "invalid vector insert")
+            } else {
+                check(data_ty() == ty.lane(), "invalid vector splat")
+            }
+        }
+        DirectOpRule::VectorSwizzle => check(is_vec128(ty) && ty.lane() == Ty::I8
+            && operand_ty(0) == ty && operand_ty(1) == ty, "swizzle requires 16 byte lanes"),
+        DirectOpRule::IntReduce(binary) => {
+            let src = data_ty();
+            check(src.lane() == ty && ty.is_int() && ty != Ty::I1
+                && (direct_vec_alu(binary, src).is_some() || is_direct_vec64_alu(binary, src)),
+                "unsupported integer reduction")
+        }
+        DirectOpRule::FloatReduce(_) => {
+            let ordered = matches!(op, Op::ReduceFadd | Op::ReduceFmul);
+            let src = if ordered { operand_ty(1) } else { data_ty() };
+            check(matches!(direct_vector_kind(src), Some(SplatKind::Float { .. }))
+                && src.lane() == ty && (!ordered || operand_ty(0) == ty), "unsupported float reduction")
+        }
         DirectOpRule::VectorShuffle => {
-            let lanes = ty.lanes();
-            check(is_vec128(ty) && operand_ty(0) == ty && operand_ty(1) == ty
-                && matches!(lanes, 1 | 2 | 4 | 8 | 16)
+            let src = operand_ty(0);
+            check(direct_vector_kind(src).is_some() && direct_vector_kind(ty).is_some()
+                && operand_ty(1) == src && src.lane() == ty.lane()
+                && (src.lane() != Ty::I1 || src == ty)
+                && extra.get(2) == Some(&ty.lanes())
                 && extra.get(3..).is_some_and(|mask| {
-                    mask.len() == to_idx(lanes) && mask.iter().all(|&lane| lane < 2 * lanes)
+                    mask.len() == to_idx(ty.lanes()) && mask.iter().all(|&lane| lane < 2 * src.lanes())
                 }), "shuffle on unsupported vector type or mask")
         }
-        DirectOpRule::VectorExtract => check(splat_kind_for_ty(operand_ty(0)).is_some(), "unsupported vector extract lanes"),
-        DirectOpRule::VectorMask => check(vec_mask_elem_size(data_ty()).is_some(), "unsupported vector mask lanes"),
+        DirectOpRule::VectorExtract => {
+            let src = operand_ty(0);
+            check(direct_vector_kind(src).is_some() && src.lane() == ty
+                && extra.get(1).is_some_and(|&lane| lane < src.lanes()), "unsupported vector extract lanes")
+        }
+        DirectOpRule::VectorMask => check(direct_mask_size(data_ty()).is_some()
+            && ty.is_scalar() && ty.is_int() && ty.bits(64) >= data_ty().lanes(), "unsupported vector mask lanes"),
     }
 }
 
+// Lane-local instructions can operate on a full Q register even when only its
+// low lanes are live. Masks already occupy the whole register.
+fn direct_vec_alu(op: Op, ty: Ty) -> Option<(VecAluOp, u8)> {
+    if !ty.is_vector() {
+        return None;
+    }
+    let kind = direct_vector_kind(ty)?;
+    if let SplatKind::Float { elem_size } = kind {
+        if matches!(op, Op::Fma | Op::Fmuladd) {
+            return Some((VecAluOp::Fmla, elem_size));
+        }
+    }
+    if ty.lane() == Ty::I1 || is_vec128(ty) {
+        return vec128_alu_op(op, ty);
+    }
+    let full = Ty::vector(ty.elem(), 128 / ty.lane().bits(64))?;
+    vec128_alu_op(op, full)
+}
+
 fn is_direct_vec64_alu(op: Op, ty: Ty) -> bool {
-    matches!(splat_kind_for_ty(ty), Some(SplatKind::Int { elem_size: 3 }))
+    matches!(direct_vector_kind(ty), Some(SplatKind::Int { elem_size: 3 }))
+        && ty.lane() != Ty::I1
         && matches!(op, Op::Mul | Op::Smin | Op::Smax | Op::Umin | Op::Umax)
+}
+
+// Sub-Q vector values use the low bits of a Q register. Access exactly their
+// storage width even when the following byte is on an unmapped page.
+fn direct_mem_ty(ty: Ty) -> Option<Ty> {
+    direct_value_class(ty)?;
+    if !ty.is_vector() || is_vec128(ty) {
+        Some(ty)
+    } else if ty.lane() == Ty::I1 {
+        None
+    } else {
+        Ty::int(ty.bits(64))
+    }
+}
+
+// AAPCS64 short vectors share the FP argument cursor. The scalar walk places
+// D slots directly. A Q spill consumes a 16-byte aligned slot instead.
+fn direct_next_param(walk: &mut AbiWalk, param: &blaze_lir::func::ParamRec) -> Option<AbiLoc> {
+    let ty = Ty(param.ty);
+    if !ty.is_vector() {
+        return walk.next_param(param);
+    }
+    let mut stack = walk.stack;
+    let loc = walk.next_param(&blaze_lir::func::ParamRec { ty: Ty::F64.0, ..*param })?;
+    if matches!(loc, AbiLoc::Stack { .. }) && (is_vec128(ty) || ty.lane() == Ty::I1) {
+        let (off, _) = stack.place(Ty::I128)?;
+        walk.stack = stack;
+        return Some(AbiLoc::Stack { off, size: MemSize::Q128 });
+    }
+    Some(loc)
 }
 
 /// Entry ABI checks and the return register masks used by the selector.
@@ -284,22 +488,21 @@ pub fn direct_entry_admission(
             None => return Err((Op::Param, "invalid entry parameter kind")),
         }
         let ty = Ty(param.ty);
-        if !is_supported_scalar(ty) && ty != Ty::I128 {
+        if direct_value_class(ty).is_none() {
             return Err((Op::Param, "unsupported block/function parameter type"));
         }
     }
 
-    direct_return_masks(sig.rets).map_err(|why| (Op::Return, why))
+    direct_return_masks(sig.rets.iter().map(|r| Ty(r.ty))).map_err(|why| (Op::Return, why))
 }
 
-fn direct_return_masks(rets: &[blaze_lir::func::ParamRec]) -> Result<(u32, u32), &'static str> {
+fn direct_return_masks(rets: impl Iterator<Item = Ty>) -> Result<(u32, u32), &'static str> {
     let mut gr = 0;
     let mut fr = 0;
-    for ret in rets {
-        let ty = Ty(ret.ty);
+    for ty in rets {
         if ty == Ty::I128 {
             gr += 2;
-        } else if is_scalar_fp(ty) {
+        } else if direct_value_class(ty).is_some_and(VRegClass::is_fp_or_vec) {
             fr += 1;
         } else if is_supported_scalar(ty) {
             gr += 1;
@@ -335,8 +538,8 @@ pub fn direct_call_admission(
     let mut tail_abi = AbiWalk::new(os.unwrap_or(Os::Linux), false);
     for param in sig.params {
         let ty = Ty(param.ty);
-        if !is_supported_scalar(ty) && ty != Ty::I128 {
-            return Err("non-scalar call parameter type");
+        if direct_value_class(ty).is_none() {
+            return Err("unsupported call parameter type");
         }
         match ParamKind::from_byte(param.kind) {
             Some(ParamKind::Value | ParamKind::Sret) => {}
@@ -351,14 +554,14 @@ pub fn direct_call_admission(
             }
             None => return Err("invalid call parameter kind"),
         }
-        if tail && !matches!(tail_abi.next_param(param), Some(AbiLoc::Gpr(_) | AbiLoc::Fp(_) | AbiLoc::GprPair(..))) {
+        if tail && !matches!(direct_next_param(&mut tail_abi, param), Some(AbiLoc::Gpr(_) | AbiLoc::Fp(_) | AbiLoc::GprPair(..))) {
             return Err("stacked tail call argument");
         }
     }
     if sig.rets.len() > 1 && sig.rets.iter().any(|ret| Ty(ret.ty) == Ty::I128) {
         return Err("i128 in a multi-return call");
     }
-    direct_return_masks(sig.rets).map(|_| ())
+    direct_return_masks(sig.rets.iter().map(|r| Ty(r.ty))).map(|_| ())
 }
 
 // -----------------------------------------------------------------------------
@@ -713,6 +916,34 @@ impl<'a> DirectFastIselSink<'a> {
         id
     }
 
+    fn emit_fcmp_bool(&mut self, dst: VReg, fc: FloatCond, rn: MReg, rm: MReg, double: bool) {
+        if matches!(fc, FloatCond::False | FloatCond::True) {
+            self.mfunc.push_inst(
+                MOp::MovImm { dst: MReg::V(dst), imm: u64::from(fc == FloatCond::True), wide: false },
+                MInstFlags::REMATERIALIZABLE,
+            );
+            return;
+        }
+        let (_, vf) = self.push_flag_writer(MOp::FpCmp { rn, rm, double }, MInstFlags::NONE);
+        if let Some(mc) = float_cond_to_mcond(fc) {
+            emit_cset_raw(&mut self.mfunc, dst, vf, mc);
+            return;
+        }
+        // Ordered unequal = less or greater. Unordered equal = equal or NaN.
+        let (c1, c2) = if fc == FloatCond::One { (MCond::Mi, MCond::Gt) } else { (MCond::Eq, MCond::Vs) };
+        let t1 = self.mfunc.alloc_vreg(VRegClass::Gpr32);
+        emit_cset_raw(&mut self.mfunc, t1, vf, c1);
+        let t2 = self.mfunc.alloc_vreg(VRegClass::Gpr32);
+        emit_cset_raw(&mut self.mfunc, t2, vf, c2);
+        self.mfunc.push_inst(
+            MOp::LogicalReg {
+                dst: MReg::V(dst), rn: MReg::V(t1), rm: MReg::V(t2), shift: None,
+                invert_rm: false, kind: LogicalKind::Orr, wide: false,
+            },
+            MInstFlags::NONE,
+        );
+    }
+
     #[inline]
     fn push_flag_writer(&mut self, op: MOp, flags: MInstFlags) -> (MInst, u32) {
         let vf = self.alloc_vflag();
@@ -722,7 +953,7 @@ impl<'a> DirectFastIselSink<'a> {
     }
 
     fn alloc_res_vreg(&mut self, val: Value, ty: Ty) -> Option<VReg> {
-        let cls = vreg_class_for_ty(ty)?;
+        let cls = direct_value_class(ty)?;
         if cls.is_fp_or_vec() {
             self.uses_fp = true;
         }
@@ -734,20 +965,22 @@ impl<'a> DirectFastIselSink<'a> {
     }
 
     fn bind_alias(&mut self, val: Value, reg: MReg, ty: Ty) -> Option<()> {
-        if let MReg::V(v) = reg
-            && let Some(src_cls) = self.mfunc.vreg_class.get(to_idx(v.0)).copied()
-            && let Some(dst_cls) = vreg_class_for_ty(ty)
-        {
-            let compat = (src_cls.is_gpr() && dst_cls.is_gpr()) || src_cls == dst_cls;
-            if compat {
-                if let Some(slot) = self.vals.get_mut(val.index()) {
-                    slot.vreg = v.0;
-                }
+        let cls = direct_value_class(ty)?;
+        if let MReg::V(v) = reg {
+            let src_cls = self.mfunc.vreg_class[to_idx(v.0)];
+            if (src_cls.is_gpr() && cls.is_gpr()) || src_cls == cls {
+                self.vals[val.index()].vreg = v.0;
                 return Some(());
             }
         }
         let dst = self.alloc_res_vreg(val, ty)?;
-        let cls = vreg_class_for_ty(ty)?;
+        if cls == VRegClass::Vec128 || matches!(reg, MReg::V(v) if self.mfunc.vreg_class[to_idx(v.0)] == VRegClass::Vec128) {
+            self.mfunc.push_inst(
+                MOp::VecAlu { op: VecAluOp::Mov, dst: MReg::V(dst), rn: reg, rm: None, elem_size: 0 },
+                MInstFlags::NONE,
+            );
+            return Some(());
+        }
         if cls.is_gpr() {
             self.mfunc.push_inst(
                 MOp::Mov { dst: MReg::V(dst), src: reg, wide: cls == VRegClass::Gpr64 },
@@ -786,12 +1019,13 @@ impl<'a> DirectFastIselSink<'a> {
     }
 
     fn bind_i128_pair(&mut self, val: Value, lo: MReg, hi: MReg) {
-        if let (MReg::V(lo), MReg::V(hi)) = (lo, hi)
-            && self.mfunc.vreg_class[to_idx(lo.0)] == VRegClass::Gpr64
-            && self.mfunc.vreg_class[to_idx(hi.0)] == VRegClass::Gpr64
-        {
-            self.vals[val.index()].i128_pair = (lo.0, hi.0);
-            return;
+        if let (MReg::V(lo), MReg::V(hi)) = (lo, hi) {
+            if self.mfunc.vreg_class[to_idx(lo.0)] == VRegClass::Gpr64
+                && self.mfunc.vreg_class[to_idx(hi.0)] == VRegClass::Gpr64
+            {
+                self.vals[val.index()].i128_pair = (lo.0, hi.0);
+                return;
+            }
         }
         let dst = self.alloc_i128_pair(val);
         self.mfunc.push_inst(MOp::Mov { dst: MReg::V(dst.0), src: lo, wide: true }, MInstFlags::NONE);
@@ -820,6 +1054,228 @@ impl<'a> DirectFastIselSink<'a> {
             else { MReg::V(emit_materialize_int_const(&mut self.mfunc, bits, true)) }
         };
         (materialize(lo), materialize(hi))
+    }
+
+    // Convert a scalar or a single extracted lane. Use W reads for i32 and
+    // explicitly clean smaller inputs even when their producer was a mask.
+    fn convert_lane(&mut self, op: Op, src: Ty, dst: Ty, input: MReg) -> MReg {
+        let from = int_bits(src);
+        let to = int_bits(dst);
+        let rn = if matches!(op, Op::SitoFp | Op::Sext) {
+            emit_sign_extend_raw(&mut self.mfunc, input, from, to == 64)
+        } else if matches!(op, Op::UitoFp | Op::Zext) && from < 32 {
+            let clean = MReg::V(self.mfunc.alloc_vreg(VRegClass::Gpr32));
+            emit_narrow_mask_raw(&mut self.mfunc, clean, input, from);
+            clean
+        } else {
+            input
+        };
+        if (op == Op::Trunc && to == 64) || (op == Op::Sext && to >= 32)
+            || (op == Op::Zext && from != 32 && to >= 32)
+        {
+            return rn;
+        }
+        let result = self.mfunc.alloc_vreg(vreg_class_for_ty(dst).expect("scalar lane"));
+        let out = MReg::V(result);
+        if matches!(op, Op::FptoSi | Op::FptoUi) {
+            emit_scalar_fp_to_int_raw(&mut self.mfunc, &mut self.next_vflag, result, op, rn, src == Ty::F64, to);
+        } else if is_scalar_fp(dst) {
+            let int_wide = from == 64;
+            let fp_op = if op == Op::SitoFp { FpAluOp::Scvtf { int_wide } }
+                else if op == Op::UitoFp { FpAluOp::Ucvtf { int_wide } }
+                else if dst == Ty::F64 { FpAluOp::CvtS2D } else { FpAluOp::CvtD2S };
+            self.mfunc.push_inst(
+                MOp::FpAlu { op: fp_op, dst: out, rn, rm: None, ra: None, double: dst == Ty::F64 },
+                MInstFlags::NONE,
+            );
+        } else if to < 32 {
+            emit_narrow_mask_raw(&mut self.mfunc, out, rn, to);
+        } else {
+            self.mfunc.push_inst(MOp::Mov { dst: out, src: rn, wide: false }, MInstFlags::NONE);
+        }
+        out
+    }
+
+    fn lower_bitcast(&mut self, val: Value, a: Value, src: Ty, dst: Ty) {
+        if src == Ty::I128 && dst == Ty::I128 {
+            self.vals[val.index()] = self.vals[a.index()];
+            return;
+        }
+        let rn = self.get_val(a, false);
+        let from_gpr = is_scalar_int_or_ptr(src);
+        let to_gpr = is_scalar_int_or_ptr(dst);
+        if from_gpr == to_gpr {
+            if !from_gpr && direct_value_class(src) != direct_value_class(dst) {
+                self.uses_fp = true;
+                let result = self.alloc_res_vreg(val, dst).expect("bitcast storage");
+                self.mfunc.push_inst(
+                    MOp::VecAlu { op: VecAluOp::Mov, dst: MReg::V(result), rn, rm: None, elem_size: 0 },
+                    MInstFlags::NONE,
+                );
+            } else {
+                self.bind_alias(val, rn, dst);
+            }
+            return;
+        }
+        self.uses_fp = true;
+        let result = self.alloc_res_vreg(val, dst).expect("bitcast storage");
+        let bits = dst.bits(64);
+        if src.is_vector() || dst.is_vector() {
+            let elem_size = u8_of(bits.trailing_zeros() - 3).expect("byte lane");
+            let kind = SplatKind::Int { elem_size };
+            if from_gpr {
+                emit_vec_splat_raw(&mut self.mfunc, result, rn, kind);
+            } else {
+                emit_vec_extract_raw(&mut self.mfunc, result, rn, kind, 0);
+            }
+        } else {
+            let op = if from_gpr { FpAluOp::MovFromGpr } else { FpAluOp::MovToGpr };
+            self.mfunc.push_inst(
+                MOp::FpAlu { op, dst: MReg::V(result), rn, rm: None, ra: None, double: bits == 64 },
+                MInstFlags::NONE,
+            );
+        }
+    }
+
+    fn lower_conversion(&mut self, val: Value, op: Op, flags: Flags, a: Value, ty: Ty) {
+        let src_ty = self.vals[a.index()].ty;
+        if op == Op::Bitcast {
+            self.lower_bitcast(val, a, src_ty, ty);
+            return;
+        }
+        let (src, dst) = (src_ty.lane(), ty.lane());
+        self.uses_fp |= ty.is_vector() || is_scalar_fp(src) || is_scalar_fp(dst);
+        if src == Ty::I128 && is_scalar_fp(dst) {
+            let double = dst == Ty::F64;
+            let target = match self.targets.intern_c_name(super::misel::i128_to_fp_name(op == Op::SitoFp, double)) {
+                Ok(target) => target,
+                Err(error) => {
+                    self.fail(DirectIselError::Tier(error));
+                    return;
+                }
+            };
+            let pair = self.get_i128_pair(a, true);
+            self.has_calls = true;
+            let call_mode = self.opts.call_mode;
+            let result = self.mfunc.alloc_vreg(vreg_class_for_ty(dst).expect("float lane"));
+            super::misel::emit_i128_to_fp_raw(
+                &mut self.mfunc,
+                |mf| { emit_direct_call_site_raw(mf, call_mode, target, CallClobbers::C_ABI_ARM64); },
+                result, pair, double,
+            );
+            if ty.is_vector() {
+                let vec_dst = self.alloc_res_vreg(val, ty).expect("vector result");
+                self.mfunc.push_inst(
+                    MOp::VecAlu { op: VecAluOp::Mov, dst: MReg::V(vec_dst), rn: MReg::V(result), rm: None, elem_size: 0 },
+                    MInstFlags::NONE,
+                );
+            } else {
+                self.bind_alias(val, MReg::V(result), ty);
+            }
+            return;
+        }
+        if dst == Ty::I128 {
+            let mut ar = self.get_val(a, false);
+            if let Some(kind) = direct_vector_kind(src_ty) {
+                let lane = self.mfunc.alloc_vreg(vreg_class_for_ty(src).expect("input lane"));
+                emit_vec_extract_raw(&mut self.mfunc, lane, ar, kind, 0);
+                ar = MReg::V(lane);
+            }
+            if is_scalar_fp(src) {
+                let double = src == Ty::F64;
+                let target = match self.targets.intern_c_name(super::misel::fp_to_i128_name(op == Op::FptoSi, double)) {
+                    Ok(target) => target,
+                    Err(error) => {
+                        self.fail(DirectIselError::Tier(error));
+                        return;
+                    }
+                };
+                let dst = self.alloc_i128_pair(val);
+                self.has_calls = true;
+                let call_mode = self.opts.call_mode;
+                super::misel::emit_fp_to_i128_raw(
+                    &mut self.mfunc,
+                    &mut self.cur_mblk,
+                    &mut self.next_vflag,
+                    |mf, _| mf.new_block(false),
+                    1,
+                    |mf| { emit_direct_call_site_raw(mf, call_mode, target, CallClobbers::C_ABI_ARM64); },
+                    dst,
+                    op,
+                    flags,
+                    ar,
+                    double,
+                );
+            } else {
+                let lo = self.convert_lane(op, src, Ty::I64, ar);
+                let hi = if op == Op::Sext {
+                    let hi = self.mfunc.alloc_vreg(VRegClass::Gpr64);
+                    self.mfunc.push_inst(
+                        MOp::Sbfm { dst: MReg::V(hi), rn: lo, immr: 63, imms: 63, wide: true }, MInstFlags::NONE,
+                    );
+                    MReg::V(hi)
+                } else { MReg::XZR };
+                self.bind_i128_pair(val, lo, hi);
+            }
+            if ty.is_vector() {
+                let pair = self.get_i128_pair(val, true);
+                let result = self.alloc_res_vreg(val, ty).expect("wide vector");
+                super::misel::emit_i128_pack_raw(&mut self.mfunc, result, pair);
+            }
+            return;
+        }
+        if !ty.is_vector() {
+            if op == Op::Zext {
+                if let Some(bits) = self.get_const_u64(a) {
+                    self.bind_folded_const(val, bits & bit_mask(int_bits(src)));
+                    return;
+                }
+            }
+            let input = if src == Ty::I128 { self.get_i128_pair(a, false).0 } else { self.get_val(a, false) };
+            let result = self.convert_lane(op, src, dst, input);
+            self.bind_alias(val, result, ty);
+            self.vals[val.index()].index_uxtw = op == Op::Zext && src == Ty::I32 && dst == Ty::I64;
+            return;
+        }
+        let source = self.get_val(a, false);
+        let from = direct_vector_kind(src_ty).expect("admitted source");
+        let to = direct_vector_kind(ty).expect("admitted result");
+        if src == Ty::I1 && op == Op::Sext {
+            if let (SplatKind::Int { elem_size: x }, SplatKind::Int { elem_size: y }) = (from, to) {
+                let mask = resize_mask(&mut self.mfunc, source, ty.lanes(), x, y);
+                self.bind_alias(val, mask, ty);
+                return;
+            }
+        }
+        let result = self.alloc_res_vreg(val, ty).expect("vector result");
+        for lane in 0..u8_of(ty.lanes()).expect("fixed NEON lanes") {
+            let input = if src == Ty::I128 {
+                self.get_i128_pair(a, false).0
+            } else {
+                let tmp = self.mfunc.alloc_vreg(vreg_class_for_ty(src).expect("scalar lane"));
+                emit_vec_extract_raw(&mut self.mfunc, tmp, source, from, lane);
+                MReg::V(tmp)
+            };
+            let mut value = self.convert_lane(op, src, dst, input);
+            let (insert, elem_size) = match to {
+                SplatKind::Int { elem_size } => {
+                    if dst == Ty::I1 {
+                        value = canonical_mask_lane(&mut self.mfunc, value, elem_size);
+                    }
+                    (VecAluOp::InsGpr { lane }, elem_size)
+                }
+                SplatKind::Float { elem_size } => (VecAluOp::InsElem0 { lane }, elem_size),
+                SplatKind::Identity128 => unreachable!("wide result handled above"),
+            };
+            if lane == 0 {
+                emit_vec_splat_raw(&mut self.mfunc, result, value, to);
+            } else {
+                self.mfunc.push_inst(
+                    MOp::VecAlu { op: insert, dst: MReg::V(result), rn: value, rm: None, elem_size },
+                    MInstFlags::NONE,
+                );
+            }
+        }
     }
 
     fn lower_i128_alu(&mut self, val: Value, op: Op, a: Value, b: Value) {
@@ -851,15 +1307,13 @@ impl<'a> DirectFastIselSink<'a> {
         let (Some(a), Some(b)) = (self.get_const_u64(a), self.get_const_u64(b)) else {
             return false;
         };
-        let result = match op {
-            Op::Add => a.wrapping_add(b),
-            Op::Sub => a.wrapping_sub(b),
-            Op::Mul => a.wrapping_mul(b),
-            Op::And => a & b,
-            Op::Or => a | b,
-            Op::Xor => a ^ b,
-            _ => unreachable!("constant ALU fold"),
-        };
+        let result = if op == Op::Add { a.wrapping_add(b) }
+            else if op == Op::Sub { a.wrapping_sub(b) }
+            else if op == Op::Mul { a.wrapping_mul(b) }
+            else if op == Op::And { a & b }
+            else if op == Op::Or { a | b }
+            else if op == Op::Xor { a ^ b }
+            else { return false };
         self.bind_folded_const(val, result);
         true
     }
@@ -909,7 +1363,7 @@ impl<'a> DirectFastIselSink<'a> {
                 };
                 Some((addr, None))
             }
-            _ => None,
+            Some(DeferredRecipe::Address(AddressRecipe::BaseIdx { .. }) | DeferredRecipe::Shift(_)) | None => None,
         };
         if let Some(addr) = folded {
             self.folded_addrs += 1;
@@ -956,7 +1410,7 @@ impl<'a> DirectFastIselSink<'a> {
             ));
         }
         // Uninit has an arbitrary but stable zero representation.
-        if vreg_class_for_ty(entry.ty) == Some(VRegClass::Vec128) {
+        if direct_value_class(entry.ty) == Some(VRegClass::Vec128) {
             self.uses_fp = true;
             MReg::V(materialize_vec16_bytes_raw(&mut self.mfunc, [0; 16]))
         } else if is_scalar_fp(entry.ty) {
@@ -991,8 +1445,11 @@ impl<'a> DirectFastIselSink<'a> {
             let (dst_v, caller_off, size, bits) = self.entry_stack_loads[i];
             self.incoming_stack_params.push(IncomingStackParam { caller_off, size });
             let needs_mask = !size.is_fp_or_vec() && bits < 64 && (bits < 32 || size == MemSize::X64);
+            let short_vector = size == MemSize::D64 && self.mfunc.vreg_class[to_idx(dst_v.0)] == VRegClass::Vec128;
             let load_dst = if needs_mask {
                 self.mfunc.alloc_vreg(VRegClass::Gpr32)
+            } else if short_vector {
+                self.mfunc.alloc_vreg(VRegClass::Fp64)
             } else {
                 dst_v
             };
@@ -1005,7 +1462,9 @@ impl<'a> DirectFastIselSink<'a> {
                 },
                 MInstFlags::MEM_READ.union(MInstFlags::PINNED),
             );
-            if needs_mask {
+            if short_vector {
+                emit_vec_extract_raw(&mut self.mfunc, dst_v, MReg::V(load_dst), SplatKind::Float { elem_size: 3 }, 0);
+            } else if needs_mask {
                 if bits == 32 {
                     self.mfunc.push_inst(
                         MOp::Mov { dst: MReg::V(dst_v), src: MReg::V(load_dst), wide: false },
@@ -1082,7 +1541,7 @@ impl<'a> DirectFastIselSink<'a> {
                     self.param_vregs.push((lo, Some(hi)));
                     continue;
                 }
-                let Some(cls) = vreg_class_for_ty(ty) else {
+                let Some(cls) = direct_value_class(ty) else {
                     self.fail_unsupported(op, inst, "unsupported block-argument type");
                     return false;
                 };
@@ -1222,10 +1681,7 @@ impl<'a> DirectFastIselSink<'a> {
             self.split_fallthrough();
         }
         let needs_mask = bits < 32 && signed;
-        let Some(dst) = self.alloc_res_vreg(val, res_ty) else {
-            self.fail_unsupported(op, val, "unsupported div/rem type");
-            return;
-        };
+        let dst = self.alloc_res_vreg(val, res_ty).expect("admitted scalar result");
         let quot = if !is_rem && !needs_mask { dst } else { self.mfunc.alloc_vreg(cls) };
         let div_op = if signed {
             MOp::Sdiv { dst: MReg::V(quot), rn: ar, rm: br, wide }
@@ -1364,7 +1820,7 @@ impl<'a> DirectFastIselSink<'a> {
         let mut byval_ptrs: Vec<(usize, MReg), Alloc<'a>> = Vec::new_in(self.alloc);
         if sig.params.iter().any(|p| ParamKind::from_byte(p.kind) == Some(ParamKind::Byval)) {
             let Some(mut cursor) = sig.params.iter()
-                .try_for_each(|param| walk.next_param(param).map(|_| ()))
+                .try_for_each(|param| direct_next_param(&mut walk, param).map(|_| ()))
                 .and_then(|()| walk.stack.aligned16())
             else {
                 self.fail_unsupported(op, val, "call argument placement overflow");
@@ -1408,7 +1864,7 @@ impl<'a> DirectFastIselSink<'a> {
         let mut byval_ptrs = byval_ptrs.iter().peekable();
         let mut arg_pairs: Vec<(MReg, MReg), Alloc<'a>> = Vec::new_in(self.alloc);
         for (idx, (&arg_w, param)) in arg_words.iter().zip(sig.params.iter()).enumerate() {
-            let Some(loc) = walk.next_param(param) else {
+            let Some(loc) = direct_next_param(&mut walk, param) else {
                 self.fail_unsupported(op, val, "call argument placement overflow");
                 return;
             };
@@ -1429,6 +1885,13 @@ impl<'a> DirectFastIselSink<'a> {
                         self.uses_fp = true;
                     }
                     let sr = byval.unwrap_or_else(|| self.get_val(arg_val, !size.is_fp_or_vec()));
+                    let sr = if size == MemSize::D64 && Ty(param.ty).is_vector() {
+                        let tmp = self.mfunc.alloc_vreg(VRegClass::Fp64);
+                        emit_vec_extract_raw(&mut self.mfunc, tmp, sr, SplatKind::Float { elem_size: 3 }, 0);
+                        MReg::V(tmp)
+                    } else {
+                        sr
+                    };
                     let addr = emit_addr_sp_off_raw(&mut self.mfunc, off, size);
                     self.mfunc.push_inst(MOp::Str { src: sr, addr, size }, MInstFlags::MEM_WRITE);
                 }
@@ -1509,7 +1972,9 @@ impl<'a> DirectFastIselSink<'a> {
                 self.fail_unsupported(op, val, "unsupported call return type");
                 return;
             };
-            if is_scalar_fp(rty) {
+            if rty.is_vector() {
+                self.mfunc.push_parallel_copy(&[(MReg::V(dst), MReg::vec(0))], MInstFlags::NONE);
+            } else if is_scalar_fp(rty) {
                 self.uses_fp = true;
                 self.mfunc.push_inst(
                     MOp::FpAlu {
@@ -1544,13 +2009,13 @@ impl<'a> DirectFastIselSink<'a> {
             let mut narrow_rets: Vec<(VReg, VReg, u32), Alloc<'a>> = Vec::new_in(self.alloc);
             for r in sig.rets {
                 let rty = Ty(r.ty);
-                let Some(cls) = vreg_class_for_ty(rty) else {
+                let Some(cls) = direct_value_class(rty) else {
                     self.fail_unsupported(op, val, "unsupported multi-return member type");
                     return;
                 };
                 let dst = self.mfunc.alloc_vreg(cls);
                 self.call_ret_vregs.push(dst);
-                if is_scalar_fp(rty) {
+                if cls.is_fp_or_vec() {
                     self.uses_fp = true;
                     if fr >= 8 {
                         self.fail_unsupported(op, val, "too many FP return registers");
@@ -1667,10 +2132,8 @@ impl<'a> DirectFastIselSink<'a> {
                     accesses.next();
                 }
                 while defs.peek().is_some_and(|fix| fix.anchor.0 == mi) {
-                    if let Some(fix) = defs.next()
-                        && fix.block == blk
-                        && let Some(dst) = fix.dst
-                    {
+                    let fix = defs.next().expect("peeked definition");
+                    if let Some(dst) = fix.dst.filter(|_| fix.block == blk) {
                         let dst_reg = MReg::V(dst);
                         match fix.recipe {
                             DeferredRecipe::Address(AddressRecipe::Slot { slot, disp }) => {
@@ -1701,9 +2164,7 @@ impl<'a> DirectFastIselSink<'a> {
                     }
                 }
                 let mut op = self.mfunc.ops[i];
-                if accesses.peek().is_some_and(|fix| fix.inst.0 == mi)
-                    && let Some(fix) = accesses.next()
-                {
+                if let Some(fix) = accesses.next_if(|fix| fix.inst.0 == mi) {
                     let off = self.stack_recipe_off(fix.slot, fix.disp);
                     let addr = emit_addr_base_off_raw(&mut rebuilt, MReg::SP, off, fix.size);
                     Self::patch_mem_addr(&mut op, addr);
@@ -1725,10 +2186,10 @@ impl<'a> DirectFastIselSink<'a> {
     }
 
     fn patch_mem_addr(op: &mut MOp, addr: AddrMode) {
-        match op {
-            MOp::Ldr { addr: operand, .. } | MOp::Str { addr: operand, .. } => *operand = addr,
-            _ => unreachable!("slot memory fixup is anchored to a load or store"),
-        }
+        let (MOp::Ldr { addr: operand, .. } | MOp::Str { addr: operand, .. }) = op else {
+            unreachable!("slot memory fixup is anchored to a load or store");
+        };
+        *operand = addr;
     }
 
     fn record_slot_op_events(
@@ -1823,9 +2284,7 @@ impl<'a> DirectFastIselSink<'a> {
             if next_s < succs.len() {
                 stack.push((b, next_s + 1));
                 let succ_mb = succs[next_s];
-                if let Some(&succ_dense) = mblk_to_dense.get(to_idx(succ_mb.0))
-                    && succ_dense != NONE_U32
-                {
+                if let Some(succ_dense) = mblk_to_dense.get(to_idx(succ_mb.0)).copied().filter(|&d| d != NONE_U32) {
                     let sd = to_idx(succ_dense);
                     if !visited[sd] {
                         visited[sd] = true;
@@ -1843,9 +2302,7 @@ impl<'a> DirectFastIselSink<'a> {
         counts.resize(blocks, 0);
         let mut total_events = 0usize;
         for &(mb_raw, _) in slot_events.iter() {
-            if let Some(&dense) = mblk_to_dense.get(to_idx(mb_raw))
-                && dense != NONE_U32
-            {
+            if let Some(dense) = mblk_to_dense.get(to_idx(mb_raw)).copied().filter(|&d| d != NONE_U32) {
                 counts[to_idx(dense)] = counts[to_idx(dense)].saturating_add(1);
                 total_events = total_events.saturating_add(1);
             }
@@ -1863,9 +2320,7 @@ impl<'a> DirectFastIselSink<'a> {
         let mut events: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(total_events, self.alloc);
         events.resize(total_events, 0);
         for &(mb_raw, ev) in slot_events.iter() {
-            if let Some(&dense) = mblk_to_dense.get(to_idx(mb_raw))
-                && dense != NONE_U32
-            {
+            if let Some(dense) = mblk_to_dense.get(to_idx(mb_raw)).copied().filter(|&d| d != NONE_U32) {
                 let d = to_idx(dense);
                 let pos = to_idx(write_at[d]);
                 write_at[d] = write_at[d].saturating_add(1);
@@ -1883,9 +2338,7 @@ impl<'a> DirectFastIselSink<'a> {
             |b, visit| {
                 let mb = mfunc.block_order[b];
                 for &succ_mb in mfunc.block_succs(mb) {
-                    if let Some(&sd) = mblk_to_dense.get(to_idx(succ_mb.0))
-                        && sd != NONE_U32
-                    {
+                    if let Some(sd) = mblk_to_dense.get(to_idx(succ_mb.0)).copied().filter(|&d| d != NONE_U32) {
                         visit(to_idx(sd));
                     }
                 }
@@ -1968,10 +2421,8 @@ impl<'a> DirectFastIselSink<'a> {
         let mut fallthrough: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_blocks, self.alloc);
         fallthrough.resize(n_blocks, u32::MAX);
         for pair in self.mfunc.block_order.windows(2) {
-            if let [cur, next] = *pair
-                && let Some(slot) = fallthrough.get_mut(to_idx(cur.0))
-            {
-                *slot = next.0;
+            if let Some(slot) = fallthrough.get_mut(to_idx(pair[0].0)) {
+                *slot = pair[1].0;
             }
         }
         let mut reachable: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(n_blocks, self.alloc);
@@ -1987,12 +2438,11 @@ impl<'a> DirectFastIselSink<'a> {
             let mut has_uncond = false;
             for i in range {
                 if let Some(op) = self.mfunc.ops.get(i) {
-                    if let Some(target) = op.branch_target()
-                        && let Some(slot) = reachable.get_mut(to_idx(target.0))
-                        && !*slot
-                    {
-                        *slot = true;
-                        work.push(target);
+                    if let Some(target) = op.branch_target() {
+                        if let Some(slot) = reachable.get_mut(to_idx(target.0)).filter(|s| !**s) {
+                            *slot = true;
+                            work.push(target);
+                        }
                     }
                     if op.is_unconditional_terminator() {
                         has_uncond = true;
@@ -2001,10 +2451,7 @@ impl<'a> DirectFastIselSink<'a> {
             }
             if !has_uncond {
                 let ft = fallthrough.get(to_idx(blk.0)).copied().unwrap_or(u32::MAX);
-                if ft != u32::MAX
-                    && let Some(slot) = reachable.get_mut(to_idx(ft))
-                    && !*slot
-                {
+                if let Some(slot) = reachable.get_mut(to_idx(ft)).filter(|s| !**s) {
                     *slot = true;
                     work.push(MBlock(ft));
                 }
@@ -2184,12 +2631,16 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             return;
         }
 
-        if let Some((vec_op, elem_size)) = vec128_alu_op(op, ty) {
+        if let Some((vec_op, elem_size)) = direct_vec_alu(op, ty) {
             let unary = vec_alu_is_unary(op);
             let a = Value(if unary { data } else { extra[0] });
             let rn = self.get_val(a, false);
             let rm = (!unary).then(|| self.get_val(Value(extra[1]), false));
             let dst = self.alloc_res_vreg(val, ty).expect("supported vector ALU result");
+            if vec_op == VecAluOp::Fmla {
+                let acc = self.get_val(Value(extra[2]), false);
+                emit_vec_alu_raw(&mut self.mfunc, dst, op, VecAluOp::Mov, 0, acc, None, None);
+            }
             emit_vec_alu_raw(&mut self.mfunc, dst, op, vec_op, elem_size, rn, rm, None);
             return;
         }
@@ -2208,12 +2659,6 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
 
         match op {
             Op::Param => {
-                if !is_supported_scalar(ty) && ty != Ty::I128
-                    && (self.is_entry_block || vreg_class_for_ty(ty) != Some(VRegClass::Vec128))
-                {
-                    self.fail_unsupported(op, val, "unsupported block/function parameter type");
-                    return;
-                }
                 let p_idx = to_idx(self.cur_param_idx);
                 self.cur_param_idx = self.cur_param_idx.saturating_add(1);
                 if self.is_entry_block {
@@ -2233,7 +2678,9 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                                 self.entry_stack_loads.push((lo, off, MemSize::X64, 64));
                                 self.entry_stack_loads.push((hi, off + 8, MemSize::X64, 64));
                             }
-                            _ => self.fail_unsupported(op, val, "invalid I128 entry parameter placement"),
+                            Some(AbiLoc::Gpr(_) | AbiLoc::Fp(_) | AbiLoc::Stack { .. }) | None => {
+                                self.fail_unsupported(op, val, "invalid I128 entry parameter placement");
+                            }
                         }
                         return;
                     }
@@ -2241,7 +2688,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                         self.fail_unsupported(op, val, "unsupported entry param class");
                         return;
                     };
-                    let Some(loc) = self.entry_abi.as_mut().and_then(|w| w.next_param(p_rec)) else {
+                    let Some(loc) = self.entry_abi.as_mut().and_then(|w| direct_next_param(w, p_rec)) else {
                         self.fail_unsupported(op, val, "entry param placement overflow");
                         return;
                     };
@@ -2261,7 +2708,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                             self.entry_reg_copies.push((MReg::V(dst_v), MReg::vec(v)));
                         }
                         AbiLoc::Stack { off, size } => {
-                            let bits = if is_scalar_fp(ty) { 64 } else { int_bits(ty) };
+                            let bits = if size.is_fp_or_vec() { 64 } else { int_bits(ty) };
                             self.entry_stack_loads.push((dst_v, off, size, bits));
                         }
                         AbiLoc::GprPair(_, _) | AbiLoc::Stack128 { .. } => {
@@ -2313,10 +2760,6 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             }
 
             Op::Iconst => {
-                if !is_scalar_int_or_ptr(ty) && ty != Ty::I128 {
-                    self.fail_unsupported(op, val, "non-scalar-64 iconst");
-                    return;
-                }
                 let bits = int_bits(ty);
                 let c = if bits == 64 || ty == Ty::I128 {
                     i64::from(data.cast_signed()).cast_unsigned()
@@ -2331,10 +2774,6 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             }
 
             Op::IconstWide => {
-                if !is_scalar_int_or_ptr(ty) && ty != Ty::I128 {
-                    self.fail_unsupported(op, val, "i128 iconst_wide");
-                    return;
-                }
                 let w0 = extra.first().copied().unwrap_or(0);
                 let w1 = extra.get(1).copied().unwrap_or(0);
                 let c = u64::from(w0) | (u64::from(w1) << 32);
@@ -2350,64 +2789,166 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
 
             Op::Vconst => {
                 let mut bytes = [0; 16];
-                for (chunk, word) in bytes.chunks_exact_mut(4).zip(extra) {
-                    chunk.copy_from_slice(&word.to_le_bytes());
+                if ty.lane() == Ty::I1 {
+                    let lanes = to_idx(ty.lanes());
+                    let width = (16 / lanes).min(8);
+                    for (i, lane) in bytes.chunks_exact_mut(width).take(lanes).enumerate() {
+                        if extra[0] & (1 << i) != 0 {
+                            lane.fill(0xff);
+                        }
+                    }
+                } else {
+                    for (chunk, word) in bytes.chunks_exact_mut(4).zip(extra) {
+                        chunk.copy_from_slice(&word.to_le_bytes());
+                    }
                 }
                 let reg = materialize_vec16_bytes_raw(&mut self.mfunc, bytes);
                 self.uses_fp = true;
                 self.vals[val.index()].vreg = reg.0;
             }
 
-            Op::Splat => {
-                let kind = splat_kind_for_ty(ty).expect("admitted splat lanes");
-                let source = self.get_val(Value(data), matches!(kind, SplatKind::Int { .. }));
+            Op::Splat | Op::Insert => {
+                let kind = direct_vector_kind(ty).expect("admitted vector lanes");
+                let value = Value(if op == Op::Splat { data } else { extra[1] });
+                let mut source = self.get_val(value, matches!(kind, SplatKind::Int { .. }));
+                if ty.lane() == Ty::I1 {
+                    let SplatKind::Int { elem_size } = kind else { unreachable!("integer mask") };
+                    source = canonical_mask_lane(&mut self.mfunc, source, elem_size);
+                }
                 if matches!(kind, SplatKind::Identity128) {
                     self.bind_alias(val, source, ty);
                 } else if let Some(dst) = self.alloc_res_vreg(val, ty) {
-                    emit_vec_splat_raw(&mut self.mfunc, dst, source, kind);
+                    if op == Op::Splat {
+                        emit_vec_splat_raw(&mut self.mfunc, dst, source, kind);
+                    } else {
+                        let vector = self.get_val(Value(extra[0]), false);
+                        let lane = u8_of(extra[2]).expect("admitted lane");
+                        emit_vec_insert_raw(&mut self.mfunc, dst, vector, source, kind, lane);
+                    }
                 }
             }
 
             Op::Extract => {
                 let source = Value(extra[0]);
-                let kind = splat_kind_for_ty(self.vals[source.index()].ty).expect("admitted extract lanes");
+                let kind = direct_vector_kind(self.vals[source.index()].ty).expect("admitted extract lanes");
                 let source = self.get_val(source, false);
                 if matches!(kind, SplatKind::Identity128) {
                     self.bind_alias(val, source, ty);
                 } else if let Some(dst) = self.alloc_res_vreg(val, ty) {
-                    emit_vec_extract_raw(&mut self.mfunc, dst, source, kind, u8_of(extra[1]).unwrap_or(0));
+                    let lane = u8_of(extra[1]).expect("admitted lane");
+                    if ty == Ty::I1 {
+                        let SplatKind::Int { elem_size } = kind else { unreachable!("integer mask") };
+                        let cls = if elem_size == 3 { VRegClass::Gpr64 } else { VRegClass::Gpr32 };
+                        let raw = self.mfunc.alloc_vreg(cls);
+                        emit_vec_extract_raw(&mut self.mfunc, raw, source, kind, lane);
+                        emit_narrow_mask_raw(&mut self.mfunc, MReg::V(dst), MReg::V(raw), 1);
+                    } else {
+                        emit_vec_extract_raw(&mut self.mfunc, dst, source, kind, lane);
+                    }
                 }
             }
 
-            Op::Insert => {
-                let kind = splat_kind_for_ty(ty).expect("admitted insert lanes");
-                let lane_value = self.get_val(Value(extra[1]), matches!(kind, SplatKind::Int { .. }));
-                if matches!(kind, SplatKind::Identity128) {
-                    self.bind_alias(val, lane_value, ty);
-                } else {
-                    let source = self.get_val(Value(extra[0]), false);
-                    if let Some(dst) = self.alloc_res_vreg(val, ty) {
-                        emit_vec_insert_raw(&mut self.mfunc, dst, source, lane_value, kind, u8_of(extra[2]).unwrap_or(0));
-                    }
-                }
+            Op::Swizzle => {
+                let rn = self.get_val(Value(extra[0]), false);
+                let rm = self.get_val(Value(extra[1]), false);
+                let dst = self.alloc_res_vreg(val, ty).expect("admitted byte swizzle");
+                emit_vec_alu_raw(&mut self.mfunc, dst, op, VecAluOp::Tbl1, 0, rn, Some(rm), None);
             }
 
             Op::Shuffle => {
                 let a = Value(extra[0]);
                 let b = Value(extra[1]);
-                let lanes = to_idx(ty.lanes());
+                let src = self.vals[a.index()].ty;
+                let capacity = if let Some(size) = direct_mask_size(src) { 16 >> size }
+                    else { 128 / src.lane().bits(64) };
+                // The two source registers each occupy a full Q, including the
+                // unused high bytes of partial vectors. Skip that gap in B indices.
+                let mut indices = [0u32; 16];
+                for (dst, &lane) in indices.iter_mut().zip(&extra[3..]) {
+                    *dst = if lane < src.lanes() { lane } else { lane - src.lanes() + capacity };
+                }
                 let ar = self.get_val(a, false);
                 let br = self.get_val(b, false);
-                let result = emit_vec_shuffle_raw(&mut self.mfunc, ar, br, lanes, &extra[3..], materialize_vec16_bytes_raw);
+                let result = emit_vec_shuffle_raw(
+                    &mut self.mfunc, ar, br, to_idx(capacity), &indices[..to_idx(ty.lanes())], materialize_vec16_bytes_raw,
+                );
                 self.bind_alias(val, result, ty);
+            }
+
+            Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor
+            | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax => {
+                let DirectOpRule::IntReduce(binary) = direct_op_rule(op) else { unreachable!("integer reduction") };
+                let src = Value(data);
+                let vec_ty = self.vals[src.index()].ty;
+                let Some(kind @ SplatKind::Int { elem_size }) = direct_vector_kind(vec_ty) else {
+                    unreachable!("admitted integer lanes")
+                };
+                let mut acc = self.get_val(src, false);
+                // Each step folds the upper half of the live lanes onto the lower half.
+                let mut lanes = vec_ty.lanes();
+                let alu = direct_vec_alu(binary, vec_ty);
+                while lanes > 1 {
+                    lanes /= 2;
+                    let imm4 = u8_of(lanes << elem_size).expect("half vector fits EXT");
+                    let shifted = self.mfunc.alloc_vreg(VRegClass::Vec128);
+                    emit_vec_alu_raw(&mut self.mfunc, shifted, op, VecAluOp::Ext { imm4 }, 0, acc, Some(acc), None);
+                    let next = self.mfunc.alloc_vreg(VRegClass::Vec128);
+                    let rhs = MReg::V(shifted);
+                    if let Some((vec_op, size)) = alu {
+                        emit_vec_alu_raw(&mut self.mfunc, next, binary, vec_op, size, acc, Some(rhs), None);
+                    } else if binary == Op::Mul {
+                        emit_vec_mul64_raw(&mut self.mfunc, next, acc, rhs, false);
+                    } else {
+                        emit_vec_minmax64_raw(&mut self.mfunc, next, binary, acc, rhs);
+                    }
+                    acc = MReg::V(next);
+                }
+                let dst = self.alloc_res_vreg(val, ty).expect("integer reduction result");
+                emit_vec_extract_raw(&mut self.mfunc, dst, acc, kind, 0);
+            }
+
+            Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax => {
+                let DirectOpRule::FloatReduce(fp) = direct_op_rule(op) else { unreachable!("float reduction") };
+                let ordered = matches!(op, Op::ReduceFadd | Op::ReduceFmul);
+                let src = Value(if ordered { extra[1] } else { data });
+                let vec_ty = self.vals[src.index()].ty;
+                let kind = direct_vector_kind(vec_ty).expect("admitted float lanes");
+                let cls = direct_value_class(ty).expect("scalar float result");
+                let vector = self.get_val(src, false);
+                let mut acc = ordered.then(|| self.get_val(Value(extra[0]), false));
+                // Preserve source order even when reassociation would be permitted.
+                for lane in 0..vec_ty.lanes() {
+                    let value = self.mfunc.alloc_vreg(cls);
+                    emit_vec_extract_raw(&mut self.mfunc, value, vector, kind, u8_of(lane).expect("float lane"));
+                    acc = Some(if let Some(rn) = acc {
+                        let dst = MReg::V(self.mfunc.alloc_vreg(cls));
+                        self.mfunc.push_inst(MOp::FpAlu {
+                            op: fp, dst, rn, rm: Some(MReg::V(value)), ra: None, double: ty == Ty::F64,
+                        }, MInstFlags::NONE);
+                        dst
+                    } else {
+                        MReg::V(value)
+                    });
+                }
+                self.bind_alias(val, acc.expect("non-empty vector"), ty);
             }
 
             Op::Bitmask => {
                 let source = Value(data);
-                let elem_size = vec_mask_elem_size(self.vals[source.index()].ty).expect("admitted mask lanes");
+                let src = self.vals[source.index()].ty;
+                let elem_size = direct_mask_size(src).expect("admitted mask lanes");
                 let mask = self.get_val(source, false);
-                if let Some(dst) = self.alloc_res_vreg(val, ty) {
+                let dst = if ty == Ty::I128 { self.mfunc.alloc_vreg(VRegClass::Gpr64) }
+                    else { self.alloc_res_vreg(val, ty).expect("integer bitmask result") };
+                if src.lanes() == 1 {
+                    let raw = self.mfunc.alloc_vreg(VRegClass::Gpr64);
+                    emit_vec_extract_raw(&mut self.mfunc, raw, mask, SplatKind::Int { elem_size }, 0);
+                    emit_narrow_mask_raw(&mut self.mfunc, MReg::V(dst), MReg::V(raw), 1);
+                } else {
                     emit_vec_bitmask_raw(&mut self.mfunc, dst, mask, elem_size);
+                }
+                if ty == Ty::I128 {
+                    self.bind_i128_pair(val, MReg::V(dst), MReg::XZR);
                 }
             }
 
@@ -2419,10 +2960,6 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             }
 
             Op::Fconst => {
-                if !is_scalar_fp(ty) {
-                    self.fail_unsupported(op, val, "non-f32/f64 fconst");
-                    return;
-                }
                 if let Some(slot) = self.vals.get_mut(val.index()) {
                     slot.const_kind = CONST_FP;
                     slot.const_bits = u64::from(data);
@@ -2430,10 +2967,6 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             }
 
             Op::FconstWide => {
-                if ty != Ty::F64 {
-                    self.fail_unsupported(op, val, "non-f64 fconst_wide");
-                    return;
-                }
                 let w0 = extra.first().copied().unwrap_or(0);
                 let w1 = extra.get(1).copied().unwrap_or(0);
                 if let Some(slot) = self.vals.get_mut(val.index()) {
@@ -2453,10 +2986,6 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     dst.const_kind = src.const_kind;
                     dst.const_bits = src.const_bits;
                     dst.const_hi = src.const_hi;
-                    return;
-                }
-                if !is_supported_scalar(ty) && !(op == Op::Freeze && vreg_class_for_ty(ty) == Some(VRegClass::Vec128)) {
-                    self.fail_unsupported(op, val, "unsupported identity/ptr cast type");
                     return;
                 }
                 let ar = self.get_val(Value(data), false);
@@ -2480,10 +3009,6 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let p = Value(extra.first().copied().unwrap_or(0));
                 let by = Value(extra.get(1).copied().unwrap_or(0));
                 let by_bits = int_bits(self.vals.get(by.index()).map_or(Ty::I64, |entry| entry.ty));
-                if by_bits == 0 {
-                    self.fail_unsupported(op, val, "non-scalar ptr_add offset");
-                    return;
-                }
                 if let Some(c) = self.get_const_u64(by) {
                     let off = sign_extend_u64(c, by_bits);
                     let recipe = match self.deferred_here(p) {
@@ -2493,7 +3018,9 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                         Some(DeferredRecipe::Address(AddressRecipe::BaseDisp { base, disp })) => {
                             disp.checked_add(off).map(|disp| AddressRecipe::BaseDisp { base, disp })
                         }
-                        _ => Some(AddressRecipe::BaseDisp { base: self.get_val(p, false), disp: off }),
+                        Some(DeferredRecipe::Address(AddressRecipe::BaseIdx { .. }) | DeferredRecipe::Shift(_)) | None => {
+                            Some(AddressRecipe::BaseDisp { base: self.get_val(p, false), disp: off })
+                        }
                     };
                     if let Some(recipe) = recipe {
                         self.defer_def(val, DeferredRecipe::Address(recipe));
@@ -2524,10 +3051,6 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             }
 
             Op::Add | Op::Sub => {
-                if !is_scalar_int_or_ptr(ty) {
-                    self.fail_unsupported(op, val, "non-scalar-64 add/sub");
-                    return;
-                }
                 let mut a = Value(extra.first().copied().unwrap_or(0));
                 let mut b = Value(extra.get(1).copied().unwrap_or(0));
                 let bits = int_bits(ty);
@@ -2546,9 +3069,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     core::mem::swap(&mut a, &mut b);
                 }
                 let b_const = self.get_const_u64(b);
-                if let Some(c) = b_const
-                    && (c & bit_mask(bits)) == 0
-                {
+                if b_const.is_some_and(|c| (c & bit_mask(bits)) == 0) {
                     let ar = self.get_val(a, false);
                     self.bind_alias(val, ar, ty);
                     self.folded_imms += 1;
@@ -2556,10 +3077,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
                 let ar = self.get_val(a, b_const.is_none());
                 let br = if b_const.is_some() { MReg::XZR } else { self.get_val(b, true) };
-                let Some(dst) = self.alloc_res_vreg(val, ty) else {
-                    self.fail_unsupported(op, val, "add/sub vreg alloc");
-                    return;
-                };
+                let dst = self.alloc_res_vreg(val, ty).expect("admitted scalar result");
                 // If RHS constant does not encode as `imm12` / negated `imm12`, materialize it once.
                 let need_rhs_reg = b_const.is_some_and(|c| {
                     let m = c & bit_mask(bits);
@@ -2573,10 +3091,6 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             }
 
             Op::Umulhi | Op::Smulhi => {
-                if !matches!(ty, Ty::I1 | Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64) {
-                    self.fail_unsupported(op, val, "unsupported high multiply type");
-                    return;
-                }
                 let lhs = self.get_val(Value(extra[0]), true);
                 let rhs = self.get_val(Value(extra[1]), true);
                 if let Some(dst) = self.alloc_res_vreg(val, ty) {
@@ -2585,10 +3099,6 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             }
 
             Op::Mul => {
-                if !is_scalar_int_or_ptr(ty) {
-                    self.fail_unsupported(op, val, "non-scalar-64 mul");
-                    return;
-                }
                 let mut a = Value(extra.first().copied().unwrap_or(0));
                 let mut b = Value(extra.get(1).copied().unwrap_or(0));
                 if self.fold_binary_consts(val, op, a, b) {
@@ -2645,20 +3155,12 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             }
 
             Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem => {
-                if !is_scalar_int_or_ptr(ty) {
-                    self.fail_unsupported(op, val, "non-scalar-64 div/rem");
-                    return;
-                }
                 let a = Value(extra.first().copied().unwrap_or(0));
                 let b = Value(extra.get(1).copied().unwrap_or(0));
                 self.lower_div_rem_direct(val, op, flags, a, b, ty);
             }
 
             Op::Neg => {
-                if !is_scalar_int_or_ptr(ty) {
-                    self.fail_unsupported(op, val, "non-scalar-64 neg");
-                    return;
-                }
                 let ar = self.get_val(Value(data), true);
                 if let Some(dst) = self.alloc_res_vreg(val, ty) {
                     emit_scalar_neg_raw(&mut self.mfunc, dst, ar, int_bits(ty));
@@ -2666,10 +3168,6 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             }
 
             Op::Not => {
-                if !is_scalar_int_or_ptr(ty) {
-                    self.fail_unsupported(op, val, "non-scalar-64 not");
-                    return;
-                }
                 let ar = self.get_val(Value(data), true);
                 if let Some(dst) = self.alloc_res_vreg(val, ty) {
                     emit_scalar_not_raw(&mut self.mfunc, dst, ar, int_bits(ty));
@@ -2677,10 +3175,6 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             }
 
             Op::And | Op::Or | Op::Xor => {
-                if !is_scalar_int_or_ptr(ty) {
-                    self.fail_unsupported(op, val, "non-scalar-64 logical op");
-                    return;
-                }
                 let mut a = Value(extra.first().copied().unwrap_or(0));
                 let mut b = Value(extra.get(1).copied().unwrap_or(0));
                 let bits = int_bits(ty);
@@ -2704,11 +3198,9 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                         return;
                     }
                 }
-                let kind = match op {
-                    Op::And => LogicalKind::And,
-                    Op::Or => LogicalKind::Orr,
-                    _ => LogicalKind::Eor,
-                };
+                let kind = if op == Op::And { LogicalKind::And }
+                    else if op == Op::Or { LogicalKind::Orr }
+                    else { LogicalKind::Eor };
                 let wide = bits == 64;
                 let enc_w = if wide { 64 } else { 32 };
                 let ar = self.get_val(a, true);
@@ -2725,10 +3217,6 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             }
 
             Op::Shl | Op::Lshr | Op::Ashr => {
-                if !is_scalar_int_or_ptr(ty) {
-                    self.fail_unsupported(op, val, "non-scalar-64 shift");
-                    return;
-                }
                 let a = Value(extra.first().copied().unwrap_or(0));
                 let b = Value(extra.get(1).copied().unwrap_or(0));
                 let bits = int_bits(ty);
@@ -2766,10 +3254,6 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             }
 
             Op::Rotl | Op::Rotr => {
-                if !is_scalar_int_or_ptr(ty) {
-                    self.fail_unsupported(op, val, "non-scalar-64 rotate");
-                    return;
-                }
                 let a = Value(extra.first().copied().unwrap_or(0));
                 let b = Value(extra.get(1).copied().unwrap_or(0));
                 let bits = int_bits(ty);
@@ -2801,10 +3285,6 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             }
 
             Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev => {
-                if !is_scalar_int_or_ptr(ty) {
-                    self.fail_unsupported(op, val, "non-scalar-64 bitop");
-                    return;
-                }
                 let bits = int_bits(ty);
                 if (op == Op::Bswap && bits <= 8) || (op == Op::Bitrev && bits == 1) {
                     let ar = self.get_val(Value(data), false);
@@ -2821,8 +3301,19 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             }
 
             Op::Umin | Op::Umax | Op::Smin | Op::Smax => {
-                if !is_scalar_int_or_ptr(ty) {
-                    self.fail_unsupported(op, val, "non-scalar-64 minmax");
+                if ty == Ty::I128 {
+                    let a = self.get_i128_pair(Value(extra[0]), true);
+                    let b = self.get_i128_pair(Value(extra[1]), true);
+                    let dst = self.alloc_i128_pair(val);
+                    let less = if matches!(op, Op::Smin | Op::Smax) { IntCond::Slt } else { IntCond::Ult };
+                    let (vf, lt) = emit_i128_icmp_flags_raw(&mut self.mfunc, &mut self.next_vflag, less, a, b);
+                    let cond = if matches!(op, Op::Smin | Op::Umin) { lt } else { lt.invert() };
+                    for (dst, rn, rm) in [(dst.0, a.0, b.0), (dst.1, a.1, b.1)] {
+                        let mi = self.mfunc.push_inst(
+                            MOp::Csel { dst: MReg::V(dst), rn, rm, cond, wide: true }, MInstFlags::NONE,
+                        );
+                        self.mfunc.set_vflag_use(mi, vf);
+                    }
                     return;
                 }
                 let a = Value(extra.first().copied().unwrap_or(0));
@@ -2852,10 +3343,6 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             }
 
             Op::UaddSat | Op::UsubSat | Op::SaddSat | Op::SsubSat => {
-                if !is_scalar_int_or_ptr(ty) {
-                    self.fail_unsupported(op, val, "non-scalar-64 saturating arith");
-                    return;
-                }
                 let a = Value(extra.first().copied().unwrap_or(0));
                 let b = Value(extra.get(1).copied().unwrap_or(0));
                 let bits = int_bits(ty);
@@ -2903,10 +3390,6 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     );
                     return;
                 }
-                if !is_scalar_int_or_ptr(op_ty) {
-                    self.fail_unsupported(op, val, "non-scalar-64 overflow arith");
-                    return;
-                }
                 let w = int_bits(op_ty);
                 let val_cls = if w == 64 { VRegClass::Gpr64 } else { VRegClass::Gpr32 };
                 let (val_v, flag_v) = self.alloc_pair_results(val, val_cls, VRegClass::Gpr32);
@@ -2935,15 +3418,19 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             }
 
             Op::Frem | Op::Fcopysign => {
-                if !is_scalar_fp(ty) {
-                    self.fail_unsupported(op, val, "non-f32/f64 float op");
-                    return;
-                }
                 self.uses_fp = true;
-                let double = ty == Ty::F64;
+                let double = ty.lane() == Ty::F64;
                 let lhs = self.get_val(Value(extra[0]), false);
                 let rhs = self.get_val(Value(extra[1]), false);
                 let Some(dst) = self.alloc_res_vreg(val, ty) else { return };
+                if let Some(SplatKind::Float { elem_size }) = direct_vector_kind(ty) {
+                    debug_assert_eq!(op, Op::Fcopysign);
+                    let sign = if double { 1u64 << 63 } else { 1u64 << 31 };
+                    let bits = emit_materialize_int_const(&mut self.mfunc, sign, double);
+                    emit_vec_splat_raw(&mut self.mfunc, dst, MReg::V(bits), SplatKind::Int { elem_size });
+                    emit_vec_alu_raw(&mut self.mfunc, dst, op, VecAluOp::Bsl, 0, rhs, Some(lhs), None);
+                    return;
+                }
                 let (fp_op, src) = if op == Op::Frem {
                     let target = match self.targets.intern_c_name(if double { "fmod" } else { "fmodf" }) {
                         Ok(target) => target,
@@ -3013,77 +3500,52 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             | Op::Fround
             | Op::Fma
             | Op::Fmuladd => {
-                if !is_scalar_fp(ty) {
-                    self.fail_unsupported(op, val, "non-f32/f64 float op");
-                    return;
-                }
-                self.uses_fp = true;
-                let double = ty == Ty::F64;
-                let Some(dst) = self.alloc_res_vreg(val, ty) else {
-                    return;
+                let DirectOpRule::FloatAlu(fp_op) = direct_op_rule(op) else {
+                    unreachable!("float operation mapped by admission")
                 };
-                match op {
-                    Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround => {
-                        let rn = self.get_val(Value(data), false);
-                        let fp_op = match op {
-                            Op::Fneg => FpAluOp::Neg,
-                            Op::Fabs => FpAluOp::Abs,
-                            Op::Floor => FpAluOp::RintM,
-                            Op::Ceil => FpAluOp::RintP,
-                            Op::Ftrunc => FpAluOp::RintZ,
-                            Op::Nearest => FpAluOp::RintN,
-                            Op::Fround => FpAluOp::RintA,
-                            _ => FpAluOp::Sqrt,
-                        };
+                let double = ty.lane() == Ty::F64;
+                let dst = self.alloc_res_vreg(val, ty).expect("admitted float result");
+                let unary = matches!(op, Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil
+                    | Op::Ftrunc | Op::Nearest | Op::Fround);
+                let rn = self.get_val(Value(if unary { data } else { extra[0] }), false);
+                if let Some(kind) = direct_vector_kind(ty) {
+                    // Only rounding operations lack a native VecAluOp.
+                    debug_assert!(unary);
+                    let class = if double { VRegClass::Fp64 } else { VRegClass::Fp32 };
+                    for lane in 0..u8_of(ty.lanes()).expect("fixed SIMD width") {
+                        let input = self.mfunc.alloc_vreg(class);
+                        emit_vec_extract_raw(&mut self.mfunc, input, rn, kind, lane);
+                        let result = MReg::V(self.mfunc.alloc_vreg(class));
                         self.mfunc.push_inst(
-                            MOp::FpAlu { op: fp_op, dst: MReg::V(dst), rn, rm: None, ra: None, double },
+                            MOp::FpAlu { op: fp_op, dst: result, rn: MReg::V(input), rm: None, ra: None, double },
                             MInstFlags::NONE,
                         );
+                        let element = if lane == 0 { VecAluOp::DupElem0 } else { VecAluOp::InsElem0 { lane } };
+                        emit_vec_alu_raw(&mut self.mfunc, dst, op, element, if double { 3 } else { 2 }, result, None, None);
                     }
-                    Op::Fma | Op::Fmuladd => {
-                        let rn = self.get_val(Value(extra.first().copied().unwrap_or(0)), false);
-                        let rm = self.get_val(Value(extra.get(1).copied().unwrap_or(0)), false);
-                        let ra = self.get_val(Value(extra.get(2).copied().unwrap_or(0)), false);
-                        self.mfunc.push_inst(
-                            MOp::FpAlu { op: FpAluOp::Madd, dst: MReg::V(dst), rn, rm: Some(rm), ra: Some(ra), double },
-                            MInstFlags::NONE,
-                        );
-                    }
-                    _ => {
-                        let rn = self.get_val(Value(extra.first().copied().unwrap_or(0)), false);
-                        let rm = self.get_val(Value(extra.get(1).copied().unwrap_or(0)), false);
-                        let fp_op = match op {
-                            Op::Fadd => FpAluOp::Add,
-                            Op::Fsub => FpAluOp::Sub,
-                            Op::Fmul => FpAluOp::Mul,
-                            Op::Fdiv => FpAluOp::Div,
-                            Op::FminNum => FpAluOp::FminNm,
-                            Op::FmaxNum => FpAluOp::FmaxNm,
-                            Op::Fminimum => FpAluOp::Fmin,
-                            _ => FpAluOp::Fmax,
-                        };
-                        self.mfunc.push_inst(
-                            MOp::FpAlu { op: fp_op, dst: MReg::V(dst), rn, rm: Some(rm), ra: None, double },
-                            MInstFlags::NONE,
-                        );
-                    }
+                    return;
                 }
+                let rm = (!unary).then(|| self.get_val(Value(extra[1]), false));
+                let ra = (fp_op == FpAluOp::Madd).then(|| self.get_val(Value(extra[2]), false));
+                self.mfunc.push_inst(
+                    MOp::FpAlu { op: fp_op, dst: MReg::V(dst), rn, rm, ra, double },
+                    MInstFlags::NONE,
+                );
             }
 
             Op::Icmp => {
-                let cond_word = extra.first().copied().unwrap_or(0);
-                let Some(mut cond) = IntCond::from_word(cond_word) else {
-                    self.fail_unsupported(op, val, "invalid icmp condition");
-                    return;
-                };
-                let mut a = Value(extra.get(1).copied().unwrap_or(0));
-                let mut b = Value(extra.get(2).copied().unwrap_or(0));
-                let op_ty = self.vals.get(a.index()).map_or(Ty::NONE, |e| e.ty);
-                if is_vec128(op_ty) && let Some(elem_size) = vec_mask_elem_size(ty) {
+                let mut cond = IntCond::from_word(extra[0]).expect("admitted icmp condition");
+                let mut a = Value(extra[1]);
+                let mut b = Value(extra[2]);
+                let op_ty = self.vals[a.index()].ty;
+                if let Some(SplatKind::Int { elem_size }) = direct_vector_kind(op_ty) {
                     let ar = self.get_val(a, false);
                     let br = self.get_val(b, false);
-                    let dst = self.alloc_res_vreg(val, ty).expect("supported vector mask result");
+                    let dst = self.mfunc.alloc_vreg(VRegClass::Vec128);
                     emit_vec_icmp_raw(&mut self.mfunc, dst, cond, ar, br, elem_size);
+                    let mask_size = direct_mask_size(ty).expect("admitted icmp mask");
+                    let mask = resize_mask(&mut self.mfunc, MReg::V(dst), ty.lanes(), elem_size, mask_size);
+                    self.bind_alias(val, mask, ty).expect("supported vector mask result");
                     return;
                 }
                 if op_ty == Ty::I128 {
@@ -3095,10 +3557,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     }
                     return;
                 }
-                if !is_scalar_int_or_ptr(op_ty) {
-                    self.fail_unsupported(op, val, "non-scalar-64 icmp");
-                    return;
-                }
+                debug_assert!(is_scalar_int_or_ptr(op_ty));
                 let bits = int_bits(op_ty);
                 if self.get_const_u64(a).is_some() && self.get_const_u64(b).is_none() {
                     core::mem::swap(&mut a, &mut b);
@@ -3126,65 +3585,30 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             }
 
             Op::Fcmp => {
-                let cond_word = extra.first().copied().unwrap_or(0);
-                let Some(fc) = FloatCond::from_word(cond_word) else {
-                    self.fail_unsupported(op, val, "invalid fcmp condition");
-                    return;
-                };
-                let a = Value(extra.get(1).copied().unwrap_or(0));
-                let b = Value(extra.get(2).copied().unwrap_or(0));
-                let op_ty = self.vals.get(a.index()).map_or(Ty::NONE, |e| e.ty);
-                if !is_scalar_fp(op_ty) {
-                    self.fail_unsupported(op, val, "non-f32/f64 fcmp");
-                    return;
-                }
                 self.uses_fp = true;
-                let Some(dst) = self.alloc_res_vreg(val, Ty::I1) else {
-                    return;
-                };
-                match fc {
-                    FloatCond::False => {
-                        self.mfunc.push_inst(MOp::MovImm { dst: MReg::V(dst), imm: 0, wide: false }, MInstFlags::REMATERIALIZABLE);
+                let fc = FloatCond::from_word(extra[0]).expect("admitted fcmp condition");
+                let a = Value(extra[1]);
+                let op_ty = self.vals[a.index()].ty;
+                let double = op_ty.lane() == Ty::F64;
+                let ar = self.get_val(a, false);
+                let br = self.get_val(Value(extra[2]), false);
+                let dst = self.alloc_res_vreg(val, ty).expect("admitted fcmp result");
+                if let Some(kind) = direct_vector_kind(op_ty) {
+                    let elem_size = direct_mask_size(ty).expect("admitted fcmp mask");
+                    let class = if double { VRegClass::Fp64 } else { VRegClass::Fp32 };
+                    for lane in 0..u8_of(ty.lanes()).expect("fixed SIMD width") {
+                        let lhs = self.mfunc.alloc_vreg(class);
+                        let rhs = self.mfunc.alloc_vreg(class);
+                        emit_vec_extract_raw(&mut self.mfunc, lhs, ar, kind, lane);
+                        emit_vec_extract_raw(&mut self.mfunc, rhs, br, kind, lane);
+                        let bit = self.mfunc.alloc_vreg(VRegClass::Gpr32);
+                        self.emit_fcmp_bool(bit, fc, MReg::V(lhs), MReg::V(rhs), double);
+                        let mask = canonical_mask_lane(&mut self.mfunc, MReg::V(bit), elem_size);
+                        let vec_op = if lane == 0 { VecAluOp::DupGen } else { VecAluOp::InsGpr { lane } };
+                        emit_vec_alu_raw(&mut self.mfunc, dst, op, vec_op, elem_size, mask, None, None);
                     }
-                    FloatCond::True => {
-                        self.mfunc.push_inst(MOp::MovImm { dst: MReg::V(dst), imm: 1, wide: false }, MInstFlags::REMATERIALIZABLE);
-                    }
-                    FloatCond::One | FloatCond::Ueq => {
-                        let ar = self.get_val(a, false);
-                        let br = self.get_val(b, false);
-                        let (_, vf) = self.push_flag_writer(
-                            MOp::FpCmp { rn: ar, rm: br, double: op_ty == Ty::F64 },
-                            MInstFlags::NONE,
-                        );
-                        let (c1, c2) = if fc == FloatCond::One { (MCond::Mi, MCond::Gt) } else { (MCond::Eq, MCond::Vs) };
-                        let t1 = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-                        emit_cset_raw(&mut self.mfunc, t1, vf, c1);
-                        let t2 = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-                        emit_cset_raw(&mut self.mfunc, t2, vf, c2);
-                        self.mfunc.push_inst(
-                            MOp::LogicalReg {
-                                dst: MReg::V(dst),
-                                rn: MReg::V(t1),
-                                rm: MReg::V(t2),
-                                shift: None,
-                                invert_rm: false,
-                                kind: LogicalKind::Orr,
-                                wide: false,
-                            },
-                            MInstFlags::NONE,
-                        );
-                    }
-                    _ => {
-                        if let Some(mc) = float_cond_to_mcond(fc) {
-                            let ar = self.get_val(a, false);
-                            let br = self.get_val(b, false);
-                            let (_, vf) = self.push_flag_writer(
-                                MOp::FpCmp { rn: ar, rm: br, double: op_ty == Ty::F64 },
-                                MInstFlags::NONE,
-                            );
-                            emit_cset_raw(&mut self.mfunc, dst, vf, mc);
-                        }
-                    }
+                } else {
+                    self.emit_fcmp_bool(dst, fc, ar, br, double);
                 }
             }
 
@@ -3192,7 +3616,22 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let c = Value(extra[0]);
                 let t = Value(extra[1]);
                 let f = Value(extra[2]);
-                if is_vec128(ty) || (ty == Ty::I128
+                if let Some(mask_size) = direct_mask_size(self.vals[c.index()].ty) {
+                    let kind = direct_vector_kind(ty).expect("admitted vector select");
+                    let elem_size = match kind {
+                        SplatKind::Int { elem_size } | SplatKind::Float { elem_size } => elem_size,
+                        SplatKind::Identity128 => 4,
+                    };
+                    let cr = self.get_val(c, false);
+                    let tr = self.get_val(t, false);
+                    let fr = self.get_val(f, false);
+                    let mask = resize_mask(&mut self.mfunc, cr, ty.lanes(), mask_size, elem_size);
+                    let dst = self.alloc_res_vreg(val, ty).expect("vector select result");
+                    emit_vec_alu_raw(&mut self.mfunc, dst, op, VecAluOp::Mov, 0, mask, None, None);
+                    emit_vec_alu_raw(&mut self.mfunc, dst, op, VecAluOp::Bsl, 0, tr, Some(fr), None);
+                    return;
+                }
+                if ty.is_vector() || (ty == Ty::I128
                     && self.vals[t.index()].vreg != NONE_U32
                     && self.vals[f.index()].vreg != NONE_U32)
                 {
@@ -3207,9 +3646,6 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     return;
                 }
                 if ty == Ty::I128 {
-                    let c = Value(extra.first().copied().unwrap_or(0));
-                    let t = Value(extra.get(1).copied().unwrap_or(0));
-                    let f = Value(extra.get(2).copied().unwrap_or(0));
                     let cr = self.get_val(c, false);
                     let tr = self.get_i128_pair(t, true);
                     let fr = self.get_i128_pair(f, true);
@@ -3225,13 +3661,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     }
                     return;
                 }
-                if !is_supported_scalar(ty) {
-                    self.fail_unsupported(op, val, "non-scalar select");
-                    return;
-                }
-                let c = Value(extra.first().copied().unwrap_or(0));
-                let t = Value(extra.get(1).copied().unwrap_or(0));
-                let f = Value(extra.get(2).copied().unwrap_or(0));
+                debug_assert!(is_supported_scalar(ty));
                 let cr = self.get_val(c, false);
                 let tr = self.get_val(t, !is_scalar_fp(ty));
                 let fr = self.get_val(f, !is_scalar_fp(ty));
@@ -3257,276 +3687,27 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 self.mfunc.set_vflag_use(mi, vf);
             }
 
-            Op::Zext => {
-                let a = Value(data);
-                let src_ty = self.vals.get(a.index()).map_or(Ty::NONE, |e| e.ty);
-                if ty == Ty::I128 {
-                    let lo = self.get_val(a, false);
-                    self.bind_i128_pair(val, lo, MReg::XZR);
-                    return;
-                }
-                if let Some(bits) = self.get_const_u64(a) {
-                    self.bind_folded_const(val, bits & bit_mask(int_bits(src_ty)));
-                    return;
-                }
-                // Narrow SSA values are always zero-extended in registers.
-                let ar = self.get_val(a, false);
-                self.bind_alias(val, ar, ty);
-                self.vals[val.index()].index_uxtw = src_ty == Ty::I32 && ty == Ty::I64;
-            }
-
-            Op::Sext => {
-                let a = Value(data);
-                let src_ty = self.vals.get(a.index()).map_or(Ty::NONE, |e| e.ty);
-                if ty == Ty::I128 {
-                    let ar = self.get_val(a, false);
-                    let lo = emit_sign_extend_raw(&mut self.mfunc, ar, int_bits(src_ty), true);
-                    let hi = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                    self.mfunc.push_inst(
-                        MOp::Sbfm { dst: MReg::V(hi), rn: lo, immr: 63, imms: 63, wide: true }, MInstFlags::NONE,
-                    );
-                    self.bind_i128_pair(val, lo, MReg::V(hi));
-                    return;
-                }
-                let from_bits = int_bits(src_ty);
-                let to_bits = int_bits(ty);
-                let ar = self.get_val(a, false);
-                let imms = u8_of(from_bits - 1).unwrap_or(7);
-                if let Some(dst) = self.alloc_res_vreg(val, ty) {
-                    if to_bits < 32 {
-                        let tmp = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-                        self.mfunc.push_inst(
-                            MOp::Sbfm { dst: MReg::V(tmp), rn: ar, immr: 0, imms, wide: false },
-                            MInstFlags::NONE,
-                        );
-                        emit_narrow_mask_raw(&mut self.mfunc, MReg::V(dst), MReg::V(tmp), to_bits);
-                    } else {
-                        self.mfunc.push_inst(
-                            MOp::Sbfm { dst: MReg::V(dst), rn: ar, immr: 0, imms, wide: to_bits == 64 },
-                            MInstFlags::NONE,
-                        );
-                    }
-                }
-            }
-
-            Op::Trunc => {
-                let a = Value(data);
-                let src_ty = self.vals.get(a.index()).map_or(Ty::NONE, |e| e.ty);
-                if src_ty == Ty::I128 && is_scalar_int_or_ptr(ty) {
-                    let (lo, _) = self.get_i128_pair(a, true);
-                    let bits = int_bits(ty);
-                    if bits == 64 {
-                        self.bind_alias(val, lo, ty);
-                    } else if let Some(dst) = self.alloc_res_vreg(val, ty) {
-                        if bits == 32 {
-                            self.mfunc.push_inst(MOp::Mov { dst: MReg::V(dst), src: lo, wide: false }, MInstFlags::NONE);
-                        } else {
-                            emit_narrow_mask_raw(&mut self.mfunc, MReg::V(dst), lo, bits);
-                        }
-                    }
-                    return;
-                }
-                let to_bits = int_bits(ty);
-                let ar = self.get_val(a, true);
-                if let Some(dst) = self.alloc_res_vreg(val, ty) {
-                    if to_bits == 32 {
-                        self.mfunc.push_inst(MOp::Mov { dst: MReg::V(dst), src: ar, wide: false }, MInstFlags::NONE);
-                    } else {
-                        emit_narrow_mask_raw(&mut self.mfunc, MReg::V(dst), ar, to_bits);
-                    }
-                }
-            }
-
-            Op::Bitcast => {
-                let a = Value(data);
-                let src_ty = self.vals.get(a.index()).map_or(Ty::NONE, |e| e.ty);
-                if src_ty == Ty::I128 && ty == Ty::I128 {
-                    let src = self.vals[a.index()];
-                    let dst = &mut self.vals[val.index()];
-                    dst.vreg = src.vreg;
-                    dst.i128_pair = src.i128_pair;
-                    dst.const_kind = src.const_kind;
-                    dst.const_bits = src.const_bits;
-                    dst.const_hi = src.const_hi;
-                    return;
-                }
-                if is_q128_ty(src_ty) && is_q128_ty(ty) {
-                    let ar = self.get_val(a, false);
-                    self.bind_alias(val, ar, ty);
-                    return;
-                }
-                if !is_supported_scalar(src_ty) || !is_supported_scalar(ty) {
-                    self.fail_unsupported(op, val, "non-scalar bitcast");
-                    return;
-                }
-                let ar = self.get_val(a, false);
-                if is_scalar_int_or_ptr(src_ty) && is_scalar_fp(ty) {
-                    self.uses_fp = true;
-                    if let Some(dst) = self.alloc_res_vreg(val, ty) {
-                        self.mfunc.push_inst(
-                            MOp::FpAlu {
-                                op: FpAluOp::MovFromGpr,
-                                dst: MReg::V(dst),
-                                rn: ar,
-                                rm: None,
-                                ra: None,
-                                double: ty == Ty::F64,
-                            },
-                            MInstFlags::NONE,
-                        );
-                    }
-                } else if is_scalar_fp(src_ty) && is_scalar_int_or_ptr(ty) {
-                    self.uses_fp = true;
-                    if let Some(dst) = self.alloc_res_vreg(val, ty) {
-                        self.mfunc.push_inst(
-                            MOp::FpAlu {
-                                op: FpAluOp::MovToGpr,
-                                dst: MReg::V(dst),
-                                rn: ar,
-                                rm: None,
-                                ra: None,
-                                double: src_ty == Ty::F64,
-                            },
-                            MInstFlags::NONE,
-                        );
-                    }
-                } else {
-                    self.bind_alias(val, ar, ty);
-                }
-            }
-
-            Op::SitoFp | Op::UitoFp => {
-                let a = Value(data);
-                let src_ty = self.vals.get(a.index()).map_or(Ty::NONE, |e| e.ty);
-                if src_ty == Ty::I128 && is_scalar_fp(ty) {
-                    self.uses_fp = true;
-                    let double = ty == Ty::F64;
-                    let target = match self.targets.intern_c_name(super::misel::i128_to_fp_name(op == Op::SitoFp, double)) {
-                        Ok(target) => target,
-                        Err(error) => {
-                            self.fail(DirectIselError::Tier(error));
-                            return;
-                        }
-                    };
-                    let src = self.get_i128_pair(a, true);
-                    self.has_calls = true;
-                    let call_mode = self.opts.call_mode;
-                    if let Some(dst) = self.alloc_res_vreg(val, ty) {
-                        super::misel::emit_i128_to_fp_raw(
-                            &mut self.mfunc,
-                            |mf| { emit_direct_call_site_raw(mf, call_mode, target, CallClobbers::C_ABI_ARM64); },
-                            dst,
-                            src,
-                            double,
-                        );
-                    }
-                    return;
-                }
-                if !is_scalar_int_or_ptr(src_ty) || src_ty == Ty::PTR || !is_scalar_fp(ty) {
-                    self.fail_unsupported(op, val, "non-scalar int-to-fp");
-                    return;
-                }
-                self.uses_fp = true;
-                let src_bits = int_bits(src_ty);
-                let ar_raw = self.get_val(a, false);
-                let ar = if op == Op::SitoFp && src_bits < 32 {
-                    emit_sign_extend_raw(&mut self.mfunc, ar_raw, src_bits, false)
-                } else {
-                    ar_raw
-                };
-                let int_wide = src_bits == 64;
-                let fp_op = if op == Op::SitoFp { FpAluOp::Scvtf { int_wide } } else { FpAluOp::Ucvtf { int_wide } };
-                if let Some(dst) = self.alloc_res_vreg(val, ty) {
-                    self.mfunc.push_inst(
-                        MOp::FpAlu { op: fp_op, dst: MReg::V(dst), rn: ar, rm: None, ra: None, double: ty == Ty::F64 },
-                        MInstFlags::NONE,
-                    );
-                }
-            }
-
-            Op::FptoSi | Op::FptoUi => {
-                let a = Value(data);
-                let src_ty = self.vals.get(a.index()).map_or(Ty::NONE, |e| e.ty);
-                if is_scalar_fp(src_ty) && ty == Ty::I128 {
-                    self.uses_fp = true;
-                    let double = src_ty == Ty::F64;
-                    let target = match self.targets.intern_c_name(super::misel::fp_to_i128_name(op == Op::FptoSi, double)) {
-                        Ok(target) => target,
-                        Err(error) => {
-                            self.fail(DirectIselError::Tier(error));
-                            return;
-                        }
-                    };
-                    let ar = self.get_val(a, false);
-                    let dst = self.alloc_i128_pair(val);
-                    self.has_calls = true;
-                    let call_mode = self.opts.call_mode;
-                    super::misel::emit_fp_to_i128_raw(
-                        &mut self.mfunc,
-                        &mut self.cur_mblk,
-                        &mut self.next_vflag,
-                        |mf, _| mf.new_block(false),
-                        1,
-                        |mf| { emit_direct_call_site_raw(mf, call_mode, target, CallClobbers::C_ABI_ARM64); },
-                        dst,
-                        op,
-                        flags,
-                        ar,
-                        double,
-                    );
-                    return;
-                }
-                if !is_scalar_fp(src_ty) || !matches!(ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64) {
-                    self.fail_unsupported(op, val, "non-scalar fp-to-int");
-                    return;
-                }
-                self.uses_fp = true;
-                let ar = self.get_val(a, false);
-                if let Some(dst) = self.alloc_res_vreg(val, ty) {
-                    emit_scalar_fp_to_int_raw(
-                        &mut self.mfunc,
-                        &mut self.next_vflag,
-                        dst,
-                        op,
-                        ar,
-                        src_ty == Ty::F64,
-                        int_bits(ty),
-                    );
-                }
-            }
-
-            Op::Fpext | Op::Fptrunc => {
-                let a = Value(data);
-                let src_ty = self.vals.get(a.index()).map_or(Ty::NONE, |e| e.ty);
-                if !matches!((op, src_ty, ty), (Op::Fpext, Ty::F32, Ty::F64) | (Op::Fptrunc, Ty::F64, Ty::F32)) {
-                    self.fail_unsupported(op, val, "non-f32/f64 fpext/fptrunc");
-                    return;
-                }
-                self.uses_fp = true;
-                let ar = self.get_val(a, false);
-                let fp_op = if ty == Ty::F64 { FpAluOp::CvtS2D } else { FpAluOp::CvtD2S };
-                if let Some(dst) = self.alloc_res_vreg(val, ty) {
-                    self.mfunc.push_inst(
-                        MOp::FpAlu { op: fp_op, dst: MReg::V(dst), rn: ar, rm: None, ra: None, double: ty == Ty::F64 },
-                        MInstFlags::NONE,
-                    );
-                }
+            Op::Sext | Op::Zext | Op::Trunc | Op::Bitcast | Op::SitoFp | Op::UitoFp
+            | Op::FptoSi | Op::FptoUi | Op::Fpext | Op::Fptrunc => {
+                self.lower_conversion(val, op, flags, Value(data), ty);
             }
 
             Op::Load => {
                 let ptr = Value(extra.first().copied().unwrap_or(0));
                 let off = extra.get(1).copied().unwrap_or(0).cast_signed();
-                let size = mem_size_for_ty(ty).unwrap_or(MemSize::X64);
+                let mem_ty = direct_mem_ty(ty).expect("admitted load");
+                let size = mem_size_for_ty(mem_ty).expect("admitted load width");
                 let (addr, slot) = self.memory_addr(ptr, i64::from(off), size);
-                if is_scalar_fp(ty) || ty == Ty::I128 {
-                    self.uses_fp = true;
-                }
                 if let Some(dst) = self.alloc_res_vreg(val, ty) {
                     if let Some((slot, disp)) = slot {
                         let inst = MInst(u32_of(self.mfunc.ops.len()).unwrap_or(NONE_U32));
                         self.slot_mem_fixups.push(SlotMemFixup { inst, slot, disp, size });
                     }
-                    emit_scalar_load_raw(&mut self.mfunc, dst, addr, ty, flags.contains(Flags::VOLATILE));
+                    let raw = if mem_ty == ty { dst } else { self.mfunc.alloc_vreg(VRegClass::Gpr64) };
+                    emit_scalar_load_raw(&mut self.mfunc, raw, addr, mem_ty, flags.contains(Flags::VOLATILE));
+                    if mem_ty != ty {
+                        emit_vec_splat_raw(&mut self.mfunc, dst, MReg::V(raw), SplatKind::Int { elem_size: 3 });
+                    }
                 }
             }
 
@@ -3547,21 +3728,25 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     }
                     return;
                 }
-                if !is_supported_value_ty(val_ty) {
-                    self.fail_unsupported(op, val, "non-scalar store");
-                    return;
-                }
-                let vr = self.get_val(v, !is_scalar_fp(val_ty));
-                let size = mem_size_for_ty(val_ty).unwrap_or(MemSize::X64);
+                let mem_ty = direct_mem_ty(val_ty).expect("admitted store");
+                let size = mem_size_for_ty(mem_ty).expect("admitted store width");
+                let vr = self.get_val(v, is_scalar_int_or_ptr(val_ty));
+                let vr = if mem_ty == val_ty {
+                    vr
+                } else {
+                    let raw = self.mfunc.alloc_vreg(VRegClass::Gpr64);
+                    emit_vec_extract_raw(&mut self.mfunc, raw, vr, SplatKind::Int { elem_size: 3 }, 0);
+                    MReg::V(raw)
+                };
                 let (addr, slot) = self.memory_addr(ptr, i64::from(off), size);
-                if is_scalar_fp(val_ty) || val_ty == Ty::I128 {
+                if size.is_fp_or_vec() {
                     self.uses_fp = true;
                 }
                 if let Some((slot, disp)) = slot {
                     let inst = MInst(u32_of(self.mfunc.ops.len()).unwrap_or(NONE_U32));
                     self.slot_mem_fixups.push(SlotMemFixup { inst, slot, disp, size });
                 }
-                emit_scalar_store_raw(&mut self.mfunc, vr, addr, val_ty, flags.contains(Flags::VOLATILE));
+                emit_scalar_store_raw(&mut self.mfunc, vr, addr, mem_ty, flags.contains(Flags::VOLATILE));
             }
 
             Op::Memcpy | Op::Memmove | Op::Memset => {
@@ -3572,58 +3757,26 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 if const_len == Some(0) {
                     return;
                 }
-                let is_vol = flags.contains(Flags::VOLATILE);
-                match op {
-                    Op::Memcpy => {
-                        if !is_vol
-                            && let Some(n) = const_len
-                            && n <= INLINE_BULK_MAX
-                        {
-                            let dst_r = self.get_val(dst_v, false);
-                            let src_r = self.get_val(src_v, false);
-                            if n >= 16 {
-                                self.uses_fp = true;
-                            }
+                let limit = if op == Op::Memmove { INLINE_MEMMOVE_MAX } else { INLINE_BULK_MAX };
+                let inline_len = const_len.filter(|&n| !flags.contains(Flags::VOLATILE) && n <= limit);
+                if let Some(n) = inline_len {
+                    let dst_r = self.get_val(dst_v, false);
+                    self.uses_fp |= n >= 16;
+                    if op == Op::Memset {
+                        let byte_const = self.get_const_u64(src_v);
+                        let byte_reg = if byte_const.is_some() { MReg::XZR } else { self.get_val(src_v, true) };
+                        emit_const_memset_inline_raw(&mut self.mfunc, dst_r, byte_reg, byte_const, n);
+                    } else {
+                        let src_r = self.get_val(src_v, false);
+                        if op == Op::Memcpy {
                             emit_const_memcpy_inline_raw(&mut self.mfunc, dst_r, src_r, n);
                         } else {
-                            self.emit_c_bulk_call_direct("memcpy", dst_v, src_v, len_v);
-                        }
-                    }
-                    Op::Memmove => {
-                        if !is_vol
-                            && let Some(n) = const_len
-                            && n <= INLINE_MEMMOVE_MAX
-                        {
-                            let dst_r = self.get_val(dst_v, false);
-                            let src_r = self.get_val(src_v, false);
-                            if n >= 16 {
-                                self.uses_fp = true;
-                            }
                             emit_const_memmove_inline_raw(&mut self.mfunc, dst_r, src_r, n);
-                        } else {
-                            self.emit_c_bulk_call_direct("memmove", dst_v, src_v, len_v);
                         }
                     }
-                    _ => {
-                        if !is_vol
-                            && let Some(n) = const_len
-                            && n <= INLINE_BULK_MAX
-                        {
-                            let dst_r = self.get_val(dst_v, false);
-                            let byte_const = self.get_const_u64(src_v);
-                            let byte_reg = if byte_const.is_some() {
-                                MReg::XZR
-                            } else {
-                                self.get_val(src_v, true)
-                            };
-                            if n >= 16 {
-                                self.uses_fp = true;
-                            }
-                            emit_const_memset_inline_raw(&mut self.mfunc, dst_r, byte_reg, byte_const, n);
-                        } else {
-                            self.emit_c_bulk_call_direct("memset", dst_v, src_v, len_v);
-                        }
-                    }
+                } else {
+                    let name = if op == Op::Memcpy { "memcpy" } else if op == Op::Memmove { "memmove" } else { "memset" };
+                    self.emit_c_bulk_call_direct(name, dst_v, src_v, len_v);
                 }
             }
 
@@ -3631,10 +3784,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let a_v = Value(extra.first().copied().unwrap_or(0));
                 let b_v = Value(extra.get(1).copied().unwrap_or(0));
                 let len_v = Value(extra.get(2).copied().unwrap_or(0));
-                let Some(dst) = self.alloc_res_vreg(val, ty) else {
-                    self.fail_unsupported(op, val, "unsupported memcmp return type");
-                    return;
-                };
+                let dst = self.alloc_res_vreg(val, ty).expect("admitted scalar result");
                 if self.get_const_u64(len_v) == Some(0) {
                     self.mfunc.push_inst(
                         MOp::MovImm { dst: MReg::V(dst), imm: 0, wide: false },
@@ -3649,14 +3799,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             }
 
             Op::AtomicLoad => {
-                if !is_scalar_int_or_ptr(ty) {
-                    self.fail_unsupported(op, val, "non-scalar-64 atomic_load");
-                    return;
-                }
-                let Some(size) = mem_size_for_ty(ty) else {
-                    self.fail_unsupported(op, val, "unsupported atomic_load size");
-                    return;
-                };
+                let size = mem_size_for_ty(ty).expect("admitted atomic width");
                 let ptr_r = self.get_val(Value(data), false);
                 if let Some(dst) = self.alloc_res_vreg(val, ty) {
                     emit_atomic_load_raw(&mut self.mfunc, dst, ptr_r, size, flags);
@@ -3667,32 +3810,15 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let v = Value(extra.first().copied().unwrap_or(0));
                 let ptr = Value(extra.get(1).copied().unwrap_or(0));
                 let val_ty = self.vals.get(v.index()).map_or(Ty::NONE, |e| e.ty);
-                if !is_scalar_int_or_ptr(val_ty) {
-                    self.fail_unsupported(op, val, "non-scalar-64 atomic_store");
-                    return;
-                }
-                let Some(size) = mem_size_for_ty(val_ty) else {
-                    self.fail_unsupported(op, val, "unsupported atomic_store size");
-                    return;
-                };
+                let size = mem_size_for_ty(val_ty).expect("admitted atomic width");
                 let val_r = self.get_val(v, true);
                 let ptr_r = self.get_val(ptr, false);
                 emit_atomic_store_raw(&mut self.mfunc, val_r, ptr_r, size, flags);
             }
 
             Op::AtomicRmw => {
-                if !is_scalar_int_or_ptr(ty) {
-                    self.fail_unsupported(op, val, "non-scalar-64 atomic_rmw");
-                    return;
-                }
-                let Some(size) = mem_size_for_ty(ty) else {
-                    self.fail_unsupported(op, val, "unsupported atomic_rmw size");
-                    return;
-                };
-                let Some(kind) = AtomicRmw::from_word(extra.first().copied().unwrap_or(0)) else {
-                    self.fail_unsupported(op, val, "invalid atomic_rmw kind");
-                    return;
-                };
+                let size = mem_size_for_ty(ty).expect("admitted atomic width");
+                let kind = AtomicRmw::from_word(extra[0]).expect("admitted atomic operation");
                 let ptr = Value(extra.get(1).copied().unwrap_or(0));
                 let v = Value(extra.get(2).copied().unwrap_or(0));
                 let ptr_r = self.get_val(ptr, false);
@@ -3721,14 +3847,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let exp = Value(extra.get(1).copied().unwrap_or(0));
                 let new_v = Value(extra.get(2).copied().unwrap_or(0));
                 let val_ty = self.vals.get(exp.index()).map_or(Ty::NONE, |e| e.ty);
-                if !is_scalar_int_or_ptr(val_ty) {
-                    self.fail_unsupported(op, val, "non-scalar-64 cmpxchg");
-                    return;
-                }
-                let Some(size) = mem_size_for_ty(val_ty) else {
-                    self.fail_unsupported(op, val, "unsupported cmpxchg size");
-                    return;
-                };
+                let size = mem_size_for_ty(val_ty).expect("admitted atomic width");
                 let vbits = int_bits(val_ty);
                 let old_cls = if vbits == 64 { VRegClass::Gpr64 } else { VRegClass::Gpr32 };
                 let (old_v, ok_v) = self.alloc_pair_results(val, old_cls, VRegClass::Gpr32);
@@ -3827,7 +3946,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                         Ok(off) => emit_relro_addr_raw(&mut self.mfunc, dst, off),
                         Err(e) => self.fail(e),
                     },
-                    _ => self.fail_unsupported(op, val, "unsupported data_addr kind"),
+                    Some(RefKind::Func | RefKind::Tls) | None => self.fail_unsupported(op, val, "unsupported data_addr kind"),
                 }
             }
 
@@ -3935,10 +4054,6 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             Op::Switch => {
                 let scrut = Value(extra.first().copied().unwrap_or(0));
                 let scrut_ty = self.vals.get(scrut.index()).map_or(Ty::NONE, |e| e.ty);
-                if !is_scalar_int_or_ptr(scrut_ty) && scrut_ty != Ty::I128 {
-                    self.fail_unsupported(op, val, "non-integer switch");
-                    return;
-                }
                 let scrut_words = to_idx(scrut_ty.const_words());
                 let def_blk = Block(extra.get(1).copied().unwrap_or(0));
                 let def_argc = to_idx(extra.get(2).copied().unwrap_or(0));
@@ -4029,21 +4144,13 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     let rv = Value(w);
                     let rty = self.vals.get(rv.index()).map_or(Ty::NONE, |e| e.ty);
                     if rty == Ty::I128 {
-                        if gr > 6 {
-                            self.fail_unsupported(op, val, "too many GPR return lanes");
-                            return;
-                        }
                         let (lo, hi) = self.get_i128_pair(rv, true);
                         pairs.push((MReg::gpr(gr), lo));
                         pairs.push((MReg::gpr(gr + 1), hi));
                         gr += 2;
                         continue;
                     }
-                    if !is_supported_scalar(rty) {
-                        self.fail_unsupported(op, val, "non-scalar return value");
-                        return;
-                    }
-                    if is_scalar_fp(rty) {
+                    if is_scalar_fp(rty) || rty.is_vector() {
                         self.uses_fp = true;
                         let sr = self.get_val(rv, false);
                         pairs.push((MReg::vec(fr), sr));
@@ -4095,24 +4202,10 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             | Op::Resume
             | Op::Suspend
             | Op::Cancelled
-            | Op::Swizzle
             | Op::MaskedLoad
             | Op::MaskedStore
             | Op::Gather
             | Op::Scatter
-            | Op::ReduceAdd
-            | Op::ReduceMul
-            | Op::ReduceAnd
-            | Op::ReduceOr
-            | Op::ReduceXor
-            | Op::ReduceUmin
-            | Op::ReduceUmax
-            | Op::ReduceSmin
-            | Op::ReduceSmax
-            | Op::ReduceFadd
-            | Op::ReduceFmul
-            | Op::ReduceFmin
-            | Op::ReduceFmax
             | Op::AddrSpaceCast
             | Op::GpuBarrier
             | Op::SubgroupOp
@@ -4317,6 +4410,78 @@ mod tests {
     use crate::opt::misel::{MIseOpts, emit_mfunc_ssa_a64_with_verify};
 
     #[test]
+    fn direct_numeric_conversion_matrix() {
+        let alloc = heap().alloc();
+        let check = |op: Op, src: Ty, dst: Ty, flags: Flags| {
+            assert_eq!(
+                direct_op_admission(op, dst, 0, &[], |_| src, false),
+                Ok(()), "{op:?} {src} -> {dst}",
+            );
+            let out = compile_via_direct_sink_with_machine(MAC_A64, CallMode::GotSlot, |b| {
+                let sig = b.sig(Conv::C, Variadic::No, &[Param::of(src)], &[Param::of(dst)]);
+                b.set_signature(sig);
+                let entry = b.create_block(BlockKind::Normal);
+                b.begin(entry);
+                let input = b.param(src);
+                let result = b.convert(op, flags, dst, input);
+                b.ret(&[result]);
+            }, alloc);
+            assert!(out.stats.mverify_runs > 0 && !out.emitted.code.is_empty(), "{op:?} {src} -> {dst}");
+        };
+
+        // Derive pairs from LIR widths independently of the selector's admission predicates.
+        let mut types = blaze_own::Vec::new_in(alloc);
+        for scalar in [Ty::I1, Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128, Ty::F32, Ty::F64, Ty::PTR] {
+            types.push(scalar);
+            for lanes in [1, 2, 4, 8, 16] {
+                if scalar.bits(64) * lanes <= 128 {
+                    types.push(Ty::vector(scalar.elem(), lanes).unwrap());
+                }
+            }
+        }
+        for &src in types.iter() {
+            for &dst in types.iter() {
+                let (from, to) = (src.bits(64), dst.bits(64));
+                if from == to && (matches!(from, 64 | 128) || (src.is_scalar() && dst.is_scalar())) {
+                    check(Op::Bitcast, src, dst, Flags::NONE);
+                }
+                if src.form() != dst.form() || src.lanes() != dst.lanes() {
+                    continue;
+                }
+                if src.is_int() && dst.is_float() {
+                    for op in [Op::SitoFp, Op::UitoFp] {
+                        check(op, src, dst, Flags::NONE);
+                    }
+                    for op in [Op::FptoSi, Op::FptoUi] {
+                        for flags in [Flags::NONE, Flags::IN_RANGE] {
+                            check(op, dst, src, flags);
+                        }
+                    }
+                } else if (src.is_int() || src.is_ptr()) && (dst.is_int() || dst.is_ptr()) && from < to {
+                    check(Op::Sext, src, dst, Flags::NONE);
+                    check(Op::Zext, src, dst, Flags::NONE);
+                    check(Op::Trunc, dst, src, Flags::NONE);
+                } else if src.is_float() && dst.is_float() && from < to {
+                    check(Op::Fpext, src, dst, Flags::NONE);
+                    check(Op::Fptrunc, dst, src, Flags::NONE);
+                }
+            }
+        }
+        let i32x4 = Ty::vector(Ty::I32.elem(), 4).unwrap();
+        let f32x2 = Ty::vector(Ty::F32.elem(), 2).unwrap();
+        for (op, src, dst) in [
+            (Op::SitoFp, i32x4, f32x2),
+            (Op::FptoUi, f32x2, Ty::I64),
+            (Op::Bitcast, i32x4, f32x2),
+            (Op::Sext, Ty::I64, Ty::I32),
+            (Op::Zext, Ty::I32, Ty::I32),
+            (Op::Trunc, Ty::I8, Ty::I16),
+        ] {
+            assert!(direct_op_admission(op, dst, 0, &[], |_| src, false).is_err(), "{op:?} {src} -> {dst}");
+        }
+    }
+
+    #[test]
     fn direct_admission_checks_abi_slots_and_tls() {
         let returns = [
             ParamRec { ty: Ty::I64.0, ..ParamRec::default() },
@@ -4392,12 +4557,20 @@ mod tests {
         }
         let narrow = Ty::vector(Scalar::I32, 2).unwrap();
         let wide = Ty::vector(Scalar::I32, 4).unwrap();
-        assert!(direct_op_admission(Op::Add, narrow, 0, &[0, 1], |_| narrow, false).is_err());
+        assert!(direct_op_admission(Op::Add, narrow, 0, &[0, 1], |_| narrow, false).is_ok());
         assert!(direct_op_admission(Op::Add, wide, 0, &[0, 1], |_| wide, false).is_ok());
+        for condition in [Ty::I1, narrow.with_elem(Scalar::I1)] {
+            let operand = |v: Value| if v.0 == 0 { condition } else { narrow };
+            assert!(direct_op_admission(Op::Select, narrow, 0, &[0, 1, 2], operand, false).is_ok());
+        }
         assert!(direct_op_admission(Op::Select, narrow, 0, &[0, 1, 2], |_| Ty::I1, false).is_err());
         let admit_shuffle = |mask: &[u32]| direct_op_admission(Op::Shuffle, wide, 0, mask, |_| wide, false);
         assert!(admit_shuffle(&[0, 1, 4, 0, 1, 2, 7]).is_ok());
         assert!(admit_shuffle(&[0, 1, 4, 0, 1, 2, 8]).is_err());
+        assert!(direct_op_admission(Op::FconstWide, Ty::F32, 0, &[0, 0], |_| Ty::NONE, false).is_err());
+        assert!(direct_op_admission(Op::Umulhi, Ty::PTR, 0, &[0, 1], |_| Ty::PTR, false).is_err());
+        assert!(direct_op_admission(Op::AtomicRmw, Ty::I32, 0, &[u32::MAX, 0, 1], |_| Ty::I32, false).is_err());
+        assert!(direct_op_admission(Op::Extract, Ty::I32, 0, &[0, 2], |_| narrow, false).is_err());
     }
 
     #[test]
@@ -4432,7 +4605,7 @@ mod tests {
                 Outside::TlsDesc => Some(Named::Symbol(blaze_code::record::Symbol([0x10; 32]))),
                 Outside::Tls(0) => Some(Named::Symbol(blaze_code::record::Symbol([0x11; 32]))),
                 Outside::TlsGetter => Some(Named::Symbol(blaze_code::record::Symbol([0x12; 32]))),
-                _ => None,
+                Outside::Func(_) | Outside::Static(_) | Outside::Vtable(_) | Outside::Tls(_) => None,
             }
         }
 
@@ -4771,6 +4944,57 @@ mod tests {
                 write32(code, off, word);
             }
         }).expect("map caller and callee")
+    }
+
+    #[test]
+    fn direct_vector_conversion_across_register_and_stack_args() {
+        let alloc = heap().alloc();
+        let short = Ty::vector(Ty::I32.elem(), 2).unwrap();
+        let wide = Ty::vector(Ty::I64.elem(), 2).unwrap();
+        let mut params = [Param::of(short); 10];
+        params[9] = Param::of(wide);
+        let rets = [Param::of(wide)];
+        let callee = compile_via_direct_sink(|b| {
+            let sig = b.sig(Conv::C, Variadic::No, &params, &rets);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let first = b.param(short);
+            for _ in 1..8 {
+                b.param(short);
+            }
+            let ninth = b.param(short);
+            let tenth = b.param(wide);
+            let sum = b.binary(Op::Add, Flags::NONE, first, ninth);
+            let extended = b.convert(Op::Sext, Flags::NONE, wide, sum);
+            let result = b.binary(Op::Add, Flags::NONE, extended, tenth);
+            b.ret(&[result]);
+        }, alloc);
+        let caller = compile_via_direct_sink(|b| {
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+            let target_sig = b.sig(Conv::C, Variadic::No, &params, &rets);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let ptr = b.param(Ty::PTR);
+            let mut args = [b.load(short, Flags::NONE, ptr, 0, MemAttrs::aligned(3)); 10];
+            args[8] = b.load(short, Flags::NONE, ptr, 8, MemAttrs::aligned(3));
+            args[9] = b.load(wide, Flags::NONE, ptr, 16, MemAttrs::aligned(3));
+            let target = b.reference(RefKind::Func, 0);
+            let result = b.call(Flags::NONE, target, target_sig, &args);
+            b.store(Flags::NONE, result, ptr, 0, MemAttrs::aligned(3));
+            b.ret(&[]);
+        }, alloc);
+        assert!(caller.stats.mverify_runs > 0 && callee.stats.mverify_runs > 0);
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        #[expect(unsafe_code, reason = "execute verified caller with aligned storage for all four words")]
+        unsafe {
+            let exec = link_one_a64_target(&caller.emitted, &callee.emitted.code);
+            let run: extern "C" fn(*mut u64) = exec.as_fn();
+            let mut words = [0x0000_0002_ffff_fffdu64, 0x0000_0004_0000_0001, 9, 12];
+            run(words.as_mut_ptr());
+            assert_eq!(words, [7, 18, 9, 12]);
+        }
     }
 
     #[test]
@@ -5666,13 +5890,10 @@ mod tests {
                         if op == Op::Sdiv && a == 1 << 127 && rhs == u128::MAX {
                             continue; // Signed division overflow traps instead of returning a value.
                         }
-                        let expected = match op {
-                            Op::Udiv => a / rhs,
-                            Op::Urem => a % rhs,
-                            Op::Sdiv => ((a as i128) / (rhs as i128)) as u128,
-                            Op::Srem => (a as i128).wrapping_rem(rhs as i128) as u128,
-                            _ => unreachable!(),
-                        };
+                        let expected = if op == Op::Udiv { a / rhs }
+                            else if op == Op::Urem { a % rhs }
+                            else if op == Op::Sdiv { ((a as i128) / (rhs as i128)) as u128 }
+                            else { (a as i128).wrapping_rem(rhs as i128) as u128 };
                         let mut actual = [0u128; 2];
                         run(&a, &rhs, actual.as_mut_ptr());
                         assert_eq!(actual, [expected, a.wrapping_add(rhs)], "{op:?} a={a:#x} rhs={rhs:#x}");
@@ -5717,23 +5938,15 @@ mod tests {
                 ];
                 for a in inputs {
                     for rhs in inputs {
-                        let (expected, overflow) = match op {
-                            Op::UaddOverflow => a.overflowing_add(rhs),
-                            Op::UsubOverflow => a.overflowing_sub(rhs),
-                            Op::UmulOverflow => a.overflowing_mul(rhs),
-                            Op::SaddOverflow => {
-                                let (value, flag) = (a as i128).overflowing_add(rhs as i128);
-                                (value as u128, flag)
-                            }
-                            Op::SsubOverflow => {
-                                let (value, flag) = (a as i128).overflowing_sub(rhs as i128);
-                                (value as u128, flag)
-                            }
-                            Op::SmulOverflow => {
-                                let (value, flag) = (a as i128).overflowing_mul(rhs as i128);
-                                (value as u128, flag)
-                            }
-                            _ => unreachable!(),
+                        let (expected, overflow) = if op == Op::UaddOverflow { a.overflowing_add(rhs) }
+                        else if op == Op::UsubOverflow { a.overflowing_sub(rhs) }
+                        else if op == Op::UmulOverflow { a.overflowing_mul(rhs) }
+                        else {
+                            let (a, rhs) = (a as i128, rhs as i128);
+                            let (value, flag) = if op == Op::SaddOverflow { a.overflowing_add(rhs) }
+                                else if op == Op::SsubOverflow { a.overflowing_sub(rhs) }
+                                else { a.overflowing_mul(rhs) };
+                            (value as u128, flag)
                         };
                         let mut actual = 0u128;
                         assert_eq!(run(&a, &rhs, &mut actual), u32::from(overflow), "{op:?} flag a={a:#x} rhs={rhs:#x}");
@@ -5838,6 +6051,52 @@ mod tests {
     }
 
     #[test]
+    fn direct_simd_partial_vectors_swizzle_masks_and_reductions() {
+        use blaze_lir::ty::Scalar;
+        let out = compile_via_direct_sink(|b| {
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let dst = b.param(Ty::PTR);
+            let mem = MemAttrs::aligned(2);
+            let bytes = Ty::vector(Scalar::I8, 16).unwrap();
+            let values = b.vconst(bytes, &[0x0403_0201, 0, 0, 0]);
+            let indices = b.vconst(bytes, &[0xff01_0203, u32::MAX, u32::MAX, u32::MAX]);
+            let swapped = b.binary(Op::Swizzle, Flags::NONE, values, indices);
+            let sum = b.convert(Op::ReduceAdd, Flags::NONE, Ty::I8, swapped);
+            let sum = b.convert(Op::Zext, Flags::NONE, Ty::I32, sum);
+            b.store(Flags::NONE, sum, dst, 0, mem);
+
+            let floats = Ty::vector(Scalar::F32, 2).unwrap();
+            let pair = b.vconst(floats, &[3f32.to_bits(), 5f32.to_bits()]);
+            let init = b.fconst(Ty::F32, 2f32.to_bits() as u128);
+            let product = b.reduce_ordered(Op::ReduceFmul, Flags::NONE, init, pair);
+            b.store(Flags::NONE, product, dst, 4, mem);
+
+            let mask = Ty::vector(Scalar::I1, 4).unwrap();
+            let bits = b.vconst(mask, &[0b0100]);
+            let set = b.extract(bits, 2);
+            let all = b.convert(Op::Splat, Flags::NONE, mask, set);
+            let unset = b.extract(bits, 1);
+            let changed = b.insert(all, unset, 3);
+            let packed = b.convert(Op::Bitmask, Flags::NONE, Ty::I32, changed);
+            b.store(Flags::NONE, packed, dst, 8, mem);
+            b.ret(&[]);
+        }, heap().alloc());
+        assert!(out.stats.mverify_runs >= 1);
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        #[expect(unsafe_code, reason = "execute verified SIMD reductions into three aligned output words")]
+        unsafe {
+            let exec = blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map reductions");
+            let run: extern "C" fn(*mut u32) = exec.as_fn();
+            let mut result = [0u32; 3];
+            run(result.as_mut_ptr());
+            assert_eq!(result, [9, 30f32.to_bits(), 7]);
+        }
+    }
+
+    #[test]
     fn direct_wave2b_simd_bitmask_keeps_lane_order() {
         use blaze_lir::ty::Scalar;
         for (lane, count) in [(Scalar::I8, 16), (Scalar::I16, 8), (Scalar::I32, 4), (Scalar::I64, 2)] {
@@ -5913,29 +6172,67 @@ mod tests {
             let rhs = [1u32, 2, 31, 0];
             let mut actual = [[0; 4]; 15];
             run(a.as_ptr(), rhs.as_ptr(), actual.as_mut_ptr());
-            for (op, got) in OPS.into_iter().zip(actual) {
-                let expected = core::array::from_fn(|i| {
-                    let (x, y) = (a[i], rhs[i]);
-                    match op {
-                        Op::Add => x.wrapping_add(y),
-                        Op::Sub => x.wrapping_sub(y),
-                        Op::Mul => x.wrapping_mul(y),
-                        Op::And => x & y,
-                        Op::Or => x | y,
-                        Op::Xor => x ^ y,
-                        Op::Not => !x,
-                        Op::Neg => x.wrapping_neg(),
-                        Op::Smin => (x as i32).min(y as i32) as u32,
-                        Op::Smax => (x as i32).max(y as i32) as u32,
-                        Op::Umin => x.min(y),
-                        Op::Umax => x.max(y),
-                        Op::Shl => x << y,
-                        Op::Lshr => x >> y,
-                        Op::Ashr => ((x as i32) >> y) as u32,
-                        _ => unreachable!(),
-                    }
-                });
-                assert_eq!(got, expected, "{op:?}");
+            for (lane, (x, y)) in a.into_iter().zip(rhs).enumerate() {
+                let expected = [
+                    x.wrapping_add(y), x.wrapping_sub(y), x.wrapping_mul(y), x & y, x | y, x ^ y, !x,
+                    x.wrapping_neg(), (x as i32).min(y as i32) as u32, (x as i32).max(y as i32) as u32,
+                    x.min(y), x.max(y), x << y, x >> y, ((x as i32) >> y) as u32,
+                ];
+                for ((op, got), want) in OPS.into_iter().zip(actual).zip(expected) {
+                    assert_eq!(got[lane], want, "{op:?} lane {lane}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn direct_simd_compare_select_and_fma() {
+        use blaze_lir::ty::Scalar;
+        for lanes in [2, 4] {
+            let out = compile_via_direct_sink(|b| {
+                let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR); 3], &[]);
+                b.set_signature(sig);
+                let entry = b.create_block(BlockKind::Normal);
+                b.begin(entry);
+                let ap = b.param(Ty::PTR);
+                let bp = b.param(Ty::PTR);
+                let output = b.param(Ty::PTR);
+                let ty = Ty::vector(Scalar::F32, lanes).unwrap();
+                let mem = MemAttrs::aligned(0);
+                let a = b.load(ty, Flags::NONE, ap, 0, mem);
+                let rhs = b.load(ty, Flags::NONE, bp, 0, mem);
+                let op = if lanes == 2 { Op::Fma } else { Op::Fmuladd };
+                let sum = b.ternary(op, Flags::NONE, a, rhs, rhs);
+                let rounded = b.unary(Op::Floor, Flags::NONE, sum);
+                let ordered = b.fcmp(blaze_lir::FloatCond::One, a, rhs);
+                let selected = b.select(Flags::NONE, ordered, rounded, rhs);
+                b.store(Flags::NONE, selected, output, 0, mem);
+                let ints = ty.with_elem(Scalar::I32);
+                let ai = b.convert(Op::Bitcast, Flags::NONE, ints, a);
+                let bi = b.convert(Op::Bitcast, Flags::NONE, ints, rhs);
+                let eq = b.icmp(IntCond::Eq, ai, bi);
+                let selected = b.select(Flags::NONE, eq, rounded, rhs);
+                b.store(Flags::NONE, selected, output, 16, mem);
+                let signed = b.binary(Op::Fcopysign, Flags::NONE, rhs, a);
+                b.store(Flags::NONE, signed, output, 32, mem);
+                b.ret(&[]);
+            }, heap().alloc());
+            assert!(out.stats.mverify_runs >= 1);
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            #[expect(unsafe_code, reason = "execute verified SIMD comparisons through the generated pointer ABI")]
+            unsafe {
+                let exec = blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map vector compare");
+                let run: extern "C" fn(*const f32, *const f32, *mut f32) = exec.as_fn();
+                let a = [f32::NAN, -1.25, 2.0, 1.5];
+                let rhs = [1.0, 2.0, 2.0, 3.0];
+                let mut result = [0.0; 12];
+                run(a.as_ptr(), rhs.as_ptr(), result.as_mut_ptr());
+                let n = super::to_idx(lanes);
+                assert_eq!(&result[..n], &[1.0, -1.0, 2.0, 7.0][..n]);
+                assert_eq!(&result[4..4 + n], &[1.0, 2.0, 6.0, 3.0][..n]);
+                for lane in 0..n {
+                    assert_eq!(result[8 + lane], rhs[lane].copysign(a[lane]));
+                }
             }
         }
     }
@@ -6053,6 +6350,7 @@ mod tests {
             Op::Add, Op::Sub, Op::Mul, Op::And, Op::Or, Op::Xor, Op::Neg, Op::Not, Op::Shl,
             Op::Lshr, Op::Ashr, Op::Clz, Op::Ctz, Op::Popcnt, Op::Bswap, Op::Bitrev, Op::Rotl,
             Op::Rotr, Op::SaddSat, Op::UaddSat, Op::SsubSat, Op::UsubSat,
+            Op::Umin, Op::Umax, Op::Smin, Op::Smax,
         ] {
             let shifts: &[Option<u128>] = if matches!(op, Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl | Op::Rotr) {
                 &[None, Some(0), Some(1), Some(63), Some(64), Some(65), Some(127), Some(128), Some(255)]
@@ -6084,32 +6382,39 @@ mod tests {
                     for a in [0u128, 1, u128::from(u64::MAX), 1 << 64, (1 << 127) - 1, 1 << 127, u128::MAX] {
                         for rhs in [0u128, 1, 63, 64, 65, 127, 128, 255, 1 << 127, u128::MAX] {
                             let k = shift.unwrap_or(rhs) as u32;
-                            let expected = match op {
-                                Op::Add => a.wrapping_add(rhs), Op::Sub => a.wrapping_sub(rhs),
-                                Op::Mul => a.wrapping_mul(rhs), Op::And => a & rhs,
-                                Op::Or => a | rhs, Op::Xor => a ^ rhs,
-                                Op::Neg => a.wrapping_neg(), Op::Not => !a,
-                                Op::Shl => a.wrapping_shl(k), Op::Lshr => a.wrapping_shr(k),
-                                Op::Ashr => (a as i128).wrapping_shr(k) as u128,
-                                Op::Clz => u128::from(a.leading_zeros()),
-                                Op::Ctz => u128::from(a.trailing_zeros()),
-                                Op::Popcnt => u128::from(a.count_ones()),
-                                Op::Bswap => a.swap_bytes(),
-                                Op::Bitrev => a.reverse_bits(),
-                                Op::Rotl | Op::Rotr => {
-                                    // Model rotation as a permutation of bit positions.
-                                    let offset = if op == Op::Rotl { k } else { k.wrapping_neg() };
-                                    let mut rotated = 0u128;
-                                    for bit in 0u32..128 {
-                                        rotated |= ((a >> bit) & 1) << (bit.wrapping_add(offset) & 127);
-                                    }
-                                    rotated
+                            let expected = if op == Op::Add { a.wrapping_add(rhs) }
+                            else if op == Op::Sub { a.wrapping_sub(rhs) }
+                            else if op == Op::Mul { a.wrapping_mul(rhs) }
+                            else if op == Op::And { a & rhs }
+                            else if op == Op::Or { a | rhs }
+                            else if op == Op::Xor { a ^ rhs }
+                            else if op == Op::Neg { a.wrapping_neg() }
+                            else if op == Op::Not { !a }
+                            else if op == Op::Shl { a.wrapping_shl(k) }
+                            else if op == Op::Lshr { a.wrapping_shr(k) }
+                            else if op == Op::Ashr { (a as i128).wrapping_shr(k) as u128 }
+                            else if op == Op::Clz { u128::from(a.leading_zeros()) }
+                            else if op == Op::Ctz { u128::from(a.trailing_zeros()) }
+                            else if op == Op::Popcnt { u128::from(a.count_ones()) }
+                            else if op == Op::Bswap { a.swap_bytes() }
+                            else if op == Op::Bitrev { a.reverse_bits() }
+                            else if op == Op::SaddSat { (a as i128).saturating_add(rhs as i128) as u128 }
+                            else if op == Op::UaddSat { a.saturating_add(rhs) }
+                            else if op == Op::SsubSat { (a as i128).saturating_sub(rhs as i128) as u128 }
+                            else if op == Op::UsubSat { a.saturating_sub(rhs) }
+                            else if op == Op::Smin { (a as i128).min(rhs as i128) as u128 }
+                            else if op == Op::Smax { (a as i128).max(rhs as i128) as u128 }
+                            else if op == Op::Umin { a.min(rhs) }
+                            else if op == Op::Umax { a.max(rhs) }
+                            else {
+                                // Model rotation as a permutation of bit positions.
+                                assert!(matches!(op, Op::Rotl | Op::Rotr));
+                                let offset = if op == Op::Rotl { k } else { k.wrapping_neg() };
+                                let mut rotated = 0u128;
+                                for bit in 0u32..128 {
+                                    rotated |= ((a >> bit) & 1) << (bit.wrapping_add(offset) & 127);
                                 }
-                                Op::SaddSat => (a as i128).saturating_add(rhs as i128) as u128,
-                                Op::UaddSat => a.saturating_add(rhs),
-                                Op::SsubSat => (a as i128).saturating_sub(rhs as i128) as u128,
-                                Op::UsubSat => a.saturating_sub(rhs),
-                                _ => unreachable!(),
+                                rotated
                             };
                             let mut actual = 0u128;
                             run(&a, &rhs, &mut actual);
@@ -6847,27 +7152,16 @@ mod tests {
 
     #[test]
     fn direct_isel_handles_all_int_float_and_i128_conversions() {
-        // Admission parity: scalar & i128 conversions admitted, invalid shapes rejected.
+        // The matrix covers all valid shapes. Reject invalid scalar pairs too.
         for op in [Op::SitoFp, Op::UitoFp] {
-            for src in [Ty::I1, Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128] {
-                for dst in [Ty::F32, Ty::F64] {
-                    assert!(direct_op_admission(op, dst, 0, &[], |_| src, false).is_ok(), "{op:?} {src:?}->{dst:?}");
-                }
-            }
             assert!(direct_op_admission(op, Ty::F64, 0, &[], |_| Ty::PTR, false).is_err());
         }
         for op in [Op::FptoSi, Op::FptoUi] {
             for src in [Ty::F32, Ty::F64] {
-                for dst in [Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128] {
-                    assert!(direct_op_admission(op, dst, 0, &[], |_| src, false).is_ok(), "{op:?} {src:?}->{dst:?}");
-                }
-                assert!(direct_op_admission(op, Ty::I1, 0, &[], |_| src, false).is_err());
                 assert!(direct_op_admission(op, Ty::PTR, 0, &[], |_| src, false).is_err());
             }
         }
-        assert!(direct_op_admission(Op::Fpext, Ty::F64, 0, &[], |_| Ty::F32, false).is_ok());
         assert!(direct_op_admission(Op::Fpext, Ty::F64, 0, &[], |_| Ty::F64, false).is_err());
-        assert!(direct_op_admission(Op::Fptrunc, Ty::F32, 0, &[], |_| Ty::F64, false).is_ok());
         assert!(direct_op_admission(Op::Fptrunc, Ty::F32, 0, &[], |_| Ty::F32, false).is_err());
 
         let alloc = heap().alloc();
@@ -7197,6 +7491,169 @@ mod tests {
             let (exec, _) = load_exec_with_syms(non_escaped.emitted, &[]);
             let f: extern "C" fn() -> i64 = exec.as_fn();
             assert_eq!(f(), 42);
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    mod native_conversions {
+        use blaze_lir::ty::Scalar;
+
+        use super::{
+            BlockKind, Conv, Flags, MemAttrs, Op, Param, Ty, Variadic, compile_via_direct_sink, heap,
+        };
+
+        // A uniform pointer ABI keeps the register assignment of short vectors out of the oracle.
+        fn conversion(op: Op, src: Ty, dst: Ty) -> impl Fn(u128) -> u128 {
+            let storage = |ty: Ty| if ty.is_vector() && ty.bits(64) == 64 { Ty::I64 } else { ty };
+            let out = compile_via_direct_sink(|b| {
+                let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+                b.set_signature(sig);
+                let entry = b.create_block(BlockKind::Normal);
+                b.begin(entry);
+                let input = b.param(Ty::PTR);
+                let output = b.param(Ty::PTR);
+                let mut x = b.load(storage(src), Flags::NONE, input, 0, MemAttrs::aligned(0));
+                if storage(src) != src {
+                    x = b.convert(Op::Bitcast, Flags::NONE, src, x);
+                }
+                let mut y = b.convert(op, Flags::NONE, dst, x);
+                if storage(dst) != dst {
+                    y = b.convert(Op::Bitcast, Flags::NONE, storage(dst), y);
+                }
+                b.store(Flags::NONE, y, output, 0, MemAttrs::aligned(0));
+                b.ret(&[]);
+            }, heap().alloc());
+            assert!(out.stats.mverify_runs >= 1);
+            let exec = blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map conversion");
+            move |input| {
+                let mut output = u128::MAX;
+                // SAFETY: The emitted C function reads and writes at most 16 bytes through its
+                // two pointer parameters. Both buffers and the executable outlive this call.
+                #[expect(unsafe_code, reason = "execute verified AArch64 code through its C pointer ABI")]
+                let run: extern "C" fn(*const u128, *mut u128) = unsafe { exec.as_fn() };
+                run(&input, &mut output);
+                let mask = u128::MAX >> (128 - dst.bits(64).max(8));
+                assert_eq!(output | mask, u128::MAX, "oversized {dst:?} store");
+                output & mask
+            }
+        }
+
+        #[test]
+        fn direct_scalar_int_to_float_conversions() {
+            for src in [Ty::I1, Ty::I8, Ty::I16, Ty::I32, Ty::I64] {
+                for dst in [Ty::F32, Ty::F64] {
+                    let signed = conversion(Op::SitoFp, src, dst);
+                    let unsigned = conversion(Op::UitoFp, src, dst);
+                    let sign = 1u128 << (src.bits(64) - 1);
+                    for bits in [0, sign - 1, sign, sign * 2 - 1] {
+                        let value = ((bits ^ sign) as i128) - sign as i128;
+                        if dst == Ty::F32 {
+                            assert_eq!(signed(bits), u128::from((value as f32).to_bits()));
+                            assert_eq!(unsigned(bits), u128::from((bits as f32).to_bits()));
+                        } else {
+                            assert_eq!(signed(bits), u128::from((value as f64).to_bits()));
+                            assert_eq!(unsigned(bits), u128::from((bits as f64).to_bits()));
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn direct_scalar_saturating_conversions() {
+            for src in [Ty::F32, Ty::F64] {
+                for dst in [Ty::I1, Ty::I8, Ty::I16, Ty::I32, Ty::I64] {
+                    let signed = conversion(Op::FptoSi, src, dst);
+                    let unsigned = conversion(Op::FptoUi, src, dst);
+                    let mask = (1u128 << dst.bits(64)) - 1;
+                    let max = (mask >> 1) as i128;
+                    for x in [
+                        f64::NAN, f64::NEG_INFINITY, f64::MIN, -65537.5, -129.0, -1.5, -0.9,
+                        -0.0, 0.9, 1.5, 127.9, 255.9, 65536.0, 4294967296.0,
+                        9223372036854775808.0, 18446744073709551616.0, f64::MAX, f64::INFINITY,
+                    ] {
+                        let (bits, value) = if src == Ty::F32 {
+                            (u128::from((x as f32).to_bits()), f64::from(x as f32))
+                        } else {
+                            (u128::from(x.to_bits()), x)
+                        };
+                        let s = (value as i128).clamp(-max - 1, max).cast_unsigned() & mask;
+                        let u = (value as u128).min(mask);
+                        assert_eq!(signed(bits), s, "signed {src:?} {value} -> {dst:?}");
+                        assert_eq!(unsigned(bits), u, "unsigned {src:?} {value} -> {dst:?}");
+                    }
+                }
+            }
+        }
+
+        fn pack(lanes: &[u64], width: u32) -> u128 {
+            lanes.iter().rev().fold(0, |bits, &lane| {
+                (bits << width) | (u128::from(lane) & ((1u128 << width) - 1))
+            })
+        }
+
+        #[test]
+        fn direct_vector_numeric_conversions() {
+            let i32x2 = Ty::vector(Scalar::I32, 2).unwrap();
+            let i64x2 = Ty::vector(Scalar::I64, 2).unwrap();
+            let f32x2 = Ty::vector(Scalar::F32, 2).unwrap();
+            let f64x2 = Ty::vector(Scalar::F64, 2).unwrap();
+            for (lanes, width, src, dst) in [
+                (2, 32, i32x2, f32x2),
+                (4, 32, Ty::vector(Scalar::I32, 4).unwrap(), Ty::vector(Scalar::F32, 4).unwrap()),
+                (2, 64, i64x2, f64x2),
+            ] {
+                let raw = [u64::MAX, 42, 0x8000_0000, 0x0100_0003];
+                let input = pack(&raw[..lanes], width);
+                let fp = |x: f64| if width == 32 { u64::from((x as f32).to_bits()) } else { x.to_bits() };
+                let signed = raw.map(|x| if width == 32 { fp(x as i32 as f64) } else { fp(x as i64 as f64) });
+                let unsigned = raw.map(|x| if width == 32 { fp(x as u32 as f64) } else { fp(x as f64) });
+                assert_eq!(conversion(Op::SitoFp, src, dst)(input), pack(&signed[..lanes], width));
+                assert_eq!(conversion(Op::UitoFp, src, dst)(input), pack(&unsigned[..lanes], width));
+                let to_signed = conversion(Op::FptoSi, dst, src);
+                let to_unsigned = conversion(Op::FptoUi, dst, src);
+                for values in [
+                    [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -42.9],
+                    [-123.5, 123.5, 0.0, 4294967296.0],
+                ] {
+                    let input = pack(&values.map(fp)[..lanes], width);
+                    let signed = values.map(|x| if width == 32 { x as i32 as u64 } else { x as i64 as u64 });
+                    let unsigned = values.map(|x| if width == 32 { x as u32 as u64 } else { x as u64 });
+                    assert_eq!(to_signed(input), pack(&signed[..lanes], width));
+                    assert_eq!(to_unsigned(input), pack(&unsigned[..lanes], width));
+                }
+            }
+            for (elem, width) in [(Scalar::I8, 8), (Scalar::I16, 16)] {
+                let narrow = Ty::vector(elem, 4).unwrap();
+                let float = Ty::vector(Scalar::F32, 4).unwrap();
+                let limit = 1u64 << (width - 1);
+                let raw = [0, limit - 1, limit, 2 * limit - 1];
+                let signed = [0.0, (limit - 1) as f32, -(limit as f32), -1.0];
+                let fp = |x: f32| u64::from(x.to_bits());
+                let input = pack(&raw, width);
+                assert_eq!(conversion(Op::SitoFp, narrow, float)(input), pack(&signed.map(fp), 32));
+                assert_eq!(conversion(Op::UitoFp, narrow, float)(input), pack(&raw.map(|x| fp(x as f32)), 32));
+                let extremes = pack(&[f32::NEG_INFINITY, f32::NAN, f32::INFINITY, 4.9].map(fp), 32);
+                assert_eq!(conversion(Op::FptoSi, float, narrow)(extremes), pack(&[limit, 0, limit - 1, 4], width));
+                assert_eq!(conversion(Op::FptoUi, float, narrow)(extremes), pack(&[0, 0, 2 * limit - 1, 4], width));
+            }
+            let narrow = pack(&[u64::from((-0.0f32).to_bits()), u64::from(3.25f32.to_bits())], 32);
+            let wide = pack(&[(-0.0f64).to_bits(), 3.25f64.to_bits()], 64);
+            assert_eq!(conversion(Op::Fpext, f32x2, f64x2)(narrow), wide);
+            assert_eq!(conversion(Op::Fptrunc, f64x2, f32x2)(wide), narrow);
+            let words = pack(&[0x8000_0001, 0x1234_5678], 32);
+            let signed = pack(&[0xffff_ffff_8000_0001, 0x1234_5678], 64);
+            let unsigned = pack(&[0x8000_0001, 0x1234_5678], 64);
+            assert_eq!(conversion(Op::Sext, i32x2, i64x2)(words), signed);
+            assert_eq!(conversion(Op::Zext, i32x2, i64x2)(words), unsigned);
+            assert_eq!(conversion(Op::Trunc, i64x2, i32x2)(signed), words);
+            for (scalar, vector, bits) in [
+                (Ty::F64, i32x2, words),
+                (Ty::I128, f64x2, signed),
+            ] {
+                assert_eq!(conversion(Op::Bitcast, scalar, vector)(bits), bits);
+                assert_eq!(conversion(Op::Bitcast, vector, scalar)(bits), bits);
+            }
         }
     }
 }

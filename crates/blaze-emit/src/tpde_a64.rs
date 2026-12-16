@@ -154,6 +154,7 @@ pub fn supports_tpde_stream(view: View<'_>) -> bool {
         stack_cursor = end;
     }
 
+    let mut uses_local_data = false;
     for inst in 0..view.len() {
         let op = view.op(inst);
         let res_ty = Ty(view.tys[inst]);
@@ -201,12 +202,10 @@ pub fn supports_tpde_stream(view: View<'_>) -> bool {
                         return false;
                     }
                 } else if kind == Some(RefKind::Data) {
-                    let Some(row) = view.datas.get(to_idx(reference.place)) else {
-                        return false;
-                    };
-                    if row.align > u32::from(blaze_code::record::MOST_PART_ALIGN) {
+                    if to_idx(reference.place) >= view.datas.len() {
                         return false;
                     }
+                    uses_local_data = true;
                 } else if !matches!(kind, Some(RefKind::Static | RefKind::Vtable)) {
                     return false;
                 }
@@ -291,20 +290,13 @@ pub fn supports_tpde_stream(view: View<'_>) -> bool {
                     return false;
                 }
             }
-            Op::Zext | Op::Sext | Op::Trunc => {
-                let a = o.value();
-                let src_ty = view.ty(a);
-                if !is_tpde_scalar_ty(src_ty)
-                    || src_ty == Ty::PTR
-                    || !is_tpde_scalar_ty(res_ty)
-                    || res_ty == Ty::PTR
-                {
-                    return false;
-                }
-            }
-            Op::Bitcast => {
-                let a = o.value();
-                if !is_tpde_scalar_ty(view.ty(a)) || !is_tpde_scalar_ty(res_ty) {
+            // Verification establishes the width relation. The streaming selector
+            // keeps narrow GPR values zero-extended, so Zext and Bitcast are moves.
+            // An FP value would need an allocated register across uses, unlike
+            // Popcnt's instruction-local V30. Leave those functions to full isel.
+            Op::Zext | Op::Sext | Op::Trunc | Op::Bitcast => {
+                let src = view.ty(o.value());
+                if !is_tpde_scalar_ty(src) || !src.is_int() || !res_ty.is_int() {
                     return false;
                 }
             }
@@ -370,7 +362,16 @@ pub fn supports_tpde_stream(view: View<'_>) -> bool {
             | Op::TlsAddr | Op::UitoFp | Op::UmulOverflow | Op::Vconst => return false,
         }
     }
-    true
+    // A data address can reach other rows through relocations, including cycles.
+    // Check the function's metadata once, without walking a graph per address.
+    // Verification already guarantees reference indexes and pointer byte ranges.
+    !uses_local_data || (
+        view.datas.iter().all(|row| row.align <= u32::from(blaze_code::record::MOST_PART_ALIGN))
+        && view.data_relocs.iter().all(|reloc| {
+            reloc.offset % 8 == 0
+                && RefKind::from_word(view.refs[to_idx(reloc.target)].kind) != Some(RefKind::Tls)
+        })
+    )
 }
 
 /// Local greedy allocator's 15 caller-saved GPRs (scratch first, then arg registers).
@@ -389,8 +390,12 @@ fn shift_bits(shift: Option<MShift>) -> u32 {
 }
 
 #[inline]
-const fn is_alloc_pool_gpr(r: u8) -> bool {
-    r <= 14
+const fn pool_gpr(p: PReg) -> Option<u8> {
+    if let PReg::Gpr(r @ 0..=14) = p {
+        Some(r)
+    } else {
+        None
+    }
 }
 
 /// Sets ARM64 `LDP`/`STP` addressing mode bits `24:23` (`01` post-index, `10` offset, `11` pre-index).
@@ -1325,12 +1330,7 @@ impl<'a> DirectEncodeSink<'a> {
             if dst != src_enc {
                 self.put(enc::mov(dst, src_enc));
             }
-        } else if force_spill {
-            let off = self.ensure_spill_slot(vi)?;
-            self.st_sp(src_enc, off);
-        } else if let PReg::Gpr(r) = in_reg
-            && is_alloc_pool_gpr(r)
-        {
+        } else if !force_spill && pool_gpr(in_reg).is_some() {
             self.bind_local(src_enc, v.0, true);
         } else {
             let off = self.ensure_spill_slot(vi)?;
@@ -1618,9 +1618,7 @@ impl<'a> DirectEncodeSink<'a> {
     /// Spills any dirty live `VReg` residing in caller-saved physical register `r` before `r` is
     /// overwritten by an explicit physical-register destination (preserving `r`'s current value).
     fn preserve_clobbered_phys(&mut self, p: PReg) -> Result<(), TierError> {
-        if let PReg::Gpr(r) = p
-            && is_alloc_pool_gpr(r)
-        {
+        if let Some(r) = pool_gpr(p) {
             let slot = self.regs[usize::from(r)];
             if slot.val != NONE && slot.dirty {
                 let vi = to_idx(slot.val);
@@ -1635,9 +1633,7 @@ impl<'a> DirectEncodeSink<'a> {
     }
 
     fn clear_phys_binding(&mut self, p: PReg) {
-        if let PReg::Gpr(r) = p
-            && is_alloc_pool_gpr(r)
-        {
+        if let Some(r) = pool_gpr(p) {
             let ri = usize::from(r);
             let v = self.regs[ri].val;
             if v != NONE {
@@ -1684,9 +1680,7 @@ impl<'a> DirectEncodeSink<'a> {
 
     #[inline]
     fn bind_local(&mut self, reg: Reg, v: u32, dirty: bool) {
-        if let Ok(r_u8) = u8::try_from(reg)
-            && is_alloc_pool_gpr(r_u8)
-        {
+        if let Some(r_u8) = u8::try_from(reg).ok().and_then(|r| pool_gpr(PReg::Gpr(r))) {
             let ri = usize::from(r_u8);
             let old = self.regs[ri].val;
             if old != NONE && old != v {
@@ -2218,13 +2212,13 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 let rm = self.gpr(src, GprRole::Use, Reg31::Zr, &mut lock)?;
                 // If `src` is a dying local VReg already sitting in physical `dst`, skip spilling
                 // `dst` before overwriting it (common for return values already in `X0`).
-                let rd = if let (MReg::P(p), MReg::V(v)) = (dst, src)
-                    && let PReg::Gpr(r) = p
-                    && is_alloc_pool_gpr(r)
-                    && self.regs[usize::from(r)].val == v.0
-                    && self.rem_uses.0[to_idx(v.0)] == 1
-                {
-                    self.check_phys_gpr(p, Reg31::Zr)?
+                let dying_in_place = matches!((dst, src),
+                    (MReg::P(p), MReg::V(v))
+                        if pool_gpr(p).is_some_and(|r| self.regs[usize::from(r)].val == v.0)
+                            && self.rem_uses.0[to_idx(v.0)] == 1
+                );
+                let rd = if dying_in_place {
+                    rm
                 } else {
                     self.gpr(dst, GprRole::Def, Reg31::Zr, &mut lock)?
                 };
@@ -2990,6 +2984,17 @@ mod tests {
         }
     }
 
+    struct NoNames;
+    impl blaze_tier::Names for NoNames {
+        fn name(&self, _: blaze_tier::Outside) -> Option<blaze_tier::Named<'_>> {
+            None
+        }
+
+        fn routines(&self) -> blaze_tier::RoutinePlaces {
+            blaze_tier::RoutinePlaces::NONE
+        }
+    }
+
     /// Streams `sum(n) = 1 + 2 + .. + n` with loop-header φs `(v_i, v_acc)` and loop-invariant
     /// `v_n` through ANY `<S: MInstSink>` (zero duplication between Opt `MFuncSink` and Fast
     /// `DirectEncodeSink`!).
@@ -3316,6 +3321,126 @@ mod tests {
     }
 
     #[test]
+    fn tpde_a64_data_addr_checks_transitive_relocations_before_encoding() {
+        use blaze_lir::builder::{Builder, DataReloc, Full, Param, Variadic};
+        use blaze_lir::func::{BlockKind, Conv, RefKind};
+        use blaze_lir::Ty;
+
+        let alloc = Alloc::global();
+        for (align, offset, tls, admitted) in [
+            (3, 0, false, true),
+            (13, 0, false, false),
+            (3, 1, false, false),
+            (3, 0, true, false),
+        ] {
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::PTR)]);
+            b.set_signature(sig);
+            let target = if tls { b.reference(RefKind::Tls, 0) } else { b.data(&[7], 0, &[]) };
+            let child = b.data(&[0; 16], align, &[DataReloc { offset, target, addend: 0 }]);
+            let root = b.data(&[0; 8], 3, &[DataReloc { offset: 0, target: child, addend: 0 }]);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let addr = b.data_addr(root);
+            b.ret(&[addr]);
+            let f = b.finish_checked().expect("data address verifies");
+            assert_eq!(supports_tpde_stream(f.view()), admitted);
+            if admitted {
+                let verified = blaze_lir::verify(f.view()).expect("data address verifies");
+                let (out, _) = crate::opt::misel::emit_tpde_stream_a64(
+                    verified, &NoNames, arm64_machine(), crate::CallMode::GotSlot, alloc,
+                ).expect("admitted data address streams");
+                assert_eq!(out.words.len(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn tpde_a64_numeric_conversions_admit_and_encode_every_gpr_pair() {
+        use blaze_lir::builder::{Builder, Full, Param, Variadic};
+        use blaze_lir::func::{BlockKind, Conv};
+        use blaze_lir::{Flags, Op, Ty, verify};
+        use blaze_tier::record::seal;
+
+        let alloc = Alloc::global();
+        let check = |op: Op, from: Ty, to: Ty| {
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(from)], &[Param::of(to)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(from);
+            let y = if op == Op::PtrWithAddr {
+                let addr = b.convert(Op::PtrAddr, Flags::NONE, Ty::I64, x);
+                b.ptr_with_addr(x, addr)
+            } else {
+                b.convert(op, Flags::NONE, to, x)
+            };
+            b.ret(&[y]);
+            let f = b.finish_checked().expect("conversion builds");
+            let verified = verify(f.view()).expect("conversion verifies");
+            let gpr = !from.is_float() && !to.is_float() && from != Ty::I128 && to != Ty::I128;
+            assert_eq!(supports_tpde_stream(f.view()), gpr, "{op:?} {from:?} -> {to:?}");
+            if !gpr {
+                return;
+            }
+            let (out, _) = crate::opt::misel::emit_tpde_stream_a64(
+                verified, &NoNames, arm64_machine(), crate::CallMode::GotSlot, alloc,
+            ).unwrap_or_else(|err| panic!("{op:?} {from:?} -> {to:?}: {err:?}"));
+            let sealed = seal(out).expect("conversion seals");
+            let mut bytes = Vec::new_in(alloc);
+            encode(&sealed, &mut bytes);
+            let record = read(bytes.as_slice()).expect("conversion record reads");
+            assert!(!record.code().is_empty());
+
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            {
+                let exec = live_exec::place_sealed(&sealed);
+                let src_mask = u64::MAX >> (64 - from.bits(64));
+                let dst_mask = u64::MAX >> (64 - to.bits(64));
+                let sign = 1u64 << (from.bits(64) - 1);
+                for raw in [0, 1, sign - 1, sign, !src_mask, u64::MAX, 0xdead_beef_4321_8081] {
+                    let mut want = raw & src_mask;
+                    if op == Op::Sext && want & sign != 0 {
+                        want |= !src_mask;
+                    }
+                    let got = crate::tests::run::call(&exec, [raw, 0, 0, 0]);
+                    assert_eq!(got, want & dst_mask, "{op:?} {from:?} -> {to:?} on {raw:#x}");
+                }
+            }
+        };
+        let ints = [Ty::I1, Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128];
+        for src in ints {
+            for dst in ints {
+                if src.bits(64) < dst.bits(64) {
+                    check(Op::Sext, src, dst);
+                    check(Op::Zext, src, dst);
+                    check(Op::Trunc, dst, src);
+                } else if src == dst {
+                    check(Op::Bitcast, src, dst);
+                }
+            }
+            for fp in [Ty::F32, Ty::F64] {
+                check(Op::SitoFp, src, fp);
+                check(Op::UitoFp, src, fp);
+                check(Op::FptoSi, fp, src);
+                check(Op::FptoUi, fp, src);
+                if src.bits(64) == fp.bits(64) {
+                    check(Op::Bitcast, src, fp);
+                    check(Op::Bitcast, fp, src);
+                }
+            }
+        }
+        check(Op::Fpext, Ty::F32, Ty::F64);
+        check(Op::Fptrunc, Ty::F64, Ty::F32);
+        // LIR uses explicit pointer conversions and forbids a pointer Bitcast.
+        check(Op::PtrAddr, Ty::PTR, Ty::I64);
+        check(Op::Expose, Ty::PTR, Ty::I64);
+        check(Op::FromExposed, Ty::I64, Ty::PTR);
+        check(Op::PtrWithAddr, Ty::PTR, Ty::PTR);
+    }
+
+    #[test]
     fn supports_tpde_stream_admits_scalar_popcnt_and_refuses_floats_and_wide_sigs() {
         use blaze_lir::builder::{Builder, Full, Param, Variadic};
         use blaze_lir::func::{BlockKind, Conv};
@@ -3415,7 +3540,7 @@ mod tests {
             }
         }
 
-        fn place_sealed(sealed: &Sealed<'_>) -> Executable {
+        pub(super) fn place_sealed(sealed: &Sealed<'_>) -> Executable {
             let mut bytes = Vec::new_in(Alloc::global());
             encode(sealed, &mut bytes);
             let view = read(bytes.as_slice()).expect("sealed record reads back");
@@ -3883,17 +4008,6 @@ mod tests {
             use blaze_lir::func::{BlockKind, Conv, SlotKind};
             use blaze_lir::{Flags, IntCond, Op, Ty, verify};
             use blaze_tier::record::seal;
-            use blaze_tier::{Named, Names, Outside, RoutinePlaces};
-
-            struct NoNames;
-            impl Names for NoNames {
-                fn name(&self, _: Outside) -> Option<Named<'_>> {
-                    None
-                }
-                fn routines(&self) -> RoutinePlaces {
-                    RoutinePlaces::NONE
-                }
-            }
 
             let eval_u64 = |view: blaze_lir::View<'_>, args: &[u64]| -> u64 {
                 let mut vals = Vec::with_capacity_in(args.len(), Alloc::global());
