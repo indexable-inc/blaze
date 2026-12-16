@@ -17,7 +17,7 @@ use crate::Errno;
 
 /// replaces libc::mmap, libc::MAP_FAILED (the `Err`). Linux: [`crate::linux::mmap`].
 #[cfg(target_os = "linux")]
-pub use crate::linux::mmap;
+pub use crate::linux::{mmap, mmap_anonymous};
 /// replaces libc::munmap. Linux: [`crate::linux::munmap`].
 #[cfg(target_os = "linux")]
 pub use crate::linux::munmap;
@@ -55,6 +55,16 @@ pub use crate::linux::Advice;
 
 #[cfg(target_os = "macos")]
 pub use on_macos::*;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl MapFlags {
+    /// Keep placement and paging options, but always request private zero pages.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub(crate) const fn private_anonymous(self) -> Self {
+        Self::from_bits(self.bits() & !Self::SHARED.bits()).with(Self::PRIVATE).with(Self::ANONYMOUS)
+    }
+}
 
 /// macOS's map calls, over libSystem, with the Linux layer's signatures.
 #[cfg(target_os = "macos")]
@@ -176,10 +186,19 @@ pub(in crate::posix::io) mod on_macos {
     /// `MAP_FAILED` (sys/mman.h): `(void *)-1`.
     const MAP_FAILED: usize = usize::MAX;
 
-    /// The address libSystem mapped, as a pointer; `None` for address 0.
+    /// Translate libSystem's failure sentinel and reject address zero.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    fn mapped(at: *mut c_void) -> Result<NonNull<u8>, Errno> {
+        if at.addr() == MAP_FAILED {
+            return Err(crate::posix::signal::errno());
+        }
+        non_null(at).ok_or(Errno::NoMem)
+    }
+
     #[blaze::noalloc]
     #[blaze::nopanic(trusted = "NonNull::new aborts only in new_unchecked's check that the pointer is not null, which new itself tests before it calls it")]
-    fn mapped(at: *mut c_void) -> Option<NonNull<u8>> {
+    fn non_null(at: *mut c_void) -> Option<NonNull<u8>> {
         NonNull::new(at.cast::<u8>())
     }
 
@@ -210,11 +229,27 @@ pub(in crate::posix::io) mod on_macos {
         // SAFETY: the call changes only the address space; the caller answers for what a fixed
         // mapping replaces. The flag sets' bits are sys/mman.h's and fit an `int`.
         let at = unsafe { sys_mem::mmap(hint, len, prot.bits() as c_int, flags.bits() as c_int, fd, offset) };
-        if at.addr() == MAP_FAILED {
-            return Err(crate::posix::signal::errno());
-        }
-        // A successful mapping is never at address 0 (the zero page is reserved).
-        mapped(at).ok_or(Errno::NoMem)
+        mapped(at)
+    }
+
+    /// Map private, anonymous zero pages. Keep the descriptor and offset literal
+    /// at the libSystem call so a code record can prove it accesses no file.
+    ///
+    /// # Safety
+    ///
+    /// With [`MapFlags::FIXED`], nothing still uses the range being replaced.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub unsafe fn mmap_anonymous(
+        hint: Option<NonNull<u8>>,
+        len: usize,
+        prot: Prot,
+        flags: MapFlags,
+    ) -> Result<NonNull<u8>, Errno> {
+        let hint = hint.map_or(core::ptr::null_mut(), |it| it.as_ptr().cast::<c_void>());
+        let flags = flags.private_anonymous();
+        // SAFETY: the caller owns any fixed range. No file backs these pages.
+        mapped(unsafe { sys_mem::mmap(hint, len, prot.bits() as c_int, flags.bits() as c_int, -1, 0) })
     }
 
     /// `munmap`: the pages of `at..at + len` unmapped. replaces libc::munmap.

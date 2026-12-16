@@ -242,13 +242,13 @@ impl Item {
     }
 }
 
-pub(crate) struct ReachableWave<'a> {
+pub(crate) struct ReachableWave<'a, Tail = WaveTail<'a>> {
     items: Guarded<'a, Map<Key, Item>>,
     staged: Scratch<'a, (u8, Locality, Key)>,
     workers: Scratch<'a, Worker<'a>>,
     parents: Guarded<'a, VecDeque<(Key, u8)>>,
     // Resume the one partially expanded parent before popping another.
-    tail: Option<(Key, u8, WaveTail<'a>)>,
+    tail: Option<(Key, u8, Tail)>,
     // Keep block evidence through promotion. A later trap can reopen an
     // already published parent at depth zero without compiling it again.
     calls: Guarded<'a, Map<Key, Vec<Key, SharedAlloc<'static>>>>,
@@ -260,7 +260,13 @@ pub(crate) struct ReachableWave<'a> {
 
 impl<'a> ReachableWave<'a> {
     pub(crate) fn for_run(boot_image_hit: bool, alloc: Alloc<'a>) -> Option<Self> {
-        (!boot_image_hit).then(|| Self {
+        (!boot_image_hit).then(|| Self::new(alloc, wave_capacity(0)))
+    }
+}
+
+impl<'a, Tail> ReachableWave<'a, Tail> {
+    pub(crate) fn new(alloc: Alloc<'a>, max_spec_inflight: usize) -> Self {
+        Self {
             items: guard(Map::new(), alloc),
             staged: with alloc = alloc { Scratch::new() },
             workers: with alloc = alloc { Scratch::new() },
@@ -269,9 +275,9 @@ impl<'a> ReachableWave<'a> {
             calls: guard(Map::new(), alloc),
             queued: 0,
             spec_inflight: 0,
-            max_spec_inflight: wave_capacity(0),
+            max_spec_inflight,
             cancelled: false,
-        })
+        }
     }
 
     pub(crate) fn record_calls(&mut self, parent: Key, calls: Vec<Key, SharedAlloc<'static>>) {
@@ -319,10 +325,24 @@ impl<'a> ReachableWave<'a> {
         self.spec_inflight += usize::from(next.is_some_and(Item::speculative));
     }
 
+    fn admits(&self, symbol: Key, spec_depth: u8) -> bool {
+        !self.cancelled && spec_depth <= COLD_SPEC_MAX_DEPTH && !self.items.0.contains_key(&symbol)
+            && (spec_depth == 0 || self.spec_inflight < self.max_spec_inflight)
+    }
+
+    /// The multi-suite relay already owns a dispatcher. Claim a free slot
+    /// directly without staging a second job in the JIT worker deques.
+    pub(crate) fn try_enqueue_speculative(&mut self, symbol: Key, depth: u8) -> bool {
+        if !self.admits(symbol, depth) {
+            self.shorten(symbol, depth);
+            return false;
+        }
+        self.replace(symbol, Some(Item { phase: Phase::Running, spec_depth: depth }));
+        true
+    }
+
     pub(crate) fn enqueue(&mut self, symbol: Key, spec_depth: u8, locality: Locality) -> bool {
-        if self.cancelled || spec_depth > COLD_SPEC_MAX_DEPTH || self.items.0.contains_key(&symbol)
-            || (spec_depth != 0 && self.spec_inflight >= self.max_spec_inflight)
-        {
+        if !self.admits(symbol, spec_depth) {
             return false;
         }
         with alloc = self.items.1 { self.staged.push((spec_depth, locality, symbol)); }
@@ -373,6 +393,10 @@ impl<'a> ReachableWave<'a> {
             return;
         }
         self.workers[worker.0 as usize].busy = false;
+        self.finish_speculative(symbol, ok);
+    }
+
+    pub(crate) fn finish_speculative(&mut self, symbol: Key, ok: bool) {
         if ok {
             if let Some(&item) = self.items.0.get(&symbol) {
                 self.ready(symbol, item.spec_depth);
@@ -408,12 +432,12 @@ impl<'a> ReachableWave<'a> {
             && self.spec_inflight < limit.min(self.max_spec_inflight)
     }
 
-    pub(crate) fn pause(&mut self, parent: Key, depth: u8, tail: WaveTail<'a>) {
+    pub(crate) fn pause(&mut self, parent: Key, depth: u8, tail: Tail) {
         assert!(self.tail.is_none());
         self.tail = Some((parent, depth, tail));
     }
 
-    pub(crate) fn take_tail(&mut self, parent: Key, depth: u8) -> Option<WaveTail<'a>> {
+    pub(crate) fn take_tail(&mut self, parent: Key, depth: u8) -> Option<Tail> {
         let (symbol, level, tail) = self.tail.take()?;
         assert_eq!((symbol, level), (parent, depth));
         Some(tail)

@@ -267,8 +267,13 @@ fn a_pipe_takes_the_fcntl_operations() {
 #[test]
 fn a_mapping_maps_and_unmaps() {
     let len = 1 << 16;
+    let flags = MapFlags::SHARED.with(MapFlags::NO_RESERVE);
+    assert_eq!(
+        flags.private_anonymous(),
+        MapFlags::PRIVATE.with(MapFlags::ANONYMOUS).with(MapFlags::NO_RESERVE),
+    );
     // SAFETY: a new private anonymous mapping, not fixed.
-    let at = unsafe { mmap(None, len, Prot::READ.with(Prot::WRITE), MapFlags::PRIVATE.with(MapFlags::ANONYMOUS), None, 0) }.unwrap();
+    let at = unsafe { mmap_anonymous(None, len, Prot::READ.with(Prot::WRITE), flags) }.unwrap();
     // SAFETY: the mapping is `len` bytes, writable.
     unsafe { at.as_ptr().write(7) };
     let mut held = [0u8; 64];

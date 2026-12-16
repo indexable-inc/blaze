@@ -381,6 +381,22 @@ pub mod posix {
             }
         }
 
+        /// Map private zero pages through the bootstrap PAL.
+        ///
+        /// # Safety
+        ///
+        /// With `MapFlags::FIXED`, nothing still uses the range being replaced.
+        pub unsafe fn mmap_anonymous(
+            addr: Option<NonNull<u8>>,
+            len: usize,
+            prot: Prot,
+            flags: MapFlags,
+        ) -> Result<NonNull<u8>, Errno> {
+            let flags = flags | MapFlags::PRIVATE | MapFlags::ANONYMOUS;
+            // SAFETY: the caller owns any fixed range. No file backs this mapping.
+            unsafe { mmap(addr, len, prot, flags, None, 0) }
+        }
+
         pub unsafe fn mmap(
             addr: Option<NonNull<u8>>,
             len: usize,

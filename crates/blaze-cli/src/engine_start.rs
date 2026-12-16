@@ -3409,11 +3409,12 @@ pub(crate) fn run_tests_status(
     // skip reading and parsing the root `Cargo.toml` just to build unused lint rules.
     let mut facts = start_facts(&standing, launch.fs, phases, crate::lints::Lints::NONE);
     let answered = run_names::FromEngine { graph: standing.graph, names: standing.names };
-    let (effective_bin, target_roots): (Option<&str>, &[&str]) = match standing.scope {
-        crate::engine_check::CheckScope::Test { bin: scope_bin, bin_roots, .. } if !bin_roots.is_empty() => {
-            (scope_bin, bin_roots)
-        }
-        _ => (bin, &[]),
+    let (effective_bin, target_roots): (Option<&str>, &[&str]) = if let crate::engine_check::CheckScope::Test {
+        bin: scope_bin, bin_roots, ..
+    } = standing.scope && !bin_roots.is_empty() {
+        (scope_bin, bin_roots)
+    } else {
+        (bin, &[])
     };
     // Capture active root manifest on the command thread BEFORE spawning worker tasks
     // (`ACTIVE_CLI_SCOPE` is thread-local, so widened-anchor / `--manifest-path` checkouts
@@ -3575,15 +3576,31 @@ pub(crate) fn run_tests_status(
         };
         let tools_digest = prefetched_tools_digest.unwrap_or_else(|| crate::test_cache::tools_digest(&standing.tools));
         let grants_digest = crate::test_cache::grants_digest(test_grants_wire.as_deref());
-        let staged_doctest = crate::doctest::is_staged_manifest(crate::units::active_manifest_path(frame));
-        let curr_root = match decoded_curr_root {
-            Some(root) => Some(root),
-            None => decode_root_from_store(cx, &mut *standing.store, Key(standing.root), standing.heap.shared())?,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let grants_digest = {
+            use blaze_sys::posix::thread::{_SC_NPROCESSORS_ONLN, _SC_PAGESIZE, sysconf};
+            crate::test_cache::execution_digest(grants_digest, sysconf(_SC_PAGESIZE), sysconf(_SC_NPROCESSORS_ONLN))
         };
-        let digest_ctx = crate::test_cache::SuiteDigestContext::new(curr_root.as_ref(), standing.errors, alloc);
+        let staged_doctest = crate::doctest::is_staged_manifest(crate::units::active_manifest_path(frame));
+        let mut curr_root = decoded_curr_root;
+        let mut digest_ctx = None;
+        let mut expose_bins = false;
         let mut specs = blaze_own::Vec::with_capacity_in(inventory.suites.len(), frame);
         for (_, unit) in inventory.suites.iter() {
             let builder = crate::run_parent::builder_for(unit.edition.name(), overflow, panic, producer, isa).map_err(parent)?;
+            if !crate::test_drive::suite_matches_plan(*unit, &config.plan)
+                .map_err(|error| CliError::Test(blaze_own::Box::new_in(error, heap.alloc())))?
+            {
+                specs.push(crate::test_drive::SuiteSpec { unit: *unit, builder, digests: None, grants_digest });
+                continue;
+            }
+            expose_bins |= unit.expose_bins;
+            if digest_ctx.is_none() && curr_root.is_none() {
+                curr_root = decode_root_from_store(cx, &mut *standing.store, Key(standing.root), standing.heap.shared())?;
+            }
+            let ctx = digest_ctx.get_or_insert_with(|| {
+                crate::test_cache::SuiteDigestContext::new(curr_root.as_ref(), standing.errors, alloc)
+            });
             let digests = crate::test_cache::compute_suite_digests_with_ctx(
                 *unit,
                 &builder,
@@ -3592,7 +3609,7 @@ pub(crate) fn run_tests_status(
                 tools_digest,
                 standing.root,
                 curr_root.as_ref(),
-                &digest_ctx,
+                ctx,
                 alloc,
             );
             let grants_digest = if staged_doctest {
@@ -3603,27 +3620,28 @@ pub(crate) fn run_tests_status(
             } else {
                 grants_digest
             };
-            specs.push(crate::test_drive::SuiteSpec { unit: *unit, builder, digests, grants_digest });
+            specs.push(crate::test_drive::SuiteSpec { unit: *unit, builder, digests: Some(digests), grants_digest });
         }
         let bin_panic = blaze_ladder::panic_strategy::of_profile(profile);
-        let mut bin_digests = with alloc = alloc {
-            crate::guarded::Scratch::with_capacity(inventory.bins.len())
-        };
-        for (_, bin_unit) in inventory.bins.iter() {
-            let bin_builder = crate::run_parent::builder_for(bin_unit.edition.name(), overflow, bin_panic, producer, isa).map_err(parent)?;
-            let bin_digest = crate::test_cache::compute_unit_closure_digest(
-                bin_unit.at,
-                bin_unit.key,
-                &bin_builder,
-                list,
-                &ids,
-                tools_digest,
-                standing.root,
-                curr_root.as_ref(),
-                &digest_ctx,
-                alloc,
-            );
-            with alloc = alloc { bin_digests.push((bin_unit.bin_name, bin_digest.suite_cert)); }
+        let mut bin_digests = with alloc = alloc { crate::guarded::Scratch::new() };
+        if expose_bins && let Some(ctx) = &digest_ctx {
+            with alloc = alloc { bin_digests.reserve(inventory.bins.len()); }
+            for (_, bin_unit) in inventory.bins.iter() {
+                let bin_builder = crate::run_parent::builder_for(bin_unit.edition.name(), overflow, bin_panic, producer, isa).map_err(parent)?;
+                let bin_digest = crate::test_cache::compute_unit_closure_digest(
+                    bin_unit.at,
+                    bin_unit.key,
+                    &bin_builder,
+                    list,
+                    &ids,
+                    tools_digest,
+                    standing.root,
+                    curr_root.as_ref(),
+                    ctx,
+                    alloc,
+                );
+                with alloc = alloc { bin_digests.push((bin_unit.bin_name, bin_digest.suite_cert)); }
+            }
         }
         drop(digest_ctx);
         drop(curr_root);
@@ -3634,6 +3652,9 @@ pub(crate) fn run_tests_status(
         // RunIds anchor, and separate test invocations may have advanced different suites.
         let mut suite_changes = crate::guarded::guard(blaze_hash::cap::Map::new(), alloc);
         for spec in &specs {
+            if spec.digests.is_none() {
+                continue;
+            }
             let prior = crate::test_cache::prior_suite_certificate(lent, checkout_hash, spec, standing.root.0, tools_digest)
                 .map_err(|why| CliError::Test(blaze_own::Box::new_in(crate::test_drive::DriveError::CacheStore {
                     what: "reading the previous test suite certificate",

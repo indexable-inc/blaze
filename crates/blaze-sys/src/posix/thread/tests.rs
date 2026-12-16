@@ -217,6 +217,8 @@ fn the_initializers_are_libcs() {
 
 #[test]
 fn the_constants_are_libcs() {
+    assert_eq!(_SC_PAGESIZE, libc::_SC_PAGESIZE);
+    assert_eq!(_SC_NPROCESSORS_ONLN, libc::_SC_NPROCESSORS_ONLN);
     // glibc's `RLIMIT_*` is an `unsigned int` enum; compared by value.
     assert_eq!(i64::from(RLIMIT_NOFILE), libc::RLIMIT_NOFILE as i64);
     assert_eq!(RLIM_INFINITY, libc::RLIM_INFINITY);
@@ -261,7 +263,6 @@ fn the_macos_constants_are_libcs() {
     assert_eq!(RtldFlags::LOCAL.bits(), libc::RTLD_LOCAL);
     assert_eq!(RtldFlags::GLOBAL.bits(), libc::RTLD_GLOBAL);
     assert_eq!(RtldFlags::NOLOAD.bits(), libc::RTLD_NOLOAD);
-    assert_eq!(_SC_PAGESIZE, libc::_SC_PAGESIZE);
     assert_eq!(_SC_CLK_TCK, libc::_SC_CLK_TCK);
     assert_eq!(_SC_GETPW_R_SIZE_MAX, libc::_SC_GETPW_R_SIZE_MAX);
     assert_eq!(_CS_DARWIN_USER_TEMP_DIR, libc::_CS_DARWIN_USER_TEMP_DIR);
