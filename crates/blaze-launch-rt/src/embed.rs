@@ -12,9 +12,9 @@
 //!   relocates, flushes icache, and commits through [`Driver::edit`] (with lock-free multi-slot
 //!   gates under [`ReloadMode::AtomicTogether`]) and reclaims retired bodies via
 //!   [`EmbeddedRuntime::collect_retired`].
-//! - **Clean `Drop`:** settles pending epochs, deregisters unwind frames, unmaps runtime
-//!   code and data slabs, and releases the stub context. The cache retains at most
-//!   one authenticated immutable image for the next invocation.
+//! - **Clean `Drop`:** deregisters unwind frames and releases data. Thread
+//!   registrations pin the code mapping until the last shared table is dropped.
+//!   The cache retains at most one authenticated immutable image.
 
 use core::fmt;
 use core::sync::atomic::Ordering;
@@ -92,6 +92,8 @@ impl<'a> BootImage<'a> {
     /// The caller exclusively owns both unpublished destination reservations.
     /// Data is writable for the initialized length. No later patch may target
     /// mapped area pages (the dual write view still names the original pages).
+    // SAFETY: the caller supplies exclusive destinations. Installation finishes
+    // all copying and page replacement before the caller can publish them.
     pub(crate) unsafe fn install(
         self,
         code: &mut sys::Code,
@@ -186,6 +188,8 @@ impl<'a> BootImage<'a> {
 /// # Safety
 /// The destination range lies in an exclusive, unpublished reservation of len
 /// bytes at base, and must never be written via a separate alias after mapping.
+// SAFETY: MAP_FIXED may discard existing pages. Only the owner of a replaceable
+// reservation can authorize this operation, even for a validated image extent.
 #[cfg(target_os = "linux")]
 pub(crate) unsafe fn map_pages(
     image: &bzex::SealedImage,
@@ -596,6 +600,12 @@ impl EmbedRecords {
         Ok(())
     }
 
+    /// # Safety
+    /// Stop all users of these records before release, including threads
+    /// unwinding through registered frames. Keep the code mapped until this
+    /// returns and discard all outstanding pointers into the released data.
+    // SAFETY: consuming self transfers sole cleanup responsibility once the
+    // caller has quiesced guest threads.
     unsafe fn release(mut self) {
         self.raw_code.clear();
         #[cfg(unix)]
@@ -721,13 +731,13 @@ impl RuntimeResources {
             unsafe { records.release() };
         }
         if let Some(driver) = self.driver.take() {
-            // SAFETY: `EmbeddedRuntime::drop` holds `&mut self`, no public method hands out
-            // unbounded borrowed slices, and embedders must join any `register_thread` callers
-            // before dropping the runtime.
+            // SAFETY: the native call contracts require guest execution to
+            // have stopped before teardown. Outstanding thread registrations
+            // can still read slot words through Shared, which pins the mapping.
             unsafe { driver.release() };
         }
         if let Some(data) = self.bzex_data.take() {
-            // SAFETY: `driver` is already unmapped above; zero threads can reference `bzex_data`.
+            // SAFETY: no guest is executing and Shared does not access BZEX data.
             unsafe { data.release() };
         }
     }
@@ -1187,19 +1197,28 @@ impl EmbeddedRuntime {
         let handle = self
             .lookup_symbol(sym)
             .ok_or_else(|| EmbedError::SymbolNotFound { name: sym.to_owned() })?;
-        self.call_i64_handle(handle, args)
+        // SAFETY: requires a trusted integer export matching the given arity.
+        unsafe { self.call_i64_handle(handle, args) }
     }
 
     /// Directly invokes the slot named by `handle` as `extern "C" fn(...) -> i64` with 0..=6 args.
-    pub fn call_i64_handle(&self, handle: SymbolHandle, args: &[i64]) -> Result<i64, EmbedError> {
+    ///
+    /// # Safety
+    /// Every reachable implementation must match the host C ABI for exactly
+    /// `args.len()` integer arguments. All transitive code, relocations and
+    /// argument values must be trusted to preserve Rust's memory rules, return
+    /// without unwinding and leave no runtime memory in use by guest threads.
+    // SAFETY: the caller vouches for the native code, arguments and ABI.
+    pub unsafe fn call_i64_handle(&self, handle: SymbolHandle, args: &[i64]) -> Result<i64, EmbedError> {
         self.ensure_placed(handle)?;
         if args.len() > MAX_CALL_I64_ARGS {
             return Err(EmbedError::TooManyArgs { count: args.len(), max: MAX_CALL_I64_ARGS });
         }
         let thunk = handle.thunk_addr;
         // SAFETY: `handle.thunk_addr` points to a flushed entry thunk in `self`'s live RX code
-        // view whose slot word was verified placed (non-stub); the C ABI passes up to 6 `i64`
-        // arguments in GPRs and returns `i64` in x0/rax.
+        // view whose slot word was verified placed (non-stub). This relies on the
+        // export matching the selected C signature, including arity and i64 return,
+        // across every replacement that may execute during the call.
         let out = unsafe {
             match args {
                 [] => {
@@ -1244,7 +1263,11 @@ impl EmbeddedRuntime {
     ///
     /// Negative returns map to [`EmbedError::GuestReturnedError`]; returns exceeding `out.len()`
     /// map to [`EmbedError::OutputTruncated`].
-    pub fn call_bytes(
+    ///
+    /// # Safety
+    /// The selected export must satisfy [`Self::call_bytes_handle`]'s contract.
+    // SAFETY: the caller vouches for the named guest and its dependencies.
+    pub unsafe fn call_bytes(
         &self,
         sym: &str,
         input: &[u8],
@@ -1253,11 +1276,20 @@ impl EmbeddedRuntime {
         let handle = self
             .lookup_symbol(sym)
             .ok_or_else(|| EmbedError::SymbolNotFound { name: sym.to_owned() })?;
-        self.call_bytes_handle(handle, input, out)
+        // SAFETY: lookup selected precisely the export covered by the caller.
+        unsafe { self.call_bytes_handle(handle, input, out) }
     }
 
     /// Directly invokes `handle` as a C-ABI byte-buffer transform function.
-    pub fn call_bytes_handle(
+    ///
+    /// # Safety
+    /// Every reachable implementation must match the byte-buffer ABI, read
+    /// only within the input, write only within the output, and retain neither
+    /// pointer. All transitive code and relocations must be trusted, respect
+    /// Rust's memory rules, return without unwinding and leave no guest users
+    /// of runtime memory running after this call.
+    // SAFETY: the caller supplies the native execution and buffer guarantees.
+    pub unsafe fn call_bytes_handle(
         &self,
         handle: SymbolHandle,
         input: &[u8],
@@ -1265,10 +1297,14 @@ impl EmbeddedRuntime {
     ) -> Result<usize, EmbedError> {
         self.ensure_placed(handle)?;
         // SAFETY: `handle.thunk_addr` points to a flushed entry thunk for a placed slot in `self`'s
-        // live RX view; `input` and `out` are valid non-overlapping slices for the call duration.
-        let func: extern "C" fn(*const u8, usize, *mut u8, usize) -> isize =
+        // live RX view. Each guest implementation must match the byte-buffer ABI,
+        // respect both slice bounds, and retain neither pointer. The slice borrows
+        // keep the input and exclusive output valid and disjoint during the call.
+        let func: unsafe extern "C" fn(*const u8, usize, *mut u8, usize) -> isize =
             unsafe { core::mem::transmute(handle.thunk_addr) };
-        let rc = func(input.as_ptr(), input.len(), out.as_mut_ptr(), out.len());
+        // SAFETY: the borrows span the call and the caller guarantees the
+        // export honors these lengths and does not retain the pointers.
+        let rc = unsafe { func(input.as_ptr(), input.len(), out.as_mut_ptr(), out.len()) };
         if rc < 0 {
             return Err(EmbedError::GuestReturnedError { code: rc });
         }
@@ -1284,7 +1320,10 @@ impl EmbeddedRuntime {
     /// # Safety
     /// - `F` must be a function pointer type (`extern "C" fn(...) -> ...`) matching the placed
     ///   symbol's ABI, with pointer size and alignment.
-    /// - The returned pointer must not be invoked after `self` is dropped.
+    /// - Invoke the pointer only while this runtime owns the thunk and every
+    ///   reachable replacement still matches `F`. Finish all calls before teardown.
+    // SAFETY: the caller supplies the signature and lifetime guarantees that
+    // the representation assertions and placement lookup cannot establish.
     pub unsafe fn call_raw<F: Copy>(&self, handle: SymbolHandle) -> Result<F, EmbedError> {
         const {
             assert!(
@@ -1570,7 +1609,10 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     fn emit_add_bias(bias: u16) -> Vec<u8> {
-        // lea rax, [rdi + rsi + bias]; ret
+        // lea rax, [arg0 + arg1 + bias]; ret
+        #[cfg(windows)]
+        let mut code = vec![0x48, 0x8d, 0x84, 0x11]; // rcx + rdx
+        #[cfg(unix)]
         let mut code = vec![0x48, 0x8d, 0x84, 0x37];
         code.extend_from_slice(&u32::from(bias).to_le_bytes());
         code.push(0xc3);
@@ -1606,7 +1648,27 @@ mod tests {
         out
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", windows))]
+    fn emit_shift_bytes_plus_one() -> Vec<u8> {
+        // Win64 passes input, length, output and capacity in rcx, rdx, r8, r9.
+        vec![
+            0x4c, 0x39, 0xca, // cmp rdx, r9
+            0x77, 0x1a, // ja err
+            0x48, 0x31, 0xc0, // xor rax, rax
+            0x48, 0x39, 0xd0, // loop: cmp rax, rdx
+            0x73, 0x11, // jae done
+            0x44, 0x0f, 0xb6, 0x14, 0x01, // movzx r10d, byte ptr [rcx + rax]
+            0x41, 0xff, 0xc2, // inc r10d
+            0x45, 0x88, 0x14, 0x00, // mov byte ptr [r8 + rax], r10b
+            0x48, 0xff, 0xc0, // inc rax
+            0xeb, 0xea, // jmp loop
+            0xc3, // done: ret
+            0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff, // err: mov rax, -1
+            0xc3,
+        ]
+    }
+
+    #[cfg(all(target_arch = "x86_64", unix))]
     fn emit_shift_bytes_plus_one() -> Vec<u8> {
         // rdi = in_ptr, rsi = in_len, rdx = out_ptr, rcx = out_cap
         vec![
@@ -1958,14 +2020,16 @@ mod tests {
         // Direct in-process call_i64 & call_bytes against the loaded BZEX01 machine code.
         assert_eq!(rt.call_i64("add", &[19, 23]).expect("call add v1"), 42);
         let mut out = [0u8; 8];
-        let n = rt.call_bytes("shift_bytes", b"abc", &mut out).expect("call shift_bytes");
+        // SAFETY: emit_shift_bytes_plus_one checks capacity and retains no pointers.
+        let n = unsafe { rt.call_bytes("shift_bytes", b"abc", &mut out) }.expect("call shift_bytes");
         assert_eq!(n, 3);
         assert_eq!(&out[..3], b"bcd");
 
         // Error path: guest returns -1 when output buffer is smaller than input.
         let mut tiny = [0u8; 2];
         assert!(matches!(
-            rt.call_bytes("shift_bytes", b"abcd", &mut tiny),
+            // SAFETY: the same transform returns -1 before any overflowing write.
+            unsafe { rt.call_bytes("shift_bytes", b"abcd", &mut tiny) },
             Err(EmbedError::GuestReturnedError { code: -1 })
         ));
 
@@ -2105,27 +2169,38 @@ mod tests {
     }
 
     #[cfg(unix)]
-    struct GateWorkerArg {
-        birth: Option<Birth>,
-        fa_addr: usize,
-        fb_addr: usize,
+    struct GateWorker {
         stop: Arc<AtomicBool>,
-        rounds: Arc<AtomicU64>,
-        done: Arc<crate::sys::Handoff<Result<(), String>>>,
+        worker: Option<std::thread::JoinHandle<Result<(), String>>>,
     }
 
     #[cfg(unix)]
-    extern "C" fn gate_worker_main(raw: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
-        // SAFETY: `raw` was boxed by `concurrent_atomic_hotswap_uses_gate_and_epoch_retirement`
-        // and ownership transferred exclusively to this thread.
-        let mut arg = unsafe { Box::from_raw(raw.cast::<GateWorkerArg>()) };
-        let mutator = arg.birth.take().expect("birth").begin();
+    impl Drop for GateWorker {
+        fn drop(&mut self) {
+            // Join even if a reload or assertion panics. This guard is declared
+            // after the runtime, so its thunks stay mapped until the last call.
+            self.stop.store(true, Ordering::Release);
+            if let Some(worker) = self.worker.take() {
+                let result = worker.join();
+                if !std::thread::panicking() {
+                    result.expect("gate worker panicked").expect("atomic gate consistency");
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn gate_worker_main(
+        birth: Birth,
+        fa: extern "C" fn() -> i64,
+        fb: extern "C" fn() -> i64,
+        stop: Arc<AtomicBool>,
+        rounds: Arc<AtomicU64>,
+    ) -> Result<(), String> {
+        let mutator = birth.begin();
         let mut min_version = 1u8;
-        // SAFETY: `fa_addr`/`fb_addr` point to live entry thunks until `done.put` signals completion.
-        let fa: extern "C" fn() -> i64 = unsafe { core::mem::transmute(arg.fa_addr) };
-        let fb: extern "C" fn() -> i64 = unsafe { core::mem::transmute(arg.fb_addr) };
         let mut outcome: Result<(), String> = Ok(());
-        while !arg.stop.load(Ordering::Relaxed) {
+        while !stop.load(Ordering::Acquire) {
             let (a, b) = (fa(), fb());
             // A gate commit between calling `fa()` and `fb()` may advance `b` to a newer version
             // (`va <= vb`), NEVER `va > vb` (new `a`, old `b`), and `min_version` never decreases.
@@ -2154,12 +2229,11 @@ mod tests {
                 break;
             }
             min_version = vb;
-            arg.rounds.fetch_add(1, Ordering::Relaxed);
+            rounds.fetch_add(1, Ordering::Relaxed);
             mutator.safepoint();
         }
         drop(mutator);
-        arg.done.put(outcome);
-        core::ptr::null_mut()
+        outcome
     }
 
     #[cfg(unix)]
@@ -2177,28 +2251,20 @@ mod tests {
         let h_b = rt.lookup_symbol("fn_b").expect("fn_b");
         let stop = Arc::new(AtomicBool::new(false));
         let rounds = Arc::new(AtomicU64::new(0));
-        let done = Arc::new(crate::sys::Handoff::new());
         let birth = rt.register_thread();
-        let arg = Box::into_raw(Box::new(GateWorkerArg {
-            birth: Some(birth),
-            fa_addr: h_a.thunk_addr(),
-            fb_addr: h_b.thunk_addr(),
-            stop: Arc::clone(&stop),
-            rounds: Arc::clone(&rounds),
-            done: Arc::clone(&done),
-        }));
-
-        let mut tid: blaze_sys::posix::thread::pthread_t = unsafe { core::mem::zeroed() };
-        // SAFETY: `gate_worker_main` takes ownership of `arg` and signals `done` before exit.
-        let rc = unsafe {
-            blaze_sys::posix::thread::pthread_create(
-                &raw mut tid,
-                core::ptr::null(),
-                gate_worker_main,
-                arg.cast(),
-            )
+        let worker_stop = Arc::clone(&stop);
+        let worker_rounds = Arc::clone(&rounds);
+        // SAFETY: both slots and every replacement use emit_ret_const's
+        // zero-argument ABI. GateWorker joins before the runtime is dropped.
+        let (fa, fb) = unsafe {
+            (rt.call_raw(h_a).expect("fn_a thunk"), rt.call_raw(h_b).expect("fn_b thunk"))
         };
-        assert_eq!(rc, 0, "pthread_create failed with {rc}");
+        let worker = GateWorker {
+            stop,
+            worker: Some(std::thread::spawn(move || {
+                gate_worker_main(birth, fa, fb, worker_stop, worker_rounds)
+            })),
+        };
 
         let deadline = Instant::now() + Duration::from_secs(10);
         while rounds.load(Ordering::Relaxed) == 0 {
@@ -2258,8 +2324,7 @@ mod tests {
             .expect("atomic swap v3");
         assert!(rep2.unlinked >= 2);
 
-        stop.store(true, Ordering::Relaxed);
-        done.take().expect("atomic consistency across V1 -> V2 -> V3 gate swaps");
+        drop(worker);
 
         // Once the worker thread dropped its Mutator and ended, every retired batch settles cleanly.
         let mut settled = 0;

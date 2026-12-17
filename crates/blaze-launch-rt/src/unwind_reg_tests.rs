@@ -5,22 +5,13 @@
 use std::sync::Arc;
 
 use blaze_core::lock::Lock;
-use blaze_own::{Alloc, LinearGuard, SharedAlloc, cap};
+use blaze_own::{Alloc, SharedAlloc, cap};
 
 use super::{RegError, Registry, RunRegistry, Span, active, find, insert, remove};
 use crate::sys::Code;
+use crate::unwind::code_area;
 
 static INSTALLED: Lock<()> = Lock::new("unwind_reg::tests", ());
-
-fn code_area() -> LinearGuard<Code, fn(Code)> {
-    fn release(area: Code) {
-        // SAFETY: all test calls have returned or unwound and the later-declared run guards
-        // have deregistered the entries before this mapping is released.
-        unsafe { area.release() };
-    }
-    let page = crate::sys::page().expect("page size");
-    LinearGuard::new(Code::map(page).expect("a code area"), release)
-}
 
 /// Place a leaf with a plain frame. Keep its real, zero-terminated entry alive across runs
 /// so Linux can register and deregister the same bytes through libgcc.
@@ -210,7 +201,7 @@ fn the_finder_finds_a_pcs_row() {
 #[cfg(all(unix, target_arch = "aarch64"))]
 mod placed {
     use core::ffi::{c_int, c_void};
-    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicUsize, Ordering};
 
     use blaze_code::eh::Placed;
     use blaze_code::unwind::{Action, Frame, Row};
@@ -219,19 +210,19 @@ mod placed {
 
     use super::super::{Registry, RunRegistry, Span, eh_bytes};
 
-    /// Set by the placed record's landing pad (a `strb` of 1 through the literal at 48).
-    static LANDED: AtomicBool = AtomicBool::new(false);
     /// The LSDA address the personality was handed for the placed frame.
     static LSDA_SEEN: AtomicUsize = AtomicUsize::new(0);
 
+    // SAFETY: These are the AArch64 Itanium unwinder context accessors.
     unsafe extern "C" {
         fn _Unwind_GetIP(context: *mut c_void) -> usize;
         fn _Unwind_GetRegionStart(context: *mut c_void) -> usize;
-        fn _Unwind_GetLanguageSpecificData(context: *mut c_void) -> usize;
+        fn _Unwind_GetLanguageSpecificData(context: *mut c_void) -> *mut c_void;
         fn _Unwind_SetIP(context: *mut c_void, ip: usize);
         fn _Unwind_SetGR(context: *mut c_void, reg: c_int, value: usize);
     }
 
+    // SAFETY: Resume consumes the current exception and unwinds past the caller.
     unsafe extern "C-unwind" {
         fn _Unwind_Resume(exception: *mut c_void) -> !;
     }
@@ -246,6 +237,8 @@ mod placed {
     /// the name rustc gives std's. Search phase: no handler here. Cleanup phase at the call at 8:
     /// land at [`LANDING`] with the exception in x0 (what `_Unwind_Resume` is given); anywhere
     /// else (the call of `_Unwind_Resume`, a row with no landing): go on.
+    // SAFETY: The unwinder supplies the live exception and writable context
+    // for the placed frame with the landing pad at LANDING.
     unsafe extern "C" fn personality(_version: c_int, actions: c_int, _class: u64, exception: *mut c_void, context: *mut c_void) -> c_int {
         if actions & SEARCH_PHASE != 0 {
             return CONTINUE_UNWIND;
@@ -256,7 +249,7 @@ mod placed {
         if !(8..12).contains(&call) {
             return CONTINUE_UNWIND;
         }
-        LSDA_SEEN.store(lsda, Ordering::SeqCst);
+        LSDA_SEEN.store(lsda as usize, Ordering::SeqCst);
         // SAFETY: as above; x0 and x1 are the landing pad's inputs, the IP its address.
         unsafe {
             _Unwind_SetGR(context, 0, exception as usize);
@@ -271,7 +264,7 @@ mod placed {
     }
 
     /// The placed function, `fn(f: extern "C-unwind" fn())`: it calls `f` with a cleanup row
-    /// landing at 20, where it sets [`LANDED`] and resumes the unwind.
+    /// landing at 20, where it sets the caller’s private byte and resumes the unwind.
     fn code(landed: u64, resume: u64) -> [u8; 64] {
         let words: [u32; 12] = [
             0xA9BF_7BFD, // 0: stp x29, x30, [sp, #-16]!
@@ -279,7 +272,7 @@ mod placed {
             0xD63F_0000, // 8: blr x0              (row: cleanup, landing 20)
             0xA8C1_7BFD, // 12: ldp x29, x30, [sp], #16
             0xD65F_03C0, // 16: ret
-            0x5800_00E9, // 20: ldr x9, #48        (the landing: &LANDED)
+            0x5800_00E9, // 20: ldr x9, #48        (the landing: &landed)
             0x5280_002A, // 24: mov w10, #1
             0x3900_012A, // 28: strb w10, [x9]
             0x5800_00D0, // 32: ldr x16, #56       (_Unwind_Resume)
@@ -298,7 +291,7 @@ mod placed {
 
     /// A record placed at run time with a cleanup row is unwound through by a panic raised below
     /// it: the unwinder finds its entry through the registry (on macOS, the finder answers for
-    /// its pc first), its landing pad runs (LANDED), the personality is handed the LSDA eh.rs
+    /// its pc first), its landing pad runs, the personality is handed the LSDA eh.rs
     /// wrote, and the panic reaches `catch_unwind` above it. Without the registration the
     /// unwinder finds no entry and the process aborts (the cause, removed: a separate process;
     /// here the finder is asked before `add` and answers nothing). Prints "unwind_reg: a panic
@@ -308,7 +301,8 @@ mod placed {
         let _serial = super::INSTALLED.lock();
         let mut area = super::code_area();
         let base = area.base() as u64;
-        let bytes = code(core::ptr::from_ref(&LANDED) as u64, _Unwind_Resume as *const () as u64);
+        let mut landed = 0u8;
+        let bytes = code(core::ptr::from_mut(&mut landed).expose_provenance() as u64, _Unwind_Resume as *const () as u64);
 
         let alloc = Alloc::global();
         let (eh, eh_at, made) = with alloc = alloc {
@@ -342,13 +336,13 @@ mod placed {
             assert_eq!(found.map(|word| word as u64), [base, eh_at, made.eh_len, 0, 0], "dso_base, the .eh_frame part, its length, no compact unwind");
         }
 
-        LANDED.store(false, Ordering::SeqCst);
         // SAFETY: `base` holds the function `code` wrote: AAPCS64, one argument, a frame record,
-        // returns nothing; it unwinds only through its registered entry.
-        let placed: extern "C-unwind" fn(extern "C-unwind" fn()) = unsafe { core::mem::transmute::<usize, extern "C-unwind" fn(extern "C-unwind" fn())>(base as usize) };
+        // returns nothing. Its registered landing pad exclusively writes this thread's
+        // live local byte before resuming the unwind. No other thread calls it.
+        let placed: extern "C-unwind" fn(extern "C-unwind" fn()) = unsafe { core::mem::transmute::<*const (), extern "C-unwind" fn(extern "C-unwind" fn())>(core::ptr::with_exposed_provenance(base as usize)) };
         let caught = std::panic::catch_unwind(|| placed(boom));
         assert!(caught.is_err(), "the panic reached catch_unwind above the placed record");
-        assert!(LANDED.load(Ordering::SeqCst), "the placed record's landing pad ran");
+        assert_eq!(landed, 1, "the placed record's landing pad ran");
         assert_eq!(LSDA_SEEN.load(Ordering::SeqCst) as u64, lsda, "the personality was handed eh.rs's LSDA");
 
         // SAFETY: no thread is in the placed code (the call returned by unwinding).

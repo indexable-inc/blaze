@@ -8,7 +8,7 @@
 //! - The launcher keeps a table of what it placed ([`add`]: an offset in its code mapping, a
 //!   length, a name; a push under a lock, since a start places hundreds).
 //! - [`iterate`] is the `dl_iterate_phdr` the program is bound to (`records::own`): the
-//!   system's, then one more entry, whose one segment is the launcher's whole code mapping
+//!   system's, then one more entry, whose one segment spans the mapping through the last body
 //!   and whose name is a file of this process, `/proc/self/fd/N`: a memfd written then and
 //!   there, an ELF file of nothing but a symbol table, one function symbol a placed body.
 //!
@@ -44,7 +44,7 @@ const MACHINE: u16 = 183;
 const MACHINE: u16 = 62;
 
 struct Table {
-    /// The code mapping: its first byte and its length.
+    /// The code mapping's first byte and the high-water mark of placed bodies.
     base: usize,
     len: usize,
     /// Each placed body: its offset in the mapping, its length, its name.
@@ -59,14 +59,21 @@ struct Table {
 /// a file, by the control thread and by a program thread that asks for the images.
 static TABLE: Lock<Option<Table>> = Lock::new("launch.symbols", None);
 
-/// One more placed body: `len` bytes at `offset` of the code mapping (`mapping` bytes at
-/// `base`), called `name`.
+/// One more placed body. `mapping` is the reach limit, which may exceed the actual reservation.
 pub fn add(base: usize, mapping: usize, offset: u64, len: u64, name: &str) {
+    let Some(end) = offset.checked_add(len).filter(|&end| end <= mapping as u64) else { return };
+    if len == 0 || base.checked_add(end as usize).is_none() {
+        return;
+    }
     // The lock has no poisoning: a thread that panicked under it left the table whole, as a
     // push is one call.
     let mut table = TABLE.lock();
     // alloc: the launcher's table of names, for the life of the process
-    let table = table.get_or_insert_with(|| Table { base, len: mapping, bodies: Vec::new(), file: None, off: None });
+    let table = table.get_or_insert_with(|| Table { base, len: 0, bodies: Vec::new(), file: None, off: None });
+    if table.base != base {
+        return;
+    }
+    table.len = table.len.max(end as usize);
     table.bodies.push((offset, len, name.into()));
 }
 
@@ -175,14 +182,20 @@ fn kept(bytes: &[u8]) -> Result<i32, SymbolsError> {
 ///
 /// # Safety
 ///
-/// As `dl_iterate_phdr`: `callback` may be called with `data`.
+/// Keep the callback's context valid for the whole walk.
+/// The callback must not unwind or retain the borrowed image information,
+/// including its name and program headers, beyond each invocation.
 pub unsafe extern "C" fn iterate(
     callback: Option<unsafe extern "C" fn(*mut dl_phdr_info, size_t, *mut c_void) -> c_int>,
     data: *mut c_void,
 ) -> c_int {
-    // SAFETY: the caller's contract, handed on.
-    let ended = unsafe { dl_iterate_phdr(callback, data) };
-    let (0, Some(callback)) = (ended, callback) else { return ended };
+    let Some(callback) = callback else { return 0 };
+    // SAFETY: the caller supplies the callback and context for this synchronous
+    // traversal. The loader borrows both only until dl_iterate_phdr returns.
+    let ended = unsafe { dl_iterate_phdr(Some(callback), data) };
+    if ended != 0 {
+        return ended;
+    }
     let (base, len, fd) = {
         let mut table = TABLE.lock();
         let Some(table) = table.as_mut() else { return 0 };
@@ -214,13 +227,14 @@ pub unsafe extern "C" fn iterate(
     // The image's name, on the stack for the length of the callback (which copies it).
     let mut path = [0u8; FD_PATH];
     let name = fd_path(fd, &mut path);
-    // SAFETY: zeroes are a valid `Elf64_Phdr`.
-    let mut segment: Elf64_Phdr = unsafe { core::mem::zeroed() };
+    // The memfd contains symbols only. No code bytes are backed by that file.
+    let segment = Elf64_Phdr {
+        p_type: PT_LOAD,
+        p_flags: PF_R | PF_X,
+        p_memsz: len as u64,
+        ..Elf64_Phdr::default()
+    };
     let mut info = dl_phdr_info::ZERO;
-    segment.p_type = PT_LOAD;
-    segment.p_flags = PF_R | PF_X;
-    segment.p_memsz = len as u64;
-    segment.p_filesz = len as u64;
     info.dlpi_addr = base as Elf64_Addr;
     info.dlpi_name = name.as_ptr();
     info.dlpi_phdr = core::ptr::from_ref(&segment);

@@ -7,8 +7,8 @@
 //! `__jit_debug_register_code` the debugger stops at; to tell it of new code, the process links an
 //! entry naming an object file's bytes into the descriptor's list, sets `relevant_entry` and
 //! `action_flag`, and calls the function. [`Jit`] is that, for one thread (`!Send`); a
-//! [`Registered`] batch unregisters itself when dropped, and borrows the [`Jit`], so no entry
-//! outlives the one writer. LLDB on macOS reads the interface only after `settings set
+//! [`Registered`] batch unregisters itself when dropped, and borrows the [`Jit`]. A forgotten
+//! batch stays linked on the process heap. LLDB on macOS reads the interface only after `settings set
 //! plugin.jit-loader.gdb.enable on` (its default is off on Darwin).
 //!
 //! **The object** ([`object`]) is ELF64 whatever the host: an `ET_EXEC` with no program
@@ -474,6 +474,8 @@ pub const JIT_REGISTER_FN: u32 = 1;
 pub const JIT_UNREGISTER_FN: u32 = 2;
 
 /// The descriptor a debugger looks up by this name (GDB's manual: version 1, empty).
+// SAFETY: The final image must reserve this symbol for the launcher's single
+// GDB descriptor. DescriptorCell transparently wraps the C-layout descriptor.
 #[expect(non_upper_case_globals, reason = "GDB's JIT interface names the symbol")]
 #[unsafe(no_mangle)]
 pub static __jit_debug_descriptor: DescriptorCell =
@@ -482,6 +484,8 @@ pub static __jit_debug_descriptor: DescriptorCell =
 /// The function a debugger puts its breakpoint on. Never inlined, and its body is an empty
 /// `asm!` without `nomem`, so a call is a real call and the descriptor's writes before it are
 /// not moved past it.
+// SAFETY: The final image must reserve this symbol for the matching GDB
+// registration hook, which takes no arguments and returns void under the C ABI.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn __jit_debug_register_code() {
@@ -508,14 +512,23 @@ impl Jit {
     /// Tells the debugger of `object` (an [`object`]'s bytes); it is told again, to forget it,
     /// when the returned value is dropped.
     pub fn register<'a>(&self, #[blaze::consumes] object: cap::Vec<u8>) -> Registered<'_, 'a> using alloc: Alloc<'a> {
-        let object = guard(object, alloc);
+        // Safe code can forget Registered and reclaim a caller's arena while the
+        // descriptor still links this entry. Keep both allocations on the process
+        // heap, retaining the original object without a copy when already there.
+        let heap = Alloc::global();
+        let object = if alloc.same(heap) {
+            guard(object, heap)
+        } else {
+            let source = guard(object, alloc);
+            with alloc = heap { guard(cap::Vec::from_slice(source.as_slice()), heap) }
+        };
         let entry = CodeEntry { next: null_mut(), prev: null_mut(), symfile_addr: object.as_ptr(), symfile_size: object.len() as u64 };
-        let mut entry = guard(cap::Box::new(entry), alloc);
+        let mut entry = with alloc = heap { guard(cap::Box::new(entry), heap) };
         let this: *mut CodeEntry = &mut *entry.get_mut().0;
         let descriptor = __jit_debug_descriptor.0.get();
         // SAFETY: this thread holds the claim, the descriptor's one writer (`DescriptorCell`'s
-        // `Sync`); every entry in its list is a live `Registered`'s box (unlinked on its drop),
-        // and `this` is a fresh box that stays where it is until that drop.
+        // `Sync`). Each node is a stable heap allocation, unlinked before its box
+        // is freed or leaked permanently. `this` is fresh and not yet linked.
         unsafe {
             let first = (*descriptor).first_entry;
             (*this).next = first;
@@ -539,7 +552,7 @@ impl Drop for Jit {
 
 /// A batch the debugger knows of; dropping it tells the debugger to forget it.
 pub struct Registered<'j, 'a> {
-    entry: Guarded<'a, cap::Box<CodeEntry>>,
+    entry: Guarded<'static, cap::Box<CodeEntry>>,
     /// The bytes the entry names: kept until the entry is unlinked.
     _object: Guarded<'a, cap::Vec<u8>>,
     _jit: &'j Jit,

@@ -109,8 +109,9 @@ struct MemStore {
     records: super::HashIndexMap<'static, Guarded<'static, cap::Vec<u8>>>,
 }
 
-// SAFETY: `MemStore` is populated before spawning the reader thread and accessed strictly
-// read-only across threads via `RecordSource::bytes`; all entries live in `Alloc::global()`.
+// SAFETY: both fixtures finish inserting before sharing. Shared lookups only
+// borrow immutable map entries and byte slices. No reader uses the guarded
+// allocator, and the owning thread drops the records after scoped readers join.
 unsafe impl Sync for MemStore {}
 
 impl RecordSource for MemStore {
@@ -424,6 +425,30 @@ fn transactional_together_gate_retreats_opt_inliner_and_pins_retired_pages() {
     let reg = crate::unwind_reg::RunRegistry::install(256, shared_alloc).expect("reg");
     let unwind = reg.writer().expect("unwind writer");
     let mut mem = NativeMemory::new(TestBind, alloc, shared_alloc, unwind).expect("native mem");
+    assert!(matches!(
+        mem.store_slot_word(SlotId(super::MOST_SLOTS), 1),
+        Err(RunModeError::SlotPast { slot: Slot(super::MOST_SLOTS), most: super::MOST_SLOTS })
+    ));
+    // A valid thunk address is neither a published TLS ender nor a reserved gate.
+    let unpublished = mem.thunk(SlotId(0));
+    assert!(matches!(
+        mem.thread_key(unpublished),
+        Err(RunModeError::NotBuilt { what: "an unpublished thread-local ender thunk" })
+    ));
+    assert!(matches!(
+        mem.commit_gate(unpublished),
+        Err(RunModeError::DataPast { at, len: 8 }) if at == unpublished
+    ));
+    let body = mem.reserve(8, crate::arch::GATE_ALIGN as usize).expect("aligned body");
+    assert!(matches!(mem.commit_gate(body), Err(RunModeError::DataPast { at, len: 8 }) if at == body));
+    assert!(matches!(mem.write(body, &[1; 8]), Err(RunModeError::DataPast { at, len: 8 }) if at == body));
+    let mut entries = guard(cap::Vec::new(), alloc);
+    let gate = with alloc = alloc { mem.install_gate(&[(body, body)], &mut entries) };
+    let gate = gate.expect("gate");
+    assert!(mem.commit_gate(entries[0]).is_err());
+    assert!(mem.write(gate, &[1; 8]).is_err());
+    mem.commit_gate(gate).expect("first commit");
+    assert!(mem.commit_gate(gate).is_err());
     let mut mode = RunMode::new(alloc);
     let mut acts = guard(cap::Vec::new(), alloc);
 
@@ -472,15 +497,20 @@ fn transactional_together_gate_retreats_opt_inliner_and_pins_retired_pages() {
     acts.clear();
     mode.sent();
 
-    let call_thunk = |thunk: u64| -> i32 {
-        // SAFETY: `thunk` is the entry thunk for an `extern "C" fn() -> i32` placed in `NativeMemory`.
-        let f: extern "C" fn() -> i32 = unsafe { core::mem::transmute(thunk as usize) };
+    let call_thunk = |memory: &NativeMemory<'_, TestBind>, slot: SlotId| -> i32 {
+        let thunk = usize::try_from(memory.thunk(slot)).expect("native thunk address");
+        assert_ne!(thunk, 0);
+        assert_eq!(thunk % 4, 0, "unaligned AArch64 thunk");
+        // SAFETY: slots 0..=2 were published before these calls. Every body,
+        // including replacements, is encode_const_fn's MOV W0, imm; RET (C i32).
+        // The executable mapping stays live and patching is between calls.
+        let f: extern "C" fn() -> i32 = unsafe { core::mem::transmute(thunk) };
         f()
     };
 
-    assert_eq!(call_thunk(mem.thunk(SlotId(0))), 2, "caller is currently on promoted opt body (2)");
-    assert_eq!(call_thunk(mem.thunk(SlotId(1))), 10, "callee A is v1 (10)");
-    assert_eq!(call_thunk(mem.thunk(SlotId(2))), 20, "callee B is v1 (20)");
+    assert_eq!(call_thunk(&mem, SlotId(0)), 2, "caller is currently on promoted opt body (2)");
+    assert_eq!(call_thunk(&mem, SlotId(1)), 10, "callee A is v1 (10)");
+    assert_eq!(call_thunk(&mem, SlotId(2)), 20, "callee B is v1 (20)");
 
     // Transactional multi-function hot-patch (`together: true`) swapping A -> 100 and B -> 200!
     wire.clear();
@@ -504,9 +534,9 @@ fn transactional_together_gate_retreats_opt_inliner_and_pins_retired_pages() {
     mode.sent();
 
     // Both callees now execute v2 AND the opt caller that inlined A retreated to its fast body (1)!
-    assert_eq!(call_thunk(mem.thunk(SlotId(1))), 100, "callee A swapped atomically to 100");
-    assert_eq!(call_thunk(mem.thunk(SlotId(2))), 200, "callee B swapped atomically to 200");
-    assert_eq!(call_thunk(mem.thunk(SlotId(0))), 1, "opt caller that inlined A retreated to fast body (1)");
+    assert_eq!(call_thunk(&mem, SlotId(1)), 100, "callee A swapped atomically to 100");
+    assert_eq!(call_thunk(&mem, SlotId(2)), 200, "callee B swapped atomically to 200");
+    assert_eq!(call_thunk(&mem, SlotId(0)), 1, "opt caller that inlined A retreated to fast body (1)");
     assert_eq!(mode.hot_generation(), 1);
     // 2 old bodies + 1 commit gate pinned in bounded retired ring = 3 entries.
     assert_eq!(mode.retired_code_count(), 3);

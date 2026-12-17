@@ -693,7 +693,7 @@ pub fn encode(s: &Sealed<'_>, out: &mut impl RecordSink) {
     out.extend_from_slice(&r.relro);
     pad8(out, start);
     for t in r.targets.iter() {
-        out.push(space_byte(t.space));
+        out.push(t.space.wire_byte());
         out.extend_from_slice(&[0; 7]);
         out.extend_from_slice(&t.symbol.0);
     }
@@ -806,52 +806,18 @@ fn put_trap(out: &mut impl RecordSink, t: &TrapRow) {
         Held::Stack(offset) => (2, 0, offset),
     };
     put32(out, t.at);
-    out.extend_from_slice(&[trap_kind_byte(t.kind), tag, reg, 0]);
+    out.extend_from_slice(&[t.kind.wire_byte(), tag, reg, 0]);
     let (item, site) = t.site.unwrap_or((0, NO_SITE));
     put32(out, site);
     put32(out, offset);
     out.extend_from_slice(&item.to_le_bytes());
 }
 
-const fn trap_kind_byte(kind: TrapKind) -> u8 {
-    match kind {
-        TrapKind::MatchNoArm => 0,
-        TrapKind::LetElse => 1,
-        TrapKind::NeverValue => 2,
-        TrapKind::AfterDivergingCall => 3,
-        TrapKind::Intrinsic => 4,
-        TrapKind::Discriminant => 5,
-        TrapKind::SliceLength => 6,
-        TrapKind::NoreturnAsm => 7,
-        TrapKind::BodyEnd => 8,
-        TrapKind::AfterPanic => 9,
-    }
-}
-
-/// The trap kind a row's byte names, or `None` for an unknown byte.
-/// This form's own reading of the leaf type's bytes: blaze-code's `bzcode07` reader
-/// has its own until that form is retired.
-fn trap_kind_of(byte: u8) -> Option<TrapKind> {
-    Some(match byte {
-        0 => TrapKind::MatchNoArm,
-        1 => TrapKind::LetElse,
-        2 => TrapKind::NeverValue,
-        3 => TrapKind::AfterDivergingCall,
-        4 => TrapKind::Intrinsic,
-        5 => TrapKind::Discriminant,
-        6 => TrapKind::SliceLength,
-        7 => TrapKind::NoreturnAsm,
-        8 => TrapKind::BodyEnd,
-        9 => TrapKind::AfterPanic,
-        _ => return None,
-    })
-}
-
 /// Whether a trap row's bytes are of the one form [`put_trap`] writes: a known kind and held
 /// tag, the zero byte, the register only under tag 1, the offset only under tag 2, the item 0
 /// where the site is none. `Err` is the first wrong byte, for [`FormError::Tag`].
 fn check_trap_bytes(b: &[u8]) -> Result<(), u8> {
-    if trap_kind_of(b[4]).is_none() {
+    if TrapKind::from_wire_byte(b[4]).is_none() {
         return Err(b[4]);
     }
     let (tag, reg, zero) = (b[5], b[6], b[7]);
@@ -872,7 +838,7 @@ fn check_trap_bytes(b: &[u8]) -> Result<(), u8> {
 
 /// A trap row's bytes as the row (its subject `None`: the view adds it).
 fn trap_of_bytes(b: &[u8]) -> TrapRow {
-    let Some(kind) = trap_kind_of(b[4]) else {
+    let Some(kind) = TrapKind::from_wire_byte(b[4]) else {
         unreachable!("read checked every trap row's kind byte");
     };
     let held = match b[5] {
@@ -994,21 +960,6 @@ fn kind_of(kind: u8, scale: u8) -> Option<RelocKind> {
     (scale == 0).then_some(kind)
 }
 
-fn space_of(byte: u8) -> Option<Space> {
-    Space::from_byte(byte)
-}
-
-const fn space_byte(space: Space) -> u8 {
-    match space {
-        Space::Func => 0,
-        Space::Static => 1,
-        Space::Vtable => 2,
-        Space::Tls => 3,
-        Space::Outside => 4,
-        Space::WeakOutside => 5,
-    }
-}
-
 const fn position_part_byte(part: PositionPart) -> u8 {
     match part {
         PositionPart::Code => 0,
@@ -1097,6 +1048,22 @@ mod verified_tests {
     fn fixture() -> RecordBytes<'static> {
         let alloc = blaze_own::testing::heap().alloc();
         encoded(&seal(every(alloc)).unwrap(), alloc)
+    }
+
+    #[test]
+    fn target_and_trap_rows_use_canonical_wire_tags() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let sealed = seal(every(alloc)).unwrap();
+        let bytes = encoded(&sealed, alloc);
+        let view = read(bytes.as_slice()).unwrap();
+        for (i, target) in sealed.record().targets.iter().enumerate() {
+            assert_eq!(view.row_of(TARGETS, i)[0], target.space.wire_byte());
+            assert_eq!(view.target(i).space, target.space);
+        }
+        for (i, trap) in sealed.record().traps.iter().enumerate() {
+            assert_eq!(view.row_of(super::TRAPS, i)[4], trap.kind.wire_byte());
+            assert_eq!(view.trap(i).kind, trap.kind);
+        }
     }
 
     #[test]
@@ -1327,7 +1294,7 @@ fn validate_rows(view: &RecordView<'_>) -> Result<(), FormError> {
     }
     for row in 0..view.rows_of(TARGETS) {
         let b = view.row_of(TARGETS, row);
-        if space_of(b[0]).is_none() {
+        if Space::from_wire_byte(b[0]).is_none() {
             return Err(tag(TARGETS, row, b[0]));
         }
         zeros(TARGETS, row, &b[1..8])?;
@@ -1442,7 +1409,7 @@ impl<'b> RecordView<'b> {
 
     pub fn target(&self, i: usize) -> Target {
         let b = self.row_of(TARGETS, i);
-        let Some(space) = space_of(b[0]) else {
+        let Some(space) = Space::from_wire_byte(b[0]) else {
             unreachable!("read checked every target's space byte");
         };
         Target { space, symbol: Symbol(bytes32(b, 8)) }

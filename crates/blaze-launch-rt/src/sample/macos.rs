@@ -2,8 +2,8 @@
 //! program thread in turn with `thread_suspend`, reads its native registers with
 //! `thread_get_state`, captures one entry ([`super::capture`]: the frame
 //! record's return address only inside the thread's stack bounds, the code word only inside placed
-//! code), pushes it into the one [`Ring`] (the control thread is its only producer), and resumes
-//! the thread with `thread_resume`. No signal reaches the program, so no sleep or poll of its own
+//! code), resumes the thread with `thread_resume`, then pushes into the one [`Ring`] (the control
+//! thread is its only producer). No signal reaches the program, so no sleep or poll of its own
 //! is interrupted (JavaScriptCore's sampler works the same way).
 //!
 //! BETWEEN THE SUSPEND AND THE RESUME nothing takes a lock, allocates, returns early or can panic:
@@ -53,6 +53,8 @@ const STATE_FLAVOR: c_int = 4; // x86_THREAD_STATE64
 type State = [u64; 21];
 const STATE_COUNT: u32 = (size_of::<State>() / size_of::<u32>()) as u32;
 
+// SAFETY: these Darwin Mach declarations use 32-bit port names, counts
+// and return codes, and 64-bit mach_vm_address_t and mach_vm_size_t.
 unsafe extern "C" {
     /// `<mach/mach_init.h>`: the calling thread's port, with one more user reference the caller
     /// owns. A trap: it allocates nothing in the process.
@@ -74,8 +76,9 @@ unsafe extern "C" {
 pub(crate) fn read_word<const N: usize>(at: u64) -> Option<[u8; N]> {
     let mut word = [0; N];
     let mut copied = 0;
-    // SAFETY: the kernel validates the source. The local buffer has N bytes,
-    // and both output pointers remain live for the synchronous call.
+    // SAFETY: mach_task_self supplies a borrowed right. Mach validates the
+    // source address and copies at most N bytes into the exclusive local
+    // array. Both it and the aligned size output live until the trap returns.
     let status = unsafe {
         mach_vm_read_overwrite(mach_task_self(), at, N as u64, word.as_mut_ptr() as u64, &mut copied)
     };
@@ -104,6 +107,9 @@ const LIVE: u32 = 2;
 const GONE: u32 = 3;
 const PINNED: u32 = 4;
 
+// Tickets can outlive a table, including reuse of its allocation's address.
+static NEXT_TABLE: AtomicU64 = AtomicU64::new(1);
+
 struct Slot {
     phase: AtomicU32,
     /// The thread's port, holding one user reference until reaped.
@@ -116,6 +122,7 @@ struct Slot {
 
 /// The program threads the control thread samples: a fixed table, allocated once.
 pub struct Threads<A: Allocator> {
+    id: u64,
     slots: super::Slots<Slot, A>,
     cursor: AtomicUsize,
 }
@@ -123,7 +130,20 @@ pub struct Threads<A: Allocator> {
 /// A registered thread's place in the table, given back by [`Threads::end`].
 #[must_use = "a registered thread ends its registration with `Threads::end`"]
 pub struct Ticket {
+    table: u64,
     slot: usize,
+}
+
+/// Acquire one send right for the caller. MACH_PORT_NULL and MACH_PORT_DEAD
+/// cannot identify a thread or be used for the self-suspension check.
+fn current_port(thread: u32) -> Result<Port, SampleError> {
+    // SAFETY: this no-argument trap names the calling thread. The slot or
+    // control pass takes ownership of the returned user reference.
+    let port = unsafe { mach_thread_self() };
+    if port == 0 || port == Port::MAX {
+        return Err(SampleError::Kernel { call: "mach_thread_self", code: port as i32, thread });
+    }
+    Ok(port)
 }
 
 impl<A: Allocator> Threads<A> {
@@ -141,7 +161,9 @@ impl<A: Allocator> Threads<A> {
                 high: AtomicU64::new(0),
             })
         })?;
-        Ok(Threads { slots, cursor: AtomicUsize::new(0) })
+        let id = NEXT_TABLE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| SampleError::Alloc { what: "sampler table identities", count: 1 })?;
+        Ok(Threads { id, slots, cursor: AtomicUsize::new(0) })
     }
 
     /// Registers the calling thread, the runtime's thread `index`: its port and its stack bounds.
@@ -154,15 +176,13 @@ impl<A: Allocator> Threads<A> {
         }) else {
             return Err(SampleError::Full { capacity: self.slots.len() as u32 });
         };
-        // SAFETY: a trap naming the calling thread. The claimed slot owns
-        // the added user reference until `reap`.
-        let port = unsafe { mach_thread_self() };
+        let port = current_port(index).inspect_err(|_| slot.phase.store(FREE, Ordering::Release))?;
         slot.port.store(port, Ordering::Relaxed);
         slot.index.store(index, Ordering::Relaxed);
         slot.low.store(low as u64, Ordering::Relaxed);
         slot.high.store(high as u64, Ordering::Relaxed);
         slot.phase.store(LIVE, Ordering::Release);
-        Ok(Ticket { slot: at })
+        Ok(Ticket { table: self.id, slot: at })
     }
 
     /// Ends the registration. A sampler using the port takes over cleanup.
@@ -171,7 +191,10 @@ impl<A: Allocator> Threads<A> {
     }
 
     pub(super) fn try_end(&self, ticket: Ticket) -> Result<(), SampleError> {
-        let Some(slot) = self.slots.get(ticket.slot) else { return Ok(()) };
+        if ticket.table != self.id {
+            return Err(SampleError::WrongTable);
+        }
+        let Some(slot) = self.slots.get(ticket.slot) else { return Err(SampleError::WrongTable) };
         if slot.phase.swap(GONE, Ordering::AcqRel) == LIVE {
             self.reap(slot)?;
         }
@@ -202,7 +225,8 @@ impl<A: Allocator> Threads<A> {
         let port = slot.port.load(Ordering::Relaxed);
         let index = slot.index.load(Ordering::Relaxed);
         let task = mach_task_self();
-        // SAFETY: only the last owner reaps, before a new registration may reuse the slot.
+        // SAFETY: the table owns one user reference in this task. Only the
+        // last owner reaps it, before another registration may reuse the slot.
         let given = unsafe { mach_port_deallocate(task, port) };
         slot.phase.store(FREE, Ordering::Release);
         if given != KERN_SUCCESS {
@@ -245,12 +269,11 @@ pub fn run<A: Allocator, R: Allocator, C: Clock>(
     clock: &C,
 ) -> Result<Summary, SampleError> {
     let plan = plan.checked()?;
-    // SAFETY: a trap naming the calling thread; the user reference it adds is given back below on
-    // every path.
-    let me = unsafe { mach_thread_self() };
+    let me = current_port(u32::MAX)?;
     let result = passes(threads, ring, code, plan, clock, me);
     let task = mach_task_self();
-    // SAFETY: gives back the one user reference `mach_thread_self` added above.
+    // SAFETY: gives back the one user reference acquired by current_port
+    // for this task after passes has stopped comparing its name.
     let given = unsafe { mach_port_deallocate(task, me) };
     let summary = result?;
     if given != KERN_SUCCESS {
@@ -316,30 +339,27 @@ const fn gone(code: c_int) -> bool {
 /// drop.
 struct Stopped {
     port: Port,
-    held: bool,
 }
 
 impl Stopped {
-    fn resume(mut self) -> c_int {
-        self.held = false;
+    fn resume(self) -> c_int {
+        let port = self.port;
+        core::mem::forget(self);
         // SAFETY: `port` names the thread this guard suspended (see `sample_one`); one resume for
         // its one suspend.
-        unsafe { thread_resume(self.port) }
+        unsafe { thread_resume(port) }
     }
 }
 
 impl Drop for Stopped {
     fn drop(&mut self) {
-        if self.held {
-            // Only on unwinding (nothing between the suspend and `resume` can panic): the thread is
-            // resumed so the program does not hang; the unwinding panic is the error reported.
-            // SAFETY: as in `resume`.
-            unsafe { thread_resume(self.port) };
-        }
+        // SAFETY: only an outstanding suspension reaches Drop, since
+        // resume consumes the guard. The sampler still pins the port.
+        unsafe { thread_resume(self.port) };
     }
 }
 
-/// One sample of one thread: suspend, read, capture, push, resume.
+/// One sample of one thread: suspend, read, capture, resume, push.
 fn sample_one<R: Allocator>(
     port: Port,
     bounds: Bounds,
@@ -358,29 +378,32 @@ fn sample_one<R: Allocator>(
         return Err(SampleError::Kernel { call: "thread_suspend", code: suspended, thread });
     }
     // From here to the resume: no lock, no allocation, no early return, nothing that can panic.
-    let stopped = Stopped { port, held: true };
+    let stopped = Stopped { port };
     let mut state: State = [0; size_of::<State>() / size_of::<u64>()];
     let mut count = STATE_COUNT;
-    // SAFETY: count is the exact size of the live state buffer in Mach words.
+    // SAFETY: the pinned port is suspended. The architecture's state flavor
+    // writes at most count 32-bit words into our exclusive, 8-aligned buffer.
+    // Count is a separate live in/out word. Both remain valid until return.
     let got = unsafe { thread_get_state(port, STATE_FLAVOR, state.as_mut_ptr().cast::<u32>(), &mut count) };
-    if got == KERN_SUCCESS && count == STATE_COUNT {
+    let entry = if got == KERN_SUCCESS && count == STATE_COUNT {
         #[cfg(target_arch = "aarch64")]
-        let regs = Regs { pc: state[32], lr: state[30], fp: state[29] };
+        let (regs, sp) = (Regs { pc: state[32], lr: state[30], fp: state[29] }, state[31]);
         #[cfg(target_arch = "x86_64")]
-        let regs = Regs { pc: state[16], lr: 0, fp: state[6] };
-        // `capture` reads only checked addresses of the stopped thread's stack and placed code,
-        // and `push` only atomics: neither locks, allocates nor panics.
-        ring.push(capture(regs, bounds, code, thread, &Direct));
-    }
+        let (regs, sp) = (Regs { pc: state[16], lr: 0, fp: state[6] }, state[7]);
+        Some(capture(regs, bounds.active(sp), code, thread, &Direct))
+    } else {
+        None
+    };
     let resumed = stopped.resume();
     if resumed != KERN_SUCCESS && !gone(resumed) {
         return Err(SampleError::Kernel { call: "thread_resume", code: resumed, thread });
     }
-    if got == KERN_SUCCESS {
-        if count != STATE_COUNT {
-            return Err(SampleError::Kernel { call: "thread_get_state word count", code: count as i32, thread });
-        }
+    if let Some(entry) = entry {
+        ring.push(entry);
         return Ok(Sampled::Taken);
+    }
+    if got == KERN_SUCCESS {
+        return Err(SampleError::Kernel { call: "thread_get_state word count", code: count as i32, thread });
     }
     if gone(got) {
         return Ok(Sampled::Ended);

@@ -131,6 +131,8 @@ impl Loaded {
     /// # Safety
     /// Caller guarantees no thread is currently executing inside, unwinding through, or holding
     /// live pointers into any code or data managed by this `Loaded` instance.
+    // SAFETY: consuming self permits one cleanup pass. Caller quiescence keeps
+    // the unwind registry and data unused during that pass.
     pub(crate) unsafe fn release(mut self) {
         for (_, body) in core::mem::take(&mut self.bodies) {
             if let (Some((entry, fde)), true) = (body.frame, body.registered) {
@@ -300,14 +302,86 @@ fn own(name: &str) -> Option<u64> {
     crate::signals::own(name, crate::signals::Path::Launcher)
 }
 
+/// Walk one DWARF call-frame program without borrowing operands from the next
+/// record. Expression blocks are opaque here, but must fit in their entirety.
+fn check_cfi(bytes: &[u8]) -> Result<(), &'static str> {
+    let unsigned = |at: &mut usize| blaze_leb128::read_u64(bytes, at).map_err(|_| "invalid CFI ULEB128");
+    let mut at = 0;
+    while let Some(&op) = bytes.get(at) {
+        at += 1;
+        let width = match op {
+            // nop, remember/restore state, advance_loc and restore
+            0x00 | 0x0a | 0x0b | 0x40..=0x7f | 0xc0..=0xff => 0,
+            #[cfg(target_arch = "aarch64")]
+            0x2c | 0x2d => 0, // negate_ra_state_with_pc, negate_ra_state
+            0x01 => 8, // set_loc uses the entry's absolute pointer encoding
+            0x02 => 1,
+            0x03 => 2,
+            0x04 => 4,
+            0x06..=0x08 | 0x0d | 0x0e | 0x2e | 0x80..=0xbf => {
+                unsigned(&mut at)?;
+                0
+            }
+            0x05 | 0x09 | 0x0c | 0x14 | 0x2f => {
+                unsigned(&mut at)?;
+                unsigned(&mut at)?;
+                0
+            }
+            0x11..=0x13 | 0x15 => {
+                if op != 0x13 {
+                    unsigned(&mut at)?;
+                }
+                blaze_leb128::read_i64(bytes, &mut at).map_err(|_| "invalid CFI SLEB128")?;
+                0
+            }
+            0x0f | 0x10 | 0x16 => {
+                if op != 0x0f {
+                    unsigned(&mut at)?;
+                }
+                usize::try_from(unsigned(&mut at)?).map_err(|_| "CFI expression length overflow")?
+            }
+            _ => return Err("unknown CFI opcode"),
+        };
+        if width > bytes.len() - at {
+            return Err("truncated CFI operand");
+        }
+        at += width;
+    }
+    Ok(())
+}
+
 /// Image decoding bounds the FDE header only. Before handing a rebased entry to
 /// the system unwinder, check the extent and links written by frame::write_entry.
-fn image_frame(data: &[u8], entry: usize, fde: usize, start: u64, len: u64) -> Option<()> {
+fn image_frame(data: &[u8], entry: usize, fde: usize, start: u64, len: u64) -> Option<&[u8]> {
     let bytes = data.get(entry..)?;
     let word = |bytes: &[u8]| Some(u32::from_le_bytes(*bytes.first_chunk::<4>()?) as usize);
     if entry % 8 != 0 || fde % 8 != 0 || fde < 24 || word(bytes)?.checked_add(4)? != fde
         || word(bytes.get(4..)?)? != 0
     {
+        return None;
+    }
+    // Native unwinders scan the augmentation string and LEB fields without
+    // a slice bound. Accept only the two absolute-pointer layouts we emit.
+    let cie = bytes.get(8..fde)?;
+    let (header, personality) = if let Some(rest) = cie.strip_prefix(b"\x01zPLR\0") {
+        (rest, true)
+    } else {
+        (cie.strip_prefix(b"\x01zR\0")?, false)
+    };
+    let mut at = 0;
+    if blaze_leb128::read_u32(header, &mut at).is_err() || blaze_leb128::read_i32(header, &mut at).is_err() {
+        return None;
+    }
+    let aug = header.get(at + 1..)?; // one return register byte
+    let initial = if personality {
+        if !aug.starts_with(&[11, 0]) || aug.get(10..12)? != [0, 0] {
+            return None;
+        }
+        aug.get(12..)?
+    } else {
+        aug.strip_prefix(&[1, 0])?
+    };
+    if check_cfi(initial).is_err() {
         return None;
     }
     let record = bytes.get(fde..)?;
@@ -322,7 +396,11 @@ fn image_frame(data: &[u8], entry: usize, fde: usize, start: u64, len: u64) -> O
     if span == 0 || span > len || start.checked_add(span).is_none() {
         return None;
     }
-    Some(())
+    let aug_len = if personality { 8 } else { 0 };
+    if record[24] != aug_len || check_cfi(record.get(25 + usize::from(aug_len)..end)?).is_err() {
+        return None;
+    }
+    bytes.get(..fde.checked_add(end)?.checked_add(4)?)
 }
 
 impl Records for Loaded {
@@ -373,7 +451,9 @@ impl Records for Loaded {
                     // address; the copy they are in lives as long as the process.
                     // alloc: one `Var` a thread-local static, leaked: threads read it for
                     // as long as the process runs.
-                    let var = Box::leak(Box::new(tls::Var {
+                    // Keep writable provenance through the second pass. Coercing a
+                    // leaked &mut directly to *const can introduce a shared reborrow.
+                    let var = Box::into_raw(Box::new(tls::Var {
                         index: *thread_locals,
                         size,
                         align,
@@ -407,8 +487,10 @@ impl Records for Loaded {
                     // SAFETY: `var` is the `Var` leaked above for this static and not yet
                     // handed to any code (its record's binds come after this message), so
                     // this thread alone has it; it is written here once.
-                    let var = unsafe { &mut *var.cast_mut() };
-                    (var.init, var.init_len) = (init.as_ptr(), init.len());
+                    unsafe {
+                        (*var.cast_mut()).init = init.as_ptr();
+                        (*var.cast_mut()).init_len = init.len();
+                    }
                 }
                 Static::Tls(_) => {}
             }
@@ -438,6 +520,12 @@ impl Records for Loaded {
             return Err(format!("`{}` entry at {:#x} requires alignment {align}", record.name, at.at));
         }
         let pool = place::pool(&record, KEPT).map_err(|why| format!("`{}`: {why}", record.name))?;
+        if pool.len > record.size.next_multiple_of(8) && at.at % 8 != 0 {
+            return Err(format!("`{}`: unaligned word pool at code base {:#x}", record.name, at.at));
+        }
+        if at.at.checked_add(pool.len).is_none() || bodies.contains_key(&at.at) {
+            return Err(format!("`{}`: overflowing or duplicate body at {:#x}", record.name, at.at));
+        }
         if pool.len != bind.len {
             // alloc: an error
             return Err(format!(
@@ -452,6 +540,10 @@ impl Records for Loaded {
         let frame = match &record.unwind {
             None => None,
             Some(entry) => {
+                // Check the original streams before frame padding can complete
+                // an otherwise truncated last operand.
+                check_cfi(entry.cie).map_err(|why| format!("`{}`: CIE: {why}", record.name))?;
+                check_cfi(entry.fde).map_err(|why| format!("`{}`: FDE: {why}", record.name))?;
                 let address = |bound: &Bound| match bound {
                     Bound::Function { thunk, .. } => Some(*thunk),
                     Bound::At(_) | Bound::Tls { .. } => None,
@@ -476,16 +568,18 @@ impl Records for Loaded {
         Ok(())
     }
 
-    fn placed(&mut self, at: u64, _len: u64) -> Result<(), String> {
+    fn placed(&mut self, at: u64, len: u64) -> Result<(), String> {
         let Some(body) = self.bodies.get_mut(&at) else {
             // alloc: an error
             return Err(format!("the code at {at:#x} was placed and no record was asked for it"));
         };
+        if body.len != len {
+            return Err(format!("body at {at:#x} needs {} bytes, placed {len}", body.len));
+        }
         if let (Some((entry, fde)), false) = (body.frame, body.registered) {
-            // SAFETY: the entry's bytes are in the data mapping, which is never unmapped
-            // and whose ranges are written once (`code` wrote these and nothing names them
-            // but this); the function it describes was just written at the address it
-            // says (`Driver::fill` calls this right after the write).
+            // SAFETY: code and image reserve private aligned entries, retained
+            // through deregistration. Driver places the matching trusted guest
+            // body before publication. The flag prevents duplicate registration.
             unsafe { unwind::register(entry, fde) };
             body.registered = true;
         }
@@ -544,16 +638,15 @@ impl Records for Loaded {
             else {
                 return Err("a thread-local of the image is past the address space".to_owned()); // alloc: an error
             };
-            // The initial bytes are the image's, in the data mapping: written below, before
-            // any code that names the static is where a thread can run it, never written
-            // again and never unmapped.
-            let init = match init_len {
-                0 => core::ptr::NonNull::<u8>::dangling().as_ptr().cast_const(),
-                _ => (base + var.init as usize) as *const u8,
-            };
+            if init_len > size || core::alloc::Layout::from_size_align(size.max(1), align).is_err()
+                || var.init.checked_add(var.init_len).is_none_or(|end| end > image.data.len() as u64)
+            {
+                return Err("invalid image thread-local layout or initializer range".to_owned());
+            }
+            let init = core::ptr::NonNull::<u8>::dangling().as_ptr().cast_const();
             // alloc: one `Var` a thread-local static, leaked: threads read it for as long
             // as the process runs.
-            let var = Box::leak(Box::new(tls::Var { index: *thread_locals, size, align, init, init_len }));
+            let var = Box::into_raw(Box::new(tls::Var { index: *thread_locals, size, align, init, init_len }));
             *thread_locals += 1;
             vars.push(var);
         }
@@ -564,27 +657,54 @@ impl Records for Loaded {
         let tls_thunk = 0;
         let bases = Bases { code: place.words, data: base as u64, outside: &outside, tls_thunk, tls: &args };
         image.rebase(&bases).map_err(|why| why.to_string())?;
+        // Copy after relocation, before publication. A public Image may place
+        // mutable guest statics over the same bytes as a TLS initializer.
+        for (&var, source) in vars.iter().zip(&image.tls) {
+            if source.init_len != 0 {
+                let begin = source.init as usize;
+                let bytes = &image.data[begin..begin + source.init_len as usize];
+                let init: &'static [u8] = Box::leak(Box::from(bytes));
+                // SAFETY: each pointer comes from a distinct Box::into_raw above.
+                // Only its address has been embedded, and no guest can use it yet.
+                unsafe { (*var.cast_mut()).init = init.as_ptr() };
+            }
+        }
         data.fill(base, &image.data).map_err(|why| format!("the image's data: {why}"))?;
         for (number, of) in image.statics.iter().enumerate() {
             if let Some(of) = of {
                 let number = u32::try_from(number).map_err(|_| "image static number exceeds 32 bits")?;
                 statics.insert(number, match of {
-                    StaticAt::Data(at) => Static::At(base as u64 + at),
-                    StaticAt::Tls(var) => Static::Tls(vars[*var as usize]),
+                    StaticAt::Data(at) if *at < image.data.len() as u64 => Static::At(base as u64 + at),
+                    StaticAt::Data(at) => return Err(format!("image static {number} outside data at {at:#x}")),
+                    StaticAt::Tls(var) => Static::Tls(*vars.get(*var as usize)
+                        .ok_or_else(|| format!("image static {number} names missing TLS descriptor {var}"))?),
                 });
             }
         }
         for (id, at) in &image.datums {
+            if *at >= image.data.len() as u64 {
+                return Err(format!("image datum {} outside data at {at:#x}", short(id)));
+            }
             placed.insert(*id, base as u64 + at);
         }
         for body in &image.bodies {
             let at = area.checked_add(body.at)
                 .ok_or_else(|| format!("`{}`: image body address overflows", body.name))?;
+            if body.len == 0 || body.at.checked_add(body.len).is_none_or(|end| end > image.area.len() as u64)
+                || at.checked_add(body.len).is_none() || bodies.contains_key(&at)
+            {
+                return Err(format!("`{}`: invalid or duplicate image body at {at:#x}", body.name));
+            }
             let frame = match body.frame {
                 Some((entry, fde)) => {
-                    image_frame(&image.data, entry as usize, fde as usize, at, body.len)
+                    let frame = image_frame(&image.data, entry as usize, fde as usize, at, body.len)
                         .ok_or_else(|| format!("`{}`: invalid unwind entry at {entry:#x} in the image", body.name))?;
-                    Some((base + entry as usize, fde as usize))
+                    // All addresses in this format are absolute. Keep a private
+                    // copy so an overlapping writable static cannot mutate CFI.
+                    let address = data.reserve(frame.len(), 8)
+                        .and_then(|address| data.fill(address, frame).map(|()| address))
+                        .map_err(|why| format!("`{}`: copying image unwind entry: {why}", body.name))?;
+                    Some((address, fde as usize))
                 }
                 None => None,
             };
@@ -691,6 +811,23 @@ mod tests {
     }
 
     #[test]
+    fn cfi_operands_must_fit_their_own_program() {
+        let instructions: &[&[u8]] = &[
+            &[1, 1, 2, 3, 4, 5, 6, 7, 8], &[2, 1], &[3, 1, 2], &[4, 1, 2, 3, 4],
+            &[0x80, 0x80, 1], &[0x0c, 7, 0x80, 1], &[0x11, 6, 0x80, 0x7f],
+            &[0x13, 0x7f], &[0x0f, 1, 0x50], &[0x10, 6, 2, 0x76, 0], &[0x16, 6, 1, 0x50],
+        ];
+        for &instruction in instructions {
+            assert_eq!(check_cfi(instruction), Ok(()));
+            for cut in 1..instruction.len() {
+                assert!(check_cfi(&instruction[..cut]).is_err());
+            }
+        }
+        assert!(check_cfi(&[0x10, 6, 0x80]).is_err());
+        assert!(check_cfi(&[0x0c, 7, 8, 0x41, 0x86, 2, 0x2e, 0, 0xc6, 0]).is_ok());
+    }
+
+    #[test]
     fn image_frames_require_complete_linked_entries_and_a_terminator() {
         let rows = blaze_launch::record::Unwind {
             code_align: 1, data_align: -8, return_address: 16,
@@ -698,7 +835,21 @@ mod tests {
         };
         let mut data = Vec::new();
         let fde = unwind::entry(&rows, 64, 4, None, None, &mut data).expect("entry");
-        assert_eq!(image_frame(&data, 0, fde, 64, 8), Some(()));
+        assert_eq!(image_frame(&data, 0, fde, 64, 8), Some(data.as_slice()));
+        // Neither the FDE header nor the zero terminator can supply an operand.
+        for last in [fde - 1, data.len() - 5] {
+            for opcode in [1, 2, 3, 4, 0x0c, 0x0f, 0x10, 0x13, 0x80] {
+                data[last] = opcode;
+                assert_eq!(image_frame(&data, 0, fde, 64, 8), None);
+            }
+            data[last] = 0;
+        }
+        for index in [11, fde + 24] {
+            let saved = data[index];
+            data[index] = 0x80;
+            assert_eq!(image_frame(&data, 0, fde, 64, 8), None);
+            data[index] = saved;
+        }
         for end in 0..data.len() {
             assert_eq!(image_frame(&data[..end], 0, fde, 64, 8), None);
         }
@@ -718,6 +869,8 @@ mod tests {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     fn loaded_outside_resolves_glibc_nonshared_symbols() {
+        // SAFETY: these glibc declarations use C callbacks, nullable for the
+        // three atfork hooks. The test only takes the function addresses.
         unsafe extern "C" {
             fn pthread_atfork(
                 prepare: Option<unsafe extern "C" fn()>,

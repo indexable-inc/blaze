@@ -63,15 +63,16 @@ pub enum InProcessExit {
 
 /// Safe entry-form handoff for [`run_in_process`].
 ///
-/// Keeps `unsafe { HostTableAt::new(...) }` inside `blaze-launch-rt` so `#![deny(unsafe_code)]`
-/// callers (such as `blaze-cli`) can launch `Unit`, `CMain`, and `Hosted` programs safely.
+/// The launcher must pair each trusted entry with its matching ABI. This crate
+/// erases the hosted table type to avoid a dependency on bstd.
 pub enum InProcessHanded<F> {
     /// `fn main()` (unit entry, exit status 0).
     Unit,
     /// `extern "C-unwind" fn(argc, argv) -> i32` receiving explicit guest arguments.
     CMain,
-    /// Hosted bstd entry: `make` runs on the guest thread right before entering the program and
-    /// returns `(owner, table)` pinned on that thread's stack until guest execution finishes.
+    /// For bstd's hosted entry, `make` runs on the guest thread and must return
+    /// a stable owner of the host (the CLI uses `Box<Hosting>`) and that host's
+    /// `bstd::wire::HostTable`. Moving the pair must preserve the table's pointers.
     Hosted(F),
 }
 
@@ -555,8 +556,10 @@ where
             handed: InProcessHanded<F>,
             argv: *const *const c_char,
         }
-        // SAFETY: `argv` points to process-lifetime `KEPT` memory and `F: Send`; the enclosing
-        // `thread::scope` joins the entry thread before returning.
+        // SAFETY: the only construction below transfers F: Send and either a null
+        // sentinel for native setup or build_guest_args' retained array and strings.
+        // The spawning thread never accesses them again. Darwin publishes the
+        // same addresses to guest accessors before entry.
         unsafe impl<F: Send> Send for SendEntry<F> {}
 
         let shared_ref = &shared;
@@ -590,8 +593,10 @@ where
                     let (owner, table) = make().map_err(|what| RunModeError::Thread { what })?;
                     host_owner = Some(owner);
                     let table_ref = host_table.insert(table);
-                    // SAFETY: `host_owner` and `host_table` stay pinned on this stack frame and
-                    // are never moved or dropped until `call_entry_with` returns.
+                    // SAFETY: the trusted Hosted factory supplies the matching bstd
+                    // table and stable host. Both locals remain in place through
+                    // call_entry_with. bstd's guest::Entered clears the thread's Run
+                    // on return or unwind, before either local is dropped.
                     let at = unsafe { HostTableAt::new(core::ptr::NonNull::from(table_ref).cast()) };
                     Handed::Hosted(at)
                 }

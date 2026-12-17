@@ -23,11 +23,37 @@ use crate::{Config, Driver, EditError, Error, Place, Records, Shared, arch};
 const PATIENCE: Duration = Duration::from_secs(30);
 
 #[test]
+fn registration_keeps_slot_words_readable_after_runtime_drop() {
+    let mut opts = crate::EmbedOpts::new(blaze_own::testing::heap().shared());
+    opts.slots = 1;
+    opts.area_bytes = sys::page().expect("system page size") as u64;
+    let runtime = crate::EmbeddedRuntime::empty(opts).expect("empty runtime");
+    let registration = runtime.register_thread();
+    drop(runtime);
+    let reader = registration.begin();
+    assert_eq!(reader.shared().target(Slot(0)), Some(0));
+}
+
+#[test]
 fn mapping_includes_table_even_when_area_alone_fits_u64() {
     let page = sys::page().expect("system page size") as u64;
     let area = u64::MAX & !(page - 1);
     let config = Config { slots: 1, area };
     let result = Driver::new_in(config, blaze_own::testing::heap().shared());
+    assert!(matches!(result, Err(Error::Reach(_))));
+}
+
+#[test]
+fn explicit_layout_rejects_slots_overlapping_stub_writes() {
+    let page = sys::page().expect("system page size");
+    let layout = crate::drive::DriverLayout {
+        slots: 3,
+        stubs: 16,
+        thunks: 128,
+        area: page,
+        area_len: page as u64,
+    };
+    let result = Driver::new_with_layout(layout, blaze_own::testing::heap().shared());
     assert!(matches!(result, Err(Error::Reach(_))));
 }
 
@@ -64,11 +90,13 @@ fn returns(n: u16) -> Vec<u8> {
 
 /// Calls the function at `at`.
 fn call_at(at: usize) -> u32 {
+    assert_ne!(at, 0, "null test entry point");
+    let entry = core::ptr::with_exposed_provenance::<()>(at);
     // SAFETY: every caller passes the address of code this file placed, or of a stub or a
     // gate entry that leads to such code: a function `extern "C" fn() -> u32`, in a mapping
     // that is never unmapped (`sys::Code`), whose body the driver gives back to the system
     // only once no thread can be in it (what these tests are about).
-    let function: extern "C" fn() -> u32 = unsafe { core::mem::transmute(at) };
+    let function: extern "C" fn() -> u32 = unsafe { core::mem::transmute(entry) };
     function()
 }
 

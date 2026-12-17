@@ -119,6 +119,10 @@ const _: () = {
 
 // ---- C-library GOT/PLT forwarding targets ----
 
+// SAFETY: These declarations bind the host libc ABI. Callers must supply the
+// target's struct layouts, valid buffers and C strings, and the promoted mode
+// argument when open flags require it. Registered callbacks must remain callable
+// with their associated context for the full registration and all in-flight calls.
 unsafe extern "C" {
     // -- Heap allocators (`bind.rs` traced allocators, `bin_remap.rs` `MallocBuf`) --
     pub fn malloc(size: usize) -> *mut c_void;

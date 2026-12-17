@@ -486,6 +486,8 @@ impl<'r> Writer<'r> {
     /// so it requires explicit removal or process-lifetime storage. Before either teardown,
     /// finish all execution and stack walks through the code. The finder pins the table
     /// only until it returns, while libunwind may still be consuming the returned bytes.
+    // SAFETY: The caller supplies complete, aligned, addressable frame bytes
+    // with exposed provenance, valid for the registration lifetime above.
     pub unsafe fn add(&mut self, span: Span) -> Result<(), RegError> {
         self.add_table(span)?;
         // SAFETY: the caller's contract, passed on.
@@ -499,6 +501,7 @@ impl<'r> Writer<'r> {
     /// # Safety
     ///
     /// No thread executes or walks the record, including after this call.
+    // SAFETY: The caller must quiesce all executions and stack walks before removal.
     pub unsafe fn remove(&mut self, code_lo: u64) -> Result<Span, RegError> {
         let span = self.remove_table(code_lo)?;
         // SAFETY: the span was in the registry, so `add` registered it, once; no thread is in
@@ -514,6 +517,7 @@ impl<'r> Writer<'r> {
 ///
 /// As [`Writer::add`].
 #[cfg(target_os = "linux")]
+// SAFETY: Writer::add requires an unregistered, live, zero-terminated entry.
 unsafe fn os_add(span: Span) {
     // SAFETY: the caller's contract: an ended run of entries at `eh_at` that outlives its
     // registration (crate::unwind::register's own contract; on Linux its `fde` is unused).
@@ -521,6 +525,7 @@ unsafe fn os_add(span: Span) {
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
+// SAFETY: Same lifetime contract as Writer::add across all platform hooks.
 unsafe fn os_add(_span: Span) {}
 
 /// Linux: the entry taken back from libgcc. macOS: libunwind's cached FDE rows of the record
@@ -530,20 +535,23 @@ unsafe fn os_add(_span: Span) {}
 ///
 /// `span` was registered by [`os_add`], once, and no thread is in its code.
 #[cfg(target_os = "linux")]
+// SAFETY: The caller owns a live registration with no outstanding walks.
 unsafe fn os_remove(span: Span) {
     // SAFETY: the caller's contract (crate::unwind::deregister's own).
     unsafe { crate::unwind::deregister(span.eh_at as usize, 0) }
 }
 
 #[cfg(target_os = "macos")]
+// SAFETY: No outstanding walk may use or recache this image's FDE.
 unsafe fn os_remove(span: Span) {
     // SAFETY: `__deregister_frame(p)` only drops libunwind's cached FDE rows whose image base
     // is `p` (LLVM libunwind: `__unw_remove_dynamic_fde`, "remove all with that mh"); it reads
     // nothing at `p`. `p` is the `dso_base` the finder gave for this span.
-    unsafe { macos::__deregister_frame(span.code_lo as *const u8) }
+    unsafe { macos::__deregister_frame(core::ptr::with_exposed_provenance(span.code_lo as usize)) }
 }
 
 #[cfg(target_os = "windows")]
+// SAFETY: Same quiescence requirement as Writer::remove across platforms.
 unsafe fn os_remove(_span: Span) {}
 
 /// After unlinking, reclamation cannot time out and free memory under a reader.
@@ -569,6 +577,7 @@ mod active {
 
     /// # Safety
     /// Attach once, keeping the registry alive and immovable until detach returns.
+    // SAFETY: HEAD borrows this unique list node through the final epoch drain.
     pub(super) unsafe fn attach(registry: &Registry) {
         let _edit = EDIT.lock();
         registry.next.store(HEAD.load(SeqCst), SeqCst);
@@ -647,6 +656,7 @@ mod macos {
     pub const FINDER_SYMBOL: &str = "__unw_add_find_dynamic_unwind_sections";
     const FINDER_C: &core::ffi::CStr = c"__unw_add_find_dynamic_unwind_sections";
 
+    // SAFETY: Apple's libunwind takes the cache key as a single pointer.
     unsafe extern "C" {
         pub(super) fn __deregister_frame(entry: *const u8);
     }
@@ -697,6 +707,8 @@ mod macos {
     /// The finder libunwind calls during a throw (or a backtrace) for a pc no image holds: the
     /// record's `.eh_frame` part, its first code byte as the image base. Allocates nothing,
     /// takes no lock, cannot panic (a `find` of slices and atomics).
+    // SAFETY: A non-null info must exclusively designate one writable,
+    // aligned unw_dynamic_unwind_sections for the duration of the callback.
     unsafe extern "C" fn find(addr: usize, info: *mut DynamicSections) -> c_int {
         if info.is_null() {
             return 0;

@@ -621,16 +621,17 @@ impl GlobalJitCodeTable {
             if len == 0 {
                 continue;
             }
-            let base = storage.lanes[lane][..len]
-                .as_ptr()
-                .cast::<JitCodeEntry>();
-            // SAFETY: `UnsafeCell<JitCodeEntry>` is `#[repr(transparent)]` over `JitCodeEntry`,
-            // `base` carries provenance over all `len` elements of `lanes[lane][..len]`, and
-            // slots `0..len` were fully written before `lane_lens[lane]` Release-published them
-            // and are never written again.
-            let slice = unsafe { core::slice::from_raw_parts(base, len) };
-            if let Some(found) = binary_search_sorted(slice, pc) {
-                return Some(*found);
+            let published = &storage.lanes[lane][..len];
+            let end = published.partition_point(|slot| {
+                // SAFETY: the acquired length covers only initialized, immutable entries.
+                unsafe { (*slot.get()).pc_start <= pc }
+            });
+            if let Some(slot) = published[..end].last() {
+                // SAFETY: this slot is in the same immutable published prefix.
+                let entry = unsafe { &*slot.get() };
+                if entry.contains(pc) {
+                    return Some(*entry);
+                }
             }
         }
         None

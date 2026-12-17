@@ -384,7 +384,7 @@ pub fn bind<N: Natives>(natives: Option<&mut N>, record: RecordId, symbol: CodeS
 /// reads through it too).
 pub fn record_path(folder: &[u8], id: RecordId, out: &mut [u8; PATH_MOST]) -> Result<usize, RunModeError> {
     let len = folder.len() + 1 + 64;
-    if len + 1 > PATH_MOST {
+    if len + 1 > PATH_MOST || folder.contains(&0) {
         return Err(RunModeError::StorePath { len: len + 1 });
     }
     out[..folder.len()].copy_from_slice(folder);
@@ -426,6 +426,12 @@ pub struct DlNatives {
     /// Load base address (`dli_fbase`) of the opened native image, matching its `__dso_handle`
     /// (`Synthetic::DsoHandle`, ELF/Mach-O header at offset 0).
     base: Option<u64>,
+    // Pin the exact export used to determine the base, even for resolver symbols.
+    descriptor_at: *const Descriptor,
+    // The real driver only accepts addresses from this image. A packed cell is
+    // authorized by the immediately preceding row read, never by a caller's u64.
+    layout: Option<Descriptor>,
+    pointer_cell: Option<u64>,
     /// Set by [`DlNatives::open_record`] / [`DlNatives::open_path`] / [`DlNatives::open_memfd`]
     /// when the initial thread pre-opened the image so `DT_NEEDED` constructors ran on the initial
     /// thread before `main`.
@@ -440,10 +446,10 @@ unsafe impl Send for DlNatives {}
 
 impl DlNatives {
     /// `folder` is the store's folder, without a trailing `/`; refused when a record's path
-    /// under it would not fit [`PATH_MOST`].
+    /// under it would not fit [`PATH_MOST`] or an interior NUL would truncate it.
     pub fn new(folder: &[u8]) -> Result<DlNatives, RunModeError> {
         let len = folder.len() + 1 + 64 + 1;
-        if len > PATH_MOST {
+        if len > PATH_MOST || folder.contains(&0) {
             return Err(RunModeError::StorePath { len });
         }
         let mut copy = [0u8; PATH_MOST];
@@ -459,6 +465,9 @@ impl DlNatives {
             #[cfg(target_os = "linux")]
             memfd_len: 0,
             base: None,
+            descriptor_at: core::ptr::null(),
+            layout: None,
+            pointer_cell: None,
             opened: None,
             said: [0; SAID_MOST],
             said_len: 0,
@@ -478,6 +487,9 @@ impl DlNatives {
             #[cfg(target_os = "linux")]
             memfd_len: 0,
             base: None,
+            descriptor_at: core::ptr::null(),
+            layout: None,
+            pointer_cell: None,
             opened: None,
             said: [0; SAID_MOST],
             said_len: 0,
@@ -708,7 +720,8 @@ impl DlNatives {
             if info.dli_fbase.is_null() {
                 return Err(NativeError::NoDescriptor { record });
             }
-            let base = info.dli_fbase as u64;
+            self.descriptor_at = descriptor.cast();
+            let base = info.dli_fbase.expose_provenance() as u64;
             self.base = Some(base);
             Ok(base)
         }
@@ -719,11 +732,12 @@ impl DlNatives {
             let descriptor = unsafe {
                 blaze_sys::windows::system::GetProcAddress(handle, DESCRIPTOR_NAME.as_ptr().cast::<u8>())
             };
-            if descriptor.is_none() {
+            let Some(export) = descriptor else {
                 return Err(NativeError::NoDescriptor { record });
-            }
-            // On Windows, `HMODULE` IS the mapped PE image base address.
-            let base = u64::try_from(handle.addr()).map_err(|_| NativeError::NoDescriptor { record })?;
+            };
+            self.descriptor_at = (export as *const ()).cast();
+            // On Windows, HMODULE is the mapped PE image base address.
+            let base = u64::try_from(handle.expose_provenance()).map_err(|_| NativeError::NoDescriptor { record })?;
             self.base = Some(base);
             Ok(base)
         }
@@ -776,44 +790,55 @@ impl Natives for DlNatives {
         if self.handle.is_null() {
             return Err(NativeError::Open { record });
         }
-        #[cfg(unix)]
-        let at: *const Descriptor = {
-            // SAFETY: a lookup on the live handle by a NUL-terminated name.
-            let ptr = unsafe { dyld::dlsym(self.handle, DESCRIPTOR_NAME.as_ptr()) };
-            if ptr.is_null() {
-                return Err(NativeError::NoDescriptor { record });
-            }
-            ptr.cast::<Descriptor>()
-        };
-        #[cfg(target_os = "windows")]
-        let at: *const Descriptor = {
-            // SAFETY: `self.handle` is a live `HMODULE` and `DESCRIPTOR_NAME` is NUL-terminated.
-            let Some(proc_fn) = (unsafe {
-                blaze_sys::windows::system::GetProcAddress(self.handle, DESCRIPTOR_NAME.as_ptr().cast::<u8>())
-            }) else {
-                return Err(NativeError::NoDescriptor { record });
-            };
-            (proc_fn as *const ()).cast::<Descriptor>()
-        };
-        // SAFETY: the exported `__blaze_native_v1` is the first DESCRIPTOR_LEN bytes of the
-        // image's `__data` (W3 layout: the descriptor starts Data, 8-aligned), mapped readable
-        // for the image's life. Read unaligned all the same: the reader does not trust the
-        // writer's alignment.
-        Ok(unsafe { at.read_unaligned() })
+        let at = self.descriptor_at;
+        if at.is_null() {
+            return Err(NativeError::NoDescriptor { record });
+        }
+        if let Some(layout) = self.layout {
+            return Ok(layout);
+        }
+        // SAFETY: the retained image exports at least the four-byte format tag.
+        // Older records can be shorter than BNL2. Never read their missing tail.
+        let tag = unsafe { at.cast::<u32>().read_unaligned() };
+        if tag == MAGIC_BNL1 {
+            return Err(NativeError::Old { record, tag });
+        }
+        if tag != MAGIC {
+            return Err(NativeError::Magic { record, got: tag });
+        }
+        // SAFETY: the trusted BNL2 producer exports DESCRIPTOR_LEN readable bytes
+        // with only integer fields. The image is retained and no alignment is assumed.
+        let layout = unsafe { at.read_unaligned() };
+        self.layout = Some(layout);
+        Ok(layout)
     }
 
     fn pointer_row(&mut self, address: u64) -> PointerRow {
-        // SAFETY: `address` is `base + pointer_at + 16 * row` with `row < pointers`, the
-        // descriptor's own list inside the image's mapped data (W3 layout); read unaligned.
-        unsafe { (address as *const PointerRow).read_unaligned() }
+        let base = self.base.expect("native image must be open");
+        let d = self.layout.expect("missing BNL2 descriptor");
+        let rows = base.checked_add(d.pointer_at).expect("native row base overflow");
+        let offset = address.checked_sub(rows).expect("address precedes native rows");
+        assert!(rows != 0 && offset % POINTER_ROW_LEN == 0 && offset / POINTER_ROW_LEN < u64::from(d.pointers));
+        assert!(address.checked_add(POINTER_ROW_LEN).is_some());
+        // SAFETY: the trusted image maps its complete BNL2 row array for its
+        // lifetime. The checks above select one complete row, even for direct
+        // callers of the public trait. PointerRow has only integer fields.
+        let row = unsafe { core::ptr::with_exposed_provenance::<PointerRow>(address as usize).read_unaligned() };
+        self.pointer_cell = if row.pad == 0 && row.word < d.words { base.checked_add(row.at) } else { None };
+        row
     }
 
     fn write_word(&mut self, address: u64, value: u64) {
-        // SAFETY: `address` is a word cell (`base + word_at + 8 * i`, `i < words`) or a pointer
-        // row's cell (`base + at`), both in the image's writable `__DATA` (W4: `__blaze_words`
-        // and `__data` are rw-, never `SG_READ_ONLY`). Byte arrays require only alignment 1. No thread runs
-        // the image's code yet: the init list and the entry run after every cell is written.
-        unsafe { (address as *mut [u8; 8]).write_volatile(value.to_ne_bytes()) }
+        let base = self.base.expect("native image must be open");
+        let d = self.layout.expect("missing BNL2 descriptor");
+        let word = address.checked_sub(base).and_then(|offset| offset.checked_sub(d.word_at))
+            .is_some_and(|offset| offset % 8 == 0 && offset / 8 < u64::from(d.words));
+        let cell = self.pointer_cell.take();
+        assert!(address != 0 && address.checked_add(8).is_some() && (word || cell == Some(address)));
+        // SAFETY: the trusted BNL2 image supplies writable words and packed
+        // relocation cells. Only a word index or the last row's own destination
+        // is accepted. Placement requires exclusive access before guest startup.
+        unsafe { write_native_cell(address, value) }
     }
 
     fn lookup(&mut self, name: &str) -> Option<u64> {
@@ -851,7 +876,7 @@ impl Natives for DlNatives {
                 if let Some(proc_fn) = unsafe {
                     blaze_sys::windows::system::GetProcAddress(self.handle, cname.as_ptr())
                 } {
-                    return Some((proc_fn as *const ()).addr() as u64);
+                    return Some((proc_fn as *const ()).expose_provenance() as u64);
                 }
             }
             for &aux in &self.extra_handles[..self.extra_len] {
@@ -859,12 +884,19 @@ impl Natives for DlNatives {
                 if let Some(proc_fn) = unsafe {
                     blaze_sys::windows::system::GetProcAddress(aux, cname.as_ptr())
                 } {
-                    return Some((proc_fn as *const ()).addr() as u64);
+                    return Some((proc_fn as *const ()).expose_provenance() as u64);
                 }
             }
         }
         None
     }
+}
+
+/// # Safety
+/// The exposed address must name eight exclusively writable bytes, possibly packed.
+pub(crate) unsafe fn write_native_cell(address: u64, value: u64) {
+    // SAFETY: the caller supplies the entire writable cell. Byte arrays have alignment one.
+    unsafe { core::ptr::with_exposed_provenance_mut::<[u8; 8]>(address as usize).write_volatile(value.to_ne_bytes()) }
 }
 
 /// The placed JIT program's synthetic `__dso_handle` when running directly inside the launcher
@@ -880,7 +912,7 @@ pub(crate) fn dlsym_addr(ptr: *mut c_void) -> Option<u64> {
     if ptr.is_null() {
         return None;
     }
-    u64::try_from(ptr.addr()).ok()
+    u64::try_from(ptr.expose_provenance()).ok()
 }
 
 /// Fallback for glibc `libc_nonshared.a` symbols on pure-JIT runs without a guest native `.so`
@@ -893,6 +925,8 @@ pub(crate) fn dlsym_addr(ptr: *mut c_void) -> Option<u64> {
 /// JIT code receives for `__dso_handle`) rather than the launcher's own `__dso_handle`.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub(crate) fn jit_glibc_nonshared(name: &str) -> Option<u64> {
+    // SAFETY: These glibc registration interfaces take nullable C function
+    // pointers and an opaque DSO identity. Registration can outlive this call.
     unsafe extern "C" {
         fn __register_atfork(
             prepare: Option<unsafe extern "C" fn()>,
@@ -906,6 +940,8 @@ pub(crate) fn jit_glibc_nonshared(name: &str) -> Option<u64> {
         ) -> core::ffi::c_int;
     }
 
+    // SAFETY: The guest must keep each supplied callback callable without
+    // unwinding for every fork while registered, including in the child.
     unsafe extern "C" fn jit_pthread_atfork(
         prepare: Option<unsafe extern "C" fn()>,
         parent: Option<unsafe extern "C" fn()>,
@@ -916,18 +952,32 @@ pub(crate) fn jit_glibc_nonshared(name: &str) -> Option<u64> {
         unsafe { __register_atfork(prepare, parent, child, (&raw const GUEST_DSO_HANDLE).cast_mut().cast()) }
     }
 
-    unsafe extern "C" fn jit_atexit(func: Option<unsafe extern "C" fn(*mut c_void)>) -> core::ffi::c_int {
-        // SAFETY: forwards to glibc's `__cxa_atexit` with `arg = NULL` and the JIT guest's own
-        // `GUEST_DSO_HANDLE` (matching glibc `atexit.oS`, never the launcher's `__dso_handle`).
+    // SAFETY: only registered below, with the guest's no-argument atexit callback
+    // as context. Linux x86_64 and arm64 use one address for code and data pointers.
+    unsafe extern "C" fn run_atexit(context: *mut c_void) {
+        // SAFETY: registration stores a non-null C callback with this exact signature.
+        let callback: unsafe extern "C" fn() = unsafe { core::mem::transmute(context) };
+        // SAFETY: the guest keeps the callback callable until exit or DSO finalization.
+        unsafe { callback() }
+    }
+
+    // SAFETY: the guest must keep its non-unwinding void(void) callback live
+    // through finalization. The destructor itself has the distinct void(void*) ABI.
+    unsafe extern "C" fn jit_atexit(func: Option<unsafe extern "C" fn()>) -> core::ffi::c_int {
+        let Some(callback) = func else { return -1 };
+        // SAFETY: the adapter and DSO identity are static. The context is the
+        // guest callback pointer, passed through unchanged and never dereferenced as data.
         unsafe {
             crate::libc_interpose::__cxa_atexit(
-                func,
-                core::ptr::null_mut(),
+                Some(run_atexit),
+                (callback as *const ()).cast_mut().cast(),
                 (&raw const GUEST_DSO_HANDLE).cast_mut().cast(),
             )
         }
     }
 
+    // SAFETY: The guest must supply a non-null C callback that remains
+    // callable without unwinding through quick-exit processing.
     unsafe extern "C" fn jit_at_quick_exit(func: Option<unsafe extern "C" fn()>) -> core::ffi::c_int {
         // SAFETY: forwards to glibc's `__cxa_at_quick_exit` with the JIT guest's own
         // `GUEST_DSO_HANDLE` (never the launcher's `__dso_handle`).
@@ -946,11 +996,12 @@ pub(crate) fn jit_glibc_nonshared(name: &str) -> Option<u64> {
         "at_quick_exit" => jit_at_quick_exit as *const (),
         _ => return None,
     };
-    u64::try_from(stub.addr()).ok()
+    u64::try_from(stub.expose_provenance()).ok()
 }
 
 /// Runs the library's initializers in order on the calling thread with the pre-captured process
-/// `argc`/`argv` (allocation-free and lock-free, safe to invoke from a lazy stub resolver).
+/// `argc`/`argv`. The launcher must keep the image and arguments live throughout initialization
+/// and exclude concurrent environment mutation, including during lazy resolution.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn run_inits_with(loaded: Loaded, argc: core::ffi::c_int, argv: *const *const core::ffi::c_char) -> Result<(), RunModeError> {
     if loaded.inits == 0 {
@@ -958,43 +1009,27 @@ pub fn run_inits_with(loaded: Loaded, argc: core::ffi::c_int, argv: *const *cons
     }
     native_range(loaded.record, "initializer", loaded.inits_at, 0, 8 * u64::from(loaded.inits), 8)?;
     use core::ffi::{c_char, c_int};
-    type Init = extern "C" fn(c_int, *const *const c_char, *const *const c_char);
+    type Init = unsafe extern "C" fn(c_int, *const *const c_char, *const *const c_char);
     #[cfg(target_os = "macos")]
-    let (argc, argv, envp) = {
-        use blaze_sys::posix::proc::{_NSGetArgc, _NSGetArgv, _NSGetEnviron};
-        // SAFETY: `_NSGetArgc`, `_NSGetArgv`, `_NSGetEnviron` (<crt_externs.h>) return the
-        // process's own argc, argv and environ, set up by dyld before any code ran; the program
-        // runs in this process, so they are its arguments (the entry's `argv` is the same list).
-        unsafe {
-            let envp: *const *const c_char = (*_NSGetEnviron()).cast_const().cast();
-            if argv.is_null() {
-                (*_NSGetArgc(), (*_NSGetArgv()).cast_const().cast(), envp)
-            } else {
-                (argc, argv, envp)
-            }
-        }
+    let (argc, argv) = if argv.is_null() {
+        use blaze_sys::posix::proc::{_NSGetArgc, _NSGetArgv};
+        // SAFETY: dyld initializes these process argument slots before launch.
+        unsafe { (*_NSGetArgc(), (*_NSGetArgv()).cast_const().cast()) }
+    } else {
+        (argc, argv)
     };
     #[cfg(target_os = "linux")]
-    let (argc, argv, envp) = {
-        unsafe extern "C" {
-            static environ: *const *const c_char;
-        }
-        const EMPTY_ARGV: [*const c_char; 1] = [core::ptr::null()];
-        let (argc, argv) = if argv.is_null() { (0, EMPTY_ARGV.as_ptr()) } else { (argc, argv) };
-        // SAFETY: `run_inits_with` is called only on the process's initial thread before guest
-        // execution begins (images with C initializers load eagerly), so `environ` is immutable
-        // process startup state live for the process's life.
-        let envp = unsafe { environ };
-        (argc, argv, envp)
-    };
+    let empty_argv: [*const c_char; 1] = [core::ptr::null()];
+    #[cfg(target_os = "linux")]
+    let (argc, argv) = if argv.is_null() { (0, empty_argv.as_ptr()) } else { (argc, argv) };
     for index in 0..loaded.inits {
         let cell = loaded.inits_at + 8 * u64::from(index);
         // SAFETY: init cell `index < inits` of the image's `__blaze_inits` / `.data.blaze_inits`,
         // 8-aligned and readable for the image's life; dyld (rebase fixup) or ld.so
         // (`R_AARCH64_RELATIVE`, native_so.rs) rebased it at `dlopen`, so it holds an absolute
         // address in the image's text.
-        let address = unsafe { (cell as *const u64).read_volatile() };
-        if address == 0 {
+        let address = unsafe { core::ptr::with_exposed_provenance::<*const ()>(cell as usize).read_volatile() };
+        if address.is_null() {
             return Err(RunModeError::Native(NativeError::NullInit { record: loaded.record, index }));
         }
         // SAFETY: a C initializer of a member the program's link pulled (`__mod_init_func` on
@@ -1002,8 +1037,23 @@ pub fn run_inits_with(loaded: Loaded, argc: core::ffi::c_int, argv: *const *cons
         // call these as `void (int argc, char **argv, char **envp, ...)`; an initializer declared
         // `void (void)` ignores the arguments (AAPCS64: arguments are registers the callee may
         // ignore).
-        let init: Init = unsafe { core::mem::transmute(address as usize) };
-        init(argc, argv, envp);
+        let init: Init = unsafe { core::mem::transmute(address) };
+        // A preceding initializer can call setenv and replace the entire vector.
+        #[cfg(target_os = "macos")]
+        // SAFETY: dyld provides a live slot. Startup must exclude concurrent environment mutation.
+        let envp: *const *const c_char = unsafe { (*blaze_sys::posix::proc::_NSGetEnviron()).cast_const().cast() };
+        #[cfg(target_os = "linux")]
+        let envp = {
+            // SAFETY: libc exports a mutable char ** slot, including across setenv calls.
+            unsafe extern "C" {
+                static mut environ: *mut *mut c_char;
+            }
+            // SAFETY: startup must exclude concurrent environment mutation during the call.
+            unsafe { environ.cast_const().cast::<*const c_char>() }
+        };
+        // SAFETY: the trusted native image supplies the initializer ABI above.
+        // The launcher keeps its argument vector live through all initializers.
+        unsafe { init(argc, argv, envp) }
     }
     Ok(())
 }

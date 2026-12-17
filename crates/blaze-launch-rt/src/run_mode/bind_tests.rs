@@ -78,8 +78,10 @@ fn observed_bind_traces_malloc_and_free_without_user_instrumentation() {
     let cap = 64u32;
     let bytes = Telemetry::bytes_for(cap).expect("bytes");
     let layout = core::alloc::Layout::from_size_align(bytes, 128).expect("layout");
+    // SAFETY: bytes_for includes a nonempty ring header and Layout validated the alignment.
     let raw = unsafe { std::alloc::alloc_zeroed(layout) };
     let base = core::ptr::NonNull::new(raw).expect("nonnull");
+    // SAFETY: the fresh allocation is exclusive, aligned and sized for cap until publication.
     let ring = unsafe { Telemetry::init(base, bytes, cap) }.expect("init");
     install_global(base, bytes).expect("install");
 
@@ -89,27 +91,34 @@ fn observed_bind_traces_malloc_and_free_without_user_instrumentation() {
     let malloc_addr = obs.intercept("malloc").expect("malloc intercepted");
     let free_addr = obs.intercept("free").expect("free intercepted");
 
-    let my_malloc: extern "C" fn(usize) -> *mut c_void = unsafe { core::mem::transmute(malloc_addr as usize) };
-    let my_free: unsafe extern "C" fn(*mut c_void) = unsafe { core::mem::transmute(free_addr as usize) };
+    // SAFETY: ObservedBind exposed traced_malloc with exactly this C signature.
+    let my_malloc: extern "C" fn(usize) -> *mut c_void =
+        unsafe { core::mem::transmute(core::ptr::with_exposed_provenance::<()>(malloc_addr as usize)) };
+    // SAFETY: ObservedBind exposed traced_free with exactly this C signature.
+    let my_free: unsafe extern "C" fn(*mut c_void) =
+        unsafe { core::mem::transmute(core::ptr::with_exposed_provenance::<()>(free_addr as usize)) };
 
     let ptr = my_malloc(128);
     assert!(!ptr.is_null());
+    let address = ptr.addr() as u64;
+    // SAFETY: this test owns the successful allocation from the paired allocator.
     unsafe { my_free(ptr) };
 
     let mut events = Vec::new();
     ring.drain(16, |e| events.push(e));
+    crate::telemetry::set_alloc_sample_bytes(prev_stride);
+    clear_global();
+    // SAFETY: clear_global drained readers under TEST_GLOBAL_LOCK. The local ring's
+    // last use was drain, and raw and layout are the original allocation pair.
+    unsafe { std::alloc::dealloc(raw, layout) };
     assert_eq!(events.len(), 2, "malloc + free must emit 2 telemetry events: {events:?}");
     assert_eq!(events[0].event_kind(), Some(EventKind::Alloc));
     assert_eq!(events[0].slot_or_op, AllocOp::Malloc as u32);
-    assert_eq!(events[0].a, ptr as usize as u64);
+    assert_eq!(events[0].a, address);
     assert_eq!(events[0].b, 128);
     assert_eq!(events[1].event_kind(), Some(EventKind::Free));
     assert_eq!(events[1].slot_or_op, AllocOp::Free as u32);
-    assert_eq!(events[1].a, ptr as usize as u64);
-
-    crate::telemetry::set_alloc_sample_bytes(prev_stride);
-    clear_global();
-    unsafe { std::alloc::dealloc(raw, layout) };
+    assert_eq!(events[1].a, address);
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -117,6 +126,8 @@ fn observed_bind_traces_malloc_and_free_without_user_instrumentation() {
 fn glibc_nonshared_symbols_resolve_through_dlsym_rtld_default() {
     use core::sync::atomic::{AtomicUsize, Ordering};
 
+    // SAFETY: glibc takes an opaque DSO handle, three nullable fork handlers,
+    // and a no-argument atexit callback in these respective C declarations.
     unsafe extern "C" {
         fn __cxa_finalize(dso_handle: *mut c_void);
         fn pthread_atfork(
@@ -132,30 +143,36 @@ fn glibc_nonshared_symbols_resolve_through_dlsym_rtld_default() {
         .expect("`Dlsym` resolves glibc `libc_nonshared.a` `pthread_atfork`");
     assert_ne!(atfork, pthread_atfork as *const () as usize as u64, "must bind guest DSO handle wrapper, not launcher stub");
     assert_eq!(Dlsym.address("__pthread_atfork", c"__pthread_atfork"), Ok(atfork));
-    // SAFETY: `atfork` is `jit_pthread_atfork`; POSIX permits NULL handlers (no-op returning 0).
     let atfork_fn: unsafe extern "C" fn(
         Option<unsafe extern "C" fn()>,
         Option<unsafe extern "C" fn()>,
         Option<unsafe extern "C" fn()>,
-    ) -> core::ffi::c_int = unsafe { core::mem::transmute(atfork as usize) };
+    ) -> core::ffi::c_int =
+        // SAFETY: Dlsym selects jit_pthread_atfork, whose nullable C handlers match exactly.
+        unsafe { core::mem::transmute(core::ptr::with_exposed_provenance::<()>(atfork as usize)) };
+    // SAFETY: glibc accepts absent handlers for all three phases.
     assert_eq!(unsafe { atfork_fn(None, None, None) }, 0);
 
     // Live `__dso_handle` proof for pure-JIT runs: `atexit` binds against the exact same
     // `GUEST_DSO_HANDLE` that `LauncherOwn::intercept("__dso_handle")` returns.
     static JIT_ATEXIT_CALLS: AtomicUsize = AtomicUsize::new(0);
+    // SAFETY: the zero-argument C callback only increments a process-lifetime counter.
     unsafe extern "C" fn on_jit_atexit() {
         JIT_ATEXIT_CALLS.fetch_add(1, Ordering::SeqCst);
     }
     let atexit_addr = Dlsym.address("atexit", c"atexit").expect("`Dlsym` resolves `atexit`");
     assert_ne!(atexit_addr, atexit as *const () as usize as u64);
-    let atexit_fn: unsafe extern "C" fn(unsafe extern "C" fn()) -> core::ffi::c_int =
-        unsafe { core::mem::transmute(atexit_addr as usize) };
-    assert_eq!(unsafe { atexit_fn(on_jit_atexit) }, 0);
+    let atexit_fn: unsafe extern "C" fn(Option<unsafe extern "C" fn()>) -> core::ffi::c_int =
+        // SAFETY: Dlsym selects jit_atexit, which accepts a nullable void(void) callback.
+        unsafe { core::mem::transmute(core::ptr::with_exposed_provenance::<()>(atexit_addr as usize)) };
+    // SAFETY: the callback and atomic counter live for the process and cannot unwind.
+    assert_eq!(unsafe { atexit_fn(Some(on_jit_atexit)) }, 0);
     assert_eq!(JIT_ATEXIT_CALLS.load(Ordering::SeqCst), 0);
 
     let mut own = LauncherOwn::new(Dlsym);
     let guest_dso = own.intercept("__dso_handle").expect("guest __dso_handle");
-    unsafe { __cxa_finalize(guest_dso as usize as *mut c_void) };
+    // SAFETY: LauncherOwn exposed the static guest handle used to register the live callback.
+    unsafe { __cxa_finalize(core::ptr::with_exposed_provenance_mut(guest_dso as usize)) };
     assert_eq!(JIT_ATEXIT_CALLS.load(Ordering::SeqCst), 1, "`__cxa_finalize(__dso_handle)` must run JIT guest `atexit`");
 
     assert!(Dlsym.address("at_quick_exit", c"at_quick_exit").is_ok());

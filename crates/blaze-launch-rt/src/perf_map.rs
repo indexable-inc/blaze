@@ -46,7 +46,7 @@ pub fn is_enabled() -> bool {
     if state != STATE_UNINIT {
         return state == STATE_ENABLED;
     }
-    let detected = detect_env_enabled();
+    let detected = crate::jit_telemetry::jit_env_enabled("BLAZE_JIT_PERF_MAP");
     let next = if detected { STATE_ENABLED } else { STATE_DISABLED };
     _ = ENABLED_STATE.compare_exchange(
         STATE_UNINIT,
@@ -65,24 +65,6 @@ pub fn enable() {
 /// Programmatically disables `/tmp/perf-<pid>.map` emission.
 pub fn disable() {
     ENABLED_STATE.store(STATE_DISABLED, Ordering::Release);
-}
-
-fn detect_env_enabled() -> bool {
-    #[cfg(unix)]
-    {
-        // SAFETY: static NUL-terminated env var name passed to POSIX `getenv`.
-        let ptr = unsafe { blaze_sys::posix::proc::getenv(c"BLAZE_JIT_PERF_MAP".as_ptr()) };
-        if ptr.is_null() {
-            return false;
-        }
-        // SAFETY: `ptr` is a non-null NUL-terminated C string returned by `getenv`.
-        let value = unsafe { core::ffi::CStr::from_ptr(ptr) }.to_bytes();
-        value == b"1" || value == b"true"
-    }
-    #[cfg(not(unix))]
-    {
-        false
-    }
 }
 
 /// One placed JIT function entry for `/tmp/perf-<pid>.map` and GDB/LLDB JIT metadata.

@@ -33,6 +33,7 @@
 //! mark bitmaps, the wait table) beyond the code; a store to one goes through
 //! `sys::Code::store`, as a gate's flag does.
 
+use core::mem::ManuallyDrop;
 use core::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -226,12 +227,19 @@ impl core::fmt::Display for EditError {
 
 impl core::error::Error for EditError {}
 
-/// Owns the one leaked `Arc<Shared>` reference handed to `arch::stub_head` until
-/// [`Driver::release`] unmaps the code view and reclaims it cleanly.
-struct StubContext(*const Shared);
+/// A registration can still read slot words after the embedded driver shuts down.
+/// Keep both views mapped until the last owner of the table goes away.
+pub(crate) struct DeferredCode(Option<Code>);
 
-// SAFETY: `Shared` is `Send + Sync`, and `StubContext` owns a live `Arc<Shared>` refcount.
-unsafe impl Send for StubContext {}
+impl Drop for DeferredCode {
+    fn drop(&mut self) {
+        if let Some(code) = self.0.take() {
+            // SAFETY: Driver::release requires quiescent execution and transfers
+            // ownership here. The enclosing Shared now has no remaining readers.
+            unsafe { code.release() };
+        }
+    }
+}
 
 /// Explicit reservation offsets for [`Driver::new_with_layout`] (e.g., matching a `BZEX01`
 /// image's [`crate::bzex::Geometry`] while keeping `Driver`'s slot words, thunks, gates, and
@@ -261,8 +269,8 @@ pub struct Driver {
     /// The offset in the mapping of the code area's offset 0.
     area: usize,
     shared: Arc<Shared>,
-    /// Raw `Arc<Shared>` pointer stored in `stub_head`, reclaimed on [`Driver::release`].
-    stub_context: StubContext,
+    /// Pins the stub context even on ordinary Driver drop, which leaves stubs live.
+    stub_context: ManuallyDrop<Arc<Shared>>,
     /// Optional pre-placed initial body addresses (e.g. from `BZEX01`) for slots not yet bound
     /// through `Launch::commit`, so a first atomic gate edit uses the initial body as `old`.
     initial_targets: Vec<Option<usize>>,
@@ -339,6 +347,17 @@ impl Driver {
                 to: REACH,
             }));
         }
+        // Shared::target can read even undeclared slots. No instruction write
+        // or retired page may ever overlap any word in the advertised table.
+        let words_end = u64::from(layout.slots) * 8;
+        let first_code = layout.stubs.min(layout.thunks).min(layout.area) as u64;
+        if words_end > first_code {
+            return Err(Error::Reach(OutOfReach {
+                what: "the launcher's slot words overlap code",
+                from: words_end,
+                to: first_code,
+            }));
+        }
         // Waiters unmap on drop. Code requires explicit release on every later error.
         let waiters = Waiters::reserve(stub_wait::MOST_WAITERS)?;
         let mut code = Code::map(whole as usize)?;
@@ -353,16 +372,15 @@ impl Driver {
             alloc,
         ));
         // The stubs hand this pointer to `table::resolve` for as long as the mapping is live:
-        // one count of the `Arc` is held in `stub_context` and reclaimed only in `Driver::release`
-        // after unmapping `code`.
-        let context = Arc::as_ptr(&shared) as u64;
+        // one count of the `Arc` is held until explicit shutdown after guest execution ends.
+        let context = Arc::as_ptr(&shared).expose_provenance() as u64;
         let entry = arch::resolver as usize as u64;
         if let Err(why) = code.write(layout.stubs, &arch::stub_head(context, entry)) {
             // SAFETY: neither the mapping nor the shared table has escaped construction.
             unsafe { code.release() };
             return Err(Error::Sys(why));
         }
-        let context_ptr = Arc::into_raw(Arc::clone(&shared));
+        let stub_context = ManuallyDrop::new(Arc::clone(&shared));
         Ok(Driver {
             core,
             code,
@@ -370,7 +388,7 @@ impl Driver {
             thunks: layout.thunks,
             area: layout.area,
             shared,
-            stub_context: StubContext(context_ptr),
+            stub_context,
             initial_targets: Vec::new(),
             out: Vec::new_in(KEPT),
             binds: Vec::new(),
@@ -405,20 +423,19 @@ impl Driver {
         self.initial_targets[idx] = Some(body_addr);
     }
 
-    /// Unmaps the dual-view code mapping and reclaims the stub `Arc<Shared>` reference cleanly.
+    /// Reclaims the stub reference and retires the mapping with the last table reader.
     ///
     /// # Safety
-    /// Caller guarantees no thread is currently executing inside, unwinding through, or holding
-    /// live pointers into this driver's code mapping or slot table.
+    /// SAFETY: The caller must prevent new entries and wait for every thread to finish
+    /// executing or unwinding through this driver. Only readers holding `Shared` may
+    /// continue accessing slot words, and they cannot execute the returned addresses.
     pub(crate) unsafe fn release(self) {
         let Driver { code, stub_context, shared, .. } = self;
-        // Unmap the executable code & stub views FIRST so no stub can ever read `stub_context`.
-        // SAFETY: caller guarantees zero threads can enter or reference `code`.
-        unsafe { code.release() };
-        // SAFETY: `stub_context.0` came from `Arc::into_raw` in `Driver::new_with_layout` and is
-        // reclaimed exactly once here after `code` is unmapped.
-        unsafe { drop(Arc::from_raw(stub_context.0)) };
-        drop(shared);
+        let mut deferred = shared.deferred_code.lock().expect("driver owns the only teardown");
+        assert!(deferred.is_none(), "driver released twice");
+        *deferred = Some(DeferredCode(Some(code)));
+        drop(deferred);
+        drop(ManuallyDrop::into_inner(stub_context));
     }
 
     /// What program threads hold.

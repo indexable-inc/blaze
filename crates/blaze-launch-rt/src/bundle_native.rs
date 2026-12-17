@@ -1191,22 +1191,31 @@ mod tests {
         let loaded = NativeLoad::start(LIBRARY, &word_slots, &mut natives, &mut SlotsOnly)
             .expect("NativeLoad::start reuses pre-opened handle and fills word 0");
         assert_eq!((loaded.record, loaded.inits), (LIBRARY, 1));
-        // SAFETY: `loaded.base + ZERO_AT` is the zero-initialized writable data cell in the loaded image.
-        let before_init = unsafe { ((loaded.base + ZERO_AT) as *const u32).read_volatile() };
+        let zero = core::ptr::with_exposed_provenance::<u32>((loaded.base + ZERO_AT) as usize);
+        // SAFETY: ZERO_AT starts the fixture's 16-byte zero region at an
+        // eight-byte boundary. The image remains loaded and no initializer runs
+        // concurrently with this four-byte read.
+        let before_init = unsafe { zero.read_volatile() };
         assert_eq!(before_init, 0, "initializer must not have executed during dlopen");
         native_lib::run_inits(loaded).expect("run_inits succeeds");
-        // SAFETY: `loaded.base + ZERO_AT` was written `0x1337` by the rebased C initializer `c_init`.
-        let after_init = unsafe { ((loaded.base + ZERO_AT) as *const u32).read_volatile() };
+        // SAFETY: c_init has returned, so we can reread the same live aligned
+        // cell after its 32-bit store.
+        let after_init = unsafe { zero.read_volatile() };
         assert_eq!(after_init, 0x1337, "rebased C initializer must execute and write sentinel");
 
-        // SAFETY: `loaded.base + WORDS_AT` is word 0 in the loaded image's writable data segment.
-        let written_word = unsafe { ((loaded.base + WORDS_AT) as *const u64).read() };
+        let word = core::ptr::with_exposed_provenance::<u64>((loaded.base + WORDS_AT) as usize);
+        // SAFETY: WORDS_AT names the fixture's eight-byte aligned slot.
+        // NativeLoad::start initialized it and the test still owns the image.
+        let written_word = unsafe { word.read() };
         assert_eq!(written_word, 0x7000_0010, "word 0 must hold slot 1's entry thunk");
 
         let addr = native_lib::bind(Some(&mut natives), LIBRARY, CodeSymbol([0x77; 32]), "c_seven", false)
             .expect("dlsym c_seven through bundle native handle");
-        // SAFETY: `addr` points to `mov w0, #7; ret` inside the live loaded image.
-        let c_seven: extern "C" fn() -> i32 = unsafe { core::mem::transmute(addr as usize) };
+        assert_ne!(addr, 0);
+        let entry = core::ptr::with_exposed_provenance::<()>(addr as usize);
+        // SAFETY: the live image exports c_seven at the fixture's executable
+        // entry. It takes no arguments and returns an i32 in w0 per the C ABI.
+        let c_seven: extern "C" fn() -> i32 = unsafe { core::mem::transmute(entry) };
         assert_eq!(c_seven(), 7);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1214,11 +1223,12 @@ mod tests {
 
     #[test]
     fn native_pointer_cell_in_packed_data_preserves_neighbors() {
-        use crate::native_lib::Natives;
         let mut storage = [0xa5a5_a5a5_a5a5_a5a5u64; 2];
-        let cell = storage.as_mut_ptr() as u64 + 1;
+        let cell = storage.as_mut_ptr().expose_provenance() as u64 + 1;
         let value = 0x1234_5678_aabb_ccddu64;
-        DlNatives::empty_for_bundle().write_word(cell, value);
+        // SAFETY: storage is exclusively owned, and the packed eight-byte cell at
+        // byte offset one fits in its sixteen initialized bytes.
+        unsafe { crate::native_lib::write_native_cell(cell, value) };
         let mut expected = [0xa5u8; 16];
         expected[1..9].copy_from_slice(&value.to_ne_bytes());
         assert_eq!(storage[0].to_ne_bytes(), expected[..8]);

@@ -1,4 +1,4 @@
-//! Async-signal-safe path remapping for compile-time `env!("CARGO_BIN_EXE_<name>")` guest paths
+//! Path remapping for compile-time `env!("CARGO_BIN_EXE_<name>")` guest paths
 //! (`/target/debug/bin/<package>/<name>`) to the test run's host launcher stubs (`test.md` piece 17).
 //!
 //! On Linux, `/target/debug/bin` is physically bind-mounted read-only inside the sandbox's private
@@ -17,11 +17,11 @@
 //!
 //! Installed once on the launcher's main thread before any guest thread starts (from
 //! `BLAZE_LAUNCH_BIN_MAP`, which is removed from the process environment immediately after).
-//! Pre-allocates a demand-paged anonymous scratch pool ONCE at `install()` time (before any thread
-//! or `fork()` exists) so every wrapper is strictly POSIX async-signal-safe between `fork()` and
-//! `exec*` (zero `malloc`, zero `mmap`/`munmap`, zero mutexes), keeps stack frames tiny (safe on
-//! 16 KiB `PTHREAD_STACK_MIN` thread stacks), and supports full `ARG_MAX` (256 KiB) argument and
-//! environment vectors.
+//! Installation reserves a demand-paged scratch pool. Between `fork()` and `exec*`, the
+//! `exec*` remapping code uses stack storage and atomic leases on this pool without allocating,
+//! mapping memory, or taking locks. The `posix_spawn*`, `system`, and `popen` wrappers may use
+//! `malloc` for rewritten vectors or commands. Async-signal safety also depends on the specific
+//! libc function called by each wrapper.
 
 use core::ffi::{CStr, c_char, c_int};
 #[cfg(not(target_os = "macos"))]
@@ -35,7 +35,7 @@ use blaze_own::{Alloc, cap};
 use crate::guarded::{Guarded, guard};
 use blaze_sys::Errno;
 use blaze_sys::posix::types::{mode_t, pid_t, size_t, ssize_t};
-use blaze_sys::posix::{io, proc, signal};
+use blaze_sys::posix::{io, proc};
 
 use crate::libc_interpose;
 
@@ -55,6 +55,8 @@ const SCRATCH_SLOTS: usize = 16;
 /// Byte capacity per pre-allocated scratch slot (256 KiB = macOS `ARG_MAX`; demand-paged so
 /// untouched pages consume 0 physical RSS).
 const SCRATCH_SLOT_BYTES: usize = 256 * 1024;
+
+const _: () = assert!(SCRATCH_SLOT_BYTES % align_of::<*const c_char>() == 0);
 
 struct Entry {
     // Break ties by input order without an allocating stable slice sort.
@@ -134,7 +136,7 @@ fn alloc_scratch_slots() -> Result<[ScratchSlot; SCRATCH_SLOTS], BinRemapError> 
     let total = SCRATCH_SLOTS
         .checked_mul(SCRATCH_SLOT_BYTES)
         .ok_or(BinRemapError::ScratchAllocFailed)?;
-    // SAFETY: called once single-threaded at launcher startup before any guest thread or `fork()`.
+    // SAFETY: no fixed address or shared file. The kernel supplies fresh zeroed RW pages.
     let base = unsafe {
         io::mmap(
             None,
@@ -175,10 +177,10 @@ fn install_scratch(alloc: Alloc<'static>) -> Result<&'static ScratchPool, BinRem
             ptr
         }
         Err(existing) => {
-            if let Some(base) = NonNull::new(pool.get().0[0].base) {
-                // SAFETY: only the unpublished pool owns this scratch mapping.
-                let _ = unsafe { io::munmap(base, SCRATCH_SLOTS * SCRATCH_SLOT_BYTES) };
-            }
+            let base = NonNull::new(pool.get().0[0].base).ok_or(BinRemapError::ScratchAllocFailed)?;
+            // SAFETY: the losing pool was never visible. Slot zero starts its entire private mapping.
+            unsafe { io::munmap(base, SCRATCH_SLOTS * SCRATCH_SLOT_BYTES) }
+                .map_err(|_| BinRemapError::ScratchAllocFailed)?;
             existing
         }
     };
@@ -616,68 +618,27 @@ fn rewrite_search_path(
 
 /// Rewrites a NUL-terminated `char* const*` list (`argv` or `envp`) using a pre-allocated
 /// async-signal-safe scratch slot from `slots` ONLY when at least one entry needs remapping.
+// SAFETY: list must be null or an aligned, null-terminated array of stable C strings.
+// Keep inputs, entries and the initially empty guard alive until the last output read.
 unsafe fn remap_cstr_list_with<'a>(
     list: *const *const c_char,
     entries: &[Entry],
     slots: &'a [ScratchSlot],
     guard: &mut SlotGuard<'a>,
 ) -> Result<*const *const c_char, ()> {
-    if list.is_null() {
-        return Ok(list);
+    // SAFETY: the caller supplies a stable vector. The exclusive lease covers total
+    // initialized bytes at a page base plus a pointer-aligned slot stride.
+    unsafe {
+        rewrite_cstr_list(list, entries, |total| {
+            *guard = SlotGuard::acquire(slots, total).map_err(|()| RemapErr::TooBig)?;
+            Ok(guard.base())
+        })
     }
-    let mut count = 0usize;
-    let mut any_changed = false;
-    let mut need_bytes = 0usize;
-    loop {
-        // SAFETY: caller passes a valid NUL-terminated `argv`/`envp` pointer array.
-        let elem = unsafe { *list.add(count) };
-        if elem.is_null() {
-            break;
-        }
-        let bytes = unsafe { CStr::from_ptr(elem) }.to_bytes();
-        match measure_rewrite(bytes, entries)? {
-            MeasureResult::Unchanged => {}
-            MeasureResult::Exact(_) => any_changed = true,
-            MeasureResult::NeedsBytes(n) => {
-                any_changed = true;
-                need_bytes = need_bytes.checked_add(n).ok_or(())?;
-            }
-        }
-        count = count.checked_add(1).ok_or(())?;
-    }
-    if !any_changed {
-        return Ok(list);
-    }
-    let ptr_slots = count.checked_add(1).ok_or(())?;
-    let ptr_bytes = ptr_slots.checked_mul(size_of::<*const c_char>()).ok_or(())?;
-    let total = ptr_bytes.checked_add(need_bytes).ok_or(())?;
-    *guard = SlotGuard::acquire(slots, total)?;
-    // SAFETY: every slot base is page-aligned (>= `align_of::<*const c_char>()`), valid for
-    // `total <= slot.len`, and exclusively leased by `guard`.
-    let _ = align_of::<*const c_char>();
-    let ptrs_slice = unsafe { slice::from_raw_parts_mut(guard.base().cast::<*const c_char>(), ptr_slots) };
-    let b_ptr = unsafe { guard.base().add(ptr_bytes) };
-    let scratch_slice = unsafe { slice::from_raw_parts_mut(b_ptr, need_bytes) };
-
-    let mut cursor = 0usize;
-    for i in 0..count {
-        // SAFETY: `i < count`, valid elements of `list`.
-        let elem = unsafe { *list.add(i) };
-        let bytes = unsafe { CStr::from_ptr(elem) }.to_bytes();
-        let out_ptr = match rewrite_bytes(bytes, entries, scratch_slice, &mut cursor)? {
-            RewriteResult::Unchanged => elem,
-            RewriteResult::Exact(host) => host,
-            RewriteResult::Rewritten { start, .. } => {
-                // SAFETY: `start < scratch_slice.len()` and string is NUL-terminated.
-                unsafe { scratch_slice.as_ptr().add(start).cast::<c_char>() }
-            }
-        };
-        *ptrs_slice.get_mut(i).ok_or(())? = out_ptr;
-    }
-    *ptrs_slice.get_mut(count).ok_or(())? = ptr::null();
-    Ok(ptrs_slice.as_ptr())
+    .map_err(|_| ())
 }
 
+// SAFETY: list must be null or a stable null-terminated vector of C strings.
+// Keep it and the initially empty guard live through the last output read.
 unsafe fn remap_cstr_list<'a>(
     list: *const *const c_char,
     guard: &mut SlotGuard<'a>,
@@ -691,15 +652,17 @@ unsafe fn remap_cstr_list<'a>(
     }
     // SAFETY: `map_ptr` was published once and never freed for the life of the process.
     let table: &'a RemapTable = unsafe { &*map_ptr };
+    // SAFETY: the caller supplies the vector and empty guard. The acquired table is permanent.
     unsafe { remap_cstr_list_with(list, table.entries.get().0.as_slice(), table.slots, guard) }
 }
 
-/// Rewrites a NUL-terminated `char* const*` list (`argv` or `envp`) using `MallocBuf` (for
-/// non-async-signal-safe `posix_spawn`/`posix_spawnp`) ONLY when at least one entry needs remapping.
-unsafe fn remap_cstr_list_malloc_with(
+// SAFETY: list is null or one aligned null-terminated pointer array of stable C strings.
+// reserve must provide exclusive initialized pointer-aligned storage of the requested size
+// disjoint from inputs. Keep inputs, entries and storage live while reading the output.
+unsafe fn rewrite_cstr_list(
     list: *const *const c_char,
     entries: &[Entry],
-    buf_guard: &mut MallocBuf,
+    reserve: impl FnOnce(usize) -> Result<*mut u8, RemapErr>,
 ) -> Result<*const *const c_char, RemapErr> {
     if list.is_null() {
         return Ok(list);
@@ -708,11 +671,12 @@ unsafe fn remap_cstr_list_malloc_with(
     let mut any_changed = false;
     let mut need_bytes = 0usize;
     loop {
-        // SAFETY: caller passes a valid NUL-terminated `argv`/`envp` pointer array.
+        // SAFETY: the aligned pointer array remains readable through its null sentinel.
         let elem = unsafe { *list.add(count) };
         if elem.is_null() {
             break;
         }
+        // SAFETY: each non-null element points to a stable NUL-terminated string.
         let bytes = unsafe { CStr::from_ptr(elem) }.to_bytes();
         match measure_rewrite(bytes, entries).map_err(|()| RemapErr::TooBig)? {
             MeasureResult::Unchanged => {}
@@ -730,25 +694,32 @@ unsafe fn remap_cstr_list_malloc_with(
     let ptr_slots = count.checked_add(1).ok_or(RemapErr::TooBig)?;
     let ptr_bytes = ptr_slots.checked_mul(size_of::<*const c_char>()).ok_or(RemapErr::TooBig)?;
     let total = ptr_bytes.checked_add(need_bytes).ok_or(RemapErr::TooBig)?;
-    *buf_guard = MallocBuf::alloc(total)?;
-    // SAFETY: C `malloc` returns memory aligned for any fundamental type (including pointers),
-    // valid for `total` bytes, and exclusively owned by `buf_guard`.
-    let _ = align_of::<*const c_char>();
-    let ptrs_slice = unsafe { slice::from_raw_parts_mut(buf_guard.base().cast::<*const c_char>(), ptr_slots) };
-    let b_ptr = unsafe { buf_guard.base().add(ptr_bytes) };
-    let scratch_slice = unsafe { slice::from_raw_parts_mut(b_ptr, need_bytes) };
+    if total > isize::MAX as usize {
+        return Err(RemapErr::TooBig);
+    }
+    let base = reserve(total)?;
+    // SAFETY: the aligned, initialized prefix covers count pointers and a terminator.
+    // Raw pointers allow every initialized bit pattern. Only this call writes the buffer.
+    let ptrs_slice = unsafe { slice::from_raw_parts_mut(base.cast::<*const c_char>(), ptr_slots) };
+    // SAFETY: the remaining initialized bytes are disjoint from the pointer prefix.
+    // When need_bytes is zero its start may be one past the allocation.
+    let mut tail = unsafe { slice::from_raw_parts_mut(base.add(ptr_bytes), need_bytes) };
 
-    let mut cursor = 0usize;
     for i in 0..count {
         // SAFETY: `i < count`, valid elements of `list`.
         let elem = unsafe { *list.add(i) };
+        // SAFETY: the first pass saw a non-null C string here and the list stays stable.
         let bytes = unsafe { CStr::from_ptr(elem) }.to_bytes();
-        let out_ptr = match rewrite_bytes(bytes, entries, scratch_slice, &mut cursor).map_err(|()| RemapErr::TooBig)? {
+        let mut cursor = 0;
+        let out_ptr = match rewrite_bytes(bytes, entries, tail, &mut cursor).map_err(|()| RemapErr::TooBig)? {
             RewriteResult::Unchanged => elem,
             RewriteResult::Exact(host) => host,
-            RewriteResult::Rewritten { start, .. } => {
-                // SAFETY: `start < scratch_slice.len()` and string is NUL-terminated.
-                unsafe { scratch_slice.as_ptr().add(start).cast::<c_char>() }
+            RewriteResult::Rewritten { end, .. } => {
+                // Each rewrite starts at zero. Retire the finished C string before borrowing
+                // the remaining bytes mutably, preserving pointers saved in earlier slots.
+                let (string, rest) = tail.split_at_mut_checked(end).ok_or(RemapErr::TooBig)?;
+                tail = rest;
+                string.as_ptr().cast::<c_char>()
             }
         };
         *ptrs_slice.get_mut(i).ok_or(RemapErr::TooBig)? = out_ptr;
@@ -757,6 +728,8 @@ unsafe fn remap_cstr_list_malloc_with(
     Ok(ptrs_slice.as_ptr())
 }
 
+// SAFETY: list must be null or a stable null-terminated vector of C strings.
+// Keep it and the initially empty buffer guard live until the spawn call returns.
 unsafe fn remap_cstr_list_malloc(
     list: *const *const c_char,
     buf_guard: &mut MallocBuf,
@@ -770,11 +743,20 @@ unsafe fn remap_cstr_list_malloc(
     }
     // SAFETY: `map_ptr` was published once and never freed for the life of the process.
     let table = unsafe { &*map_ptr };
-    unsafe { remap_cstr_list_malloc_with(list, table.entries.get().0.as_slice(), buf_guard) }
+    // SAFETY: the caller supplies the stable vector. malloc supplies a disjoint,
+    // pointer-aligned allocation initialized by MallocBuf and retained in buf_guard.
+    unsafe {
+        rewrite_cstr_list(list, table.entries.get().0.as_slice(), |total| {
+            *buf_guard = MallocBuf::alloc(total)?;
+            Ok(buf_guard.base())
+        })
+    }
 }
 
 /// Rewrites a single shell command C string (for `system` / `popen`) lazily into a heap-backed
 /// `MallocBuf` only when embedded rewriting is needed, imposing no process-wide concurrency cap.
+// SAFETY: cmd must be null or a stable C string independent of buf_guard.
+// Keep cmd, entries and buf_guard live through the last output read.
 unsafe fn remap_cmd_cstr_malloc_with(
     cmd: *const c_char,
     entries: &[Entry],
@@ -783,6 +765,7 @@ unsafe fn remap_cmd_cstr_malloc_with(
     if cmd.is_null() {
         return Ok(cmd);
     }
+    // SAFETY: the non-null command is NUL-terminated and stable by contract.
     let bytes = unsafe { CStr::from_ptr(cmd) }.to_bytes();
     match measure_rewrite(bytes, entries).map_err(|()| RemapErr::TooBig)? {
         MeasureResult::Unchanged => Ok(cmd),
@@ -795,14 +778,17 @@ unsafe fn remap_cmd_cstr_malloc_with(
             match rewrite_bytes(bytes, entries, buf, &mut cursor).map_err(|()| RemapErr::TooBig)? {
                 RewriteResult::Unchanged => Ok(cmd),
                 RewriteResult::Exact(host) => Ok(host),
-                RewriteResult::Rewritten { start, .. } => {
-                    Ok(unsafe { buf.as_ptr().add(start).cast::<c_char>() })
+                RewriteResult::Rewritten { start, end } => {
+                    let command = buf.get(start..end).ok_or(RemapErr::TooBig)?;
+                    Ok(command.as_ptr().cast::<c_char>())
                 }
             }
         }
     }
 }
 
+// SAFETY: cmd is null or a stable C string independent of buf_guard.
+// Keep both alive until the command has been consumed.
 unsafe fn remap_cmd_cstr_malloc(
     cmd: *const c_char,
     buf_guard: &mut MallocBuf,
@@ -816,10 +802,13 @@ unsafe fn remap_cmd_cstr_malloc(
     }
     // SAFETY: `map_ptr` was published once and never freed for the life of the process.
     let table = unsafe { &*map_ptr };
+    // SAFETY: caller supplies the stable command and buffer. The table is permanent.
     unsafe { remap_cmd_cstr_malloc_with(cmd, table.entries.get().0.as_slice(), buf_guard) }
 }
 
 #[cfg(target_os = "macos")]
+// SAFETY: search_path must be null or a stable C string. Keep it and the initially
+// empty guard live through the last output read.
 unsafe fn remap_search_path_cstr<'a>(
     search_path: *const c_char,
     guard: &mut SlotGuard<'a>,
@@ -836,6 +825,7 @@ unsafe fn remap_search_path_cstr<'a>(
     if table.host_root.get().0.is_empty() {
         return Ok(search_path);
     }
+    // SAFETY: the caller guarantees this non-null path is a stable C string.
     let bytes = unsafe { CStr::from_ptr(search_path) }.to_bytes();
     if find_subslice(bytes, GUEST_ROOT, 0).is_none() {
         return Ok(search_path);
@@ -846,23 +836,6 @@ unsafe fn remap_search_path_cstr<'a>(
     match rewrite_search_path(bytes, table.host_root.get().0.as_slice(), buf)? {
         None => Ok(search_path),
         Some(_) => Ok(buf.as_ptr().cast::<c_char>()),
-    }
-}
-
-#[inline]
-fn set_errno(val: c_int) {
-    #[cfg(target_os = "linux")]
-    // SAFETY: `__errno_location()` returns the calling thread's valid `errno` pointer.
-    unsafe {
-        *signal::__errno_location() = val;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let ptr = signal::errno_ptr();
-        // SAFETY: `errno_ptr()` returns the calling thread's valid `errno` pointer.
-        unsafe {
-            *ptr = val;
-        }
     }
 }
 
@@ -992,9 +965,10 @@ fn workspace_rewrite(input: &[u8], host: &[u8], out: &mut [u8; PATH_BYTES]) -> O
 /// Maps `path` to what the guest path names on this machine: under `/workspace`, the checkout's
 /// folder ([`install_workspace`], rewritten into `scratch`); a launcher stub (or stub parent
 /// directory `/target/debug/bin[/<pkg>]`) when it matches an installed guest stub path;
-/// otherwise `path` unchanged. The pointer returned is live while `scratch` is. Lock-free,
-/// zero-allocation, and async-signal-safe.
+/// otherwise `path` unchanged. Lock-free, zero-allocation, and async-signal-safe.
 #[inline]
+// SAFETY: path must be null or a stable C string disjoint from scratch. Keep both
+// alive and leave scratch untouched until the final read of the returned pointer.
 pub(crate) unsafe fn remap_cstr(path: *const c_char, scratch: &mut PathScratch) -> *const c_char {
     if path.is_null() {
         return path;
@@ -1044,7 +1018,8 @@ pub(crate) unsafe fn remap_cstr(path: *const c_char, scratch: &mut PathScratch) 
     path
 }
 
-pub(crate) extern "C" fn remap_execve(
+// SAFETY: supply a stable C path and null-terminated argv and envp vectors of C strings.
+pub(crate) unsafe extern "C" fn remap_execve(
     path: *const c_char,
     argv: *const *const c_char,
     envp: *const *const c_char,
@@ -1053,34 +1028,36 @@ pub(crate) extern "C" fn remap_execve(
     let mut envp_slot = SlotGuard::EMPTY;
     // SAFETY: `argv` is a caller-supplied NULL-terminated C string vector per POSIX `execve`.
     let Ok(new_argv) = (unsafe { remap_cstr_list(argv, &mut argv_slot) }) else {
-        set_errno(c_int::from(Errno::TooBig.raw()));
+        crate::signals::set_errno(c_int::from(Errno::TooBig.raw()));
         return -1;
     };
     // SAFETY: `envp` is a caller-supplied NULL-terminated C string vector per POSIX `execve`.
     let Ok(new_envp) = (unsafe { remap_cstr_list(envp, &mut envp_slot) }) else {
-        set_errno(c_int::from(Errno::TooBig.raw()));
+        crate::signals::set_errno(c_int::from(Errno::TooBig.raw()));
         return -1;
     };
     // SAFETY: `remap_cstr`, `new_argv`, and `new_envp` stay live across `execve`.
     unsafe { libc_interpose::execve(remap_cstr(path, &mut PathScratch::new()), new_argv, new_envp) }
 }
 
-pub(crate) extern "C" fn remap_execv(path: *const c_char, argv: *const *const c_char) -> c_int {
+// SAFETY: supply a stable C path and null-terminated argv vector of C strings.
+pub(crate) unsafe extern "C" fn remap_execv(path: *const c_char, argv: *const *const c_char) -> c_int {
     let mut argv_slot = SlotGuard::EMPTY;
     // SAFETY: `argv` is a caller-supplied NULL-terminated C string vector per POSIX `execv`.
     let Ok(new_argv) = (unsafe { remap_cstr_list(argv, &mut argv_slot) }) else {
-        set_errno(c_int::from(Errno::TooBig.raw()));
+        crate::signals::set_errno(c_int::from(Errno::TooBig.raw()));
         return -1;
     };
     // SAFETY: `remap_cstr` and `new_argv` stay live across `execv`.
     unsafe { libc_interpose::execv(remap_cstr(path, &mut PathScratch::new()), new_argv) }
 }
 
-pub(crate) extern "C" fn remap_execvp(file: *const c_char, argv: *const *const c_char) -> c_int {
+// SAFETY: supply a stable C path and null-terminated argv vector of C strings.
+pub(crate) unsafe extern "C" fn remap_execvp(file: *const c_char, argv: *const *const c_char) -> c_int {
     let mut argv_slot = SlotGuard::EMPTY;
     // SAFETY: `argv` is a caller-supplied NULL-terminated C string vector per POSIX `execvp`.
     let Ok(new_argv) = (unsafe { remap_cstr_list(argv, &mut argv_slot) }) else {
-        set_errno(c_int::from(Errno::TooBig.raw()));
+        crate::signals::set_errno(c_int::from(Errno::TooBig.raw()));
         return -1;
     };
     // SAFETY: `remap_cstr` and `new_argv` stay live across `execvp`.
@@ -1088,7 +1065,8 @@ pub(crate) extern "C" fn remap_execvp(file: *const c_char, argv: *const *const c
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) extern "C" fn remap_execvpe(
+// SAFETY: supply a stable C path and null-terminated argv and envp vectors of C strings.
+pub(crate) unsafe extern "C" fn remap_execvpe(
     file: *const c_char,
     argv: *const *const c_char,
     envp: *const *const c_char,
@@ -1097,12 +1075,12 @@ pub(crate) extern "C" fn remap_execvpe(
     let mut envp_slot = SlotGuard::EMPTY;
     // SAFETY: `argv` is a caller-supplied NULL-terminated C string vector per `execvpe`.
     let Ok(new_argv) = (unsafe { remap_cstr_list(argv, &mut argv_slot) }) else {
-        set_errno(c_int::from(Errno::TooBig.raw()));
+        crate::signals::set_errno(c_int::from(Errno::TooBig.raw()));
         return -1;
     };
     // SAFETY: `envp` is a caller-supplied NULL-terminated C string vector per `execvpe`.
     let Ok(new_envp) = (unsafe { remap_cstr_list(envp, &mut envp_slot) }) else {
-        set_errno(c_int::from(Errno::TooBig.raw()));
+        crate::signals::set_errno(c_int::from(Errno::TooBig.raw()));
         return -1;
     };
     // SAFETY: `remap_cstr`, `new_argv`, and `new_envp` stay live across `execvpe`.
@@ -1111,7 +1089,8 @@ pub(crate) extern "C" fn remap_execvpe(
 
 #[cfg(target_os = "macos")]
 #[expect(non_snake_case, reason = "matches Darwin libc symbol name `execvP`")]
-pub(crate) extern "C" fn remap_execvP(
+// SAFETY: supply stable file and search path strings and a null-terminated C string vector.
+pub(crate) unsafe extern "C" fn remap_execvP(
     file: *const c_char,
     search_path: *const c_char,
     argv: *const *const c_char,
@@ -1120,12 +1099,12 @@ pub(crate) extern "C" fn remap_execvP(
     let mut argv_slot = SlotGuard::EMPTY;
     // SAFETY: `search_path` is null or a NUL-terminated search-path C string per Darwin `execvP`.
     let Ok(new_path) = (unsafe { remap_search_path_cstr(search_path, &mut path_slot) }) else {
-        set_errno(c_int::from(Errno::TooBig.raw()));
+        crate::signals::set_errno(c_int::from(Errno::TooBig.raw()));
         return -1;
     };
     // SAFETY: `argv` is a caller-supplied NULL-terminated C string vector per Darwin `execvP`.
     let Ok(new_argv) = (unsafe { remap_cstr_list(argv, &mut argv_slot) }) else {
-        set_errno(c_int::from(Errno::TooBig.raw()));
+        crate::signals::set_errno(c_int::from(Errno::TooBig.raw()));
         return -1;
     };
     // SAFETY: `remap_cstr`, `new_path`, and `new_argv` stay live across Darwin `execvP`.
@@ -1134,6 +1113,8 @@ pub(crate) extern "C" fn remap_execvP(
 
 /// Collects variadic `execl`/`execlp`/`execle` arguments into a tiny 32-pointer stack buffer
 /// (spilling into a pre-allocated async-signal-safe scratch slot when > 31 args), then invokes `f`.
+// SAFETY: pass C string pointers through the null sentinel, followed by envp only
+// for execle. The callback may access the collected vector only during this call.
 unsafe fn collect_execl_args<F>(
     arg0: *const c_char,
     mut args: core::ffi::VaList<'_>,
@@ -1157,21 +1138,22 @@ where
             } else {
                 let pool = SCRATCH.load(Ordering::Acquire);
                 if pool.is_null() {
-                    set_errno(c_int::from(Errno::TooBig.raw()));
+                    crate::signals::set_errno(c_int::from(Errno::TooBig.raw()));
                     return -1;
                 }
                 // SAFETY: the process-wide pool is never unpublished or freed.
                 let slots = unsafe { &*pool };
                 let Ok(leased) = SlotGuard::acquire(slots, SCRATCH_SLOT_BYTES) else {
-                    set_errno(c_int::from(Errno::TooBig.raw()));
+                    crate::signals::set_errno(c_int::from(Errno::TooBig.raw()));
                     return -1;
                 };
                 spill_cap = leased.len() / size_of::<*const c_char>();
                 if count >= spill_cap {
-                    set_errno(c_int::from(Errno::TooBig.raw()));
+                    crate::signals::set_errno(c_int::from(Errno::TooBig.raw()));
                     return -1;
                 }
-                // SAFETY: `leased.base()` is page-aligned and holds `spill_cap` pointers.
+                // SAFETY: count equals the stack length. The exclusive, pointer-aligned slot
+                // is disjoint from the stack and has room for the copy and the next element.
                 unsafe {
                     ptr::copy_nonoverlapping(stack.as_ptr(), leased.base().cast::<*const c_char>(), count);
                     *leased.base().cast::<*const c_char>().add(count) = cur;
@@ -1180,10 +1162,10 @@ where
             }
         } else {
             if count >= spill_cap {
-                set_errno(c_int::from(Errno::TooBig.raw()));
+                crate::signals::set_errno(c_int::from(Errno::TooBig.raw()));
                 return -1;
             }
-            // SAFETY: `count < spill_cap`.
+            // SAFETY: the exclusive, pointer-aligned slot still holds spill_cap elements.
             unsafe {
                 *spill.base().cast::<*const c_char>().add(count) = cur;
             }
@@ -1209,31 +1191,40 @@ where
     f(argv, envp)
 }
 
+// SAFETY: supply a stable C path and C string pointer arguments ending in a null pointer.
 pub(crate) unsafe extern "C" fn remap_execl(
     path: *const c_char,
     arg0: *const c_char,
     args: ...
 ) -> c_int {
+    // SAFETY: the caller supplies the sentinel-terminated list. The collected argv lives through exec.
     unsafe { collect_execl_args(arg0, args, false, |argv, _| remap_execv(path, argv)) }
 }
 
+// SAFETY: supply a stable C path and C string pointer arguments ending in a null pointer.
 pub(crate) unsafe extern "C" fn remap_execlp(
     file: *const c_char,
     arg0: *const c_char,
     args: ...
 ) -> c_int {
+    // SAFETY: the caller supplies the sentinel-terminated list. The collected argv lives through exec.
     unsafe { collect_execl_args(arg0, args, false, |argv, _| remap_execvp(file, argv)) }
 }
 
+// SAFETY: supply a stable C path and C string pointers through the null sentinel,
+// then a null-terminated envp vector of C strings.
 pub(crate) unsafe extern "C" fn remap_execle(
     path: *const c_char,
     arg0: *const c_char,
     args: ...
 ) -> c_int {
+    // SAFETY: the caller supplies the execle list and environment. The collected argv lives through exec.
     unsafe { collect_execl_args(arg0, args, true, |argv, envp| remap_execve(path, argv, envp)) }
 }
 
-pub(crate) extern "C" fn remap_posix_spawn(
+// SAFETY: supply a stable C path and null-terminated string vectors, initialized
+// actions and attributes when present, and writable pid storage when provided.
+pub(crate) unsafe extern "C" fn remap_posix_spawn(
     pid: *mut pid_t,
     path: *const c_char,
     file_actions: *const libc_interpose::posix_spawn_file_actions_t,
@@ -1266,7 +1257,9 @@ pub(crate) extern "C" fn remap_posix_spawn(
     }
 }
 
-pub(crate) extern "C" fn remap_posix_spawnp(
+// SAFETY: supply a stable C path and null-terminated string vectors, initialized
+// actions and attributes when present, and writable pid storage when provided.
+pub(crate) unsafe extern "C" fn remap_posix_spawnp(
     pid: *mut pid_t,
     file: *const c_char,
     file_actions: *const libc_interpose::posix_spawn_file_actions_t,
@@ -1299,14 +1292,16 @@ pub(crate) extern "C" fn remap_posix_spawnp(
     }
 }
 
-pub(crate) extern "C" fn remap_posix_spawn_file_actions_addopen(
+// SAFETY: supply exclusive access to initialized file actions and a stable C path.
+pub(crate) unsafe extern "C" fn remap_posix_spawn_file_actions_addopen(
     file_actions: *mut libc_interpose::posix_spawn_file_actions_t,
     fildes: c_int,
     path: *const c_char,
     oflag: c_int,
     mode: mode_t,
 ) -> c_int {
-    // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
+    // SAFETY: the caller grants exclusive access to file_actions. libc copies the
+    // path into the action before the temporary path scratch expires.
     unsafe {
         libc_interpose::posix_spawn_file_actions_addopen(
             file_actions,
@@ -1319,31 +1314,36 @@ pub(crate) extern "C" fn remap_posix_spawn_file_actions_addopen(
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) extern "C" fn remap_posix_spawn_file_actions_addchdir_np(
+// SAFETY: supply exclusive access to initialized file actions and a stable C path.
+pub(crate) unsafe extern "C" fn remap_posix_spawn_file_actions_addchdir_np(
     file_actions: *mut libc_interpose::posix_spawn_file_actions_t,
     path: *const c_char,
 ) -> c_int {
-    // SAFETY: `remap_cstr` returns `path`, a `'static` stub directory, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
+    // SAFETY: the caller grants exclusive access to file_actions. libc copies the
+    // path into the action before the temporary path scratch expires.
     unsafe { libc_interpose::posix_spawn_file_actions_addchdir_np(file_actions, remap_cstr(path, &mut PathScratch::new())) }
 }
 
-pub(crate) extern "C" fn remap_chdir(path: *const c_char) -> c_int {
-    // SAFETY: `remap_cstr` returns `path`, a `'static` stub directory, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
+// SAFETY: path must be a readable, stable NUL-terminated string.
+pub(crate) unsafe extern "C" fn remap_chdir(path: *const c_char) -> c_int {
+    // SAFETY: the caller supplies a C path. Any rewritten path lives through the call.
     unsafe { libc_interpose::chdir(remap_cstr(path, &mut PathScratch::new())) }
 }
 
-pub(crate) extern "C" fn remap_opendir(path: *const c_char) -> *mut libc_interpose::DIR {
-    // SAFETY: `remap_cstr` returns `path`, a `'static` stub directory, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
+// SAFETY: path must be a readable, stable NUL-terminated string.
+pub(crate) unsafe extern "C" fn remap_opendir(path: *const c_char) -> *mut libc_interpose::DIR {
+    // SAFETY: the caller supplies a C path. Any rewritten path lives through the call.
     unsafe { libc_interpose::opendir(remap_cstr(path, &mut PathScratch::new())) }
 }
 
-pub(crate) extern "C" fn remap_system(command: *const c_char) -> c_int {
+// SAFETY: command must be null or a stable C string for the duration of system.
+pub(crate) unsafe extern "C" fn remap_system(command: *const c_char) -> c_int {
     let mut buf = MallocBuf::EMPTY;
     // SAFETY: `command` is null or a NUL-terminated C string per POSIX `system`.
     let cmd = match unsafe { remap_cmd_cstr_malloc(command, &mut buf) } {
         Ok(c) => c,
         Err(err) => {
-            set_errno(err.errno());
+            crate::signals::set_errno(err.errno());
             return -1;
         }
     };
@@ -1351,16 +1351,17 @@ pub(crate) extern "C" fn remap_system(command: *const c_char) -> c_int {
     unsafe { libc_interpose::system(cmd) }
 }
 
-pub(crate) extern "C" fn remap_popen(
+// SAFETY: command and mode must be readable, stable C strings.
+pub(crate) unsafe extern "C" fn remap_popen(
     command: *const c_char,
     mode: *const c_char,
 ) -> *mut libc_interpose::FILE {
     let mut buf = MallocBuf::EMPTY;
-    // SAFETY: `command` is null or a NUL-terminated C string per POSIX `popen`.
+    // SAFETY: the caller supplies a stable NUL-terminated command.
     let cmd = match unsafe { remap_cmd_cstr_malloc(command, &mut buf) } {
         Ok(c) => c,
         Err(err) => {
-            set_errno(err.errno());
+            crate::signals::set_errno(err.errno());
             return ptr::null_mut();
         }
     };
@@ -1368,108 +1369,131 @@ pub(crate) extern "C" fn remap_popen(
     unsafe { libc_interpose::popen(cmd, mode) }
 }
 
-pub(crate) extern "C" fn remap_stat(path: *const c_char, buf: *mut proc::stat) -> c_int {
-    // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
+// SAFETY: supply a stable C path and a disjoint writable result of the indicated stat type.
+pub(crate) unsafe extern "C" fn remap_stat(path: *const c_char, buf: *mut proc::stat) -> c_int {
+    // SAFETY: remapping supplies a live C path.
+    // The caller provides separate writable result storage for this ABI.
     unsafe { libc_interpose::stat(remap_cstr(path, &mut PathScratch::new()), buf) }
 }
 
-pub(crate) extern "C" fn remap_lstat(path: *const c_char, buf: *mut proc::stat) -> c_int {
-    // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
+// SAFETY: supply a stable C path and a disjoint writable result of the indicated stat type.
+pub(crate) unsafe extern "C" fn remap_lstat(path: *const c_char, buf: *mut proc::stat) -> c_int {
+    // SAFETY: remapping supplies a live C path.
+    // The caller provides separate writable result storage for this ABI.
     unsafe { libc_interpose::lstat(remap_cstr(path, &mut PathScratch::new()), buf) }
 }
 
-pub(crate) extern "C" fn remap_fstatat(
+// SAFETY: supply a stable C path (or null where flags permit) and a disjoint writable result.
+pub(crate) unsafe extern "C" fn remap_fstatat(
     dirfd: c_int,
     path: *const c_char,
     buf: *mut proc::stat,
     flags: c_int,
 ) -> c_int {
-    // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
+    // SAFETY: remapping preserves a permitted null or supplies a live C path.
+    // The caller provides separate writable result storage for this ABI.
     unsafe { libc_interpose::fstatat(dirfd, remap_cstr(path, &mut PathScratch::new()), buf, flags) }
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) extern "C" fn remap_stat64(path: *const c_char, buf: *mut libc_interpose::stat64) -> c_int {
-    // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
+// SAFETY: supply a stable C path and a disjoint writable result of the indicated stat type.
+pub(crate) unsafe extern "C" fn remap_stat64(path: *const c_char, buf: *mut libc_interpose::stat64) -> c_int {
+    // SAFETY: remapping supplies a live C path.
+    // The caller provides separate writable result storage for this ABI.
     unsafe { libc_interpose::stat64(remap_cstr(path, &mut PathScratch::new()), buf) }
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) extern "C" fn remap_lstat64(path: *const c_char, buf: *mut libc_interpose::stat64) -> c_int {
-    // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
+// SAFETY: supply a stable C path and a disjoint writable result of the indicated stat type.
+pub(crate) unsafe extern "C" fn remap_lstat64(path: *const c_char, buf: *mut libc_interpose::stat64) -> c_int {
+    // SAFETY: remapping supplies a live C path.
+    // The caller provides separate writable result storage for this ABI.
     unsafe { libc_interpose::lstat64(remap_cstr(path, &mut PathScratch::new()), buf) }
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) extern "C" fn remap_fstatat64(
+// SAFETY: supply a stable C path (or null where flags permit) and a disjoint writable result.
+pub(crate) unsafe extern "C" fn remap_fstatat64(
     dirfd: c_int,
     path: *const c_char,
     buf: *mut libc_interpose::stat64,
     flags: c_int,
 ) -> c_int {
-    // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
+    // SAFETY: remapping preserves a permitted null or supplies a live C path.
+    // The caller provides separate writable result storage for this ABI.
     unsafe { libc_interpose::fstatat64(dirfd, remap_cstr(path, &mut PathScratch::new()), buf, flags) }
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) extern "C" fn remap_statx(
+// SAFETY: supply a stable C path (or null where flags permit) and a disjoint writable result.
+pub(crate) unsafe extern "C" fn remap_statx(
     dirfd: c_int,
     path: *const c_char,
     flags: c_int,
     mask: c_uint,
     buf: *mut libc_interpose::statx,
 ) -> c_int {
-    // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
+    // SAFETY: remapping preserves a permitted null or supplies a live C path.
+    // The caller provides separate writable result storage for this ABI.
     unsafe { libc_interpose::statx(dirfd, remap_cstr(path, &mut PathScratch::new()), flags, mask, buf) }
 }
 
-pub(crate) extern "C" fn remap_access(path: *const c_char, amode: c_int) -> c_int {
-    // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
+// SAFETY: path must be a readable, stable NUL-terminated string.
+pub(crate) unsafe extern "C" fn remap_access(path: *const c_char, amode: c_int) -> c_int {
+    // SAFETY: the caller supplies a C path. Any rewritten path lives through the call.
     unsafe { libc_interpose::access(remap_cstr(path, &mut PathScratch::new()), amode) }
 }
 
-pub(crate) extern "C" fn remap_faccessat(
+// SAFETY: path must be a readable, stable NUL-terminated string.
+pub(crate) unsafe extern "C" fn remap_faccessat(
     dirfd: c_int,
     path: *const c_char,
     amode: c_int,
     flags: c_int,
 ) -> c_int {
-    // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
+    // SAFETY: the caller supplies a C path. Any rewritten path lives through the call.
     unsafe { libc_interpose::faccessat(dirfd, remap_cstr(path, &mut PathScratch::new()), amode, flags) }
 }
 
-pub(crate) extern "C" fn remap_realpath(
+// SAFETY: supply a stable C path and either null or a separate writable PATH_MAX buffer.
+pub(crate) unsafe extern "C" fn remap_realpath(
     path: *const c_char,
     resolved: *mut c_char,
 ) -> *mut c_char {
-    // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
+    // SAFETY: the remapped path lives through realpath. The caller provides a
+    // separate full-sized buffer or requests allocation by passing null.
     unsafe { libc_interpose::realpath(remap_cstr(path, &mut PathScratch::new()), resolved) }
 }
 
-pub(crate) extern "C" fn remap_readlink(
+// SAFETY: supply a stable C path and a disjoint buffer writable for bufsiz bytes.
+pub(crate) unsafe extern "C" fn remap_readlink(
     path: *const c_char,
     buf: *mut c_char,
     bufsiz: size_t,
 ) -> ssize_t {
-    // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
+    // SAFETY: the path scratch lives through the call. The caller provides
+    // disjoint output storage for the unchanged byte count.
     unsafe { libc_interpose::readlink(remap_cstr(path, &mut PathScratch::new()), buf, bufsiz) }
 }
 
-pub(crate) extern "C" fn remap_readlinkat(
+// SAFETY: supply a stable C path and a disjoint buffer writable for bufsiz bytes.
+pub(crate) unsafe extern "C" fn remap_readlinkat(
     dirfd: c_int,
     path: *const c_char,
     buf: *mut c_char,
     bufsiz: size_t,
 ) -> ssize_t {
-    // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
+    // SAFETY: the path scratch lives through the call. The caller provides
+    // disjoint output storage for the unchanged byte count.
     unsafe { libc_interpose::readlinkat(dirfd, remap_cstr(path, &mut PathScratch::new()), buf, bufsiz) }
 }
 
-pub(crate) extern "C" fn remap_fopen(
+// SAFETY: path and mode must be stable, readable C strings.
+pub(crate) unsafe extern "C" fn remap_fopen(
     path: *const c_char,
     mode: *const c_char,
 ) -> *mut libc_interpose::FILE {
-    // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
+    // SAFETY: the path scratch and caller-provided mode both live through fopen.
     unsafe { libc_interpose::fopen(remap_cstr(path, &mut PathScratch::new()), mode) }
 }
 
@@ -1493,6 +1517,7 @@ type OpenModeArg = c_int;
 #[cfg(not(target_os = "macos"))]
 type OpenModeArg = c_uint;
 
+// SAFETY: supply a stable C path and a promoted mode argument when the flags require it.
 pub(crate) unsafe extern "C" fn remap_open(
     path: *const c_char,
     oflag: c_int,
@@ -1513,6 +1538,7 @@ pub(crate) unsafe extern "C" fn remap_open(
     }
 }
 
+// SAFETY: supply a stable C path and a promoted mode argument when the flags require it.
 pub(crate) unsafe extern "C" fn remap_openat(
     dirfd: c_int,
     path: *const c_char,
@@ -1555,6 +1581,7 @@ mod tests {
         let slots = super::install_scratch(alloc).expect("workspace spill pool");
         assert!(ptr::eq(slots, super::install_scratch(alloc).expect("same pool")));
 
+        // SAFETY: pass exactly 32 C string pointers followed by a null pointer.
         unsafe extern "C" fn collect(first: *const c_char, args: ...) -> super::c_int {
             // SAFETY: the test passes exactly 32 pointers followed by NULL.
             unsafe {
@@ -1691,6 +1718,7 @@ mod tests {
         else {
             panic!("expected exact match");
         };
+        // SAFETY: the live entries own this NUL-terminated exact match.
         assert_eq!(unsafe { CStr::from_ptr(ptr) }.to_bytes(), b"/tmp/bzb-0123-r0-0/app/cli");
 
         let Ok(RewriteResult::Rewritten { start, end }) = rewrite_bytes(
@@ -1781,16 +1809,23 @@ mod tests {
 
         {
             let mut guard = SlotGuard::EMPTY;
+            // SAFETY: raw is a null-terminated array of static strings. The entries
+            // and the leased pool remain live throughout the assertions.
             let out = unsafe { remap_cstr_list_with(raw.get().0.as_ptr(), entries.as_slice(), &slots, &mut guard) }
                 .expect("400-element argv must succeed from pre-allocated pool");
             assert!(!guard.base().is_null());
+            // SAFETY: slot zero holds the original static argument.
             assert_eq!(unsafe { CStr::from_ptr(*out.add(0)) }.to_bytes(), b"arg");
+            // SAFETY: entry 300 points to the live, terminated host name.
             assert_eq!(unsafe { CStr::from_ptr(*out.add(300)) }.to_bytes(), b"/tmp/bzb-0123-r0-0/app/cli");
             assert_eq!(
+                // SAFETY: entry 350 is a terminated rewrite in the leased slot.
                 unsafe { CStr::from_ptr(*out.add(350)) }.to_bytes(),
                 b"RUN=/tmp/bzb-0123-r0-0/app/cli --flag"
             );
+            // SAFETY: entry 399 is the last static argument before the sentinel.
             assert_eq!(unsafe { CStr::from_ptr(*out.add(399)) }.to_bytes(), b"arg");
+            // SAFETY: the returned vector includes its null sentinel after 400 strings.
             assert!(unsafe { *out.add(400) }.is_null());
         }
         // Dropping `guard` returns the slot so all slots are free again.
@@ -1798,6 +1833,7 @@ mod tests {
 
         let unchanged_raw = [plain, plain, ptr::null()];
         let mut unused_guard = SlotGuard::EMPTY;
+        // SAFETY: the array holds two static C strings and the null sentinel.
         let same = unsafe { remap_cstr_list_with(unchanged_raw.as_ptr(), entries.as_slice(), &slots, &mut unused_guard) }
             .expect("unchanged vector succeeds");
         assert_eq!(same, unchanged_raw.as_ptr());
@@ -1806,7 +1842,8 @@ mod tests {
         // Clean up the test's temporary pool mapping.
         if let Some(base) = core::ptr::NonNull::new(slots[0].base) {
             // SAFETY: `slots[0].base` came from `alloc_scratch_slots` above and is unmapped once here.
-            let _ = unsafe { blaze_sys::posix::io::munmap(base, SCRATCH_SLOTS * SCRATCH_SLOT_BYTES) };
+            unsafe { blaze_sys::posix::io::munmap(base, SCRATCH_SLOTS * SCRATCH_SLOT_BYTES) }
+                .expect("release test scratch pool");
         }
     }
 
@@ -1825,12 +1862,14 @@ mod tests {
                     .expect("entries");
                     let mut buf = MallocBuf::EMPTY;
                     let cmd = c"\"/target/debug/bin/app/cli\" --concurrent";
+                    // SAFETY: cmd is static and the entries and buffer remain live across the barrier.
                     let out = unsafe { remap_cmd_cstr_malloc_with(cmd.as_ptr(), entries.as_slice(), &mut buf) }
                         .expect("concurrent remapped system() command must never hit a process-wide slot cap");
                     assert!(!buf.base().is_null());
                     // Hold all `SCRATCH_SLOTS + 8` buffers alive simultaneously across the barrier.
                     barrier.wait();
                     assert_eq!(
+                        // SAFETY: the thread still owns its NUL-terminated command buffer.
                         unsafe { CStr::from_ptr(out) }.to_bytes(),
                         b"\"/tmp/bzb-0123-r0-0/app/cli\" --concurrent"
                     );

@@ -49,24 +49,25 @@ fn no_access_page() -> usize {
     at.as_ptr() as usize
 }
 
-/// A page that was mapped and is not any more: a read of it is SIGSEGV on both systems.
-fn unmapped_page() -> usize {
-    let at = no_access_page();
-    let mapping = ptr::NonNull::new(at as *mut u8).expect("the mapped page");
-    // SAFETY: unmaps the page mapped just above, which nothing has read.
-    unsafe { io::munmap(mapping, page()) }.expect("munmap");
-    at
-}
-
 /// The launcher's code area for a child: a reserved page apart from every page a case faults on.
 fn area() -> core::ops::Range<usize> {
     let at = no_access_page();
     at..at + page()
 }
 
-fn read(at: usize) -> u8 {
-    // SAFETY: none: the read is meant to fault. A volatile read so it is not removed.
-    unsafe { ptr::read_volatile(at as *const u8) }
+/// A Rust volatile load requires a nontrapping access. Issue the faulting
+/// instruction in the child against a page that stays mapped throughout.
+fn fault(at: usize) -> ! {
+    // SAFETY: every case owns this private PROT_NONE mapping until process exit.
+    // The CPU raises a protection fault before the load completes. Neither
+    // instruction modifies the stack or any undeclared register.
+    unsafe {
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("ldrb wzr, [{at}]", at = in(reg) at, options(nostack));
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("mov al, byte ptr [{at}]", at = in(reg) at, lateout("al") _, options(nostack));
+    }
+    panic!("the read of a PROT_NONE page returned")
 }
 
 /// Records `exit_42` as the program's action on both owned signals through the launcher's
@@ -77,10 +78,10 @@ fn program_handler() {
         let mut h: ProgramAction = unsafe { core::mem::zeroed() };
         h.sa_sigaction = exit_42 as extern "C" fn(c_int, *mut os::siginfo_t, *mut c_void) as sighandler_t;
         h.sa_flags = os::SA_SIGINFO | os::SA_ONSTACK;
-        // SAFETY: as above.
-        let mut old: ProgramAction = unsafe { core::mem::zeroed() };
+        let mut old = h;
         old.sa_sigaction = 7;
-        // SAFETY: two live locals with the target's C action layout.
+        // SAFETY: disjoint initialized C actions, with a process-lifetime
+        // three-argument handler that only calls the signal-safe exit primitive.
         let answered = unsafe { sigaction(sig, ptr::from_ref(&h).cast(), ptr::from_mut(&mut old).cast()) };
         assert_eq!(answered, 0, "the launcher's sigaction({sig}) answered {answered}");
         assert_eq!(old.sa_sigaction, os::SIG_DFL, "the launcher's sigaction({sig}) reported {:#x}, not SIG_DFL", old.sa_sigaction);
@@ -99,24 +100,41 @@ fn child() {
             // SAFETY: the child's first install; no other thread installs an action.
             unsafe { install(&TABLE, area()) }.expect("install");
             program_handler();
-            read(no_access_page());
-            panic!("the read of a PROT_NONE page returned");
+            fault(no_access_page());
         }
         Some("retired") => {
             let at = no_access_page();
             let mut appender = TABLE.appender().expect("the table's appender");
             appender.append(Retired { start: at, len: page(), function: Slot(7), version: 3 }).expect("append");
-            // SAFETY: as above.
+            // SAFETY: this isolated child's only installation, with a static table.
             unsafe { install(&TABLE, area()) }.expect("install");
             program_handler();
-            read(at);
-            panic!("the read of a retired page returned");
+            fault(at);
         }
         Some("default") => {
-            // SAFETY: as above.
+            // SAFETY: this isolated child's only installation, with a static table.
             unsafe { install(&TABLE, area()) }.expect("install");
-            read(unmapped_page());
-            panic!("the read of an unmapped page returned");
+            fault(no_access_page());
+        }
+        Some("errno") => {
+            use core::sync::atomic::{AtomicBool, Ordering};
+            static CALLED: AtomicBool = AtomicBool::new(false);
+            extern "C" fn clobber(_: c_int) {
+                CALLED.store(true, Ordering::Release);
+                super::set_errno(99);
+            }
+            // SAFETY: this isolated child's only installation, with a static table.
+            unsafe { install(&TABLE, area()) }.expect("install");
+            // SAFETY: clobber is a permanent one-argument signal-safe C handler.
+            let old = unsafe { super::signal(os::SIGBUS, clobber as *const () as sighandler_t) };
+            assert_eq!(old, os::SIG_DFL);
+            super::set_errno(37);
+            let sent = os::raise_signal(os::SIGBUS);
+            let after = super::errno();
+            sent.expect("raise SIGBUS");
+            assert!(CALLED.load(Ordering::Acquire));
+            assert_eq!(after, 37);
+            os::exit_now(42)
         }
         Some("native-mask") => {
             native_mask();
@@ -128,6 +146,12 @@ fn child() {
         }
         Some(_) | None => panic!("{CASE} names no case: {case:?}"),
     }
+}
+
+#[test]
+fn a_returning_plain_handler_preserves_interrupted_errno() {
+    let (status, err) = run("errno");
+    assert_eq!(status.code(), Some(42), "{status}: {err}");
 }
 
 #[test]
@@ -175,8 +199,9 @@ fn native_mask() {
     let mut input = core::mem::MaybeUninit::<ProgramAction>::uninit();
     let act = input.as_mut_ptr();
     let mut old = core::mem::MaybeUninit::<ProgramAction>::uninit();
-    // SAFETY: write all public action fields. The unused C mask tail and
-    // sa_restorer deliberately remain uninitialized, as may old on entry.
+    // SAFETY: disjoint, aligned storage. Initialize every input field the
+    // interposer consumes, leaving the unused mask tail and restorer unset.
+    // SIG_ERR is a rejected sentinel. Only successful calls initialize outputs.
     unsafe {
         (&raw mut (*act).sa_sigaction).write(os::SIG_IGN);
         (&raw mut (*act).sa_flags).write(os::SA_RESTART);
@@ -224,8 +249,14 @@ fn osr_reads_only_the_fast_frame_and_spills_only_off_the_signal_stack() {
     assert!(!stack.can_spill(0x8100, &alt));
     stack.new_sp = 0x1ff0;
     assert!(!stack.can_spill(0x8100, &alt));
+    stack.new_sp = 0x2010;
+    stack.fp = 0x8000;
+    assert!(!stack.can_spill(0x8100, &alt));
+    stack.fp = u64::MAX - 15;
+    assert!(!stack.usable(&alt));
     stack.new_sp = 0x8010;
     stack.sp = 0x8020;
+    stack.fp = 0x8100;
     assert!(!stack.can_spill(0x8100, &alt));
 }
 
@@ -279,13 +310,15 @@ fn a_retired_address_reports_and_skips_the_program() {
     assert_eq!(status.code(), Some(134), "the child ended {status:?}; its stderr:\n{err}");
 }
 
-/// With no program handler, a fault on a program thread ends the child by SIGSEGV, as the
-/// default would.
-/// Prints `test signals::tests::with_no_program_handler_a_fault_ends_by_sigsegv ... ok`.
+/// With no program handler, the OS defaults terminate the child on a protection fault.
 #[test]
-fn with_no_program_handler_a_fault_ends_by_sigsegv() {
+fn with_no_program_handler_a_fault_ends_by_the_native_signal() {
     let (status, err) = run("default");
-    assert_eq!(status.signal(), Some(os::SIGSEGV), "the child ended {status:?}; its stderr:\n{err}");
+    #[cfg(target_os = "macos")]
+    let expected = os::SIGBUS;
+    #[cfg(target_os = "linux")]
+    let expected = os::SIGSEGV;
+    assert_eq!(status.signal(), Some(expected), "the child ended {status:?}; its stderr:\n{err}");
 }
 
 /// The one own-symbol table: `pthread_create` is the launcher's only on its own path; the

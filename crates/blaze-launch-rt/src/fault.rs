@@ -22,7 +22,7 @@ use crate::retired::{self, Table};
 ///
 /// # Safety
 ///
-/// Called from a signal handler: `table` must be a `Table` that lives as long as the process
+/// SAFETY: The signal handler must have access to a process-lifetime `table`
 /// (the launcher leaks one), reachable without a lock. Nothing here allocates, locks or
 /// formats through `core::fmt`.
 pub unsafe fn fault<const N: usize>(table: &Table<N>, address: usize) {

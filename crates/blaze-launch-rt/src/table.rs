@@ -23,8 +23,8 @@ use core::marker::PhantomData;
 use core::ops::Range;
 #[cfg(target_os = "macos")]
 use core::sync::atomic::{AtomicI32, AtomicPtr};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use blaze_launch::{Frame, FrameKind, Slot, Thread};
 use blaze_own::SharedAlloc;
@@ -68,6 +68,8 @@ pub enum Event {
 
 /// The words, the epoch and the queue of one launcher.
 pub struct Shared {
+    /// Readers pin the driver's code and slot mapping through the final Arc drop.
+    pub(crate) deferred_code: std::sync::Mutex<Option<crate::drive::DeferredCode>>,
     /// The address of slot 0's word, in the launcher's mapping: word `n` is 8 bytes times `n`
     /// further. Stored only by the control thread (`sys::Code::store`), and only for a
     /// declared slot; the word of a slot not yet declared is zero.
@@ -115,9 +117,8 @@ pub struct Shared {
     guest_argv: AtomicPtr<*const c_char>,
     /// Pending lazy native library initializers published by the control thread and run once
     /// by the waking mutator thread in [`resolve`] before entering the newly bound foreign code.
-    native_inits_base: AtomicU64,
-    native_inits_at: AtomicU64,
-    native_inits_count: AtomicU32,
+    native_inits: OnceLock<crate::native_lib::Loaded>,
+    native_init_state: AtomicU64,
     /// Generation counter incremented + woken by the control thread after completing [`Event::Flush`].
     flush_done: AtomicU64,
     /// Set once teardown begins so the control thread and socket reader stop accepting new work
@@ -138,6 +139,26 @@ pub struct Shared {
 #[thread_local]
 static CURRENT: Cell<u64> = Cell::new(0);
 
+// The low bits are also visible to wait_word's 32-bit kernel comparison.
+// Running carries the owner in the same CAS, so even a reentrant signal
+// handler can never observe a running initializer without an owner.
+const INIT_PENDING: u64 = 0;
+const INIT_RUNNING: u64 = 1;
+const INIT_DONE: u64 = 2;
+const INIT_FAILED: u64 = 3;
+
+struct NativeInitGuard<'a> {
+    state: &'a AtomicU64,
+    outcome: u64,
+}
+
+impl Drop for NativeInitGuard<'_> {
+    fn drop(&mut self) {
+        self.state.store(self.outcome, Ordering::Release);
+        stub_wait::wake_word(self.state);
+    }
+}
+
 /// Sentinel value stored in [`CURRENT`] while the calling thread is running a launcher control
 /// loop. Checked by the Linux `atexit` quiesce hook so an `exit()` invoked from the control
 /// thread itself never waits on itself.
@@ -146,8 +167,8 @@ const CONTROL_THREAD_ID: u64 = u64::MAX;
 
 impl Shared {
     /// `table` is the address of `slots` words, `stubs` that of the stub region's head and
-    /// `thunks` that of slot 0's entry thunk, all in a `sys::Code` mapping (which is never
-    /// unmapped); `area` is the code area's addresses.
+    /// `thunks` that of slot 0's entry thunk, all in a `sys::Code` mapping kept live
+    /// until every user has quiesced; `area` is the code area's addresses.
     /// `waiters` are the rows a stub waits in (`Waiters::reserve`); `alloc` is what the queue's
     /// segments are made in.
     pub(crate) fn new(
@@ -160,6 +181,7 @@ impl Shared {
         alloc: SharedAlloc<'static>,
     ) -> Shared {
         Shared {
+            deferred_code: std::sync::Mutex::new(None),
             table,
             slots,
             epoch: AtomicU64::new(0),
@@ -181,9 +203,8 @@ impl Shared {
             guest_argc: AtomicI32::new(0),
             #[cfg(target_os = "macos")]
             guest_argv: AtomicPtr::new(core::ptr::null_mut()),
-            native_inits_base: AtomicU64::new(0),
-            native_inits_at: AtomicU64::new(0),
-            native_inits_count: AtomicU32::new(0),
+            native_inits: OnceLock::new(),
+            native_init_state: AtomicU64::new(INIT_PENDING),
             flush_done: AtomicU64::new(0),
             stopping: AtomicBool::new(false),
             #[cfg(any(unix, test))]
@@ -228,9 +249,68 @@ impl Shared {
         if loaded.inits == 0 {
             return;
         }
-        self.native_inits_base.store(loaded.base, Ordering::Relaxed);
-        self.native_inits_at.store(loaded.inits_at, Ordering::Relaxed);
-        self.native_inits_count.store(loaded.inits, Ordering::Release);
+        // The launch protocol names one native library. Never mix a previous
+        // list's count with a new address or lose the loader's record identity.
+        self.native_inits.set(loaded).expect("duplicate lazy native library publication");
+    }
+
+    /// Only the initializer itself may resolve another stub before completion.
+    /// Use the aligned TLS cell's address as a live thread identity since its
+    /// contents can be zero on multiple unregistered threads.
+    fn ensure_native_inits(&self, slot: Slot, loaded: crate::native_lib::Loaded) {
+        let state = &self.native_init_state;
+        if state.load(Ordering::Acquire) == INIT_DONE {
+            return;
+        }
+        let owner = CURRENT.as_ptr().addr() as u64 | INIT_RUNNING;
+        let mut observed = match state.compare_exchange(INIT_PENDING, owner, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                // Unwinding publishes failure too. Never retry a partially run list.
+                let mut guard = NativeInitGuard { state, outcome: INIT_FAILED };
+                #[cfg(target_os = "macos")]
+                let result = {
+                    let argv = self.guest_argv.load(Ordering::Acquire);
+                    crate::native_lib::run_inits_with(loaded, self.guest_argc.load(Ordering::Relaxed), argv)
+                };
+                #[cfg(not(target_os = "macos"))]
+                let result = crate::native_lib::run_inits(loaded);
+                if result.is_err() {
+                    drop(guard);
+                    stop(slot, "a lazily loaded native library initializer failed");
+                }
+                guard.outcome = INIT_DONE;
+                return;
+            }
+            Err(value) => value,
+        };
+        if observed == owner || observed == INIT_DONE {
+            return;
+        }
+        let clock = Monotonic::new();
+        let deadline = Deadline::after(clock.now(), stub_wait::STUB_BOUND);
+        while observed != INIT_DONE {
+            if observed == INIT_FAILED {
+                stop(slot, "a lazily loaded native library initializer failed");
+            }
+            match stub_wait::wait_word("lazy native initializers", state, observed as u32, deadline, &clock) {
+                Ok(Waited::Ready(())) => {}
+                Ok(Waited::Deadline) => {
+                    if state.load(Ordering::Acquire) == observed {
+                        stop(slot, "timed out waiting for lazy native initializers");
+                    }
+                }
+                Err(why) => {
+                    let mut line = stub_wait::Line::new();
+                    line.text("blaze: kernel wait for lazy native initializers failed at slot ")
+                        .number(u64::from(slot.0));
+                    if let Some(code) = why.raw_os_error() {
+                        line.text(" with OS error ").number(u64::from(code.cast_unsigned()));
+                    }
+                    line.text("\n").stop()
+                }
+            }
+            observed = state.load(Ordering::Acquire);
+        }
     }
 
     /// The address of `slot`'s word, which is the slot's for the life of the process: what
@@ -242,15 +322,21 @@ impl Shared {
     /// What a call of `slot` loads from its word: the address it jumps to. Zero for a slot
     /// not yet declared, which nothing calls. `None` past the table's end.
     pub fn target(&self, slot: Slot) -> Option<usize> {
-        let word = self.word(slot)? as *mut usize;
-        // SAFETY: `word` is one of the table's words (`Shared::word`): in a mapping that is
-        // never unmapped, so valid for any lifetime; aligned for a `usize` (the mapping is
-        // page aligned and a word is 8 bytes); and only ever touched atomically, by this
-        // load, by the loads of machine code and by the control thread's
-        // `sys::Code::store`. This thread only loads: it could not store (the page is not
-        // writable at this address, or not on this thread).
-        let word = unsafe { AtomicUsize::from_ptr(word) };
-        Some(word.load(Ordering::Acquire))
+        let word = self.word(slot)?;
+        // AtomicUsize::from_ptr requires write access, even for a load. Use
+        // the thunk's acquire load through the read-only execution view.
+        let target: usize;
+        // SAFETY: word() selects a live, 8-aligned slot in the run view. Both
+        // architectures load exactly one atomic word matching Code::store.
+        // x86 MOV is acquire under TSO. The default asm memory clobber keeps
+        // subsequent accesses after the load on both architectures.
+        unsafe {
+            #[cfg(target_arch = "aarch64")]
+            core::arch::asm!("ldar {}, [{}]", out(reg) target, in(reg) word, options(nostack, preserves_flags));
+            #[cfg(target_arch = "x86_64")]
+            core::arch::asm!("mov {}, qword ptr [{}]", out(reg) target, in(reg) word, options(nostack, preserves_flags));
+        }
+        Some(target)
     }
 
     /// The address of `slot`'s entry thunk: the function's address, as a `fn` pointer holds
@@ -386,13 +472,11 @@ impl Shared {
     /// Marks the calling thread as this launcher's control thread and returns an RAII guard that
     /// signals [`Shared::mark_stopped`] as the very last step of control-thread teardown.
     ///
-    /// Callers must ensure `self` stays alive until the returned [`ControlExitGuard`] drops
-    /// (guaranteed by `NativeMemory::new` / `Driver::new` leaking an `Arc<Shared>` count for the
-    /// process lifetime, and by scoped borrows in unit tests).
+    /// The guard owns a count so it may drop after the control loop's local Arc.
     #[cfg(any(unix, test))]
-    pub(crate) fn enter_control_thread(&self) -> ControlExitGuard {
+    pub(crate) fn enter_control_thread(self: &Arc<Self>) -> ControlExitGuard {
         CURRENT.set(CONTROL_THREAD_ID);
-        ControlExitGuard { shared: core::ptr::from_ref(self) }
+        ControlExitGuard { shared: Arc::clone(self), here: PhantomData }
     }
 
     /// Signals completion of control-thread teardown (called by [`ControlExitGuard::drop`]).
@@ -492,17 +576,15 @@ impl Shared {
 /// control-thread resource (including the socket reader and unwind writer) has been torn down.
 #[cfg(any(unix, test))]
 pub(crate) struct ControlExitGuard {
-    shared: *const Shared,
+    shared: Arc<Shared>,
+    here: PhantomData<*const ()>,
 }
 
 #[cfg(any(unix, test))]
 impl Drop for ControlExitGuard {
     fn drop(&mut self) {
         CURRENT.set(0);
-        // SAFETY: `enter_control_thread`'s caller keeps `Shared` alive until this guard drops
-        // (leaked process-lifetime `Arc<Shared>` in `NativeMemory::new` / `Driver::new`, or
-        // scoped stack borrow in unit tests).
-        unsafe { (*self.shared).mark_stopped() };
+        self.shared.mark_stopped();
     }
 }
 
@@ -541,6 +623,8 @@ pub fn register_exit_quiesce() {
 /// Runs inside glibc `exit(status)` after all guest `atexit` handlers and strictly before
 /// `_dl_fini()` invokes `libgcc_s`'s `.fini_array` (`release_registered_frames`).
 #[cfg(target_os = "linux")]
+// SAFETY: registered with __cxa_atexit for process shutdown before loader
+// teardown. The opaque argument is ignored and may be null.
 unsafe extern "C" fn quiesce_control_before_dl_fini(_arg: *mut c_void) {
     if CURRENT.get() == CONTROL_THREAD_ID {
         return;
@@ -655,6 +739,23 @@ impl Drop for Mutator {
 /// The most frames a walk follows before it gives up (and so holds everything).
 const DEEPEST: usize = 1 << 16;
 
+#[cfg(unix)]
+use crate::sample::read_word;
+
+#[cfg(windows)]
+fn read_word<const N: usize>(at: u64) -> Option<[u8; N]> {
+    use blaze_sys::windows::{diagnostics::ReadProcessMemory, threading::get_current_process};
+
+    let mut bytes = [0u8; N];
+    let mut copied = 0;
+    // SAFETY: the OS validates the source address. Both output buffers
+    // are live, exclusive and correctly sized for this synchronous copy.
+    let success = unsafe {
+        ReadProcessMemory(get_current_process(), at as *const c_void, bytes.as_mut_ptr().cast(), N, &mut copied)
+    };
+    (success.is_true() && copied == N).then_some(bytes)
+}
+
 /// Walks the calling thread's stack by its frame records and pushes each return address that
 /// lies in `area`, as an offset in it. Gives whether the walk reached the stack's outermost
 /// frame; a walk that did not holds everything, by the core's rule.
@@ -714,9 +815,10 @@ pub(crate) fn walk(area: &Range<usize>, frames: &mut Vec<Frame>) -> bool {
                 if !aligned || rsp_usize < low || rsp_usize > high.saturating_sub(size_of::<usize>()) {
                     return false;
                 }
-                // SAFETY: `rsp_usize` is 8-byte aligned inside this thread's live stack `[low, high)`.
-                let ret = unsafe { core::ptr::with_exposed_provenance::<u64>(rsp_usize).read_volatile() };
-                ctx.0.Rip = ret;
+                let Some(ret) = read_word(rsp) else {
+                    return false;
+                };
+                ctx.0.Rip = u64::from_ne_bytes(ret);
                 ctx.0.Rsp = rsp.saturating_add(8);
             } else {
                 let mut handler_data: *mut c_void = core::ptr::null_mut();
@@ -764,13 +866,15 @@ pub(crate) fn walk(area: &Range<usize>, frames: &mut Vec<Frame>) -> bool {
             if !aligned || record < low || record > high.saturating_sub(16) {
                 return false;
             }
-            let at = record as *const usize;
-            // SAFETY: `record..record + 16` is inside this thread's own stack (`low..high`,
-            // checked above) and aligned for a `usize`; a live thread's stack is mapped and
-            // readable for its whole length. Read volatile: other frames own these bytes.
-            let next = unsafe { at.read_volatile() };
-            // SAFETY: as above, for the record's second word.
-            let returns = unsafe { at.add(1).read_volatile() };
+            // A stack reservation may contain guard pages, and an omitted
+            // frame pointer can be arbitrary. Only a complete OS copy may
+            // supply a record; failure must never look like a zero caller.
+            let Some(pair) = read_word::<16>(record as u64) else {
+                return false;
+            };
+            let (caller, saved_pc) = pair.split_at(8);
+            let next = usize::from_ne_bytes(caller.try_into().expect("8-byte frame pointer"));
+            let returns = usize::from_ne_bytes(saved_pc.try_into().expect("8-byte return address"));
             if area.start < returns && returns <= area.end {
                 let Ok(at) = u64::try_from(returns - area.start) else {
                     return false;
@@ -839,9 +943,12 @@ impl Drop for ErrnoGuard {
 
 /// Resolves a stub through `arch::resolver`. Returns the slot's word after parent-driven
 /// publication, or ends the process with a diagnostic when the code is unavailable.
-pub(crate) extern "C" fn resolve(stub: usize, context: *const c_void) -> *const usize {
-    // SAFETY: the stub region's head holds a pointer to a Sync Shared. The parent-driven
-    // launcher retains an Arc count for the process. A bundle owns its Arc until process exit.
+///
+/// # Safety
+/// SAFETY: the resolver trampoline must pass its live Arc-backed Shared context.
+pub(crate) unsafe extern "C" fn resolve(stub: usize, context: *const c_void) -> *const usize {
+    // SAFETY: the trampoline forwards the stub head's context. Its owning Arc
+    // remains live through this call as required by the entry contract.
     let shared = unsafe { &*context.cast::<Shared>() };
     let (slot, word) = match shared.stub_word(stub) {
         Ok(pair) => pair,
@@ -910,26 +1017,8 @@ pub(crate) extern "C" fn resolve(stub: usize, context: *const c_void) -> *const 
             // this stub, run its C initializers once here on the mutator thread before entering
             // the newly bound function (the control thread is free to serve any Rust word stubs
             // the initializers call).
-            if shared.native_inits_count.load(Ordering::Acquire) != 0 {
-                let inits = shared.native_inits_count.swap(0, Ordering::AcqRel);
-                if inits > 0 {
-                    let loaded = crate::native_lib::Loaded {
-                        record: blaze_launch::wire::RecordId([0; 32]),
-                        base: shared.native_inits_base.load(Ordering::Relaxed),
-                        inits_at: shared.native_inits_at.load(Ordering::Relaxed),
-                        inits,
-                    };
-                    #[cfg(target_os = "macos")]
-                    let result = {
-                        let argv = shared.guest_argv.load(Ordering::Acquire);
-                        crate::native_lib::run_inits_with(loaded, shared.guest_argc.load(Ordering::Relaxed), argv)
-                    };
-                    #[cfg(not(target_os = "macos"))]
-                    let result = crate::native_lib::run_inits(loaded);
-                    if result.is_err() {
-                        stop(slot, "a lazily loaded native library initializer failed");
-                    }
-                }
+            if let Some(&loaded) = shared.native_inits.get() {
+                shared.ensure_native_inits(slot, loaded);
             }
             // The resolver's exit is a safepoint (launcher.md, section 1): a thread that
             // began as a mutator reports its stack here while a batch waits.
@@ -1004,7 +1093,7 @@ mod tests {
     #[test]
     fn stop_and_wait_wakes_on_control_exit_guard_and_avoids_self_deadlock() {
         let heap = blaze_own::testing::heap();
-        let shared = test_shared(heap.shared());
+        let shared = Arc::new(test_shared(heap.shared()));
         crate::stub_wait::tests::in_scope(|scope| {
             let control = scope.spawn(|| {
                 let _guard = shared.enter_control_thread();
@@ -1049,6 +1138,8 @@ mod tests {
             word: AtomicU64,
         }
 
+        // SAFETY: the key must hold a pointer to a live, aligned DtorProbe
+        // whose lifetime includes the entire destructor callback.
         unsafe extern "C" fn guest_tls_dtor(raw: *mut c_void) {
             // SAFETY: `raw` points to `DtorProbe` on the parent stack, outliving `thread::scope`.
             let probe = unsafe { &*raw.cast::<DtorProbe>() };
@@ -1069,7 +1160,6 @@ mod tests {
             wait_ok: AtomicBool::new(false),
             word: AtomicU64::new(1),
         };
-        let probe_addr = core::ptr::from_ref(&probe) as usize;
 
         #[cfg(target_os = "macos")]
         let key = thread::key_create(Some(guest_tls_dtor)).expect("key_create");
@@ -1083,14 +1173,17 @@ mod tests {
 
         std::thread::scope(|scope| {
             let shared_ref = &shared;
+            let probe_ref = &probe;
             let handle = scope.spawn(move || {
                 let adopted = crate::threads::adopt_scoped(shared_ref).expect("adopt_scoped");
+                let probe_addr = core::ptr::from_ref(probe_ref).cast::<c_void>();
                 #[cfg(target_os = "macos")]
-                // SAFETY: `key` is live and `probe_addr` outlives `scope`.
-                unsafe { thread::set_specific(key, probe_addr as *const c_void) }.expect("set_specific");
+                // SAFETY: the key stays live until join and the parent owns the
+                // probe through the child's TLS destructor and thread exit.
+                unsafe { thread::set_specific(key, probe_addr) }.expect("set_specific");
                 #[cfg(not(target_os = "macos"))]
-                // SAFETY: `key` is live and `probe_addr` outlives `scope`.
-                assert_eq!(unsafe { thread::pthread_setspecific(key, probe_addr as *const c_void) }, 0);
+                // SAFETY: the key and the shared probe both outlive the child.
+                assert_eq!(unsafe { thread::pthread_setspecific(key, probe_addr) }, 0);
                 adopted.defer_until_thread_exit();
             });
             handle.join().expect("entry thread joins cleanly");

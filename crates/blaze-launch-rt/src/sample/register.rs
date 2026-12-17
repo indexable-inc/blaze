@@ -99,6 +99,7 @@ impl Refusal {
             SampleError::NotStarted => Refusal::NotStarted,
             SampleError::Zero { .. }
             | SampleError::Alloc { .. }
+            | SampleError::WrongTable
             | SampleError::SignalTaken { .. }
             | SampleError::AlreadyStarted => Refusal::Other,
         }
@@ -154,7 +155,8 @@ pub fn install(table: &'static Installed) -> Result<(), AlreadyInstalled> {
 
 fn table() -> Option<&'static dyn Register> {
     let at = TABLE.load(Ordering::Acquire);
-    // SAFETY: a non-null pointer was stored by `install` from a `&'static Installed`.
+    // SAFETY: acquire observes install's release of an aligned &'static Installed.
+    // It is never replaced or freed, and Register: Sync permits shared access.
     (!at.is_null()).then(|| unsafe { (*at).0 })
 }
 

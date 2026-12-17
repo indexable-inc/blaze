@@ -36,6 +36,8 @@ impl Drop for Executable {
         #[cfg(unix)]
         let _ = unsafe { munmap(self.at, self.len) };
         #[cfg(windows)]
+        // SAFETY: Release takes the original reservation base. Drop owns it
+        // exclusively and callers of as_fn must have finished executing it.
         let _ = unsafe {
             blaze_sys::windows::memory::virtual_free(
                 self.at.cast(),
@@ -123,6 +125,8 @@ impl Executable {
             len: code_pages,
         })?;
         #[cfg(windows)]
+        // SAFETY: the committed reservation starts at exec.at and covers the
+        // page-rounded code prefix. The write closure's borrows have ended.
         unsafe {
             blaze_sys::windows::memory::virtual_protect(
                 exec.at.cast(),
@@ -144,12 +148,13 @@ impl Executable {
 
     /// Virtual address of the first byte of executable code.
     pub fn code_address(&self) -> u64 {
-        self.at.addr().get() as u64
+        // Relocations and callers reconstruct executable pointers from this integer.
+        self.at.as_ptr().expose_provenance() as u64
     }
 
     /// Virtual address of the first byte of adjacent writable data.
     pub fn data_address(&self) -> u64 {
-        self.at.addr().get() as u64 + self.code_pages as u64
+        self.code_address() + self.code_pages as u64
     }
 
     /// Reinterprets the sealed executable entry point at `code_address()` as a typed function
@@ -160,6 +165,10 @@ impl Executable {
     ///   alignment.
     /// - The sealed code inside this `Executable` must match `F`'s ABI and remain live while
     ///   called.
+    /// - Every call must respect Rust's aliasing rules for the adjacent data,
+    ///   including any outstanding borrow from `data()`. A safe function pointer
+    ///   must be valid for every input permitted by its signature.
+    // SAFETY: only the caller can establish the entry's signature and lifetime.
     #[inline]
     pub unsafe fn as_fn<F: Copy>(&self) -> F {
         const {
@@ -306,7 +315,7 @@ mod host_unit {
             }
         });
         let entry = match mapping {
-            Ok(ref code) => code.code_address(),
+            Ok(ref code) => code.at.as_ptr(),
             Err(error) => return InProcessExecOutcome::MapFailed(error),
         };
 

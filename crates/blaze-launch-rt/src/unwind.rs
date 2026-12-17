@@ -15,6 +15,7 @@
 
 use blaze_launch::record::Unwind;
 
+// SAFETY: libSystem and libgcc_s expose both frame hooks with this C ABI.
 unsafe extern "C" {
     fn __register_frame(entry: *const u8);
     fn __deregister_frame(entry: *const u8);
@@ -38,13 +39,13 @@ pub fn entry(
 fn handle(at: usize, fde: usize) -> *const u8 {
     // Apple's libunwind is told of one FDE; the ELF unwinders of a run of entries.
     #[cfg(target_os = "macos")]
-    let entry = at + fde;
+    let entry = at.checked_add(fde).expect("unwind FDE address overflow");
     #[cfg(not(target_os = "macos"))]
     let entry = {
         let _ = fde;
         at
     };
-    entry as *const u8
+    core::ptr::with_exposed_provenance(entry)
 }
 
 /// Tells the unwinder of the entry at address `at` ([`entry`]'s bytes, copied there), whose
@@ -55,6 +56,9 @@ fn handle(at: usize, fde: usize) -> *const u8 {
 /// `at` is the address of the bytes [`entry`] wrote, in memory that stays as it is until
 /// [`deregister`] is called for the same entry; the function it describes is placed at the
 /// address the entry says.
+// SAFETY: Supply a previously unregistered, aligned, readable entry with exposed
+// provenance and the exact FDE offset. Its CFI, personality and LSDA must match
+// the live code and remain valid through deregistration.
 pub unsafe fn register(at: usize, fde: usize) {
     // SAFETY: the caller's contract: a whole, ended run of entries that outlives its
     // registration.
@@ -67,7 +71,21 @@ pub unsafe fn register(at: usize, fde: usize) {
 ///
 /// `at` and `fde` are those of an entry [`register`] was called with, once, and no thread
 /// is, or will be, in the function it describes.
+// SAFETY: Use the original registration addresses exactly once, while still
+// mapped and after all executions and stack walks have finished.
 pub unsafe fn deregister(at: usize, fde: usize) {
     // SAFETY: the caller's contract: registered, and deregistered once.
     unsafe { __deregister_frame(handle(at, fde)) }
+}
+
+#[cfg(test)]
+pub(crate) fn code_area() -> blaze_own::LinearGuard<crate::sys::Code, fn(crate::sys::Code)> {
+    use crate::sys::Code;
+    fn release(area: Code) {
+        // SAFETY: all test calls have returned or unwound and the later-declared run guards
+        // have deregistered the entries before this mapping is released.
+        unsafe { area.release() };
+    }
+    let page = crate::sys::page().expect("page size");
+    blaze_own::LinearGuard::new(Code::map(page).expect("a code area"), release)
 }

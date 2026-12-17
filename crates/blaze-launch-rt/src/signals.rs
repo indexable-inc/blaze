@@ -140,7 +140,9 @@ fn slot(sig: c_int) -> Option<usize> {
 /// # Safety
 ///
 /// Called once, before any program code runs and before any other thread of the launcher
-/// installs a SIGSEGV or SIGBUS action: `previous` is read and replaced without a lock.
+/// installs a SIGSEGV or SIGBUS action. Chained actions must remain callable
+/// with their recorded ABI for the lifetime of the launcher.
+// SAFETY: installation is serialized with changes to the captured handlers by the caller.
 pub unsafe fn install<const N: usize>(table: &'static Table<N>, area: Range<usize>) -> Result<(), SysError> {
     if INSTALLED.swap(true, Ordering::AcqRel) {
         return Err(SysError {
@@ -150,11 +152,11 @@ pub unsafe fn install<const N: usize>(table: &'static Table<N>, area: Range<usiz
             len: 0,
         });
     }
-    // Release: a handler that acquires either pointer sees the table it names.
+    // Publish the reader last so an acquiring call also sees both area bounds.
     TABLE.store(ptr::from_ref(table).cast_mut().cast(), Ordering::Release);
-    RETIRED_AT.store(retired_at::<N> as *const () as *mut (), Ordering::Release);
     AREA_START.store(area.start, Ordering::Release);
     AREA_END.store(area.end, Ordering::Release);
+    RETIRED_AT.store(retired_at::<N> as *const () as *mut (), Ordering::Release);
     alternate_stack()?;
     for (slot, &sig) in OWNED.iter().enumerate() {
         let before = os::get_action(sig)
@@ -170,7 +172,8 @@ pub unsafe fn install<const N: usize>(table: &'static Table<N>, area: Range<usiz
             return Err(failed("signals::install (the previous-action row was busy)", Errno::Busy));
         }
         let mut ours = os::sigaction::DEFAULT;
-        ours.sa_sigaction = on_fault as extern "C" fn(c_int, *mut os::siginfo_t, *mut c_void) as sighandler_t;
+        let handler: unsafe extern "C" fn(c_int, *mut os::siginfo_t, *mut c_void) = on_fault;
+        ours.sa_sigaction = handler as *const () as sighandler_t;
         ours.sa_flags = os::SA_SIGINFO | os::SA_ONSTACK;
         // SAFETY: `ours` names `on_fault`, which is async-signal-safe and lives as long as the
         // process (a function of this binary).
@@ -207,7 +210,12 @@ pub fn launcher_thread() -> Result<(), SysError> {
 /// # Safety
 ///
 /// As libc's `sigaction`: a non-null `act` supplies the handler, flags and native
-/// mask. A non-null `old` must be writable but need not be initialized.
+/// mask. A non-null `old` must be writable but need not be initialized. Both pointers
+/// must be aligned and disjoint. Except for the special signal constants, handlers
+/// must be signal-safe C functions matching SA_SIGINFO and stay live through all
+/// in-flight deliveries, including those racing replacement. For the two owned
+/// signals a SIG_ERR input is also permitted and returns EINVAL.
+// SAFETY: the caller supplies the platform action layout and keeps recorded code live.
 pub unsafe extern "C" fn sigaction(sig: c_int, act: *const ProgramAction, old: *mut ProgramAction) -> c_int {
     let Some(slot) = slot(sig) else {
         #[cfg(target_os = "macos")]
@@ -253,7 +261,9 @@ pub unsafe extern "C" fn sigaction(sig: c_int, act: *const ProgramAction, old: *
 ///
 /// # Safety
 ///
-/// As libc's `signal`: `handler` is SIG_DFL, SIG_IGN or a function taking the signal number.
+/// As libc's `signal`: `handler` is SIG_DFL, SIG_IGN or a signal-safe C function
+/// taking the signal number that stays live through every in-flight delivery.
+// SAFETY: the caller owns the handler's ABI and lifetime across concurrent delivery.
 pub unsafe extern "C" fn signal(sig: c_int, handler: sighandler_t) -> sighandler_t {
     let Some(slot) = slot(sig) else {
         #[cfg(target_os = "macos")]
@@ -280,14 +290,17 @@ pub unsafe extern "C" fn signal(sig: c_int, handler: sighandler_t) -> sighandler
 /// `pthread_sigmask` and `sigaction`, which may set it, and a program handler that resumes the
 /// faulting code (a guard-page or write-barrier handler) would otherwise hand that code a
 /// changed `errno` (POSIX, signal concepts: a handler that may return saves and restores it).
-extern "C" fn on_fault(sig: c_int, info: *mut os::siginfo_t, ctx: *mut c_void) {
+// SAFETY: only the SA_SIGINFO trampoline may enter with live kernel arguments.
+unsafe extern "C" fn on_fault(sig: c_int, info: *mut os::siginfo_t, ctx: *mut c_void) {
     let saved = errno();
-    dispatch(sig, info, ctx);
+    // SAFETY: entered only by the SA_SIGINFO trampoline, with this delivery's live frame.
+    unsafe { dispatch(sig, info, ctx) };
     set_errno(saved);
 }
 
 /// [`on_fault`]'s body.
-fn dispatch(sig: c_int, info: *mut os::siginfo_t, ctx: *mut c_void) {
+// SAFETY: the caller must supply the kernel's live SA_SIGINFO arguments for this thread.
+unsafe fn dispatch(sig: c_int, info: *mut os::siginfo_t, ctx: *mut c_void) {
     let Some(slot) = slot(sig) else {
         // Installed for the owned signals only.
         return;
@@ -298,7 +311,8 @@ fn dispatch(sig: c_int, info: *mut os::siginfo_t, ctx: *mut c_void) {
         // SAFETY: this kernel delivery of SIGSEGV or SIGBUS carries a fault address.
         let address = unsafe { (*info).si_addr() } as usize;
         if crate::poll::is_poll_page_addr(address) {
-            handle_osr_poll_fault(ctx);
+            // SAFETY: this delivery owns the live kernel context until sigreturn.
+            unsafe { handle_osr_poll_fault(ctx) };
             return;
         }
         let check = RETIRED_AT.load(Ordering::Acquire);
@@ -306,7 +320,8 @@ fn dispatch(sig: c_int, info: *mut os::siginfo_t, ctx: *mut c_void) {
             // SAFETY: `install` stored `retired_at::<N>` for its table's `N` in this word, and
             // nothing else stores it; the pointer is that function's.
             let check = unsafe { core::mem::transmute::<*mut (), unsafe fn(usize)>(check) };
-            // SAFETY: async-signal-safe; returns only when the address is not retired.
+            // SAFETY: acquiring the published reader also observes its matching
+            // static table. We are still in the original signal delivery.
             unsafe { check(address) };
         }
         let (start, end) = (AREA_START.load(Ordering::Acquire), AREA_END.load(Ordering::Acquire));
@@ -319,7 +334,8 @@ fn dispatch(sig: c_int, info: *mut os::siginfo_t, ctx: *mut c_void) {
         Err(Busy) => stuck(sig),
     };
     if program.handler != os::SIG_DFL {
-        // SAFETY: `info` and `ctx` are the kernel's for this delivery.
+        // SAFETY: the row read pairs the live handler with its original ABI
+        // flags, and both arguments are the kernel's for this delivery.
         unsafe { run(sig, info, ctx, &program, from_fault) };
         return;
     }
@@ -328,7 +344,8 @@ fn dispatch(sig: c_int, info: *mut os::siginfo_t, ctx: *mut c_void) {
             Ok(previous) => previous,
             Err(Busy) => stuck(sig),
         };
-        // SAFETY: as above.
+        // SAFETY: install captured this handler with its matching flags and required
+        // it to stay live. The kernel frame still belongs exclusively to this delivery.
         unsafe { run(sig, info, ctx, &previous, from_fault) };
         return;
     }
@@ -345,8 +362,13 @@ struct SignalStack {
 
 #[cfg(target_arch = "aarch64")]
 impl SignalStack {
-    fn usable(&self) -> bool {
-        if self.sp == 0 || self.sp % 16 != 0 || self.fp < self.sp || self.fp % 16 != 0 {
+    fn usable(&self, alt: &os::stack_t) -> bool {
+        if self.sp == 0
+            || self.sp % 16 != 0
+            || self.fp < self.sp
+            || self.fp % 16 != 0
+            || self.fp.checked_add(16).is_none()
+        {
             return false;
         }
         if self.new_sp == self.sp {
@@ -354,10 +376,7 @@ impl SignalStack {
         }
         // Without an alternate stack the signal frame itself lives immediately
         // below sp. Never use any of it for the variant's outgoing arguments.
-        match os::alt_stack() {
-            Ok(alt) => self.can_spill(ptr::from_ref(self).addr() as u64, &alt),
-            Err(_) => false,
-        }
+        self.can_spill(ptr::from_ref(self).addr() as u64, alt)
     }
 
     fn can_spill(&self, handler: u64, alt: &os::stack_t) -> bool {
@@ -365,9 +384,10 @@ impl SignalStack {
         let Some(hi) = lo.checked_add(alt.ss_size as u64) else { return false };
         // The interrupted stack is live at sp. Stay in its same 4 KiB
         // subpage (minimum AArch64 page size) to exclude a guard below it.
-        alt.ss_flags & os::SS_DISABLE == 0
+        lo != 0
+            && alt.ss_flags & os::SS_DISABLE == 0
             && (lo..hi).contains(&handler)
-            && (self.sp <= lo || hi <= self.new_sp)
+            && (self.fp.checked_add(16).is_some_and(|end| end <= lo) || hi <= self.new_sp)
             && self.new_sp % 16 == 0
             && self.new_sp < self.sp
             && self.new_sp / 4096 == self.sp / 4096
@@ -380,7 +400,9 @@ impl crate::poll::StackMemory for SignalStack {
         if at % 8 != 0 || at < self.sp || at.checked_add(8)? > self.fp {
             return None;
         }
-        // SAFETY: `at` is 8-byte aligned and within the faulting thread's live stack frame window.
+        // SAFETY: a matched live poll's registered frame describes initialized
+        // saved words and live cells. This whole aligned word lies within that
+        // stopped frame, or within the test's initialized private array.
         Some(unsafe { core::ptr::read(at as *const u64) })
     }
 
@@ -388,8 +410,10 @@ impl crate::poll::StackMemory for SignalStack {
         if at % 8 != 0 || at < self.new_sp || at.checked_add(8)? > self.sp {
             return None;
         }
-        // SAFETY: usable() established the outgoing area is writable and
-        // separate from the handler. This word is wholly within that area.
+        // SAFETY: apply runs after usable() established that the outgoing
+        // area shares the interrupted SP's writable page and is separate from
+        // the handler. The fast poll reserves no live data below SP. The test
+        // supplies a private array instead. This aligned word fits wholly inside.
         unsafe { core::ptr::write(at as *mut u64, word) };
         Some(())
     }
@@ -427,51 +451,63 @@ fn poll_disarm_line(err: SysError) -> Line {
 ///
 /// Async-signal-safe: zero locks, zero heap allocations, no `core::fmt`. On a matching OSR
 /// variant, rewrites the thread's `ucontext_t` registers and stack arguments via
-/// [`crate::poll::on_poll_fault`] + [`crate::poll::apply`] so returning from the signal resumes
+/// [`crate::poll::plan_poll_fault`] + [`crate::poll::apply`] so returning from the signal resumes
 /// execution directly inside the compiled `Opt` loop-entry variant; otherwise disarms
 /// `blaze_poll_page` back to `PROT_READ` so the load retries cleanly. If disarming fails,
 /// reports the failed mapping and stops the process.
+///
+/// # Safety
+///
+/// `ctx` must point to the valid, aligned kernel `ucontext_t` for the current
+/// synchronous poll-page fault. The caller must have exclusive access to it,
+/// its saved machine state and the interrupted frame throughout this call.
 #[inline(never)]
-pub(crate) fn handle_osr_poll_fault(ctx: *mut c_void) {
+pub(crate) unsafe fn handle_osr_poll_fault(ctx: *mut c_void) {
     #[cfg(target_arch = "aarch64")]
     {
-        if ctx.is_null() {
+        let uc = ctx.cast::<os::ucontext_t>();
+        if uc.is_null() || !uc.is_aligned() {
             disarm_poll_page_or_stop();
             return;
         }
         let mut regs = crate::poll::ThreadRegs::default();
         #[cfg(target_os = "macos")]
-        let available = {
-            // SAFETY: kernel delivers a live `ucontext_t` to `SA_SIGINFO` handlers on macOS arm64.
-            let uc = unsafe { &*(ctx.cast::<os::ucontext_t>()) };
-            let mc = uc.uc_mcontext;
-            if mc.is_null() {
+        let (mc, available) = {
+            // SAFETY: the Darwin trampoline initializes these two fields of the
+            // aligned context for this delivery. Do not borrow unused fields.
+            let (mc, size) = unsafe { ((*uc).uc_mcontext, (*uc).uc_mcsize) };
+            if mc.is_null() || !mc.is_aligned() || size < core::mem::size_of::<os::__darwin_mcontext64>() {
                 disarm_poll_page_or_stop();
                 return;
             }
-            // SAFETY: non-null `uc_mcontext` points to the kernel-saved `__darwin_mcontext64`.
-            let (ss, ns) = unsafe { (&(*mc).__ss, &(*mc).__ns) };
-            regs.x[..29].copy_from_slice(&ss.__x);
-            regs.x[29] = ss.__fp;
-            regs.x[30] = ss.__lr;
-            regs.sp = ss.__sp;
-            regs.pc = ss.__pc;
-            for i in 0..32 {
-                regs.d[i] = ns.__v[i] as u64;
+            // SAFETY: the aligned kernel-saved extent covers both register banks.
+            // Only read architectural registers, never __ss.__pad.
+            unsafe {
+                regs.x[..29].copy_from_slice(&(*mc).__ss.__x);
+                regs.x[29] = (*mc).__ss.__fp;
+                regs.x[30] = (*mc).__ss.__lr;
+                regs.sp = (*mc).__ss.__sp;
+                regs.pc = (*mc).__ss.__pc;
+                for (d, v) in regs.d.iter_mut().zip(&(*mc).__ns.__v) {
+                    *d = *v as u64;
+                }
             }
-            crate::poll::RegisterSet::Full
+            (mc, crate::poll::RegisterSet::Full)
         };
         #[cfg(target_os = "linux")]
-        let available = {
-            // SAFETY: kernel delivers a live `ucontext_t` to `SA_SIGINFO` handlers on Linux aarch64.
-            let uc = unsafe { &*(ctx.cast::<os::ucontext_t>()) };
-            let mc = &uc.uc_mcontext;
-            regs.x = mc.regs;
-            regs.sp = mc.sp;
-            regs.pc = mc.pc;
+        let (mc, available) = {
+            // SAFETY: Linux embeds the saved register state in the aligned
+            // signal context. Its reserved extension area may be uninitialized.
+            let mc = unsafe { &raw mut (*uc).uc_mcontext };
+            // SAFETY: these fields are populated on every AArch64 signal delivery.
+            unsafe {
+                regs.x = (*mc).regs;
+                regs.sp = (*mc).sp;
+                regs.pc = (*mc).pc;
+            }
             // This driver does not transfer Linux's separate FPSIMD context. Keep
             // the fast frame intact if the transition needs any FP register.
-            crate::poll::RegisterSet::GeneralOnly
+            (mc, crate::poll::RegisterSet::GeneralOnly)
         };
 
         let orig_sp = regs.sp;
@@ -480,39 +516,48 @@ pub(crate) fn handle_osr_poll_fault(ctx: *mut c_void) {
             crate::poll::plan_poll_fault(regs.pc, &mut regs, crate::poll::global_osr_registry(), available)
         {
             let mut stack = SignalStack { new_sp: resume.sp, sp: orig_sp, fp: orig_fp };
-            if stack.usable() && crate::poll::apply(&resume, &mut regs, &mut stack).is_ok() {
+            // Darwin's uc_stack can describe the signal frame. Query the
+            // installed bounds with sigaltstack(NULL, &alt) before spilling.
+            #[cfg(target_os = "macos")]
+            let Ok(installed) = os::alt_stack() else {
+                disarm_poll_page_or_stop();
+                return;
+            };
+            #[cfg(target_os = "macos")]
+            let alt = &installed;
+            #[cfg(target_os = "linux")]
+            // SAFETY: Linux saves the interrupted stack descriptor in this context.
+            let alt = unsafe { &(*uc).uc_stack };
+            if stack.usable(alt) && crate::poll::apply(&resume, &mut regs, &mut stack).is_ok() {
                 #[cfg(target_os = "macos")]
                 {
-                    // SAFETY: `ctx` and `uc_mcontext` were validated non-null above.
-                    let uc = unsafe { &*(ctx.cast::<os::ucontext_t>()) };
-                    let mc = uc.uc_mcontext;
-                    // SAFETY: signal handler exclusively owns the interrupted thread's `ucontext_t`.
-                    let (ss, ns) = unsafe { (&mut (*mc).__ss, &mut (*mc).__ns) };
-                    ss.__x.copy_from_slice(&regs.x[..29]);
-                    ss.__fp = regs.x[29];
-                    ss.__lr = regs.x[30];
-                    ss.__sp = regs.sp;
-                    ss.__pc = regs.pc;
-                    for i in 0..32 {
-                        let hi = ns.__v[i] & (!0u128 << 64);
-                        ns.__v[i] = hi | u128::from(regs.d[i]);
+                    // SAFETY: the same checked Darwin context remains exclusive to
+                    // this delivery. Preserve the high lanes and status registers.
+                    unsafe {
+                        (&mut (*mc).__ss.__x).copy_from_slice(&regs.x[..29]);
+                        (*mc).__ss.__fp = regs.x[29];
+                        (*mc).__ss.__lr = regs.x[30];
+                        (*mc).__ss.__sp = regs.sp;
+                        (*mc).__ss.__pc = regs.pc;
+                        for (v, d) in (&mut (*mc).__ns.__v).iter_mut().zip(regs.d) {
+                            *v = (*v & (!0u128 << 64)) | u128::from(d);
+                        }
                     }
                 }
                 #[cfg(target_os = "linux")]
                 {
-                    // SAFETY: signal handler exclusively owns the interrupted thread's `ucontext_t`.
-                    let uc = unsafe { &mut *(ctx.cast::<os::ucontext_t>()) };
-                    let mc = &mut uc.uc_mcontext;
-                    mc.regs = regs.x;
-                    mc.sp = regs.sp;
-                    mc.pc = regs.pc;
+                    // SAFETY: this delivery still exclusively owns the inline
+                    // register image. Leave all extension records untouched.
+                    unsafe {
+                        (*mc).regs = regs.x;
+                        (*mc).sp = regs.sp;
+                        (*mc).pc = regs.pc;
+                    }
                 }
-                disarm_poll_page_or_stop();
-                return;
             }
         }
-        // No ready variant for this loop (or concurrent disarm race): restore `PROT_READ`
-        // so the interrupted `ldr xzr, [x16, ...]` retries cleanly without crashing.
+        // Disarm after either outcome. Without a transition the interrupted
+        // load must be able to retry with the original registers.
         disarm_poll_page_or_stop();
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -528,6 +573,7 @@ pub(crate) fn handle_osr_poll_fault(ctx: *mut c_void) {
 ///
 /// `info` and `ctx` are the kernel's for this delivery; `action.handler`, when neither SIG_DFL
 /// nor SIG_IGN, is a handler some `sigaction` or `signal` call was given.
+// SAFETY: the caller pairs a live kernel frame with a coherent snapshot of a live C action.
 unsafe fn run(sig: c_int, info: *mut os::siginfo_t, ctx: *mut c_void, action: &Value<MASK_WORDS>, from_fault: bool) {
     match action.handler {
         os::SIG_DFL => default(sig, from_fault),
@@ -593,6 +639,7 @@ fn required<T>(sig: c_int, operation: &[u8], result: Result<T, Errno>) -> T {
 /// # Safety
 ///
 /// Called from [`on_fault`] only, after `install::<N>` stored `TABLE`.
+// SAFETY: only the reader published alongside the matching static Table<N> may run.
 unsafe fn retired_at<const N: usize>(address: usize) {
     let table = TABLE.load(Ordering::Acquire).cast::<Table<N>>().cast_const();
     // SAFETY: `install` stored a `&'static Table<N>` here before it stored this function.
@@ -658,6 +705,7 @@ fn flags_word(flags: c_int) -> u32 {
 
 /// # Safety
 /// `act` points at a C action with handler, flags and native mask initialized.
+// SAFETY: the caller guarantees aligned, readable public fields for this platform.
 unsafe fn value_of(act: *const ProgramAction) -> Value<MASK_WORDS> {
     let mut mask = [0u64; MASK_WORDS];
     // SAFETY: only read the fields the caller initialized, including exactly
@@ -703,8 +751,11 @@ fn alternate_stack() -> Result<(), SysError> {
         return Ok(());
     }
     let page = sys::page()?;
-    let size = core::cmp::max(os::SIGSTKSZ, 64 << 10).next_multiple_of(page);
-    let whole = size + page;
+    let whole = core::cmp::max(os::SIGSTKSZ, 64 << 10)
+        .checked_next_multiple_of(page)
+        .and_then(|size| size.checked_add(page))
+        .ok_or_else(|| failed("alternate stack size including guard", Errno::Inval))?;
+    let size = whole - page;
     // SAFETY: a fresh private anonymous mapping; nothing else names its range.
     let base = unsafe {
         io::mmap(None, whole, io::Prot::READ | io::Prot::WRITE, io::MapFlags::PRIVATE | io::MapFlags::ANONYMOUS, None, 0)
@@ -739,25 +790,26 @@ fn failed(call: &'static str, error: Errno) -> SysError {
 }
 
 pub(crate) fn errno() -> c_int {
-    // SAFETY: the calling thread's errno word.
     #[cfg(target_os = "macos")]
+    // SAFETY: libSystem's __error has no preconditions and returns this thread's errno.
     let at = unsafe { (io::real().errno)() };
-    // SAFETY: `__errno_location()` returns the calling thread's live `errno` word.
     #[cfg(target_os = "linux")]
+    // SAFETY: `__errno_location()` returns the calling thread's live `errno` word.
     let at = unsafe { os::__errno_location() };
-    // SAFETY: a live word of this thread.
-    unsafe { *at }
+    // SAFETY: libc provides an initialized, aligned thread-local int. Observe
+    // its value at the signal boundary even across an interrupted libc call.
+    unsafe { at.read_volatile() }
 }
 
 pub(crate) fn set_errno(value: c_int) {
-    // SAFETY: the calling thread's errno word.
     #[cfg(target_os = "macos")]
+    // SAFETY: libSystem's __error has no preconditions and returns this thread's errno.
     let at = unsafe { (io::real().errno)() };
-    // SAFETY: `__errno_location()` returns the calling thread's live `errno` word.
     #[cfg(target_os = "linux")]
+    // SAFETY: `__errno_location()` returns the calling thread's live `errno` word.
     let at = unsafe { os::__errno_location() };
-    // SAFETY: a live word of this thread.
-    unsafe { *at = value };
+    // SAFETY: libc grants this thread writable aligned storage for the int.
+    unsafe { at.write_volatile(value) };
 }
 
 fn name(sig: c_int) -> &'static [u8] {

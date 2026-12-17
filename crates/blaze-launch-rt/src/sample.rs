@@ -89,8 +89,8 @@ impl<T, A: Allocator> Deref for Slots<T, A> {
 
 impl<T, A: Allocator> Drop for Slots<T, A> {
     fn drop(&mut self) {
-        // SAFETY: `Drop::drop` runs at most once; `values` is taken out once and torn down
-        // via `DropWith<Alloc>` against `self.allocator`.
+        // SAFETY: try_new installs a valid Vec before the first fallible slot
+        // initialization. Drop alone takes it, once, with its allocator still live.
         let values = unsafe { core::mem::ManuallyDrop::take(&mut self.values) };
         values.drop_with(self.allocator.handle());
     }
@@ -119,6 +119,16 @@ pub struct Bounds {
 }
 
 impl Bounds {
+    /// Only the portion of this downward-growing stack above the sampled SP is active.
+    /// A stack switch or an invalid SP leaves no frame records to sample here.
+    pub const fn active(self, sp: u64) -> Bounds {
+        if self.low <= sp && sp < self.high {
+            Bounds { low: sp, high: self.high }
+        } else {
+            Bounds { low: 0, high: 0 }
+        }
+    }
+
     /// Whether `at..at + len` lies inside the bounds, with no overflow.
     pub const fn holds(self, at: u64, len: u64) -> bool {
         match at.checked_add(len) {
@@ -128,9 +138,8 @@ impl Bounds {
     }
 }
 
-/// Placed code: `low..high`, the code area the launcher maps. Its pages are readable for as long
-/// as a sampling pass runs (the control thread, the only one that retires code, is the one that
-/// samples on macOS; on Linux a thread's own program counter is in code it is executing).
+/// Placed code: `low..high`, the code area the launcher maps. The range alone
+/// cannot prove that every page of an instruction is still readable.
 pub type CodeRange = Bounds;
 
 /// The registers a sample reads. `lr` is 0 where the target has no link register (x86-64).
@@ -147,27 +156,14 @@ pub const WORD_ALIGN: u64 = 4;
 #[cfg(target_arch = "x86_64")]
 pub const WORD_ALIGN: u64 = 1;
 
-/// How the stopped thread's memory is read: the drivers read it directly; the tests read a model
-/// that records any read outside what it holds.
-///
-/// # Safety
-///
-/// An implementation's methods may only be called for an address the caller has checked: for
-/// [`Memory::u64_at`] `at..at + 8` inside a live thread's stack bounds and `at` 8-aligned, for
-/// [`Memory::u32_at`] `at..at + 4` inside placed code.
-pub unsafe trait Memory {
+/// Read a sample from an arbitrary numeric address, returning zero for an
+/// unreadable word. Caller-supplied bounds cannot establish pointer validity.
+/// Readers used in a signal handler must never lock, allocate or panic.
+pub trait Memory {
     /// The 8 bytes at `at`.
-    ///
-    /// # Safety
-    ///
-    /// See the trait.
-    unsafe fn u64_at(&self, at: u64) -> u64;
-    /// The 4 bytes at `at`, read unaligned.
-    ///
-    /// # Safety
-    ///
-    /// See the trait.
-    unsafe fn u32_at(&self, at: u64) -> u32;
+    fn u64_at(&self, at: u64) -> u64;
+    /// The 4 bytes at `at`, possibly unaligned.
+    fn u32_at(&self, at: u64) -> u32;
 }
 
 /// The process's own memory. Stack bounds describe a reservation: on Linux,
@@ -191,39 +187,32 @@ pub(crate) use macos::read_word;
 
 #[cfg(target_os = "windows")]
 fn read_word<const N: usize>(at: u64) -> Option<[u8; N]> {
-    use core::ffi::c_void;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetCurrentProcess() -> *mut c_void;
-        fn ReadProcessMemory(
-            process: *mut c_void,
-            source: *const c_void,
-            dest: *mut c_void,
-            size: usize,
-            copied: *mut usize,
-        ) -> i32;
-    }
+    use blaze_sys::windows::{diagnostics::ReadProcessMemory, threading::get_current_process};
 
     let mut word = [0u8; N];
     let mut copied = 0;
-    // SAFETY: the kernel validates the source and copies at most N bytes
-    // to the live array. The current-process pseudo-handle is borrowed.
+    // SAFETY: the kernel validates the numeric source address in the current
+    // process and writes at most N bytes. The array and aligned byte count
+    // are distinct, live outputs until the synchronous call returns.
     let success = unsafe {
-        ReadProcessMemory(GetCurrentProcess(), at as *const c_void, word.as_mut_ptr().cast(), N, &mut copied)
+        ReadProcessMemory(
+            get_current_process(),
+            at as *const core::ffi::c_void,
+            word.as_mut_ptr().cast(),
+            N,
+            &mut copied,
+        )
     };
-    (success != 0 && copied == N).then_some(word)
+    (success.is_true() && copied == N).then_some(word)
 }
 
-// SAFETY: the kernel checks readability and copies into a live local;
-// no potentially stale address is dereferenced by Rust.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-unsafe impl Memory for Direct {
-    unsafe fn u64_at(&self, at: u64) -> u64 {
+impl Memory for Direct {
+    fn u64_at(&self, at: u64) -> u64 {
         read_word(at).map_or(0, u64::from_ne_bytes)
     }
 
-    unsafe fn u32_at(&self, at: u64) -> u32 {
+    fn u32_at(&self, at: u64) -> u32 {
         read_word(at).map_or(0, u32::from_ne_bytes)
     }
 }
@@ -265,7 +254,7 @@ pub(crate) const fn frame_ret_address_with(fp: u64, bounds: Bounds, plant: Frame
 /// The address of the code word at `pc`, when `pc..pc + 4` is inside `code` and `pc` is aligned
 /// to `align` (a power of two, at least 1).
 pub const fn word_address(pc: u64, code: CodeRange, align: u64) -> Option<u64> {
-    if align == 0 || pc & (align - 1) != 0 || !code.holds(pc, 4) {
+    if !align.is_power_of_two() || pc & (align - 1) != 0 || !code.holds(pc, 4) {
         return None;
     }
     Some(pc)
@@ -287,14 +276,11 @@ pub(crate) fn capture_with<M: Memory>(
     plant: FramePlant,
 ) -> SampleEntry {
     let frame_ret = match frame_ret_address_with(regs.fp, bounds, plant) {
-        // SAFETY: `at..at + 8` is inside the thread's stack bounds and 8-aligned
-        // (`frame_ret_address`: `fp` aligned, `fp..fp + 16` inside), the trait's contract.
-        Some(at) => unsafe { mem.u64_at(at) },
+        Some(at) => mem.u64_at(at),
         None => 0,
     };
     let word = match word_address(regs.pc, code, WORD_ALIGN) {
-        // SAFETY: `pc..pc + 4` is inside placed code (`word_address`), the trait's contract.
-        Some(at) => unsafe { mem.u32_at(at) },
+        Some(at) => mem.u32_at(at),
         None => 0,
     };
     SampleEntry { pc: regs.pc, lr: regs.lr, fp: regs.fp, frame_ret, word, thread }
@@ -428,6 +414,8 @@ pub enum SampleError {
     Alloc { what: &'static str, count: u64 },
     /// The thread table is full.
     Full { capacity: u32 },
+    /// A registration was returned to a different thread table.
+    WrongTable,
     /// A kernel call failed: which, its code (`kern_return_t` on macOS, `errno` on Linux), and the
     /// runtime's index of the thread it was about.
     Kernel { call: &'static str, code: i32, thread: u32 },
@@ -448,6 +436,9 @@ impl fmt::Display for SampleError {
             }
             SampleError::Full { capacity } => {
                 write!(f, "the sampler (D100 point 4): its thread table of {capacity} is full")
+            }
+            SampleError::WrongTable => {
+                f.write_str("the sampler (D100 point 4): the registration belongs to another thread table")
             }
             SampleError::Kernel { call, code, thread } => {
                 write!(f, "the sampler (D100 point 4): {call} failed with {code} for thread {thread}")

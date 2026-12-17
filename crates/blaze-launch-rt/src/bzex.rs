@@ -1646,7 +1646,9 @@ mod sealed {
             if usize::try_from(stat.st_size) != Ok(len) {
                 return Err(BzexError::BadSection { what: "sealed image size changed" });
             }
-            let mapping = MmapBundleSlice::map_fd(fd.fd(), 0, len, page)
+            // SAFETY: this live memfd has permanent write and shrink seals, and
+            // stat confirmed the entire range after those seals took effect.
+            let mapping = unsafe { MmapBundleSlice::map_sealed(&fd, len) }
                 .map_err(|_| BzexError::BadSection { what: "map sealed image" })?;
             let sealed = mapping.as_bytes();
             // Compare *after* sealing, including any separately aligned copy and the
