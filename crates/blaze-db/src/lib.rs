@@ -61,7 +61,6 @@ pub(crate) fn must_some<T>(value: Option<T>, msg: &str) -> T {
 use core::alloc::Allocator;
 
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Alloc, DropWith, LinearGuard, cap};
 use blaze_sql::Checked;
 use blaze_sql::ast::Statement;
 use blaze_sql::schema::{Schema, Table};
@@ -78,11 +77,6 @@ pub use crate::pager::{
 };
 pub use crate::plan::{AccessKind, ExecStats, JoinStrategy, QueryPlan};
 pub use crate::record::{MAX_KEY_BYTES, MAX_ROW_BYTES, ROW_MAGIC, Value};
-
-/// Keep teardown paired with the allocator through every early return.
-fn scratch<'a, T: 'a>(alloc: Alloc<'a>) -> LinearGuard<cap::Vec<T>, impl FnOnce(cap::Vec<T>) + 'a> {
-    LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<T>| v.drop_with(alloc))
-}
 
 /// Single-owner embedded SQL database directly over raw 4 KiB [`BlockDriver`] blocks.
 pub struct Database<D: BlockDriver, A: Allocator + Copy> {

@@ -10,7 +10,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{Erased, Vec as OwnVec};
+use blaze_own::{Alloc, Erased, cap};
 
 use crate::{
     AlgebraError, ExprGraph, ExprId, Op, VarId, diff, filled_table, simplify, simplify_poly_expr,
@@ -38,7 +38,7 @@ fn validate_const_root<A: Allocator + Copy>(
     rhs: ExprId,
     target: VarId,
     root: ExprId,
-) -> Result<bool, AlgebraError> {
+) -> Result<bool, AlgebraError> using alloc: Alloc<'_> {
     let Some(value) = g.node(root)?.as_const() else { return Ok(true) };
     if !value.is_finite() {
         return Ok(false);
@@ -91,25 +91,28 @@ pub fn solve_for<A: Allocator + Copy>(
     rhs: ExprId,
     target: VarId,
 ) -> Result<Solution, AlgebraError> {
-    let solution = solve_candidate(g, lhs, rhs, target)?;
-    match solution {
-        Solution::Exact(root) => {
-            if validate_const_root(g, lhs, rhs, target, root)? {
-                Ok(solution)
-            } else {
-                Ok(Solution::Unsupported)
+    let storage = Erased::new(g.alloc());
+    with alloc = storage.handle() {
+        let solution = solve_candidate(g, lhs, rhs, target)?;
+        match solution {
+            Solution::Exact(root) => {
+                if validate_const_root(g, lhs, rhs, target, root)? {
+                    Ok(solution)
+                } else {
+                    Ok(Solution::Unsupported)
+                }
             }
-        }
-        Solution::Two(first, second) => {
-            if validate_const_root(g, lhs, rhs, target, first)?
-                && validate_const_root(g, lhs, rhs, target, second)?
-            {
-                Ok(solution)
-            } else {
-                Ok(Solution::Unsupported)
+            Solution::Two(first, second) => {
+                if validate_const_root(g, lhs, rhs, target, first)?
+                    && validate_const_root(g, lhs, rhs, target, second)?
+                {
+                    Ok(solution)
+                } else {
+                    Ok(Solution::Unsupported)
+                }
             }
+            Solution::Identity | Solution::NoSolution | Solution::Unsupported => Ok(solution),
         }
-        Solution::Identity | Solution::NoSolution | Solution::Unsupported => Ok(solution),
     }
 }
 
@@ -119,7 +122,7 @@ fn polynomial_in<A: Allocator + Copy>(
     g: &ExprGraph<A>,
     root: ExprId,
     target: VarId,
-) -> Result<bool, AlgebraError> {
+) -> Result<bool, AlgebraError> using alloc: Alloc<'_> {
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     enum Form {
         Coefficient,
@@ -128,7 +131,7 @@ fn polynomial_in<A: Allocator + Copy>(
     }
     use Form::{Coefficient, Invalid, Polynomial};
 
-    let mut forms = filled_table(g.root_len(root)?, Invalid, g.alloc())?;
+    let mut forms = filled_table(g.root_len(root)?, Invalid)?;
     for index in 0..=root.0 {
         let form = |id: ExprId| forms.get(u32_to_usize(id.0)).copied().unwrap_or(Invalid);
         let current = match g.node(ExprId(index))? {
@@ -162,7 +165,7 @@ fn solve_candidate<A: Allocator + Copy>(
     lhs: ExprId,
     rhs: ExprId,
     target: VarId,
-) -> Result<Solution, AlgebraError> {
+) -> Result<Solution, AlgebraError> using alloc: Alloc<'_> {
     for side in [lhs, rhs] {
         if g.node(side)?.as_const().is_some_and(|v| !v.is_finite()) {
             return Ok(Solution::Unsupported);
@@ -173,7 +176,7 @@ fn solve_candidate<A: Allocator + Copy>(
     // for the validated prefix, independent of nodes added while isolating.
     let last = lhs.0.max(rhs.0);
     let node_count = g.root_len(ExprId(last))?;
-    let mut depends = filled_table(node_count, false, g.alloc())?;
+    let mut depends = filled_table(node_count, false)?;
     let lookup = |table: &[bool], expr: ExprId| {
         table.get(u32_to_usize(expr.0)).copied().ok_or(AlgebraError::InvalidExpr { expr, node_count })
     };
@@ -507,23 +510,19 @@ pub fn solve_linear_system<A: Allocator + Copy>(
     a_row_major: &[ExprId],
     b: &[ExprId],
     n: usize,
-) -> Result<Option<OwnVec<ExprId, A>>, AlgebraError> {
+) -> Result<Option<cap::Vec<ExprId>>, AlgebraError> using alloc: Alloc<'_> {
     if n == 0 || n > MAX_LINEAR_DIM || a_row_major.len() != n * n || b.len() != n {
         return Ok(None);
     }
-    let alloc = g.alloc();
-    let storage = Erased::new(alloc);
-    let mut mat = crate::scratch(alloc);
+    let mut mat = cap::Vec::new();
     let bound = AlgebraError::SaturationBoundHit { limit: MAX_LINEAR_DIM };
-    let mut rhs = OwnVec::try_with_capacity_in(n, alloc).map_err(|_| bound)?;
-    with alloc = storage.handle() {
-        mat.try_reserve_exact(n * n).map_err(|_| bound)?;
-    }
+    let mut rhs = cap::Vec::try_with_capacity(n).map_err(|_| bound)?;
+    mat.try_reserve_exact(n * n).map_err(|_| bound)?;
     for &e in a_row_major {
         if g.node(e)?.as_const().is_some_and(|v| !v.is_finite()) {
             return Ok(None);
         }
-        with alloc = storage.handle() { mat.push(e); }
+        mat.push(e);
     }
     for &e in b {
         if g.node(e)?.as_const().is_some_and(|v| !v.is_finite()) {
@@ -687,41 +686,41 @@ pub fn eval_newton<A: Allocator + Copy>(
     let df = diff(g, f, var)?;
     let df = simplify_poly_expr(g, df)?;
     let storage = Erased::new(g.alloc());
-    let mut cur_env = crate::scratch(g.alloc());
     with alloc = storage.handle() {
+        let mut cur_env = cap::Vec::new();
         cur_env.reserve_exact(env.len().min(crate::INITIAL_CAPACITY));
         for &v in env {
             cur_env.push(v);
         }
-    }
-    let mut x = initial_guess;
-    for iter in 0..opts.max_iters {
+        let mut x = initial_guess;
+        for iter in 0..opts.max_iters {
+            if let Some(slot) = cur_env.get_mut(v_idx) {
+                *slot = x;
+            }
+            let fx = g.eval(f, cur_env.as_slice())?;
+            if !x.is_finite() || !fx.is_finite() || !opts.tol.is_finite() || opts.tol < 0.0 {
+                return Ok(NewtonResult { root: x, residual: fx, iterations: iter, converged: false });
+            }
+            if blaze_math::abs(fx) <= opts.tol {
+                return Ok(NewtonResult { root: x, residual: fx, iterations: iter, converged: true });
+            }
+            let dfx = g.eval(df, cur_env.as_slice())?;
+            if !dfx.is_finite() || dfx == 0.0 {
+                return Ok(NewtonResult { root: x, residual: fx, iterations: iter, converged: false });
+            }
+            // Multiplying f by a small constant leaves the Newton step unchanged.
+            // Reject a nonrepresentable update or a fixed point outside tolerance.
+            let next = x - fx / dfx;
+            if !next.is_finite() || next == x {
+                return Ok(NewtonResult { root: x, residual: fx, iterations: iter, converged: false });
+            }
+            x = next;
+        }
         if let Some(slot) = cur_env.get_mut(v_idx) {
             *slot = x;
         }
         let fx = g.eval(f, cur_env.as_slice())?;
-        if !x.is_finite() || !fx.is_finite() || !opts.tol.is_finite() || opts.tol < 0.0 {
-            return Ok(NewtonResult { root: x, residual: fx, iterations: iter, converged: false });
-        }
-        if blaze_math::abs(fx) <= opts.tol {
-            return Ok(NewtonResult { root: x, residual: fx, iterations: iter, converged: true });
-        }
-        let dfx = g.eval(df, cur_env.as_slice())?;
-        if !dfx.is_finite() || dfx == 0.0 {
-            return Ok(NewtonResult { root: x, residual: fx, iterations: iter, converged: false });
-        }
-        // Multiplying f by a small constant leaves the Newton step unchanged.
-        // Reject a nonrepresentable update or a fixed point outside tolerance.
-        let next = x - fx / dfx;
-        if !next.is_finite() || next == x {
-            return Ok(NewtonResult { root: x, residual: fx, iterations: iter, converged: false });
-        }
-        x = next;
+        let converged = x.is_finite() && fx.is_finite() && opts.tol.is_finite() && blaze_math::abs(fx) <= opts.tol;
+        Ok(NewtonResult { root: x, residual: fx, iterations: opts.max_iters, converged })
     }
-    if let Some(slot) = cur_env.get_mut(v_idx) {
-        *slot = x;
-    }
-    let fx = g.eval(f, cur_env.as_slice())?;
-    let converged = x.is_finite() && fx.is_finite() && opts.tol.is_finite() && blaze_math::abs(fx) <= opts.tol;
-    Ok(NewtonResult { root: x, residual: fx, iterations: opts.max_iters, converged })
 }

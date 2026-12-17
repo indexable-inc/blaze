@@ -20,7 +20,7 @@
 use core::alloc::Allocator;
 
 use blaze_int::Int;
-use blaze_own::{Alloc, DropWith, Erased, LinearGuard, cap::{SmallVec, Vec}};
+use blaze_own::{Alloc, Erased, cap::{SmallVec, Vec}};
 use blaze_own::planted::{NoPlant, Planted, Plants};
 use bstd::digest::Blake3;
 use bstd::storage::{
@@ -416,12 +416,9 @@ impl ClockCache {
         // The cache cannot contain more distinct pages than the volume bitmap.
         let max_pages = usize::try_from(MAX_BITMAP_BLOCKS)?;
         let cap = capacity.clamp(1, max_pages);
-        let slots = LinearGuard::new(
-            SmallVec::try_from_elem(CacheSlot::EMPTY, cap)?,
-            |v: SmallVec<CacheSlot>| v.drop_with(alloc),
-        );
+        let slots = SmallVec::try_from_elem(CacheSlot::EMPTY, cap)?;
         let blocks = SmallVec::try_from_elem(Block4K::ZERO, cap)?;
-        Ok(Self { slots: LinearGuard::dismiss(slots), blocks, hand: 0, hits: 0, misses: 0 })
+        Ok(Self { slots, blocks, hand: 0, hits: 0, misses: 0 })
     }
 
     fn get(&mut self, pba: u64) -> Option<Block4K> {
@@ -1296,87 +1293,81 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
         self.require_active()?;
         let new_txg = self.committed_sb.txg.checked_add(1).ok_or(DbError::IntegerOverflow)?;
         let heap = Erased::new(self.buffers.alloc);
-        let cx = heap.handle();
-        // Publish only newly staged pages. A reservation alone must never expose
-        // bytes left by a rolled-back write or a previous owner of the block.
-        let mut next_bitmap = crate::scratch::<u8>(cx);
-        with (alloc = cx) {
-            next_bitmap.try_extend_from_slice(self.buffers.committed_bitmap.as_slice())?;
-        }
-        for (pba, _) in self.buffers.dirty_pages.as_slice() {
-            set_bitmap_bit(&mut next_bitmap, *pba);
-        }
-        let bytes = self.buffers.working_bitmap.iter().zip(next_bitmap.iter());
-        for (i, (&working, &staged)) in bytes.enumerate() {
-            if working != staged {
-                let page = i.widen_to::<u64>() * 8 + u64::from((working ^ staged).trailing_zeros());
-                return Err(DbError::CorruptPage { page, reason: "unwritten allocation" });
+        with (alloc = heap.handle()) {
+            // Publish only newly staged pages. A reservation alone must never expose
+            // bytes left by a rolled-back write or a previous owner of the block.
+            let mut next_bitmap = Vec::try_from_slice(self.buffers.committed_bitmap.as_slice())?;
+            for (pba, _) in self.buffers.dirty_pages.as_slice() {
+                set_bitmap_bit(&mut next_bitmap, *pba);
             }
-        }
+            let bytes = self.buffers.working_bitmap.iter().zip(next_bitmap.iter());
+            for (i, (&working, &staged)) in bytes.enumerate() {
+                if working != staged {
+                    let page = i.widen_to::<u64>() * 8 + u64::from((working ^ staged).trailing_zeros());
+                    return Err(DbError::CorruptPage { page, reason: "unwritten allocation" });
+                }
+            }
 
-        // Allocate fresh PBA for the new durable free bitmap (never overwriting the committed one).
-        let new_bm_pba = find_free_pba(next_bitmap.as_slice(), self.tx_first_free, self.capacity)
-            .ok_or(DbError::OutOfSpace { needed: 1, capacity: self.capacity })?;
+            // Allocate fresh PBA for the new durable free bitmap (never overwriting the committed one).
+            let new_bm_pba = find_free_pba(next_bitmap.as_slice(), self.tx_first_free, self.capacity)
+                .ok_or(DbError::OutOfSpace { needed: 1, capacity: self.capacity })?;
 
-        // Compute retired pages list (including previous durable free bitmap).
-        let mut retired = crate::scratch::<u64>(cx);
-        let old_bm_pba = self.committed_sb.free_bitmap_pba.pba;
-        // retire_page excludes the current bitmap from tx_retired.
-        with (alloc = cx) {
+            // Compute retired pages list (including previous durable free bitmap).
+            let mut retired = Vec::new();
+            let old_bm_pba = self.committed_sb.free_bitmap_pba.pba;
+            // retire_page excludes the current bitmap from tx_retired.
             retired.try_reserve_exact(self.buffers.tx_retired.len() + 1)?;
             retired.try_extend_from_slice(self.buffers.tx_retired.as_slice())?;
             retired.try_push(old_bm_pba)?;
-        }
-        for &pba in retired.as_slice() {
-            clear_bitmap_bit(&mut next_bitmap, pba);
-        }
-        let root = self.tx_catalog_root;
-        if root != PageRef::EMPTY {
-            if root.pba < 2
-                || root.pba >= self.capacity
-                || !bitmap_is_set(next_bitmap.as_slice(), root.pba)
-            {
-                return Err(DbError::CorruptCatalog { reason: "catalog root is not a live page" });
+            for &pba in retired.as_slice() {
+                clear_bitmap_bit(&mut next_bitmap, pba);
             }
-            if root != self.committed_sb.catalog_root_pba {
-                // A changed root must be staged. Its live bit and this check imply
-                // read_ref resolves from dirty_pages without issuing device I/O.
-                if bitmap_is_set(self.buffers.committed_bitmap.as_slice(), root.pba) {
-                    return Err(DbError::CorruptCatalog { reason: "unstaged catalog root" });
+            let root = self.tx_catalog_root;
+            if root != PageRef::EMPTY {
+                if root.pba < 2
+                    || root.pba >= self.capacity
+                    || !bitmap_is_set(next_bitmap.as_slice(), root.pba)
+                {
+                    return Err(DbError::CorruptCatalog { reason: "catalog root is not a live page" });
                 }
-                self.read_ref(root)?;
+                if root != self.committed_sb.catalog_root_pba {
+                    // A changed root must be staged. Its live bit and this check imply
+                    // read_ref resolves from dirty_pages without issuing device I/O.
+                    if bitmap_is_set(self.buffers.committed_bitmap.as_slice(), root.pba) {
+                        return Err(DbError::CorruptCatalog { reason: "unstaged catalog root" });
+                    }
+                    self.read_ref(root)?;
+                }
             }
-        }
-        set_bitmap_bit(&mut next_bitmap, new_bm_pba);
+            set_bitmap_bit(&mut next_bitmap, new_bm_pba);
 
-        let (free_bitmap_pba, bm_block) =
-            encode_bitmap_page(new_bm_pba, new_txg, next_bitmap.as_slice());
+            let (free_bitmap_pba, bm_block) =
+                encode_bitmap_page(new_bm_pba, new_txg, next_bitmap.as_slice());
 
-        let mut pages_to_write = crate::scratch::<(u64, Block4K)>(cx);
-        with (alloc = cx) {
+            let mut pages_to_write = Vec::new();
             pages_to_write.try_reserve_exact(self.buffers.dirty_pages.len() + 1)?;
             pages_to_write.try_extend_from_slice(self.buffers.dirty_pages.as_slice())?;
             pages_to_write.try_push((new_bm_pba, bm_block))?;
-        }
 
-        let next_page = self.tx_next_page.max(new_bm_pba + 1);
-        let next_sb = Superblock {
-            version: SUPERBLOCK_VERSION,
-            txg: new_txg,
-            catalog_root_pba: self.tx_catalog_root,
-            free_bitmap_pba,
-            next_page,
-            schema_hash: self.tx_schema_hash,
-            page_count: self.capacity,
-        };
-        self.tx_state = TxState::Publishing(PreparedPagerCommit {
-            next_sb,
-            alloc: self.buffers.alloc,
-            next_bitmap: LinearGuard::dismiss(next_bitmap),
-            pages_to_write: LinearGuard::dismiss(pages_to_write),
-            retired_to_trim: LinearGuard::dismiss(retired),
-            phase: PagerCommitPhase::WriteDataPages,
-        });
+            let next_page = self.tx_next_page.max(new_bm_pba + 1);
+            let next_sb = Superblock {
+                version: SUPERBLOCK_VERSION,
+                txg: new_txg,
+                catalog_root_pba: self.tx_catalog_root,
+                free_bitmap_pba,
+                next_page,
+                schema_hash: self.tx_schema_hash,
+                page_count: self.capacity,
+            };
+            self.tx_state = TxState::Publishing(PreparedPagerCommit {
+                next_sb,
+                alloc: self.buffers.alloc,
+                next_bitmap,
+                pages_to_write,
+                retired_to_trim: retired,
+                phase: PagerCommitPhase::WriteDataPages,
+            });
+        }
         Ok(self.tx_state.prepared_mut()?)
     }
 

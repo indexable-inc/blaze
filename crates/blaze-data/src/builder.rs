@@ -4,7 +4,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{String, Vec};
+use blaze_own::{AllocFailure, Refused, String, Vec};
 
 use crate::{Map, ToValue, Value};
 
@@ -182,6 +182,15 @@ impl<A: Allocator + Clone> ArrayBuilder<A> {
     /// Reserve space for `capacity` items.
     pub fn with_capacity(capacity: usize, alloc: A) -> Self {
         Self { items: Vec::with_capacity_in(capacity, alloc) }
+    }
+
+    // Build directly in the final Value::List allocation, including on fallible reads.
+    pub(crate) fn try_with_capacity(capacity: usize, alloc: A) -> Result<Self, AllocFailure> {
+        Ok(Self { items: Vec::try_with_capacity_in(capacity, alloc)? })
+    }
+
+    pub(crate) fn try_push_value(&mut self, value: Value<A>) -> Result<(), Refused<Value<A>>> {
+        self.items.try_push(value)
     }
 
     /// Encode and append an item.

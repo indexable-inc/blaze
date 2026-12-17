@@ -10,7 +10,7 @@ use core::fmt;
 
 use blaze_data::{Int, Map, Value};
 use blaze_own::text::{format, format_into};
-use blaze_own::{Alloc, BrandedAlloc, CollectIn, DropWith, LinearGuard, String, cap};
+use blaze_own::{Alloc, BrandedAlloc, LinearGuard, String, cap};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Point, Tape};
 
 use crate::{
@@ -210,8 +210,7 @@ k = 2
         .build();
     assert_eq!(lower(text), expected);
     with_doc(text, |doc| {
-        let keys = doc.root().children().map(|item| item.key()).collect_in(heap());
-        assert_eq!(keys[..3], ["title", "num", "fl"], "the text's order");
+        assert!(doc.root().children().map(|item| item.key()).take(3).eq(["title", "num", "fl"]), "the text's order");
     });
     assert_eq!(lower("n = nan").get("n").and_then(Value::as_f64).map(f64::is_nan), Some(true));
     assert_eq!(
@@ -230,12 +229,14 @@ fn datetimes_are_typed_and_checked() {
     with_doc(
         "odt = 1979-05-27T07:32:00.999999-07:00\nz = 1979-05-27 07:32:00Z\nld = 2024-02-29\nlt = 00:32:00.5\nldt = 1979-05-27t07:32:60",
         |doc| {
-            let shown =
-                doc.root().children().map(|item| format(heap(), format_args!("{}", some(item.as_datetime())))).collect_in(heap());
-            assert_eq!(
-                shown.as_slice(),
-                ["1979-05-27T07:32:00.999999-07:00", "1979-05-27T07:32:00Z", "2024-02-29", "00:32:00.5", "1979-05-27T07:32:60"]
-            );
+            with alloc = heap() {
+                let mut shown = cap::Vec::new();
+                shown.extend_from_iter(doc.root().children().map(|item| format(heap(), format_args!("{}", some(item.as_datetime())))));
+                assert_eq!(
+                    shown.as_slice(),
+                    ["1979-05-27T07:32:00.999999-07:00", "1979-05-27T07:32:00Z", "2024-02-29", "00:32:00.5", "1979-05-27T07:32:60"]
+                );
+            }
             assert_eq!(some(doc.root().get("ld")).kind(), Kind::Datetime);
             assert_eq!(doc.to_value_in(heap()).get("lt"), Some(&Value::text("00:32:00.5", heap())), "lowered as RFC 3339 text");
         },
@@ -340,9 +341,11 @@ fn toml_1_1_forms_read() {
         Value::record(heap()).field("s", "a\u{1b}bA\u{e9}").field("k-\u{1b}", "\u{1b}z").build()
     );
     with_doc("lt = 07:32\nldt = 1979-05-27T07:32\nodt = 1979-05-27 07:32Z\noff = 1979-05-27T07:32+05:30", |doc| {
-        let shown =
-            doc.root().children().map(|item| format(heap(), format_args!("{}", some(item.as_datetime())))).collect_in(heap());
-        assert_eq!(shown.as_slice(), ["07:32:00", "1979-05-27T07:32:00", "1979-05-27T07:32:00Z", "1979-05-27T07:32:00+05:30"]);
+        with alloc = heap() {
+            let mut shown = cap::Vec::new();
+            shown.extend_from_iter(doc.root().children().map(|item| format(heap(), format_args!("{}", some(item.as_datetime())))));
+            assert_eq!(shown.as_slice(), ["07:32:00", "1979-05-27T07:32:00", "1979-05-27T07:32:00Z", "1979-05-27T07:32:00+05:30"]);
+        }
     });
 }
 
@@ -491,9 +494,11 @@ fn dotted_keys_multiply_inline_depth_without_recursing() {
     with_doc(&text, |doc| {
         assert_eq!(doc.len(), 2 + limits.most_depth * limits.most_key_parts);
         let value = doc.to_value_in(heap());
-        let mut out = LinearGuard::new(cap::String::new(), |s| s.drop_with(heap()));
-        ok(with alloc = heap() { write_inline(some(value.get("a")), &mut out) });
-        assert_eq!(out.as_str().matches("{ ").count(), limits.most_depth * limits.most_key_parts);
+        with alloc = heap() {
+            let mut out = cap::String::new();
+            ok(write_inline(some(value.get("a")), &mut out));
+            assert_eq!(out.as_str().matches("{ ").count(), limits.most_depth * limits.most_key_parts);
+        }
     });
 }
 
@@ -503,18 +508,20 @@ fn deep_nesting_reads_lowers_writes_and_drops_at_one_million_levels() {
         let inner = nested_toml(n);
         let text = format(heap(), format_args!("a = {inner}\n"));
         let value = ok(Document::with_parsed(&text, limits, heap(), |doc| doc.to_value_in(heap())));
-        let mut out = LinearGuard::new(cap::String::new(), |s| s.drop_with(heap()));
-        ok(with alloc = heap() { write_inline(some(value.get("a")), &mut out) });
-        assert_eq!(out.as_str(), inner.as_str(), "write(lower(read(text))) is the text");
-        drop(out);
+        with alloc = heap() {
+            let mut out = cap::String::new();
+            ok(write_inline(some(value.get("a")), &mut out));
+            assert_eq!(out.as_str(), inner.as_str(), "write(lower(read(text))) is the text");
+        }
         let mut document = String::new_in(heap());
         ok(write_document(some(value.as_map()), &mut document, DocumentOptions::CARGO));
         drop(value);
         let again = ok(Document::with_parsed(document.as_str(), limits, heap(), |doc| doc.to_map_in(heap())));
-        let mut out = LinearGuard::new(cap::String::new(), |s| s.drop_with(heap()));
-        ok(with alloc = heap() { write_inline(some(again.get("a")), &mut out) });
-        assert_eq!(out.as_str(), inner.as_str(), "the document written reads back the same");
-        drop(out);
+        with alloc = heap() {
+            let mut out = cap::String::new();
+            ok(write_inline(some(again.get("a")), &mut out));
+            assert_eq!(out.as_str(), inner.as_str(), "the document written reads back the same");
+        }
         drop(again);
         let past = format(heap(), format_args!("a = {}\n", nested_toml(n + 1)));
         assert_eq!(refused_in(&past, limits).what, What::TooDeep { most: n });
@@ -570,8 +577,7 @@ path = "src/a.rs"
     let v = lower(text);
     assert_eq!(v.get("package").and_then(|p| p.get("version")), Some(&Value::record(heap()).field("workspace", &true).build()));
     let targets = some(v.get("target").and_then(Value::as_map));
-    let keys = targets.iter().map(|(k, _)| k).collect_in(heap());
-    assert_eq!(keys.as_slice(), ["cfg(unix)", "cfg(target_os = \"macos\")"]);
+    assert!(targets.iter().map(|(k, _)| k).eq(["cfg(unix)", "cfg(target_os = \"macos\")"]));
     assert_eq!(
         v.get("profile").and_then(|p| p.get("dev")).and_then(|d| d.get("package")).and_then(|p| p.get("*")),
         Some(&Value::record(heap()).field("opt-level", &3).build())
@@ -685,16 +691,18 @@ fn strings_and_keys_are_spelled_as_cargo_spells_them() {
     assert_eq!(StringForm::of("a'b"), StringForm::Basic);
     assert!(StringForm::MultiLineLiteral.holds("''x''"));
     assert!(!StringForm::MultiLineLiteral.holds(&repeated("'", 256)));
-    let mut out = LinearGuard::new(cap::String::new(), |s| s.drop_with(heap()));
-    let refused = with alloc = heap() { write_string_in_form("a'b", StringForm::Literal, &mut out) };
-    assert_eq!(refused, Err(StringForm::Literal));
-    assert!(out.is_empty());
-    with alloc = heap() { ok(write_string_in_form("a\nb", StringForm::MultiLineLiteral, &mut out)); }
-    assert_eq!(out.as_str(), "'''\na\nb'''");
+    with alloc = heap() {
+        let mut out = cap::String::new();
+        let refused = write_string_in_form("a'b", StringForm::Literal, &mut out);
+        assert_eq!(refused, Err(StringForm::Literal));
+        assert!(out.is_empty());
+        ok(write_string_in_form("a\nb", StringForm::MultiLineLiteral, &mut out));
+        assert_eq!(out.as_str(), "'''\na\nb'''");
+    }
 
-    let key = |parts: &[&str]| {
-        let mut out = LinearGuard::new(cap::String::new(), |s| s.drop_with(heap()));
-        with alloc = heap() { write_dotted_key(parts, &mut out); }
+    let key = |parts: &[&str]| with alloc = heap() {
+        let mut out = cap::String::new();
+        write_dotted_key(parts, &mut out);
         let line = format(heap(), format_args!("{} = 1", out.as_str()));
         let mut v = lower(&line);
         for part in parts {
@@ -817,10 +825,12 @@ fn the_writer_writes_cargo_layout() {
         .build_map();
     ok(write_document(&map, &mut out, deep));
     assert_eq!(out.as_str(), "t = \"\\u0001\\\"\\\\\\u007F\"\n\n[a.b]\nc = 1\n");
-    let mut out = LinearGuard::new(cap::String::new(), |s| s.drop_with(heap()));
-    let floats = Value::from_in(&[1.0f64, -0.0, 1e300, f64::NAN, f64::NEG_INFINITY], heap());
-    ok(with alloc = heap() { write_inline(&floats, &mut out) });
-    assert_eq!(out.as_str(), "[1.0, -0.0, 1e300, nan, -inf]");
+    with alloc = heap() {
+        let mut out = cap::String::new();
+        let floats = Value::from_in(&[1.0f64, -0.0, 1e300, f64::NAN, f64::NEG_INFINITY], heap());
+        ok(write_inline(&floats, &mut out));
+        assert_eq!(out.as_str(), "[1.0, -0.0, 1e300, nan, -inf]");
+    }
 }
 
 #[test]
@@ -832,13 +842,13 @@ fn the_writer_refuses_by_path() {
     let error = err(write_document(&map, &mut out, DocumentOptions::CARGO));
     assert_eq!((error.path(), error.what), ("a.b[1]", Unwritable::Null));
     assert_eq!(format(heap(), format_args!("{error}")), "a.b[1]: null has no TOML form");
-    let mut out = LinearGuard::new(cap::String::new(), |s| s.drop_with(heap()));
-    let error = err(with alloc = heap() { write_inline(&Value::from_in(&u64::MAX, heap()), &mut out) });
-    assert_eq!((error.path(), error.what), ("", Unwritable::Integer(u64::MAX)));
-    let mut bytes = blaze_own::Vec::new_in(heap());
-    bytes.push(1u8);
+    with alloc = heap() {
+        let mut out = cap::String::new();
+        let error = err(write_inline(&Value::from_in(&u64::MAX, heap()), &mut out));
+        assert_eq!((error.path(), error.what), ("", Unwritable::Integer(u64::MAX)));
+    }
     let mut map = Map::new_in(heap());
-    map.insert(String::from_str_in("x", heap()), Value::Bytes(bytes));
+    map.insert(String::from_str_in("x", heap()), Value::Bytes(blaze_own::Vec::from_array_in([1u8], heap())));
     let mut out = String::new_in(heap());
     assert_eq!(err(write_document(&map, &mut out, DocumentOptions::CARGO)).what, Unwritable::Bytes);
 }
@@ -851,13 +861,7 @@ fn draw_value(tape: &Tape, depth: u32) -> Value<Alloc<'static>> {
         1 => Value::Int(Int::from_i64(tape.int_in(i64::MIN..=i64::MAX, "i64"))),
         2 => Value::Float(tape.f64_finite("float")),
         3 => Value::Text(String::from_str_in(&tape.text_from("a\"\\'\n\u{1}é ", 0..=6, "text"), heap())),
-        4 => {
-            let mut list = blaze_own::Vec::new_in(heap());
-            for item in tape.vec(0..=3, "list", |t| draw_value(t, depth - 1)) {
-                list.push(item);
-            }
-            Value::List(list)
-        }
+        4 => Value::array_from(tape.vec(0..=3, "list", |t| draw_value(t, depth - 1)), heap()),
         _ => draw_map(tape, depth - 1),
     }
 }
@@ -1098,29 +1102,32 @@ fn draw_text(tape: &Tape) -> (TestString, Measures) {
         text.push_str(" = ");
         let depth = tape.int_in(0usize..=3, "depth");
         m.depth = m.depth.max(depth);
-        let opens = (0..depth).map(|_| tape.coin("array")).collect_in(heap());
-        for &array in opens.as_slice() {
-            text.push_str(if array { "[" } else { "{ x = " });
-        }
-        match tape.below(3, "scalar") {
-            0 => text.push('1'),
-            1 => text.push_str("\"s\""),
-            _ => {
-                let float = format(
-                    heap(),
-                    format_args!(
-                        "{}.{}e{}",
-                        tape.text_from("123456789", 1..=3, "whole"),
-                        tape.text_from("0123456789", 1..=3, "fraction"),
-                        tape.text_from("0123456789", 1..=2, "exponent"),
-                    ),
-                );
-                m.float_len = m.float_len.max(float.len());
-                text.push_str(&float);
+        with alloc = heap() {
+            let mut opens = cap::Vec::with_capacity(depth);
+            opens.extend_from_iter((0..depth).map(|_| tape.coin("array")));
+            for &array in opens.as_slice() {
+                text.push_str(if array { "[" } else { "{ x = " });
             }
-        }
-        for &array in opens.iter().rev() {
-            text.push_str(if array { "]" } else { " }" });
+            match tape.below(3, "scalar") {
+                0 => text.push('1'),
+                1 => text.push_str("\"s\""),
+                _ => {
+                    let float = format(
+                        heap(),
+                        format_args!(
+                            "{}.{}e{}",
+                            tape.text_from("123456789", 1..=3, "whole"),
+                            tape.text_from("0123456789", 1..=3, "fraction"),
+                            tape.text_from("0123456789", 1..=2, "exponent"),
+                        ),
+                    );
+                    m.float_len = m.float_len.max(float.len());
+                    text.push_str(&float);
+                }
+            }
+            for &array in opens.iter().rev() {
+                text.push_str(if array { "]" } else { " }" });
+            }
         }
         text.push('\n');
     }

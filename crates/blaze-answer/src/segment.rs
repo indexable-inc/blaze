@@ -6,7 +6,7 @@
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{Key, Kind, Name};
 use blaze_id::ContentId;
-use blaze_own::{Alloc, DropWith, LenIdx, LinearGuard, cap::Vec};
+use blaze_own::{Alloc, DropWith, LenIdx, cap::Vec};
 
 use crate::bytes::{arr, filter_has, filter_set, filter_words, hash, len64, packed_bytes, put_u16, put_u32, put_u64, search_u32, u16_at, u32_at, u64_at, unpack};
 use crate::{AnswerError, CellDigest, CellNo, DIGEST_BYTES, FORMAT, Flags, MAX_ROWS_PER_SEGMENT, MAX_TASKS, Plant, SEGMENT_MAGIC, Serial, TaskId};
@@ -226,7 +226,7 @@ impl DictBuilder {
         let (tw, cw) = (filter_words(n), filter_words(m));
         // Commit checks the full layout before encoding. Limit speculative
         // reservation to the first MiB even for a large in-memory dictionary.
-        let mut out = LinearGuard::new(Vec::new(), |v: Vec<u8>| v.drop_with(alloc));
+        let mut out = Vec::new();
         if let Some([.., size]) = dict_layout(n, tw, m, cw) {
             out.reserve(size.min(1 << 20));
         }
@@ -241,10 +241,7 @@ impl DictBuilder {
         for subject in self.subjects.iter() {
             out.extend_from_slice(subject);
         }
-        let mut sorted = LinearGuard::new(
-            Vec::with_capacity(n.max(m).min(1 << 18)),
-            |v: Vec<u32>| v.drop_with(alloc),
-        );
+        let mut sorted = Vec::with_capacity(n.max(m).min(1 << 18));
         sorted.extend_from_iter(0..tasks);
         sorted.sort_unstable_by(|&a, &b| {
             let key = |i: u32| (self.kinds.get(i.to_usize()), self.subjects.get(i.to_usize()));
@@ -253,10 +250,7 @@ impl DictBuilder {
         for local in sorted.iter() {
             put_u32(&mut out, *local);
         }
-        let mut filter = LinearGuard::new(
-            Vec::from_elem(0, tw),
-            |v: Vec<u64>| v.drop_with(alloc),
-        );
+        let mut filter = Vec::from_elem(0u64, tw);
         for (&tag, bytes) in self.kinds.iter().zip(self.subjects.iter()) {
             filter_set(&mut filter, task_hash(tag, bytes));
         }
@@ -286,7 +280,7 @@ impl DictBuilder {
         for word in filter.iter() {
             put_u64(&mut out, *word);
         }
-        LinearGuard::dismiss(out)
+        out
     }
 }
 
@@ -490,18 +484,16 @@ impl<'a> DictView<'a> {
 #[cfg(test)]
 #[test]
 fn a_dictionary_filter_cannot_hide_a_stored_task() {
-    let alloc = blaze_own::testing::heap().alloc();
-    let mut dict = LinearGuard::new(DictBuilder::new(0, 0), |d: DictBuilder| d.drop_with(alloc));
-    let name = Name { kind: Kind::FileItems, subject: ContentId([9; 32]) };
-    let bytes = with (alloc = alloc) {
+    with alloc = blaze_own::testing::heap().alloc() {
+        let mut dict = DictBuilder::new(0, 0);
+        let name = Name { kind: Kind::FileItems, subject: ContentId([9; 32]) };
         dict.push_task(name);
-        dict.encode(Serial(1))
-    };
-    let mut bytes = LinearGuard::new(bytes, |v: Vec<u8>| v.drop_with(alloc));
-    let at = crate::must_some(dict_layout(1, filter_words(1), 0, filter_words(0)), "dictionary layout");
-    bytes[at[3]..at[4]].fill(0);
-    let view = crate::must_ok(DictView::open(&bytes, 0), "the directory bounds are intact");
-    assert_eq!(view.verify(0), Err(AnswerError::FilterMissing { segment: 0, section: "task", at: 0 }));
+        let mut bytes = dict.encode(Serial(1));
+        let at = crate::must_some(dict_layout(1, filter_words(1), 0, filter_words(0)), "dictionary layout");
+        bytes[at[3]..at[4]].fill(0);
+        let view = crate::must_ok(DictView::open(&bytes, 0), "the directory bounds are intact");
+        assert_eq!(view.verify(0), Err(AnswerError::FilterMissing { segment: 0, section: "task", at: 0 }));
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -603,7 +595,7 @@ impl RowsBuilder {
             what: "row segment bytes",
             cap: len64(usize::MAX >> 1),
         })?;
-        let mut out = LinearGuard::new(Vec::with_capacity(size), |v: Vec<u8>| v.drop_with(alloc));
+        let mut out = Vec::with_capacity(size);
         put_head(&mut out, SegmentKind::Rows, serial);
         let row_count = u32::from_usize(n).ok_or(size_cap)?;
         let tomb_count = u32::from_usize(t).ok_or(size_cap)?;
@@ -674,7 +666,7 @@ impl RowsBuilder {
                 out.extend_from_slice(digest);
             }
         }
-        Ok(LinearGuard::dismiss(out))
+        Ok(out)
     }
 }
 
@@ -1140,9 +1132,9 @@ pub(crate) enum RunSums {
 /// cancels. A sum outside `sums` is [`AnswerError::ReadersSum`].
 pub(crate) fn encode_run(kind: SegmentKind, entries: &mut [(u32, u32, i32)], sums: RunSums, plant: Plant, serial: Serial) -> Result<Option<Vec<u8>>, AnswerError> using alloc: Alloc<'_> {
     entries.sort_unstable_by_key(|(cell, task, _)| (*cell, *task));
-    let mut cells = LinearGuard::new(Vec::new(), |v: Vec<u32>| v.drop_with(alloc));
-    let mut starts = LinearGuard::new(Vec::new(), |v: Vec<u32>| v.drop_with(alloc));
-    let mut kept = LinearGuard::new(Vec::new(), |v: Vec<u32>| v.drop_with(alloc));
+    let mut cells = Vec::new();
+    let mut starts = Vec::new();
+    let mut kept = Vec::new();
     let size_cap = AnswerError::Cap { what: "entries a run", cap: u64::from(u32::MAX) };
     let mut i = 0;
     while let Some(&(cell, task, _)) = entries.get(i) {
@@ -1371,8 +1363,6 @@ impl<'a> OwedView<'a> {
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::{DropWith, LinearGuard, cap::Vec};
-
     use super::{
         CELLS_HEAD, CellsView, HEAD, ROWS_HEAD, RUN_HEAD, RowsView, RunSums, RunView, SegmentKind,
         add_reads, encode_cells, encode_run, rows_layout,
@@ -1387,18 +1377,17 @@ mod tests {
 
     #[test]
     fn owed_cells_require_zero_padding_and_a_past_or_current_movement() {
-        let alloc = blaze_own::testing::heap().alloc();
-        let kind = SegmentKind::OwedCells;
-        let bytes = with (alloc = alloc) { encode_cells(kind, &[(0, 1)], Serial(1)) };
-        let bytes = must_ok(bytes, "encode owed cells");
-        let mut bytes = LinearGuard::new(bytes, |v: Vec<u8>| v.drop_with(alloc));
-        assert!(CellsView::open(&bytes, kind, 0).is_ok());
-        bytes[15] = 1;
-        assert!(CellsView::open(&bytes, kind, 0).is_err());
-        bytes[15] = 0;
-        for moved in [0, 2] {
-            bytes[CELLS_HEAD + 4] = moved;
+        with alloc = blaze_own::testing::heap().alloc() {
+            let kind = SegmentKind::OwedCells;
+            let mut bytes = must_ok(encode_cells(kind, &[(0, 1)], Serial(1)), "encode owed cells");
+            assert!(CellsView::open(&bytes, kind, 0).is_ok());
+            bytes[15] = 1;
             assert!(CellsView::open(&bytes, kind, 0).is_err());
+            bytes[15] = 0;
+            for moved in [0, 2] {
+                bytes[CELLS_HEAD + 4] = moved;
+                assert!(CellsView::open(&bytes, kind, 0).is_err());
+            }
         }
     }
 
@@ -1453,14 +1442,12 @@ mod tests {
 
     #[test]
     fn run_cannot_hide_a_key_in_an_empty_group() {
-        let alloc = blaze_own::testing::heap().alloc();
-        let mut entries = [(1, 0, 1), (2, 1, 1)];
-        let bytes = with (alloc = alloc) {
-            encode_run(SegmentKind::Run, &mut entries, RunSums::Request, Plant::None, Serial(1))
-        };
-        let bytes = must_some(must_ok(bytes, "encode postings"), "nonempty run");
-        let mut bytes = LinearGuard::new(bytes, |v: Vec<u8>| v.drop_with(alloc));
-        bytes[RUN_HEAD + 8 + 4] = 0; // starts [0, 0, 2] moves both postings to key 2
-        assert!(RunView::open(&bytes, SegmentKind::Run, 0).is_err());
+        with alloc = blaze_own::testing::heap().alloc() {
+            let mut entries = [(1, 0, 1), (2, 1, 1)];
+            let bytes = encode_run(SegmentKind::Run, &mut entries, RunSums::Request, Plant::None, Serial(1));
+            let mut bytes = must_some(must_ok(bytes, "encode postings"), "nonempty run");
+            bytes[RUN_HEAD + 8 + 4] = 0; // starts [0, 0, 2] moves both postings to key 2
+            assert!(RunView::open(&bytes, SegmentKind::Run, 0).is_err());
+        }
     }
 }

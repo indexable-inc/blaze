@@ -5,7 +5,7 @@
 use core::net::SocketAddr;
 use core::time::Duration;
 
-use blaze_own::{Arc, BTreeMap, BTreeSet, DropWith, LinearGuard, SharedAlloc, cap, replace_linear};
+use blaze_own::{Arc, BTreeMap, BTreeSet, DropWith, SharedAlloc, cap, replace_linear};
 use blaze_own::cap::VecDeque;
 use blaze_tls::{
     AlertDescription, CertVerifier, ClientEntropy, MAX_QUIC_TRANSPORT_PARAMS_LEN,
@@ -358,74 +358,76 @@ fn insert_disjoint_chunk<'a>(
     offset: u64,
     data: &[u8],
 ) -> Result<(), TransportFailure> {
-    let alloc = *chunks.allocator();
+    let shared = *chunks.allocator();
     let mut cur = offset;
     let len = u64::try_from(data.len()).map_err(TransportFailure::FrameLength)?;
     let total_end = offset.checked_add(len)
         .ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?;
-    let grant = alloc.local();
-    let mut to_add = LinearGuard::new(cap::Vec::<(u64, &[u8])>::new(), move |values| values.drop_with(grant));
-    let relative = |pos: u64, base: u64| {
-        let delta = pos.checked_sub(base).ok_or(TransportErrorCode::INTERNAL_ERROR)?;
-        usize::try_from(delta).map_err(TransportFailure::from)
-    };
-    let mut retained = *buffered_bytes;
-    let mut stage = |start: u64, end: u64| {
-        let bytes = data.get(relative(start, offset)?..relative(end, offset)?)
-            .ok_or(TransportErrorCode::INTERNAL_ERROR)?;
-        if to_add.len() >= *available {
-            return Err(limit_error.into());
-        }
-        retained = retained.checked_add(bytes.len()).filter(|&n| n <= max_bytes)
-            .ok_or(limit_error)?;
-        with alloc = grant { to_add.try_push((start, bytes)).map_err(TransportFailure::from) }
-    };
-
-    // Only the immediate predecessor can extend into the new interval.
-    let first = chunks.range(..offset).next_back().map_or(offset, |(&off, _)| off);
-    for (&ex_off, ex_buf) in chunks.range(first..total_end) {
-        let ex_len = u64::try_from(ex_buf.len())?;
-        let ex_end = ex_off.checked_add(ex_len)
-            .ok_or(TransportErrorCode::INTERNAL_ERROR)?;
-        if ex_end <= cur {
-            continue;
-        }
-        let overlap = ex_off.max(cur);
-        let overlap_end = ex_end.min(total_end);
-        let old = ex_buf.as_slice().get(relative(overlap, ex_off)?..relative(overlap_end, ex_off)?)
-            .ok_or(TransportErrorCode::INTERNAL_ERROR)?;
-        let new = data.get(relative(overlap, offset)?..relative(overlap_end, offset)?)
-            .ok_or(TransportErrorCode::INTERNAL_ERROR)?;
-        if old != new {
-            return Err(TransportErrorCode::PROTOCOL_VIOLATION.into());
-        }
-        if ex_off > cur {
-            stage(cur, ex_off)?;
-        }
-        cur = ex_end.max(cur);
-        if cur >= total_end {
-            break;
-        }
-    }
-    if cur < total_end {
-        stage(cur, total_end)?;
-    }
-
-    let remaining = available.checked_sub(to_add.len()).ok_or(limit_error)?;
-    for (committed, &(seg_off, bytes)) in to_add.iter().enumerate() {
-        let mut segment = Buffer::new(alloc);
-        if let Err(error) = segment.try_extend_from_slice(bytes)
-            .and_then(|()| chunks.try_insert(seg_off, segment).map_err(|e| e.why))
-        {
-            for &(off, _) in to_add.iter().take(committed) {
-                chunks.remove(&off).ok_or(TransportErrorCode::INTERNAL_ERROR)?;
+    let grant = shared.local();
+    with alloc = grant {
+        let mut to_add = cap::Vec::<(u64, &[u8])>::new();
+        let relative = |pos: u64, base: u64| {
+            let delta = pos.checked_sub(base).ok_or(TransportErrorCode::INTERNAL_ERROR)?;
+            usize::try_from(delta).map_err(TransportFailure::from)
+        };
+        let mut retained = *buffered_bytes;
+        let mut stage = |start: u64, end: u64| {
+            let bytes = data.get(relative(start, offset)?..relative(end, offset)?)
+                .ok_or(TransportErrorCode::INTERNAL_ERROR)?;
+            if to_add.len() >= *available {
+                return Err(limit_error.into());
             }
-            return Err(error.into());
+            retained = retained.checked_add(bytes.len()).filter(|&n| n <= max_bytes)
+                .ok_or(limit_error)?;
+            with alloc = grant { to_add.try_push((start, bytes)).map_err(TransportFailure::from) }
+        };
+
+        // Only the immediate predecessor can extend into the new interval.
+        let first = chunks.range(..offset).next_back().map_or(offset, |(&off, _)| off);
+        for (&ex_off, ex_buf) in chunks.range(first..total_end) {
+            let ex_len = u64::try_from(ex_buf.len())?;
+            let ex_end = ex_off.checked_add(ex_len)
+                .ok_or(TransportErrorCode::INTERNAL_ERROR)?;
+            if ex_end <= cur {
+                continue;
+            }
+            let overlap = ex_off.max(cur);
+            let overlap_end = ex_end.min(total_end);
+            let old = ex_buf.as_slice().get(relative(overlap, ex_off)?..relative(overlap_end, ex_off)?)
+                .ok_or(TransportErrorCode::INTERNAL_ERROR)?;
+            let new = data.get(relative(overlap, offset)?..relative(overlap_end, offset)?)
+                .ok_or(TransportErrorCode::INTERNAL_ERROR)?;
+            if old != new {
+                return Err(TransportErrorCode::PROTOCOL_VIOLATION.into());
+            }
+            if ex_off > cur {
+                stage(cur, ex_off)?;
+            }
+            cur = ex_end.max(cur);
+            if cur >= total_end {
+                break;
+            }
         }
+        if cur < total_end {
+            stage(cur, total_end)?;
+        }
+
+        let remaining = available.checked_sub(to_add.len()).ok_or(limit_error)?;
+        for (committed, &(seg_off, bytes)) in to_add.iter().enumerate() {
+            let mut segment = Buffer::new(shared);
+            if let Err(error) = segment.try_extend_from_slice(bytes)
+                .and_then(|()| chunks.try_insert(seg_off, segment).map_err(|e| e.why))
+            {
+                for &(off, _) in to_add.iter().take(committed) {
+                    chunks.remove(&off).ok_or(TransportErrorCode::INTERNAL_ERROR)?;
+                }
+                return Err(error.into());
+            }
+        }
+        *available = remaining;
+        *buffered_bytes = retained;
+        Ok(())
     }
-    *available = remaining;
-    *buffered_bytes = retained;
-    Ok(())
 }
 
 struct SendStreamState<'a> {
@@ -1663,7 +1665,9 @@ impl<'a> Connection<'a> {
         // 2. Time-based loss detection per space.
         for space_idx in 0..self.spaces.len() {
             if self.spaces.get(space_idx).and_then(|sp| sp.loss_time).is_some_and(|t| now >= t) {
-                self.detect_losses(space_idx, now);
+                with alloc = self.alloc.local() {
+                    self.detect_losses(space_idx, now);
+                }
             }
         }
 
@@ -2339,7 +2343,8 @@ impl<'a> Connection<'a> {
                     return consumed_nonce;
                 }
                 Frame::Ack(ack) => {
-                    if let Err(code) = self.on_ack(space.index(), now, &ack) {
+                    let result = with alloc = self.alloc.local() { self.on_ack(space.index(), now, &ack) };
+                    if let Err(code) = result {
                         self.close_transport(now, code, b"invalid ACK frame");
                         return consumed_nonce;
                     }
@@ -2820,15 +2825,14 @@ impl<'a> Connection<'a> {
         space_idx: usize,
         now: Duration,
         ack: &AckFrame<'_>,
-    ) -> Result<(), TransportFailure> {
+    ) -> Result<(), TransportFailure> using alloc: blaze_own::Alloc<'_> {
         // RFC 9000 §13.1: ACK for a packet number never sent is a PROTOCOL_VIOLATION.
         let space = self.spaces.get_mut(space_idx).ok_or(TransportErrorCode::INTERNAL_ERROR)?;
         if ack.largest >= space.next_pn {
             return Err(TransportErrorCode::PROTOCOL_VIOLATION.into());
         }
         let mut newly_acked_largest: Option<Duration> = None;
-        let grant = self.alloc.local();
-        let mut newly_acked_pns = LinearGuard::new(cap::Vec::<u64>::new(), move |values| values.drop_with(grant));
+        let mut newly_acked_pns = cap::Vec::<u64>::new();
 
         // The decoder guarantees disjoint ranges. Seek each range once,
         // visiting only tracked packets, even across huge numeric gaps.
@@ -2839,7 +2843,7 @@ impl<'a> Connection<'a> {
             }
             upper_bound = start;
             for (&pn, _) in space.sent.range(start..=end) {
-                with alloc = grant { newly_acked_pns.try_push(pn)? };
+                newly_acked_pns.try_push(pn)?;
             }
         }
         let prev_largest = space.largest_acked;
@@ -2859,7 +2863,7 @@ impl<'a> Connection<'a> {
 
         let mut acked_eliciting = false;
         let mut acked_for_cc = 0usize;
-        let mut fin_acked_streams = LinearGuard::new(cap::Vec::<StreamId>::new(), move |values| values.drop_with(grant));
+        let mut fin_acked_streams = cap::Vec::<StreamId>::new();
         for &pn in newly_acked_pns.iter() {
             let pkt = self.spaces.get_mut(space_idx)
                 .and_then(|space| space.sent.remove(&pn))
@@ -2882,7 +2886,7 @@ impl<'a> Connection<'a> {
                     let (emit_fin, became_writable) = st.on_acked(off, len, fin)?;
                     if emit_fin {
                         self.queue_event(Event::Stream(StreamEvent::Finished { id: sid }));
-                        with alloc = grant { fin_acked_streams.try_push(sid)? };
+                        fin_acked_streams.try_push(sid)?;
                     }
                     if became_writable {
                         self.queue_event(Event::Stream(StreamEvent::Writable { id: sid }));
@@ -2948,7 +2952,7 @@ impl<'a> Connection<'a> {
         Ok(())
     }
 
-    fn detect_losses(&mut self, space_idx: usize, now: Duration) {
+    fn detect_losses(&mut self, space_idx: usize, now: Duration) using alloc: blaze_own::Alloc<'_> {
         let Some(space) = self.spaces.get_mut(space_idx) else {
             self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"invalid loss space");
             return;
@@ -2961,8 +2965,8 @@ impl<'a> Connection<'a> {
         };
         let loss_delay = max_rtt.saturating_add(margin).max(GRANULARITY);
 
-        let grant = self.alloc.local();
-        let mut lost_pns = LinearGuard::new(cap::Vec::<u64>::new(), move |values| values.drop_with(grant));
+        let grant = alloc;
+        let mut lost_pns = cap::Vec::<u64>::new();
         let mut next_loss_time: Option<Duration> = None;
 
         let collected = space.sent.range(..largest_acked).try_for_each(|(&pn, pkt)| {
@@ -3805,49 +3809,50 @@ impl<'a> Connection<'a> {
             let mut conn_credit = self.peer_max_data.saturating_sub(self.total_sent_data);
             // Keep connection-blocked streams pending. Stream-blocked ones
             // are reactivated by MAX_STREAM_DATA, and completed ones leave the set.
-            let grant = self.alloc.local();
-            let mut inactive = LinearGuard::new(cap::Vec::<StreamId>::new(), move |values| values.drop_with(grant));
-            let mut stream_error: Option<(TransportFailure, &[u8])> = None;
-            for &id in self.pending_streams.iter() {
-                let budget = MAX_FRAME_PAYLOAD.saturating_sub(payload.len()).saturating_sub(24);
-                if budget == 0 {
-                    break;
-                }
-                if let Some(st) = self.send_streams.get_mut(&id) {
-                    if let Some((off, at, len, fin, fresh)) = st.take_send(budget, conn_credit) {
-                        let bytes = at.checked_add(len).and_then(|end| st.buf.as_slice().get(at..end));
-                        let (Some(bytes), Some(credit), Some(total)) = (
-                            bytes, conn_credit.checked_sub(fresh), self.total_sent_data.checked_add(fresh),
-                        ) else {
-                            stream_error = Some((TransportErrorCode::INTERNAL_ERROR.into(), b"stream range or credit"));
-                            break;
-                        };
-                        if let Err(error) = payload.put_stream(id, off, fin, bytes)
-                            .and_then(|()| stream_chunks.try_push((id, off, len, fin)).map_err(TransportFailure::from))
-                        {
-                            stream_error = Some((error, b"stream frame"));
-                            break;
+            with alloc = self.alloc.local() {
+                let mut inactive = cap::Vec::<StreamId>::new();
+                let mut stream_error: Option<(TransportFailure, &[u8])> = None;
+                for &id in self.pending_streams.iter() {
+                    let budget = MAX_FRAME_PAYLOAD.saturating_sub(payload.len()).saturating_sub(24);
+                    if budget == 0 {
+                        break;
+                    }
+                    if let Some(st) = self.send_streams.get_mut(&id) {
+                        if let Some((off, at, len, fin, fresh)) = st.take_send(budget, conn_credit) {
+                            let bytes = at.checked_add(len).and_then(|end| st.buf.as_slice().get(at..end));
+                            let (Some(bytes), Some(credit), Some(total)) = (
+                                bytes, conn_credit.checked_sub(fresh), self.total_sent_data.checked_add(fresh),
+                            ) else {
+                                stream_error = Some((TransportErrorCode::INTERNAL_ERROR.into(), b"stream range or credit"));
+                                break;
+                            };
+                            if let Err(error) = payload.put_stream(id, off, fin, bytes)
+                                .and_then(|()| stream_chunks.try_push((id, off, len, fin)).map_err(TransportFailure::from))
+                            {
+                                stream_error = Some((error, b"stream frame"));
+                                break;
+                            }
+                            conn_credit = credit;
+                            self.total_sent_data = total;
+                            ack_eliciting = true;
                         }
-                        conn_credit = credit;
-                        self.total_sent_data = total;
-                        ack_eliciting = true;
+                        if st.has_sendable(u64::MAX) {
+                            continue;
+                        }
                     }
-                    if st.has_sendable(u64::MAX) {
-                        continue;
+                    let staged = inactive.try_push(id);
+                    if let Err(error) = staged {
+                        stream_error = Some((error.into(), b"inactive stream list"));
+                        break;
                     }
                 }
-                let staged = with alloc = grant { inactive.try_push(id) };
-                if let Err(error) = staged {
-                    stream_error = Some((error.into(), b"inactive stream list"));
-                    break;
+                if let Some((error, reason)) = stream_error {
+                    self.close_transport(now, error, reason);
+                    return None;
                 }
-            }
-            if let Some((error, reason)) = stream_error {
-                self.close_transport(now, error, reason);
-                return None;
-            }
-            for &id in inactive.iter() {
-                self.pending_streams.remove(&id);
+                for &id in inactive.iter() {
+                    self.pending_streams.remove(&id);
+                }
             }
         }
 

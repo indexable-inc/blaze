@@ -10,7 +10,7 @@
 use core::alloc::Allocator;
 use core::{cell::RefCell, fmt, fmt::Write as _};
 
-use blaze_own::{BTreeSet, Erased, LinearGuard, String, Vec, cap, replace_linear};
+use blaze_own::{BTreeSet, Erased, String, Vec, cap, replace_linear};
 
 use crate::{FromValue, Kind, Map, Value};
 
@@ -269,21 +269,19 @@ impl<'v, 'p, A: Allocator + Clone> Cursor<'v, 'p, A> {
     }
 
     fn reject_extra(&self, map: &'v Map<A>, asked: &Asked<A>) -> Result<(), ShapeError<A>> {
-        let mut extra = LinearGuard::new(cap::Vec::new(), |v: cap::Vec<&str>| {
-            v.drop_with_fn(&self.alloc, drop);
-        });
         let storage = Erased::new(&self.alloc);
         with alloc = storage.handle() {
+            let mut extra = cap::Vec::new();
             for (key, _) in map.iter() {
                 if !asked.contains(key) {
                     extra.push(key);
                 }
             }
-        }
-        if !extra.is_empty() {
-            let mut error = self.error(Shape::UnknownFields { count: extra.len() });
-            note_unknown(&mut error.note, "field", extra.as_slice(), asked.names.iter().copied());
-            return Err(error);
+            if !extra.is_empty() {
+                let mut error = self.error(Shape::UnknownFields { count: extra.len() });
+                note_unknown(&mut error.note, "field", extra.as_slice(), asked.names.iter().copied());
+                return Err(error);
+            }
         }
         Ok(())
     }

@@ -22,14 +22,14 @@ pub fn format_expr<A: Allocator + Copy>(
     root: ExprId,
 ) -> Result<OwnString<A>, AlgebraError> {
     let n = g.root_len(root)?;
-    let mut seen = filled_table(n, false, g.alloc())?;
-    // A tree never spends this budget. Charge repeated nodes, including
-    // the bytes copied for variable names, even when an operand is empty.
-    let mut charge = crate::expansion_budget(n);
-    let mut out = OwnString::new_in(g.alloc());
     let storage = Erased::new(g.alloc());
-    let mut stack = crate::scratch::<FmtTask, _>(g.alloc());
     with alloc = storage.handle() {
+        let mut seen = filled_table(n, false)?;
+        // A tree never spends this budget. Charge repeated nodes, including
+        // the bytes copied for variable names, even when an operand is empty.
+        let mut charge = crate::expansion_budget(n);
+        let mut out = OwnString::new_in(g.alloc());
+        let mut stack = cap::Vec::<FmtTask>::new();
         stack.push(FmtTask::Node(root, 0));
         while let Some(task) = stack.pop() {
             match task {
@@ -125,8 +125,8 @@ pub fn format_expr<A: Allocator + Copy>(
                 }
             }
         }
+        Ok(out)
     }
-    Ok(out)
 }
 
 fn push_call<A: Allocator + Copy>(
@@ -170,7 +170,8 @@ pub fn emit_rust_fn<A: Allocator + Copy>(
     fn_name: &str,
     root: ExprId,
 ) -> Result<OwnString<A>, AlgebraError> {
-    emit_ssa_body(g, fn_name, &[root], false)
+    let storage = Erased::new(g.alloc());
+    with alloc = storage.handle() { emit_ssa_body(g, fn_name, &[root], false) }
 }
 
 /// Emit a zero-allocation, multi-output CSE-shared SSA Rust function returning `[f64; K]`
@@ -181,7 +182,8 @@ pub fn emit_rust_multi_fn<A: Allocator + Copy>(
     fn_name: &str,
     roots: &[ExprId],
 ) -> Result<OwnString<A>, AlgebraError> {
-    emit_ssa_body(g, fn_name, roots, true)
+    let storage = Erased::new(g.alloc());
+    with alloc = storage.handle() { emit_ssa_body(g, fn_name, roots, true) }
 }
 
 fn emit_ssa_body<A: Allocator + Copy>(
@@ -189,15 +191,15 @@ fn emit_ssa_body<A: Allocator + Copy>(
     fn_name: &str,
     roots: &[ExprId],
     as_array: bool,
-) -> Result<OwnString<A>, AlgebraError> {
+) -> Result<OwnString<A>, AlgebraError> using alloc: Alloc<'_> {
     let mut n = 0;
     for &root in roots {
         n = n.max(g.root_len(root)?);
     }
     // Topological post-order walk across ALL roots (guarantees every child precedes its parent
     // and every node shared across multiple outputs is emitted exactly once).
-    let mut visited = filled_table(n, false, g.alloc())?;
-    let mut order = crate::scratch::<ExprId, _>(g.alloc());
+    let mut visited = filled_table(n, false)?;
+    let mut order = cap::Vec::<ExprId>::new();
     for &root in roots {
         collect_reachable_postorder(g, root, visited.as_mut_slice(), &mut order)?;
     }

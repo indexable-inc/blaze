@@ -112,8 +112,10 @@ fn power_and_reciprocal_pruning_preserve_both_zero_signs() {
         let branch = g.select(reciprocal, x, one);
         let pruned = test_value(prune_branches(&mut g, branch, &bounds));
         let iv = test_value(eval_interval(&g, power, &bounds));
-        let all = test_value(crate::eval_intervals(&g, power, &bounds));
-        assert_eq!(all.get(crate::u32_to_usize(power.0)), Some(&Some(iv)));
+        with alloc = heap() {
+            let all = test_value(crate::eval_intervals(&g, power, &bounds));
+            assert_eq!(all.get(crate::u32_to_usize(power.0)), Some(&Some(iv)));
+        }
         assert_eq!(test_value(eval_interval(&g, reciprocal, &bounds)), Interval::ENTIRE);
         for v in [-2.0, -0.0, 0.0, 1.0] {
             let expected = if exponent == 3.0 { v * v * v } else { v * v * v * v };
@@ -373,35 +375,37 @@ fn blaze_sim_property_random_exprs_match_dual_oracle_and_egraph_preserves_value(
 
         let df = oracle_value("diff", diff(&mut g, root, vx))?;
         let simp = oracle_value("simplify", simplify(&mut g, df))?;
-        let rev = oracle_value("grad_reverse", grad_reverse(&mut g, root, &[vx, vy]))?;
+        with alloc = heap() {
+            let rev = oracle_value("grad_reverse", grad_reverse(&mut g, root, &[vx, vy]))?;
 
-        let dual_x = oracle_value("dual x", eval_dual(&g, root, &env, vx))?;
-        let dual_y = oracle_value("dual y", eval_dual(&g, root, &env, vy))?;
-        let sym_v = oracle_value("eval df", g.eval(df, &env))?;
-        let simp_v = oracle_value("eval simp", g.eval(simp, &env))?;
-        let rev_x = oracle_value("eval rev_x", g.eval(rev[0], &env))?;
-        let rev_y = oracle_value("eval rev_y", g.eval(rev[1], &env))?;
+            let dual_x = oracle_value("dual x", eval_dual(&g, root, &env, vx))?;
+            let dual_y = oracle_value("dual y", eval_dual(&g, root, &env, vy))?;
+            let sym_v = oracle_value("eval df", g.eval(df, &env))?;
+            let simp_v = oracle_value("eval simp", g.eval(simp, &env))?;
+            let rev_x = oracle_value("eval rev_x", g.eval(rev[0], &env))?;
+            let rev_y = oracle_value("eval rev_y", g.eval(rev[1], &env))?;
 
-        if dual_x.deriv.is_finite() {
-            if !close(sym_v, dual_x.deriv, 1e-8) {
-                return Err(blaze_sim::Broke::Oracle("symbolic diff != dual tangent".into()));
+            if dual_x.deriv.is_finite() {
+                if !close(sym_v, dual_x.deriv, 1e-8) {
+                    return Err(blaze_sim::Broke::Oracle("symbolic diff != dual tangent".into()));
+                }
+                if !close(simp_v, dual_x.deriv, 1e-8) {
+                    return Err(blaze_sim::Broke::Oracle("e-graph simplified diff != dual tangent".into()));
+                }
+                if !close(rev_x, dual_x.deriv, 1e-8) {
+                    return Err(blaze_sim::Broke::Oracle("reverse-mode symbolic dx != dual tangent".into()));
+                }
+                let c_before = expr_cost(&g, df).unwrap_or(u32::MAX);
+                let c_after = expr_cost(&g, simp).unwrap_or(u32::MAX);
+                if c_after > c_before {
+                    return Err(blaze_sim::Broke::Oracle("e-graph increased cost".into()));
+                }
             }
-            if !close(simp_v, dual_x.deriv, 1e-8) {
-                return Err(blaze_sim::Broke::Oracle("e-graph simplified diff != dual tangent".into()));
+            if dual_y.deriv.is_finite() && !close(rev_y, dual_y.deriv, 1e-8) {
+                return Err(blaze_sim::Broke::Oracle("reverse-mode symbolic dy != dual tangent".into()));
             }
-            if !close(rev_x, dual_x.deriv, 1e-8) {
-                return Err(blaze_sim::Broke::Oracle("reverse-mode symbolic dx != dual tangent".into()));
-            }
-            let c_before = expr_cost(&g, df).unwrap_or(u32::MAX);
-            let c_after = expr_cost(&g, simp).unwrap_or(u32::MAX);
-            if c_after > c_before {
-                return Err(blaze_sim::Broke::Oracle("e-graph increased cost".into()));
-            }
+            Ok(())
         }
-        if dual_y.deriv.is_finite() && !close(rev_y, dual_y.deriv, 1e-8) {
-            return Err(blaze_sim::Broke::Oracle("reverse-mode symbolic dy != dual tangent".into()));
-        }
-        Ok(())
     });
 }
 
@@ -513,27 +517,29 @@ fn grad_hessian_taylor_and_rust_ssa_emitter() {
     let sin_x = x.sin().id();
     let mut g = s.into_graph();
 
-    let gr = test_value(grad(&mut g, f_id, &[vx, vy]));
-    let h = test_value(hessian(&mut g, f_id, &[vx, vy]));
-    assert_eq!(gr.len(), 2);
-    assert_eq!(h.len(), 4);
-    // H_00 = d²f/dx² = 2y; H_01 = H_10 = 2x
-    let env = [3.0, 5.0];
-    assert!(close(test_value(g.eval(h[0], &env)), 10.0, 1e-12));
-    assert!(close(test_value(g.eval(h[1], &env)), 6.0, 1e-12));
-    assert!(close(test_value(g.eval(h[2], &env)), 6.0, 1e-12));
+    with alloc = heap() {
+        let gr = test_value(grad(&mut g, f_id, &[vx, vy]));
+        let h = test_value(hessian(&mut g, f_id, &[vx, vy]));
+        assert_eq!(gr.len(), 2);
+        assert_eq!(h.len(), 4);
+        // H_00 = d²f/dx² = 2y; H_01 = H_10 = 2x
+        let env = [3.0, 5.0];
+        assert!(close(test_value(g.eval(h[0], &env)), 10.0, 1e-12));
+        assert!(close(test_value(g.eval(h[1], &env)), 6.0, 1e-12));
+        assert!(close(test_value(g.eval(h[2], &env)), 6.0, 1e-12));
 
-    // Taylor of sin(x) around 0 up to degree 5: x - x^3/6 + x^5/120
-    let zero = g.lit(0.0);
-    let t5 = test_value(taylor(&mut g, sin_x, vx, zero, 5));
-    let x_small = 0.25;
-    assert!(close(test_value(g.eval(t5, &[x_small, 0.0])), blaze_math::sin(x_small), 1e-7));
+        // Taylor of sin(x) around 0 up to degree 5: x - x^3/6 + x^5/120
+        let zero = g.lit(0.0);
+        let t5 = test_value(taylor(&mut g, sin_x, vx, zero, 5));
+        let x_small = 0.25;
+        assert!(close(test_value(g.eval(t5, &[x_small, 0.0])), blaze_math::sin(x_small), 1e-7));
 
-    let pretty = test_value(format_expr(&g, gr[0]));
-    assert!(!pretty.as_str().is_empty());
-    let rust_code = test_value(emit_rust_fn(&g, "d_f_dx", gr[0]));
-    assert!(rust_code.as_str().contains("pub fn d_f_dx(x: f64, y: f64) -> f64"));
-    assert!(rust_code.as_str().contains("let t"));
+        let pretty = test_value(format_expr(&g, gr[0]));
+        assert!(!pretty.as_str().is_empty());
+        let rust_code = test_value(emit_rust_fn(&g, "d_f_dx", gr[0]));
+        assert!(rust_code.as_str().contains("pub fn d_f_dx(x: f64, y: f64) -> f64"));
+        assert!(rust_code.as_str().contains("let t"));
+    }
 }
 
 #[test]
@@ -548,41 +554,43 @@ fn reverse_mode_symbolic_grad_jacobian_and_multi_output_ssa_with_planted_bug_con
     let (f_id, g_id) = (f.id(), g_fn.id());
     let mut graph = s.into_graph();
 
-    let rev = test_value(grad_reverse(&mut graph, f_id, &[vx, vy]));
-    let jac = test_value(jacobian(&mut graph, &[f_id, g_id], &[vx, vy]));
-    assert_eq!(jac.len(), 4);
+    with alloc = heap() {
+        let rev = test_value(grad_reverse(&mut graph, f_id, &[vx, vy]));
+        let jac = test_value(jacobian(&mut graph, &[f_id, g_id], &[vx, vy]));
+        assert_eq!(jac.len(), 4);
 
-    let env = [0.8, 1.3];
-    let dual_fx = test_value(eval_dual(&graph, f_id, &env, vx));
-    let dual_fy = test_value(eval_dual(&graph, f_id, &env, vy));
-    let dual_gx = test_value(eval_dual(&graph, g_id, &env, vx));
-    let dual_gy = test_value(eval_dual(&graph, g_id, &env, vy));
+        let env = [0.8, 1.3];
+        let dual_fx = test_value(eval_dual(&graph, f_id, &env, vx));
+        let dual_fy = test_value(eval_dual(&graph, f_id, &env, vy));
+        let dual_gx = test_value(eval_dual(&graph, g_id, &env, vx));
+        let dual_gy = test_value(eval_dual(&graph, g_id, &env, vy));
 
-    assert!(close(test_value(graph.eval(rev[0], &env)), dual_fx.deriv, 1e-11));
-    assert!(close(test_value(graph.eval(rev[1], &env)), dual_fy.deriv, 1e-11));
-    assert!(close(test_value(graph.eval(jac[0], &env)), dual_fx.deriv, 1e-11));
-    assert!(close(test_value(graph.eval(jac[1], &env)), dual_fy.deriv, 1e-11));
-    assert!(close(test_value(graph.eval(jac[2], &env)), dual_gx.deriv, 1e-11));
-    assert!(close(test_value(graph.eval(jac[3], &env)), dual_gy.deriv, 1e-11));
+        assert!(close(test_value(graph.eval(rev[0], &env)), dual_fx.deriv, 1e-11));
+        assert!(close(test_value(graph.eval(rev[1], &env)), dual_fy.deriv, 1e-11));
+        assert!(close(test_value(graph.eval(jac[0], &env)), dual_fx.deriv, 1e-11));
+        assert!(close(test_value(graph.eval(jac[1], &env)), dual_fy.deriv, 1e-11));
+        assert!(close(test_value(graph.eval(jac[2], &env)), dual_gx.deriv, 1e-11));
+        assert!(close(test_value(graph.eval(jac[3], &env)), dual_gy.deriv, 1e-11));
 
-    // Planted-bug control: overwriting instead of accumulating fan-out adjoints MUST fail the oracle!
-    let buggy = test_value(grad_reverse_with_plant(
-        &mut graph,
-        f_id,
-        &[vx, vy],
-        AlgebraPlant::WrongReverseAdjointAccum,
-    ));
-    let buggy_dx = test_value(graph.eval(buggy[0], &env));
-    assert!(
-        !close(buggy_dx, dual_fx.deriv, 1e-6),
-        "oracle failed to catch WrongReverseAdjointAccum: got={buggy_dx}, oracle={}",
-        dual_fx.deriv
-    );
+        // Planted-bug control: overwriting instead of accumulating fan-out adjoints MUST fail the oracle!
+        let buggy = test_value(grad_reverse_with_plant(
+            &mut graph,
+            f_id,
+            &[vx, vy],
+            AlgebraPlant::WrongReverseAdjointAccum,
+        ));
+        let buggy_dx = test_value(graph.eval(buggy[0], &env));
+        assert!(
+            !close(buggy_dx, dual_fx.deriv, 1e-6),
+            "oracle failed to catch WrongReverseAdjointAccum: got={buggy_dx}, oracle={}",
+            dual_fx.deriv
+        );
 
-    // Multi-output CSE SSA emission shares forward + reverse subexpressions in one function!
-    let multi = test_value(emit_rust_multi_fn(&graph, "f_and_grad", &[f_id, rev[0], rev[1]]));
-    assert!(multi.as_str().contains("pub fn f_and_grad(x: f64, y: f64) -> [f64; 3]"));
-    assert!(multi.as_str().contains("[t"));
+        // Multi-output CSE SSA emission shares forward + reverse subexpressions in one function!
+        let multi = test_value(emit_rust_multi_fn(&graph, "f_and_grad", &[f_id, rev[0], rev[1]]));
+        assert!(multi.as_str().contains("pub fn f_and_grad(x: f64, y: f64) -> [f64; 3]"));
+        assert!(multi.as_str().contains("[t"));
+    }
 }
 
 #[test]
@@ -742,19 +750,21 @@ fn select_relu_max_min_clamp_forward_reverse_and_comptime_match_dual_oracle() {
     // on points across multiple branches!
     let df_dx = test_value(diff(&mut g, fid, vx));
     let df_dy = test_value(diff(&mut g, fid, vy));
-    let rev = test_value(grad_reverse(&mut g, fid, &[vx, vy]));
-    let simp_f = test_value(simplify(&mut g, fid));
-    let simp_dx = test_value(simplify(&mut g, df_dx));
+    with alloc = heap() {
+        let rev = test_value(grad_reverse(&mut g, fid, &[vx, vy]));
+        let simp_f = test_value(simplify(&mut g, fid));
+        let simp_dx = test_value(simplify(&mut g, df_dx));
 
-    for env in [[0.4, 1.5], [-0.5, 1.2], [2.5, -0.7], [-2.0, -0.3]] {
-        let dual_x = test_value(eval_dual(&g, fid, &env, vx));
-        let dual_y = test_value(eval_dual(&g, fid, &env, vy));
-        assert!(close(test_value(g.eval(simp_f, &env)), dual_x.val, 1e-12));
-        assert!(close(test_value(g.eval(df_dx, &env)), dual_x.deriv, 1e-12));
-        assert!(close(test_value(g.eval(df_dy, &env)), dual_y.deriv, 1e-12));
-        assert!(close(test_value(g.eval(rev[0], &env)), dual_x.deriv, 1e-12));
-        assert!(close(test_value(g.eval(rev[1], &env)), dual_y.deriv, 1e-12));
-        assert!(close(test_value(g.eval(simp_dx, &env)), dual_x.deriv, 1e-12));
+        for env in [[0.4, 1.5], [-0.5, 1.2], [2.5, -0.7], [-2.0, -0.3]] {
+            let dual_x = test_value(eval_dual(&g, fid, &env, vx));
+            let dual_y = test_value(eval_dual(&g, fid, &env, vy));
+            assert!(close(test_value(g.eval(simp_f, &env)), dual_x.val, 1e-12));
+            assert!(close(test_value(g.eval(df_dx, &env)), dual_x.deriv, 1e-12));
+            assert!(close(test_value(g.eval(df_dy, &env)), dual_y.deriv, 1e-12));
+            assert!(close(test_value(g.eval(rev[0], &env)), dual_x.deriv, 1e-12));
+            assert!(close(test_value(g.eval(rev[1], &env)), dual_y.deriv, 1e-12));
+            assert!(close(test_value(g.eval(simp_dx, &env)), dual_x.deriv, 1e-12));
+        }
     }
 
     // Rust SSA emitter produces real `if ... > 0.0_f64 { ... } else { ... }`.
@@ -833,34 +843,36 @@ fn symbolic_linear_system_and_exact_newton_raphson_solver() {
     let (_, u) = g.var("u");
     let (_, v) = g.var("v");
 
-    let Some(sol) = test_value(solve_linear_system(&mut g, &[a, b, c, d], &[u, v], 2)) else {
-        panic!("non-singular");
-    };
-    assert_eq!(sol.len(), 2);
-    // Test with a=2, b=1, c=5, d=3 (det = 1), u=4, v=11 => x=1, y=2
-    let env = [2.0, 1.0, 5.0, 3.0, 4.0, 11.0];
-    let x_val = test_value(g.eval(sol[0], &env));
-    let y_val = test_value(g.eval(sol[1], &env));
-    assert!(close(x_val, 1.0, 1e-12), "x={x_val}");
-    assert!(close(y_val, 2.0, 1e-12), "y={y_val}");
+    with alloc = heap() {
+        let Some(sol) = test_value(solve_linear_system(&mut g, &[a, b, c, d], &[u, v], 2)) else {
+            panic!("non-singular");
+        };
+        assert_eq!(sol.len(), 2);
+        // Test with a=2, b=1, c=5, d=3 (det = 1), u=4, v=11 => x=1, y=2
+        let env = [2.0, 1.0, 5.0, 3.0, 4.0, 11.0];
+        let x_val = test_value(g.eval(sol[0], &env));
+        let y_val = test_value(g.eval(sol[1], &env));
+        assert!(close(x_val, 1.0, 1e-12), "x={x_val}");
+        assert!(close(y_val, 2.0, 1e-12), "y={y_val}");
 
-    // 2. Numeric 3x3 linear system:
-    //    2x + y - z = 8
-    //   -3x - y + 2z = -11
-    //   -2x + y + 2z = -3
-    //    Exact solution: x = 2, y = 3, z = -1
-    let mat3 = [
-        g.lit(2.0), g.lit(1.0), g.lit(-1.0),
-        g.lit(-3.0), g.lit(-1.0), g.lit(2.0),
-        g.lit(-2.0), g.lit(1.0), g.lit(2.0),
-    ];
-    let rhs3 = [g.lit(8.0), g.lit(-11.0), g.lit(-3.0)];
-    let Some(sol3) = test_value(solve_linear_system(&mut g, &mat3, &rhs3, 3)) else {
-        panic!("non-singular 3x3");
-    };
-    assert!(close(test_value(g.eval(sol3[0], &env)), 2.0, 1e-12));
-    assert!(close(test_value(g.eval(sol3[1], &env)), 3.0, 1e-12));
-    assert!(close(test_value(g.eval(sol3[2], &env)), -1.0, 1e-12));
+        // 2. Numeric 3x3 linear system:
+        //    2x + y - z = 8
+        //   -3x - y + 2z = -11
+        //   -2x + y + 2z = -3
+        //    Exact solution: x = 2, y = 3, z = -1
+        let mat3 = [
+            g.lit(2.0), g.lit(1.0), g.lit(-1.0),
+            g.lit(-3.0), g.lit(-1.0), g.lit(2.0),
+            g.lit(-2.0), g.lit(1.0), g.lit(2.0),
+        ];
+        let rhs3 = [g.lit(8.0), g.lit(-11.0), g.lit(-3.0)];
+        let Some(sol3) = test_value(solve_linear_system(&mut g, &mat3, &rhs3, 3)) else {
+            panic!("non-singular 3x3");
+        };
+        assert!(close(test_value(g.eval(sol3[0], &env)), 2.0, 1e-12));
+        assert!(close(test_value(g.eval(sol3[1], &env)), 3.0, 1e-12));
+        assert!(close(test_value(g.eval(sol3[2], &env)), -1.0, 1e-12));
+    }
 
     // 3. Exact symbolic Newton-Raphson:
     //    (a) x^3 - 2 = 0  =>  2^(1/3)
@@ -959,34 +971,36 @@ fn jvp_hvp_and_active_vars_sparsity_match_full_hessian_oracle() {
     let dir = [dx.id(), dy.id(), dz.id()];
     let mut g = s.into_graph();
 
-    let active = test_value(active_vars(&g, f, 3));
-    assert_eq!(active.as_slice(), &[true, true, false]);
+    with alloc = heap() {
+        let active = test_value(active_vars(&g, f, 3));
+        assert_eq!(active.as_slice(), &[true, true, false]);
 
-    let directional = test_value(jvp(&mut g, f, &[vx, vy, vz], &dir));
-    let hv = test_value(hvp(&mut g, f, &[vx, vy, vz], &dir));
-    let h = test_value(hessian(&mut g, f, &[vx, vy, vz]));
-    let grad_f = test_value(grad_reverse(&mut g, f, &[vx, vy, vz]));
+        let directional = test_value(jvp(&mut g, f, &[vx, vy, vz], &dir));
+        let hv = test_value(hvp(&mut g, f, &[vx, vy, vz], &dir));
+        let h = test_value(hessian(&mut g, f, &[vx, vy, vz]));
+        let grad_f = test_value(grad_reverse(&mut g, f, &[vx, vy, vz]));
 
-    let env = [0.7, -1.3, 42.0, 0.4, -0.9, 1.5];
-    let v = [env[3], env[4], env[5]];
+        let env = [0.7, -1.3, 42.0, 0.4, -0.9, 1.5];
+        let v = [env[3], env[4], env[5]];
 
-    // Verify jvp == grad(f) · v
-    let mut expected_jvp = 0.0;
-    for i in 0..3 {
-        expected_jvp += test_value(g.eval(grad_f[i], &env)) * v[i];
-    }
-    assert!(close(test_value(g.eval(directional, &env)), expected_jvp, 1e-11));
-
-    // Verify hvp[i] == sum_j H[i, j] * v[j]
-    for i in 0..3 {
-        let mut expected_hi = 0.0;
-        for j in 0..3 {
-            expected_hi += test_value(g.eval(h[i * 3 + j], &env)) * v[j];
+        // Verify jvp == grad(f) · v
+        let mut expected_jvp = 0.0;
+        for i in 0..3 {
+            expected_jvp += test_value(g.eval(grad_f[i], &env)) * v[i];
         }
-        let got_hi = test_value(g.eval(hv[i], &env));
-        assert!(close(got_hi, expected_hi, 1e-11), "hvp[{i}]: {got_hi} vs {expected_hi}");
+        assert!(close(test_value(g.eval(directional, &env)), expected_jvp, 1e-11));
+
+        // Verify hvp[i] == sum_j H[i, j] * v[j]
+        for i in 0..3 {
+            let mut expected_hi = 0.0;
+            for j in 0..3 {
+                expected_hi += test_value(g.eval(h[i * 3 + j], &env)) * v[j];
+            }
+            let got_hi = test_value(g.eval(hv[i], &env));
+            assert!(close(got_hi, expected_hi, 1e-11), "hvp[{i}]: {got_hi} vs {expected_hi}");
+        }
+        assert_eq!(test_value(g.eval(hv[2], &env)), 0.0);
     }
-    assert_eq!(test_value(g.eval(hv[2], &env)), 0.0);
 }
 
 #[test]
@@ -1049,10 +1063,12 @@ fn declarative_rules_table_drives_egraph_and_exports_lean4_obligations() {
     let (_, y) = s.var("y");
     let e = (x.exp() * y.exp() + x.ln() + y.ln()).id();
     let mut g = s.into_graph();
-    let rules = standard_rewrite_rules(RewriteMode::FastMath, heap());
-    let (simp, stats) = test_value(simplify_with_rules(&mut g, e, SimplifyOpts::default(), rules.as_slice()));
-    assert!(stats.cost_after < stats.cost_before);
-    assert!(close(test_value(g.eval(e, &[1.3, 2.7])), test_value(g.eval(simp, &[1.3, 2.7])), 1e-12));
+    with alloc = heap() {
+        let rules = test_value(standard_rewrite_rules(RewriteMode::FastMath));
+        let (simp, stats) = test_value(simplify_with_rules(&mut g, e, SimplifyOpts::default(), rules.as_slice()));
+        assert!(stats.cost_after < stats.cost_before);
+        assert!(close(test_value(g.eval(e, &[1.3, 2.7])), test_value(g.eval(simp, &[1.3, 2.7])), 1e-12));
+    }
 
     // 2. And exports a complete Lean 4 proof-obligation module with AllSound witness fields:
     let lean = export_lean_theorems(STANDARD_REWRITE_RULES, DERIV_RULES, heap());
@@ -1093,18 +1109,20 @@ fn quotient_derivatives_avoid_squaring_extreme_divisors() {
     let quotient = g.div(x, y);
     let dx = test_value(diff(&mut g, quotient, vx));
     let dy = test_value(diff(&mut g, quotient, vy));
-    let reverse = test_value(grad_reverse(&mut g, quotient, &[vx, vy]));
-    let env = [f64::from_bits(1), 1e-310];
-    let expected = -(env[0] / env[1]) / env[1];
-    assert!(expected.is_finite());
-    assert_eq!(test_value(g.eval(reverse[1], &env)), expected);
-    for v in [1e-200, 1e200] {
-        let env = [v, v];
-        for (var, derivative, adjoint, sign) in [(vx, dx, reverse[0], 1.0), (vy, dy, reverse[1], -1.0)] {
-            let expected = sign / v;
-            assert_eq!(test_value(g.eval(derivative, &env)), expected);
-            assert_eq!(test_value(g.eval(adjoint, &env)), expected);
-            assert_eq!(test_value(eval_dual(&g, quotient, &env, var)).deriv, expected);
+    with alloc = heap() {
+        let reverse = test_value(grad_reverse(&mut g, quotient, &[vx, vy]));
+        let env = [f64::from_bits(1), 1e-310];
+        let expected = -(env[0] / env[1]) / env[1];
+        assert!(expected.is_finite());
+        assert_eq!(test_value(g.eval(reverse[1], &env)), expected);
+        for v in [1e-200, 1e200] {
+            let env = [v, v];
+            for (var, derivative, adjoint, sign) in [(vx, dx, reverse[0], 1.0), (vy, dy, reverse[1], -1.0)] {
+                let expected = sign / v;
+                assert_eq!(test_value(g.eval(derivative, &env)), expected);
+                assert_eq!(test_value(g.eval(adjoint, &env)), expected);
+                assert_eq!(test_value(eval_dual(&g, quotient, &env, var)).deriv, expected);
+            }
         }
     }
 }
@@ -1117,11 +1135,13 @@ fn linear_solver_prefers_a_known_well_scaled_pivot() {
     let one = g.lit(1.0);
     let zero = g.lit(0.0);
     for first in [tiny, parameter] {
-        let Some(result) = test_value(solve_linear_system(&mut g, &[first, one, one, zero], &[one, one], 2)) else {
-            panic!("invertible even when the first entry is zero");
-        };
-        assert_eq!(test_value(g.eval(result[0], &[0.0])), 1.0);
-        assert_eq!(test_value(g.eval(result[1], &[0.0])), 1.0);
+        with alloc = heap() {
+            let Some(result) = test_value(solve_linear_system(&mut g, &[first, one, one, zero], &[one, one], 2)) else {
+                panic!("invertible even when the first entry is zero");
+            };
+            assert_eq!(test_value(g.eval(result[0], &[0.0])), 1.0);
+            assert_eq!(test_value(g.eval(result[1], &[0.0])), 1.0);
+        }
     }
 }
 

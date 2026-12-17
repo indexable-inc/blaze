@@ -1,13 +1,28 @@
 {
   "crate": "blaze-http",
   "status": "clean",
-  "lane": "H531",
+  "lane": "H555",
   "edition_2026_11_ready": false,
   "wave": 4,
   "last_pr": 4173,
   "zero_as_cast": true,
   "blaze_edition_as_cast_ready": true,
   "fixed": [
+    {
+      "pr": null,
+      "lane": "H555",
+      "severity": "P2",
+      "summary": "Use scoped vectors for request headers, test traffic and HTTP/3 cleanup.",
+      "mechanism": "Collect directly into Fetched and move response bytes into Event. Keep shared vectors at public and deflate boundaries. Retain the guard for the TLS session that survives the call.",
+      "files": [
+        "crates/blaze-http/src/client.rs",
+        "crates/blaze-http/src/driver.rs",
+        "crates/blaze-http/src/driver/tests.rs",
+        "crates/blaze-http/src/h3/endpoint.rs",
+        "crates/blaze-http/src/h3/endpoint/requests.rs",
+        "crates/blaze-http/src/tests.rs"
+      ]
+    },
     {
       "lane": "H531",
       "severity": "P2",
@@ -315,6 +330,7 @@
     "notes": "Unified #![no_std] #![forbid(unsafe_code)] HTTP/1.1 + optional HTTP/3/WebTransport client/endpoint over blaze-h1, blaze-tls, blaze-quic, and blaze-core; clean after #3913 (H47), #3957 (H79), #3982 (H123), and #4057 (H189)."
   },
   "conclusions": [
+    "H555 static review only. Explicit allocator-bearing vector types went from 35 to 11. Eight are public fields and three carry HTTP body bytes. Guard constructions went from nine to one.",
     "H531 static audit on 64-bit targets: Text 24 to 16 bytes, Section 56 to 32, Strings 112 to 88, FrameError 32 to 24 and RecordProgress 24 to 4. Public signatures and wire formats are unchanged. No builds or tests ran.",
     "H433 static audit of #4266 found no callsite, allocator or teardown mismatch across the HTTP and QUIC APIs or their external callers in crates/ and apps/. No local builds, checks or tests ran.",
     "H433 blaze-2026.11 remains blocked by extern crate std in lib.rs. HTTP/1 and HTTP/3 drivers use std threads, synchronization, clocks and effect buffers. Proxy configuration reads std::env, the root store holds DER bytes and anchors in std vectors, and TLS and HTTP/3 share trust data through std::sync::Arc. Tests still use std clocks, threads and collections.",

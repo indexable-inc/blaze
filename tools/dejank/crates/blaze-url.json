@@ -1,9 +1,20 @@
 {
   "crate": "blaze-url",
   "status": "clean",
+  "lane": "H555",
   "wave": 4,
   "last_pr": 4066,
   "fixed": [
+    {
+      "pr": null,
+      "lane": "H555",
+      "severity": "P2",
+      "summary": "Report URL test failures at the caller.",
+      "mechanism": "Match successful and refused parses explicitly and check the scheme separator before comparing normalized schemes.",
+      "files": [
+        "crates/blaze-url/src/tests.rs"
+      ]
+    },
     {
       "pr": 3925,
       "lane": "H43",
@@ -104,6 +115,7 @@
     "notes": "Self-contained #![no_std] URL and host parser; Wave-2 hardening complete across H43 (#3925) and H92 (#3947) with zero remaining P0/P1 issues."
   },
   "conclusions": [
+    "H555 static review only. Removed 16 unwrap and expect calls and 19 error extraction calls. No allocator-bearing vectors or guards were present.",
     "Strict IPv6/embedded-IPv4 parsing, authority/percent-escape/fragment rules, and credential redaction in diagnostics are hardened by construction (#3925, #3947).",
     "Cross-crate seam audit with blaze-semver confirmed no direct dependency or conversion mismatch (#3947, H92).",
     "Wave-3 H188 audit hardened URL allocation bounds and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",

@@ -1714,7 +1714,7 @@ impl<R: SortedPodRow> FieldSpec for SortedRows<R> {
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::{Alloc, AllocFailure, DropWith, Erased, Inline, LinearGuard};
+    use blaze_own::{Alloc, AllocFailure, Erased, Inline};
 
     use crate::{Part, SCHEMA_DOMAIN, SchemaHash, schema_of};
 
@@ -2110,16 +2110,11 @@ mod tests {
         ]
     }
 
-    fn buffer<'a>(alloc: Alloc<'a>) -> LinearGuard<ByteVec<u8>, impl FnOnce(ByteVec<u8>) + 'a> {
-        LinearGuard::new(ByteVec::new(), move |bytes| bytes.drop_with(alloc))
-    }
-
-    fn encode_sample<'a>(
+    fn encode_sample(
         entries: &[SymRow],
         sorted: &[SymRow],
         with_digest: bool,
-        alloc: Alloc<'a>,
-    ) -> LinearGuard<ByteVec<u8>, impl FnOnce(ByteVec<u8>) + 'a> {
+    ) -> ByteVec<u8> using alloc: Alloc<'_> {
         let rec = FullRecord {
             tag: 0xAB,
             kind: 0x1234,
@@ -2132,9 +2127,8 @@ mod tests {
             entries,
             sorted_index: sorted,
         };
-        let mut buf = buffer(alloc);
-        let res = with alloc = alloc { rec.encode(&mut buf, with_digest) };
-        assert_eq!(res, Ok(()));
+        let mut buf = ByteVec::new();
+        assert_eq!(rec.encode(&mut buf, with_digest), Ok(()));
         buf
     }
 
@@ -2145,49 +2139,51 @@ mod tests {
         let inline = Inline::<4096>::new();
         let inline = Erased::new(&inline);
 
-        for with_digest in [false, true] {
-            let buf = encode_sample(&entries, &sorted, with_digest, inline.handle());
-            let view = match FullRecord::open(buf.as_slice(), Check::Full) {
-                Ok(v) => v,
-                Err(err) => panic!("open failed (with_digest={with_digest}): {err}"),
-            };
-            assert_eq!(view.check, Check::Full);
-            assert_eq!(super::header_flags(view.bytes) & FLAG_HAS_DIGEST != 0, with_digest);
-            assert_eq!(super::read_content_digest(view.bytes).is_some(), with_digest);
-            assert_eq!(view.bytes, buf.as_slice());
+        with alloc = inline.handle() {
+            for with_digest in [false, true] {
+                let buf = encode_sample(&entries, &sorted, with_digest);
+                let view = match FullRecord::open(buf.as_slice(), Check::Full) {
+                    Ok(v) => v,
+                    Err(err) => panic!("open failed (with_digest={with_digest}): {err}"),
+                };
+                assert_eq!(view.check, Check::Full);
+                assert_eq!(super::header_flags(view.bytes) & FLAG_HAS_DIGEST != 0, with_digest);
+                assert_eq!(super::read_content_digest(view.bytes).is_some(), with_digest);
+                assert_eq!(view.bytes, buf.as_slice());
 
-            assert_eq!(view.tag, 0xAB);
-            assert_eq!(view.kind, 0x1234);
-            assert_eq!(view.flags, 0xDEAD_BEEF);
-            assert_eq!(view.crate_id, 0x0102_0304_0506_0708);
-            assert_eq!(view.fingerprint, 0xF0E1_D2C3_B4A5_9687_7869_5A4B_3C2D_1E0F);
-            assert_eq!(
-                view.digest_hint,
-                [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
-            );
-
-            assert!(view.module_name.is_verified());
-            assert_eq!(view.module_name.as_str(), Ok("blaze::core::format"));
-            assert_eq!(view.raw_blob, b"\x00\xffhello-blob");
-
-            assert_eq!(view.entries.len(), 2);
-            assert_eq!(view.entries.get(0), Some(entries[0]));
-            assert_eq!(view.entries.get(1), Some(entries[1]));
-            assert_eq!(view.entries.get(2), None);
-
-            assert_eq!(view.sorted_index.len(), 3);
-            assert_eq!(view.sorted_index.binary_search_by_key(&42), Ok(1));
-            assert_eq!(view.sorted_index.binary_search_by_key(&50), Err(2));
-            assert_eq!(view.sorted_index.find(&900), Some(sorted[2]));
-            assert_eq!(view.sorted_index.find(&901), None);
-
-            if with_digest {
-                assert!(FullRecord::open(buf.as_slice(), Check::RequireDigest).is_ok());
-            } else {
+                assert_eq!(view.tag, 0xAB);
+                assert_eq!(view.kind, 0x1234);
+                assert_eq!(view.flags, 0xDEAD_BEEF);
+                assert_eq!(view.crate_id, 0x0102_0304_0506_0708);
+                assert_eq!(view.fingerprint, 0xF0E1_D2C3_B4A5_9687_7869_5A4B_3C2D_1E0F);
                 assert_eq!(
-                    FullRecord::open(buf.as_slice(), Check::RequireDigest),
-                    Err(DeriveRecordError::MissingDigest)
+                    view.digest_hint,
+                    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
                 );
+
+                assert!(view.module_name.is_verified());
+                assert_eq!(view.module_name.as_str(), Ok("blaze::core::format"));
+                assert_eq!(view.raw_blob, b"\x00\xffhello-blob");
+
+                assert_eq!(view.entries.len(), 2);
+                assert_eq!(view.entries.get(0), Some(entries[0]));
+                assert_eq!(view.entries.get(1), Some(entries[1]));
+                assert_eq!(view.entries.get(2), None);
+
+                assert_eq!(view.sorted_index.len(), 3);
+                assert_eq!(view.sorted_index.binary_search_by_key(&42), Ok(1));
+                assert_eq!(view.sorted_index.binary_search_by_key(&50), Err(2));
+                assert_eq!(view.sorted_index.find(&900), Some(sorted[2]));
+                assert_eq!(view.sorted_index.find(&901), None);
+
+                if with_digest {
+                    assert!(FullRecord::open(buf.as_slice(), Check::RequireDigest).is_ok());
+                } else {
+                    assert_eq!(
+                        FullRecord::open(buf.as_slice(), Check::RequireDigest),
+                        Err(DeriveRecordError::MissingDigest)
+                    );
+                }
             }
         }
     }
@@ -2248,13 +2244,15 @@ mod tests {
     fn digest_reader_rejects_truncated_records_and_overlapping_trailers() {
         let inline = Inline::<1024>::new();
         let inline = Erased::new(&inline);
-        let mut out = buffer(inline.handle());
-        let record = Versioned::<1> { id: 7, nums: &[], keys: &[] };
-        assert_eq!((with alloc = inline.handle() { record.encode(&mut out, true) }), Ok(()));
-        assert!(super::read_content_digest(out.as_slice()).is_some());
-        assert_eq!(super::read_content_digest(&out[..out.len() - 1]), None);
-        out[16..24].copy_from_slice(&super::usize_to_u64(PREAMBLE_LEN).to_le_bytes());
-        assert_eq!(super::read_content_digest(&out[..PREAMBLE_LEN]), None);
+        with alloc = inline.handle() {
+            let mut out = ByteVec::<u8>::new();
+            let record = Versioned::<1> { id: 7, nums: &[], keys: &[] };
+            assert_eq!(record.encode(&mut out, true), Ok(()));
+            assert!(super::read_content_digest(out.as_slice()).is_some());
+            assert_eq!(super::read_content_digest(&out[..out.len() - 1]), None);
+            out[16..24].copy_from_slice(&super::usize_to_u64(PREAMBLE_LEN).to_le_bytes());
+            assert_eq!(super::read_content_digest(&out[..PREAMBLE_LEN]), None);
+        }
     }
 
     #[test]
@@ -2262,76 +2260,78 @@ mod tests {
         let inline = Inline::<4096>::new();
         let inline = Erased::new(&inline);
 
-        // Exercise primitive rows under both schema versions.
-        let nums = [10u32, 20, 30];
-        let keys = [1u64, 50, 999];
-        let v1 = Versioned::<1> { id: 77, nums: &nums, keys: &keys };
-        let mut buf_v1 = buffer(inline.handle());
-        assert_eq!((with alloc = inline.handle() { v1.encode(&mut buf_v1, false) }), Ok(()));
-        let mut buf_v1_dig = buffer(inline.handle());
-        assert_eq!((with alloc = inline.handle() { v1.encode(&mut buf_v1_dig, true) }), Ok(()));
+        with alloc = inline.handle() {
+            // Exercise primitive rows under both schema versions.
+            let nums = [10u32, 20, 30];
+            let keys = [1u64, 50, 999];
+            let v1 = Versioned::<1> { id: 77, nums: &nums, keys: &keys };
+            let mut buf_v1 = ByteVec::<u8>::new();
+            assert_eq!(v1.encode(&mut buf_v1, false), Ok(()));
+            let mut buf_v1_dig = ByteVec::<u8>::new();
+            assert_eq!(v1.encode(&mut buf_v1_dig, true), Ok(()));
 
-        let view_v1 = match Versioned::<1>::open(buf_v1.as_slice(), Check::Full) {
-            Ok(v) => v,
-            Err(err) => panic!("VersionV1 open failed: {err}"),
-        };
-        assert_eq!(view_v1.id, 77);
-        assert_eq!(view_v1.nums.len(), 3);
-        assert_eq!(view_v1.nums.get(1), Some(20));
-        assert_eq!(view_v1.keys.binary_search_by_key(&50), Ok(1));
-        assert_eq!(view_v1.keys.find(&999), Some(999));
-        assert_eq!(view_v1.check, Check::Full);
-        assert_eq!(super::header_flags(view_v1.bytes) & FLAG_HAS_DIGEST, 0);
-        assert_eq!(super::read_content_digest(view_v1.bytes), None);
-        assert_eq!(view_v1.bytes, buf_v1.as_slice());
-        assert!(Versioned::<1>::open(buf_v1_dig.as_slice(), Check::RequireDigest).is_ok());
-        assert!(Versioned::<1>::open(buf_v1.as_slice(), Check::Segment).is_ok());
-
-        // Version 2 must reject version 1 bytes.
-        assert_eq!(
-            Versioned::<2>::open(buf_v1.as_slice(), Check::Full),
-            Err(DeriveRecordError::BadVersion { expected: 2, found: 1 })
-        );
-
-        let v2 = Versioned::<2> { id: 88, nums: &nums, keys: &keys };
-        let mut buf_v2 = buffer(inline.handle());
-        assert_eq!((with alloc = inline.handle() { v2.encode(&mut buf_v2, false) }), Ok(()));
-        let mut buf_v2_dig = buffer(inline.handle());
-        assert_eq!((with alloc = inline.handle() { v2.encode(&mut buf_v2_dig, true) }), Ok(()));
-        let view_v2 = match Versioned::<2>::open(buf_v2.as_slice(), Check::Full) {
-            Ok(v) => v,
-            Err(err) => panic!("VersionV2 open failed: {err}"),
-        };
-        assert_eq!(view_v2.id, 88);
-        assert_eq!(view_v2.nums.get(2), Some(30));
-        assert_eq!(view_v2.keys.get(0), Some(1));
-        assert_eq!(view_v2.check, Check::Full);
-        assert_eq!(super::header_flags(view_v2.bytes) & FLAG_HAS_DIGEST, 0);
-        assert_eq!(super::read_content_digest(view_v2.bytes), None);
-        assert_eq!(view_v2.bytes, buf_v2.as_slice());
-        assert!(Versioned::<2>::open(buf_v2_dig.as_slice(), Check::RequireDigest).is_ok());
-        assert!(Versioned::<2>::open(buf_v2.as_slice(), Check::Segment).is_ok());
-
-        let single = SingleRecord { id: 1234, label: "single-view" };
-        let mut single_buf = buffer(inline.handle());
-        assert_eq!((with alloc = inline.handle() { single.encode(&mut single_buf, false) }), Ok(()));
-        let mut single_dig = buffer(inline.handle());
-        assert_eq!((with alloc = inline.handle() { single.encode(&mut single_dig, true) }), Ok(()));
-        let single_view: SingleRecordView<'_> =
-            match SingleRecord::open(single_buf.as_slice(), Check::Full) {
+            let view_v1 = match Versioned::<1>::open(buf_v1.as_slice(), Check::Full) {
                 Ok(v) => v,
-                Err(err) => panic!("SingleRecord open failed: {err}"),
+                Err(err) => panic!("VersionV1 open failed: {err}"),
             };
-        assert_eq!(single_view.id, 1234);
-        assert_eq!(single_view.label.as_str(), Ok("single-view"));
-        assert_eq!(single_view.check, Check::Full);
-        assert_eq!(super::header_flags(single_view.bytes) & FLAG_HAS_DIGEST, 0);
-        assert_eq!(super::read_content_digest(single_view.bytes), None);
-        assert_eq!(single_view.bytes, single_buf.as_slice());
-        assert!(SingleRecord::open(single_dig.as_slice(), Check::RequireDigest).is_ok());
-        assert!(
-            SingleRecord::open(single_buf.as_slice(), Check::Segment).is_ok()
-        );
+            assert_eq!(view_v1.id, 77);
+            assert_eq!(view_v1.nums.len(), 3);
+            assert_eq!(view_v1.nums.get(1), Some(20));
+            assert_eq!(view_v1.keys.binary_search_by_key(&50), Ok(1));
+            assert_eq!(view_v1.keys.find(&999), Some(999));
+            assert_eq!(view_v1.check, Check::Full);
+            assert_eq!(super::header_flags(view_v1.bytes) & FLAG_HAS_DIGEST, 0);
+            assert_eq!(super::read_content_digest(view_v1.bytes), None);
+            assert_eq!(view_v1.bytes, buf_v1.as_slice());
+            assert!(Versioned::<1>::open(buf_v1_dig.as_slice(), Check::RequireDigest).is_ok());
+            assert!(Versioned::<1>::open(buf_v1.as_slice(), Check::Segment).is_ok());
+
+            // Version 2 must reject version 1 bytes.
+            assert_eq!(
+                Versioned::<2>::open(buf_v1.as_slice(), Check::Full),
+                Err(DeriveRecordError::BadVersion { expected: 2, found: 1 })
+            );
+
+            let v2 = Versioned::<2> { id: 88, nums: &nums, keys: &keys };
+            let mut buf_v2 = ByteVec::<u8>::new();
+            assert_eq!(v2.encode(&mut buf_v2, false), Ok(()));
+            let mut buf_v2_dig = ByteVec::<u8>::new();
+            assert_eq!(v2.encode(&mut buf_v2_dig, true), Ok(()));
+            let view_v2 = match Versioned::<2>::open(buf_v2.as_slice(), Check::Full) {
+                Ok(v) => v,
+                Err(err) => panic!("VersionV2 open failed: {err}"),
+            };
+            assert_eq!(view_v2.id, 88);
+            assert_eq!(view_v2.nums.get(2), Some(30));
+            assert_eq!(view_v2.keys.get(0), Some(1));
+            assert_eq!(view_v2.check, Check::Full);
+            assert_eq!(super::header_flags(view_v2.bytes) & FLAG_HAS_DIGEST, 0);
+            assert_eq!(super::read_content_digest(view_v2.bytes), None);
+            assert_eq!(view_v2.bytes, buf_v2.as_slice());
+            assert!(Versioned::<2>::open(buf_v2_dig.as_slice(), Check::RequireDigest).is_ok());
+            assert!(Versioned::<2>::open(buf_v2.as_slice(), Check::Segment).is_ok());
+
+            let single = SingleRecord { id: 1234, label: "single-view" };
+            let mut single_buf = ByteVec::<u8>::new();
+            assert_eq!(single.encode(&mut single_buf, false), Ok(()));
+            let mut single_dig = ByteVec::<u8>::new();
+            assert_eq!(single.encode(&mut single_dig, true), Ok(()));
+            let single_view: SingleRecordView<'_> =
+                match SingleRecord::open(single_buf.as_slice(), Check::Full) {
+                    Ok(v) => v,
+                    Err(err) => panic!("SingleRecord open failed: {err}"),
+                };
+            assert_eq!(single_view.id, 1234);
+            assert_eq!(single_view.label.as_str(), Ok("single-view"));
+            assert_eq!(single_view.check, Check::Full);
+            assert_eq!(super::header_flags(single_view.bytes) & FLAG_HAS_DIGEST, 0);
+            assert_eq!(super::read_content_digest(single_view.bytes), None);
+            assert_eq!(single_view.bytes, single_buf.as_slice());
+            assert!(SingleRecord::open(single_dig.as_slice(), Check::RequireDigest).is_ok());
+            assert!(
+                SingleRecord::open(single_buf.as_slice(), Check::Segment).is_ok()
+            );
+        }
     }
 
     #[test]
@@ -2342,9 +2342,13 @@ mod tests {
         let inline_a = Erased::new(&inline_a);
         let heap = blaze_own::testing::heap().alloc();
 
-        let bytes_inline = encode_sample(&entries, &sorted, true, inline_a.handle());
-        let bytes_heap = encode_sample(&entries, &sorted, true, heap);
-        assert_eq!(bytes_inline.as_slice(), bytes_heap.as_slice());
+        with alloc = inline_a.handle() {
+            let bytes_inline = encode_sample(&entries, &sorted, true);
+            with alloc = heap {
+                let bytes_heap = encode_sample(&entries, &sorted, true);
+                assert_eq!(bytes_inline.as_slice(), bytes_heap.as_slice());
+            }
+        }
     }
 
     #[test]
@@ -2353,27 +2357,29 @@ mod tests {
         let sorted = sample_sorted();
         let inline = Inline::<4096>::new();
         let inline = Erased::new(&inline);
-        let mut buf = encode_sample(&entries, &sorted, true, inline.handle());
+        with alloc = inline.handle() {
+            let mut buf = encode_sample(&entries, &sorted, true);
 
-        // A full check rejects a corrupt digest. Segment mode checks only header and descriptor bounds.
-        let last = buf.len() - 1;
-        buf[last] ^= 0xFF;
+            // A full check rejects a corrupt digest. Segment mode checks only header and descriptor bounds.
+            let last = buf.len() - 1;
+            buf[last] ^= 0xFF;
 
-        assert!(matches!(
-            FullRecord::open(buf.as_slice(), Check::Full),
-            Err(DeriveRecordError::DigestMismatch { .. })
-        ));
-        let seg_view = match FullRecord::open(buf.as_slice(), Check::Segment) {
-            Ok(v) => v,
-            Err(err) => panic!("open_verified_segment failed: {err}"),
-        };
-        assert_eq!(seg_view.check, Check::Segment);
-        assert!(!seg_view.module_name.is_verified());
-        assert_eq!(seg_view.crate_id, 0x0102_0304_0506_0708);
-        assert_eq!(seg_view.module_name.as_bytes(), b"blaze::core::format");
-        assert_eq!(seg_view.module_name.as_str(), Ok("blaze::core::format"));
-        assert_eq!(seg_view.entries.len(), 2);
-        assert_eq!(seg_view.sorted_index.len(), 3);
+            assert!(matches!(
+                FullRecord::open(buf.as_slice(), Check::Full),
+                Err(DeriveRecordError::DigestMismatch { .. })
+            ));
+            let seg_view = match FullRecord::open(buf.as_slice(), Check::Segment) {
+                Ok(v) => v,
+                Err(err) => panic!("open_verified_segment failed: {err}"),
+            };
+            assert_eq!(seg_view.check, Check::Segment);
+            assert!(!seg_view.module_name.is_verified());
+            assert_eq!(seg_view.crate_id, 0x0102_0304_0506_0708);
+            assert_eq!(seg_view.module_name.as_bytes(), b"blaze::core::format");
+            assert_eq!(seg_view.module_name.as_str(), Ok("blaze::core::format"));
+            assert_eq!(seg_view.entries.len(), 2);
+            assert_eq!(seg_view.sorted_index.len(), 3);
+        }
     }
 
     #[test]
@@ -2382,55 +2388,57 @@ mod tests {
         let sorted = sample_sorted();
         let inline = Inline::<4096>::new();
         let inline = Erased::new(&inline);
-        let valid = encode_sample(&entries, &sorted, true, inline.handle());
+        with alloc = inline.handle() {
+            let valid = encode_sample(&entries, &sorted, true);
 
-        // 1. Truncated header
-        assert!(matches!(
-            FullRecord::open(&valid.as_slice()[..16], Check::Full),
-            Err(DeriveRecordError::Truncated { .. })
-        ));
+            // 1. Truncated header
+            assert!(matches!(
+                FullRecord::open(&valid.as_slice()[..16], Check::Full),
+                Err(DeriveRecordError::Truncated { .. })
+            ));
 
-        // 2. Truncated body (declared total_len > actual)
-        assert!(matches!(
-            FullRecord::open(&valid.as_slice()[..valid.len() - 1], Check::Full),
-            Err(DeriveRecordError::LengthMismatch { .. })
-        ));
+            // 2. Truncated body (declared total_len > actual)
+            assert!(matches!(
+                FullRecord::open(&valid.as_slice()[..valid.len() - 1], Check::Full),
+                Err(DeriveRecordError::LengthMismatch { .. })
+            ));
 
-        // 3. Bad magic
-        let mut bad_magic = buffer(inline.handle());
-        assert_eq!((with alloc = inline.handle() { bad_magic.try_extend_from_slice(valid.as_slice()) }), Ok(()));
-        bad_magic[0] = b'X';
-        assert!(matches!(
-            FullRecord::open(bad_magic.as_slice(), Check::Full),
-            Err(DeriveRecordError::BadMagic { .. })
-        ));
+            // 3. Bad magic
+            let mut bad_magic = ByteVec::<u8>::new();
+            assert_eq!(bad_magic.try_extend_from_slice(valid.as_slice()), Ok(()));
+            bad_magic[0] = b'X';
+            assert!(matches!(
+                FullRecord::open(bad_magic.as_slice(), Check::Full),
+                Err(DeriveRecordError::BadMagic { .. })
+            ));
 
-        // 4. Bad version
-        let mut bad_ver = buffer(inline.handle());
-        assert_eq!((with alloc = inline.handle() { bad_ver.try_extend_from_slice(valid.as_slice()) }), Ok(()));
-        bad_ver[8..12].copy_from_slice(&99u32.to_le_bytes());
-        assert_eq!(
-            FullRecord::open(bad_ver.as_slice(), Check::Full),
-            Err(DeriveRecordError::BadVersion { expected: 7, found: 99 })
-        );
+            // 4. Bad version
+            let mut bad_ver = ByteVec::<u8>::new();
+            assert_eq!(bad_ver.try_extend_from_slice(valid.as_slice()), Ok(()));
+            bad_ver[8..12].copy_from_slice(&99u32.to_le_bytes());
+            assert_eq!(
+                FullRecord::open(bad_ver.as_slice(), Check::Full),
+                Err(DeriveRecordError::BadVersion { expected: 7, found: 99 })
+            );
 
-        // 5. Unknown header flags
-        let mut bad_flags = buffer(inline.handle());
-        assert_eq!((with alloc = inline.handle() { bad_flags.try_extend_from_slice(valid.as_slice()) }), Ok(()));
-        bad_flags[12..16].copy_from_slice(&(FLAG_HAS_DIGEST | 0x80).to_le_bytes());
-        assert_eq!(
-            FullRecord::open(bad_flags.as_slice(), Check::Full),
-            Err(DeriveRecordError::UnknownFlags { flags: FLAG_HAS_DIGEST | 0x80 })
-        );
+            // 5. Unknown header flags
+            let mut bad_flags = ByteVec::<u8>::new();
+            assert_eq!(bad_flags.try_extend_from_slice(valid.as_slice()), Ok(()));
+            bad_flags[12..16].copy_from_slice(&(FLAG_HAS_DIGEST | 0x80).to_le_bytes());
+            assert_eq!(
+                FullRecord::open(bad_flags.as_slice(), Check::Full),
+                Err(DeriveRecordError::UnknownFlags { flags: FLAG_HAS_DIGEST | 0x80 })
+            );
 
-        // 6. Schema mismatch
-        let mut bad_schema = buffer(inline.handle());
-        assert_eq!((with alloc = inline.handle() { bad_schema.try_extend_from_slice(valid.as_slice()) }), Ok(()));
-        bad_schema[24] ^= 0x01;
-        assert!(matches!(
-            FullRecord::open(bad_schema.as_slice(), Check::Full),
-            Err(DeriveRecordError::SchemaMismatch { .. })
-        ));
+            // 6. Schema mismatch
+            let mut bad_schema = ByteVec::<u8>::new();
+            assert_eq!(bad_schema.try_extend_from_slice(valid.as_slice()), Ok(()));
+            bad_schema[24] ^= 0x01;
+            assert!(matches!(
+                FullRecord::open(bad_schema.as_slice(), Check::Full),
+                Err(DeriveRecordError::SchemaMismatch { .. })
+            ));
+        }
     }
 
     #[test]
@@ -2440,157 +2448,165 @@ mod tests {
         let inline = Inline::<8192>::new();
         let inline = Erased::new(&inline);
 
-        // 1. Encoding unsorted SortedRows is rejected immediately.
-        let unsorted = [
-            SymRow { key: 50, offset: 0, flags: 0 },
-            SymRow { key: 10, offset: 1, flags: 0 },
-        ];
-        let bad_rec = FullRecord {
-            tag: 1,
-            kind: 2,
-            flags: 3,
-            crate_id: 4,
-            fingerprint: 5,
-            digest_hint: [0; 16],
-            module_name: "ok",
-            raw_blob: b"x",
-            entries: &entries,
-            sorted_index: &unsorted,
-        };
-        let mut tmp = buffer(inline.handle());
-        assert_eq!(
-            (with alloc = inline.handle() { bad_rec.encode(&mut tmp, false) }),
-            Err(DeriveRecordError::UnsortedRows { field: "sorted_index", index: 1 })
-        );
+        with alloc = inline.handle() {
+            // 1. Encoding unsorted SortedRows is rejected immediately.
+            let unsorted = [
+                SymRow { key: 50, offset: 0, flags: 0 },
+                SymRow { key: 10, offset: 1, flags: 0 },
+            ];
+            let bad_rec = FullRecord {
+                tag: 1,
+                kind: 2,
+                flags: 3,
+                crate_id: 4,
+                fingerprint: 5,
+                digest_hint: [0; 16],
+                module_name: "ok",
+                raw_blob: b"x",
+                entries: &entries,
+                sorted_index: &unsorted,
+            };
+            let mut tmp = ByteVec::<u8>::new();
+            assert_eq!(
+                bad_rec.encode(&mut tmp, false),
+                Err(DeriveRecordError::UnsortedRows { field: "sorted_index", index: 1 })
+            );
 
-        // 2. Corrupting payload bytes of `Str` to invalid UTF-8 is rejected on `open()`.
-        let valid = encode_sample(&entries, &sorted, false, inline.handle());
-        let mut bad_utf8 = buffer(inline.handle());
-        assert_eq!((with alloc = inline.handle() { bad_utf8.try_extend_from_slice(valid.as_slice()) }), Ok(()));
-        // `module_name` starts immediately at `HEADER_LEN`.
-        bad_utf8[FullRecord::HEADER_LEN] = 0xFF;
-        assert_eq!(
-            FullRecord::open(bad_utf8.as_slice(), Check::Full),
-            Err(DeriveRecordError::InvalidUtf8 { field: "module_name", valid_up_to: 0 })
-        );
+            // 2. Corrupting payload bytes of `Str` to invalid UTF-8 is rejected on `open()`.
+            let valid = encode_sample(&entries, &sorted, false);
+            let mut bad_utf8 = ByteVec::<u8>::new();
+            assert_eq!(bad_utf8.try_extend_from_slice(valid.as_slice()), Ok(()));
+            // `module_name` starts immediately at `HEADER_LEN`.
+            bad_utf8[FullRecord::HEADER_LEN] = 0xFF;
+            assert_eq!(
+                FullRecord::open(bad_utf8.as_slice(), Check::Full),
+                Err(DeriveRecordError::InvalidUtf8 { field: "module_name", valid_up_to: 0 })
+            );
 
-        // 3. Corrupting a `SortedRows` key on disk to break ascending order is rejected on `open()`.
-        let mut bad_sort = buffer(inline.handle());
-        assert_eq!((with alloc = inline.handle() { bad_sort.try_extend_from_slice(valid.as_slice()) }), Ok(()));
-        let sorted_offset = match read_le_u64(bad_sort.as_slice(), FullRecord::HEADER_LEN - 16) {
-            Some(off) => match usize::try_from(off) {
+            // 3. Corrupting a `SortedRows` key on disk to break ascending order is rejected on `open()`.
+            let mut bad_sort = ByteVec::<u8>::new();
+            assert_eq!(bad_sort.try_extend_from_slice(valid.as_slice()), Ok(()));
+            let sorted_offset = match read_le_u64(bad_sort.as_slice(), FullRecord::HEADER_LEN - 16) {
+                Some(off) => match usize::try_from(off) {
+                    Ok(v) => v,
+                    Err(_) => panic!("offset overflow"),
+                },
+                None => panic!("missing sorted descriptor"),
+            };
+            // Set row 0's key to 500 while row 1's key is 42.
+            bad_sort[sorted_offset..sorted_offset + 8].copy_from_slice(&500u64.to_le_bytes());
+            assert_eq!(
+                FullRecord::open(bad_sort.as_slice(), Check::Full),
+                Err(DeriveRecordError::UnsortedRows { field: "sorted_index", index: 1 })
+            );
+
+            // 4. Corrupting alignment padding before `entries` is rejected as NonZeroPadding.
+            let entries_offset = match read_le_u64(valid.as_slice(), FullRecord::HEADER_LEN - 32) {
+                Some(off) => match usize::try_from(off) {
+                    Ok(v) => v,
+                    Err(_) => panic!("offset overflow"),
+                },
+                None => panic!("missing entries descriptor"),
+            };
+            let blob_end = FullRecord::HEADER_LEN + "blaze::core::format".len() + b"\x00\xffhello-blob".len();
+            assert!(entries_offset > blob_end, "expected alignment padding before 8-byte aligned entries");
+            let mut bad_pad = ByteVec::<u8>::new();
+            assert_eq!(bad_pad.try_extend_from_slice(valid.as_slice()), Ok(()));
+            bad_pad[blob_end] = 0x42;
+            assert_eq!(
+                FullRecord::open(bad_pad.as_slice(), Check::Full),
+                Err(DeriveRecordError::NonZeroPadding { at: blob_end })
+            );
+
+            // 5. Corrupting `entries` descriptor offset to a misaligned address is rejected as MisalignedSlice.
+            let mut bad_align = ByteVec::<u8>::new();
+            assert_eq!(bad_align.try_extend_from_slice(valid.as_slice()), Ok(()));
+            let bad_off_u64 = match u64::try_from(entries_offset + 1) {
                 Ok(v) => v,
                 Err(_) => panic!("offset overflow"),
-            },
-            None => panic!("missing sorted descriptor"),
-        };
-        // Set row 0's key to 500 while row 1's key is 42.
-        bad_sort[sorted_offset..sorted_offset + 8].copy_from_slice(&500u64.to_le_bytes());
-        assert_eq!(
-            FullRecord::open(bad_sort.as_slice(), Check::Full),
-            Err(DeriveRecordError::UnsortedRows { field: "sorted_index", index: 1 })
-        );
+            };
+            bad_align[FullRecord::HEADER_LEN - 32..FullRecord::HEADER_LEN - 24]
+                .copy_from_slice(&bad_off_u64.to_le_bytes());
+            assert_eq!(
+                FullRecord::open(bad_align.as_slice(), Check::Full),
+                Err(DeriveRecordError::MisalignedSlice {
+                    field: "entries",
+                    offset: entries_offset + 1,
+                    align: 8,
+                })
+            );
 
-        // 4. Corrupting alignment padding before `entries` is rejected as NonZeroPadding.
-        let entries_offset = match read_le_u64(valid.as_slice(), FullRecord::HEADER_LEN - 32) {
-            Some(off) => match usize::try_from(off) {
-                Ok(v) => v,
-                Err(_) => panic!("offset overflow"),
-            },
-            None => panic!("missing entries descriptor"),
-        };
-        let blob_end = FullRecord::HEADER_LEN + "blaze::core::format".len() + b"\x00\xffhello-blob".len();
-        assert!(entries_offset > blob_end, "expected alignment padding before 8-byte aligned entries");
-        let mut bad_pad = buffer(inline.handle());
-        assert_eq!((with alloc = inline.handle() { bad_pad.try_extend_from_slice(valid.as_slice()) }), Ok(()));
-        bad_pad[blob_end] = 0x42;
-        assert_eq!(
-            FullRecord::open(bad_pad.as_slice(), Check::Full),
-            Err(DeriveRecordError::NonZeroPadding { at: blob_end })
-        );
-
-        // 5. Corrupting `entries` descriptor offset to a misaligned address is rejected as MisalignedSlice.
-        let mut bad_align = buffer(inline.handle());
-        assert_eq!((with alloc = inline.handle() { bad_align.try_extend_from_slice(valid.as_slice()) }), Ok(()));
-        let bad_off_u64 = match u64::try_from(entries_offset + 1) {
-            Ok(v) => v,
-            Err(_) => panic!("offset overflow"),
-        };
-        bad_align[FullRecord::HEADER_LEN - 32..FullRecord::HEADER_LEN - 24]
-            .copy_from_slice(&bad_off_u64.to_le_bytes());
-        assert_eq!(
-            FullRecord::open(bad_align.as_slice(), Check::Full),
-            Err(DeriveRecordError::MisalignedSlice {
-                field: "entries",
-                offset: entries_offset + 1,
-                align: 8,
-            })
-        );
-
-        // 6. Digest corruption on a digested record is caught by `open()`.
-        let digested = encode_sample(&entries, &sorted, true, inline.handle());
-        let mut bad_body = buffer(inline.handle());
-        assert_eq!((with alloc = inline.handle() { bad_body.try_extend_from_slice(digested.as_slice()) }), Ok(()));
-        let body_byte = digested.len() - DIGEST_LEN - 1;
-        bad_body[body_byte] ^= 0x01;
-        assert!(matches!(
-            FullRecord::open(bad_body.as_slice(), Check::Full),
-            Err(DeriveRecordError::DigestMismatch { .. })
-        ));
+            // 6. Digest corruption on a digested record is caught by `open()`.
+            let digested = encode_sample(&entries, &sorted, true);
+            let mut bad_body = ByteVec::<u8>::new();
+            assert_eq!(bad_body.try_extend_from_slice(digested.as_slice()), Ok(()));
+            let body_byte = digested.len() - DIGEST_LEN - 1;
+            bad_body[body_byte] ^= 0x01;
+            assert!(matches!(
+                FullRecord::open(bad_body.as_slice(), Check::Full),
+                Err(DeriveRecordError::DigestMismatch { .. })
+            ));
+        }
     }
 
     #[test]
     fn appended_records_grow_geometrically_and_each_digest_covers_one_record() {
         let inline = Inline::<8192>::new();
         let inline = Erased::new(&inline);
-        let mut out = buffer(inline.handle());
-        let record = Versioned::<1> { id: 77, nums: &[], keys: &[] };
-        let mut growths = 0;
-        for _ in 0..16 {
-            let start = out.len();
-            let capacity = out.capacity();
-            assert_eq!((with alloc = inline.handle() { record.encode(&mut out, true) }), Ok(()));
-            if capacity != out.capacity() {
-                growths += 1;
+        with alloc = inline.handle() {
+            let mut out = ByteVec::<u8>::new();
+            let record = Versioned::<1> { id: 77, nums: &[], keys: &[] };
+            let mut growths = 0;
+            for _ in 0..16 {
+                let start = out.len();
+                let capacity = out.capacity();
+                assert_eq!(record.encode(&mut out, true), Ok(()));
+                if capacity != out.capacity() {
+                    growths += 1;
+                }
+                assert!(Versioned::<1>::open(&out[start..], Check::RequireDigest).is_ok());
             }
-            assert!(Versioned::<1>::open(&out[start..], Check::RequireDigest).is_ok());
+            assert!(growths <= 5);
+            let tight = Inline::<{ 3 * (Versioned::<1>::HEADER_LEN + DIGEST_LEN) }>::new();
+            let tight = Erased::new(&tight);
+            with alloc = tight.handle() {
+                let mut limited = ByteVec::<u8>::new();
+                for _ in 0..3 {
+                    assert_eq!(record.encode(&mut limited, true), Ok(()));
+                }
+                assert_eq!(limited.as_slice(), &out[..limited.len()]);
+            }
+            let first_end = out.len() / 16;
+            assert_eq!(
+                super::verify_digest(out.as_slice(), first_end - DIGEST_LEN),
+                Err(DeriveRecordError::TrailingBytes { expected_end: first_end, actual_end: out.len() })
+            );
         }
-        assert!(growths <= 5);
-        let tight = Inline::<{ 3 * (Versioned::<1>::HEADER_LEN + DIGEST_LEN) }>::new();
-        let tight = Erased::new(&tight);
-        let mut limited = buffer(tight.handle());
-        for _ in 0..3 {
-            assert_eq!((with alloc = tight.handle() { record.encode(&mut limited, true) }), Ok(()));
-        }
-        assert_eq!(limited.as_slice(), &out[..limited.len()]);
-        let first_end = out.len() / 16;
-        assert_eq!(
-            super::verify_digest(out.as_slice(), first_end - DIGEST_LEN),
-            Err(DeriveRecordError::TrailingBytes { expected_end: first_end, actual_end: out.len() })
-        );
     }
 
     #[test]
     fn failed_row_append_preserves_the_previous_bytes_in_both_digest_modes() {
         let inline = Inline::<1024>::new();
         let inline = Erased::new(&inline);
-        let mut out = buffer(inline.handle());
-        assert_eq!((with alloc = inline.handle() { out.try_extend_from_slice(b"prefix") }), Ok(()));
-        for (flags, error) in [
-            (u32::MAX, DeriveRecordError::LengthOverflow { field: "offset" }),
-            (u32::MAX - 1, DeriveRecordError::RowEncodeLengthMismatch {
-                field: "entries", expected: 16, actual: 8,
-            }),
-        ] {
-            let entries = [SymRow { key: 5, offset: 0, flags }];
-            let record = FullRecord {
-                tag: 1, kind: 2, flags: 0, crate_id: 0, fingerprint: 0, digest_hint: [0; 16],
-                module_name: "", raw_blob: &[], entries: &entries, sorted_index: &[],
-            };
-            assert_eq!((with alloc = inline.handle() { record.encode(&mut out, false) }), Err(error));
-            assert_eq!(out.as_slice(), b"prefix");
-            assert_eq!((with alloc = inline.handle() { record.encode(&mut out, true) }), Err(error));
-            assert_eq!(out.as_slice(), b"prefix");
+        with alloc = inline.handle() {
+            let mut out = ByteVec::<u8>::new();
+            assert_eq!(out.try_extend_from_slice(b"prefix"), Ok(()));
+            for (flags, error) in [
+                (u32::MAX, DeriveRecordError::LengthOverflow { field: "offset" }),
+                (u32::MAX - 1, DeriveRecordError::RowEncodeLengthMismatch {
+                    field: "entries", expected: 16, actual: 8,
+                }),
+            ] {
+                let entries = [SymRow { key: 5, offset: 0, flags }];
+                let record = FullRecord {
+                    tag: 1, kind: 2, flags: 0, crate_id: 0, fingerprint: 0, digest_hint: [0; 16],
+                    module_name: "", raw_blob: &[], entries: &entries, sorted_index: &[],
+                };
+                assert_eq!(record.encode(&mut out, false), Err(error));
+                assert_eq!(out.as_slice(), b"prefix");
+                assert_eq!(record.encode(&mut out, true), Err(error));
+                assert_eq!(out.as_slice(), b"prefix");
+            }
         }
     }
 
@@ -2612,11 +2628,13 @@ mod tests {
             entries: &entries,
             sorted_index: &sorted,
         };
-        let mut buf = buffer(tiny.handle());
-        assert!(matches!(
-            (with alloc = tiny.handle() { rec.encode(&mut buf, false) }),
-            Err(DeriveRecordError::AllocFailed(AllocFailure::Refused { .. }))
-        ));
-        assert!(buf.is_empty());
+        with alloc = tiny.handle() {
+            let mut buf = ByteVec::<u8>::new();
+            assert!(matches!(
+                rec.encode(&mut buf, false),
+                Err(DeriveRecordError::AllocFailed(AllocFailure::Refused { .. }))
+            ));
+            assert!(buf.is_empty());
+        }
     }
 }

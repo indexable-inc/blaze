@@ -4,7 +4,7 @@
 use core::alloc::Allocator;
 
 use blaze_own::cap::{self, BrandedVec};
-use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard, Vec, replace_linear};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard, replace_linear};
 
 use crate::model::{DocId, Edge, EdgeKind};
 use crate::{narrow, u64_to_f64};
@@ -108,25 +108,24 @@ impl<A: Allocator + Clone> EntityGraph<A> {
         }
         let capped = docs.get(..docs.len().min(self.max_cochange_group)).unwrap_or(&[]);
         let storage = Erased::new(&self.alloc);
-        let mut peers_in_group = LinearGuard::new(cap::Vec::<DocId>::new(), |v| v.drop_with(storage.handle()));
-        with alloc = storage.handle() { peers_in_group.extend_from_slice(capped); }
-        peers_in_group.as_mut_slice().sort_unstable();
-        peers_in_group.dedup();
-        let n = peers_in_group.len();
-        if n < 2 {
-            return;
-        }
-        // Divide by the peer count before rounding the finite result to edge precision.
-        let peers = u64_to_f64(u64::try_from(n - 1).unwrap_or(u64::MAX));
-        let pair_weight = narrow(f64::from(weight) / peers);
-        if pair_weight == 0.0 {
-            return;
-        }
-        self.authority_doc_count = None;
-        for (i, &src) in peers_in_group.iter().enumerate() {
-            for &dst in peers_in_group.iter().skip(i + 1) {
-                let edge = Edge { src, dst, kind: EdgeKind::CoChange, weight: pair_weight };
-                with alloc = storage.handle() {
+        with alloc = storage.handle() {
+            let mut peers_in_group = cap::Vec::from_slice(capped);
+            peers_in_group.as_mut_slice().sort_unstable();
+            peers_in_group.dedup();
+            let n = peers_in_group.len();
+            if n < 2 {
+                return;
+            }
+            // Divide by the peer count before rounding the finite result to edge precision.
+            let peers = u64_to_f64(u64::try_from(n - 1).unwrap_or(u64::MAX));
+            let pair_weight = narrow(f64::from(weight) / peers);
+            if pair_weight == 0.0 {
+                return;
+            }
+            self.authority_doc_count = None;
+            for (i, &src) in peers_in_group.iter().enumerate() {
+                for &dst in peers_in_group.iter().skip(i + 1) {
+                    let edge = Edge { src, dst, kind: EdgeKind::CoChange, weight: pair_weight };
                     self.edges.extend_from_slice(&[edge, Edge { src: dst, dst: src, ..edge }]);
                 }
             }
@@ -142,23 +141,16 @@ impl<A: Allocator + Clone> EntityGraph<A> {
         damping: f32,
         max_iters: usize,
         eps: f32,
-    ) -> Vec<f32, A> {
-        if doc_count == 0 || doc_count > MAX_RANK_DOCS {
-            return Vec::new_in(self.alloc.clone());
-        }
-        let mut result = Vec::from_elem_in(0.0, doc_count, self.alloc.clone());
-        BrandedAlloc::scope(&self.alloc, |cx| {
-            self.rank(result.as_mut_slice(), &[], damping, max_iters, eps, cx);
-        });
-        result
+    ) -> cap::Vec<f32> using alloc: Alloc<'_> {
+        self.personalized_pagerank(doc_count, &[], damping, max_iters, eps)
     }
 
     pub(crate) fn refresh_authority(&mut self, count: usize, damping: f32, iters: usize, eps: f32) {
         let storage = Erased::new(&self.alloc);
-        let ranks = with alloc = storage.handle() {
-            self.personalized_pagerank(count, &[], damping, iters, eps)
-        };
-        replace_linear(&mut self.authority, ranks).drop_with(storage.handle());
+        with alloc = storage.handle() {
+            let ranks = self.compute_pagerank(count, damping, iters, eps);
+            replace_linear(&mut self.authority, ranks).drop_with(storage.handle());
+        }
         self.authority_doc_count = Some(count);
     }
 

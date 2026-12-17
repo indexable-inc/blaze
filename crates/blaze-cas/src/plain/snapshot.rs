@@ -65,7 +65,7 @@ use core::alloc::Allocator;
 
 use blaze_core::{Driver, FileName, Mapping};
 use blaze_hash::{BuildKeyHasher, Map, MapOpts};
-use blaze_own::Share;
+use blaze_own::{DropWith, Erased, Share, cap::Vec, replace_linear};
 use blaze_ids::ContentId;
 use blaze_int::Int;
 use blaze_keyed::kind::{Namespace, ReservedTag, Tag};
@@ -459,7 +459,8 @@ pub struct Proved<'s> {
 ///   [`tests::a_snapshot_is_read_from_eight_threads_at_once`].
 pub struct Snapshot<A: Allocator> {
     /// In probe order: the namespaces read, in order; within one, the generation's probe order.
-    listed: Vec<Listed, A>,
+    listed: Vec<Listed>,
+    alloc: A,
     /// Only committed manifest rows can supply a proved extent.
     committed_rows: usize,
     extents: SnapshotExtents,
@@ -471,6 +472,12 @@ pub struct Snapshot<A: Allocator> {
     /// `Visibility::InArena`: what the take saw of the shared arena of puts not yet committed
     /// (arena.rs); read before the segments. `None` under `AfterCommit`, or with no such put.
     arena: Option<ArenaView>,
+}
+
+impl<A: Allocator> Drop for Snapshot<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.listed, Vec::new()).drop_with(Erased::new(&self.alloc).handle());
+    }
 }
 
 struct SnapshotExtent {
@@ -529,25 +536,31 @@ impl<A: Allocator> Snapshot<A> {
         if segments > SNAPSHOT_SEGMENTS_MOST {
             return Err(SnapshotError::TooManySegments { generation, segments, most: SNAPSHOT_SEGMENTS_MOST });
         }
-        let mut listed = Vec::new_in(alloc);
-        listed.try_reserve_exact(segments).map_err(|why| SnapshotError::allocation(segments, why))?;
         let branded = Generation(generation);
         let sidecar_mapped = plain.sidecar_shared_mapped();
-        for &space in reads {
-            for (manifest_row, at) in in_space(plain, space) {
-                let Some(at) = at else {
-                    if plant.skips_map_all() {
-                        continue;
-                    }
-                    return Err(SnapshotError::NotWhole { generation });
-                };
-                listed.push(Listed::mapped(plain, manifest_row, at, branded)?);
+        let owner = Erased::new(&alloc);
+        let (listed, extents) = with (alloc = owner.handle()) {
+            let mut listed = Vec::try_with_capacity(segments).map_err(|why| SnapshotError::allocation(segments, why))?;
+            for &space in reads {
+                for (manifest_row, at) in in_space(plain, space) {
+                    let Some(at) = at else {
+                        if plant.skips_map_all() {
+                            continue;
+                        }
+                        return Err(SnapshotError::NotWhole { generation });
+                    };
+                    listed.try_push(Listed::mapped(plain, manifest_row, at, branded)?)
+                        .map_err(|err| SnapshotError::allocation(segments, err.why))?;
+                }
             }
-        }
+            let extents = snapshot_extents(plain, &listed)?;
+            (listed, extents)
+        };
         Ok(Snapshot {
-            extents: snapshot_extents(plain, &listed)?,
+            extents,
             committed_rows: plain.named_rows().len(),
             listed,
+            alloc,
             sidecar_mapped,
             generation,
             plant,
@@ -594,42 +607,49 @@ impl<A: Allocator> Snapshot<A> {
                 most: SNAPSHOT_SEGMENTS_MOST,
             });
         }
-        let mut listed = Vec::new_in(alloc);
-        listed.try_reserve_exact(segments).map_err(|why| SnapshotError::allocation(segments, why))?;
         let branded = Generation(generation);
         let boot = plain.current_boot();
         let sidecar_mapped = plain.sidecar_shared_mapped();
-        for &space in reads {
-            for (manifest_row, at) in plain.staged_rows_in(space) {
-                listed.push(Listed::mapped(plain, manifest_row, at, branded)?);
-            }
-            for (row, seg) in local_rows(space) {
-                if let Some(at) = plain.mapped_row(row) {
-                    listed.push(Listed::mapped(plain, row, at, branded)?);
-                } else {
-                    let file = plain.segment_file(seg.id);
-                    let path = root_dir.join(file.as_str());
-                    let sidecar = plain.sidecar_ref_for(&seg);
-                    listed.push(Listed {
-                        manifest_row: row,
-                        seg,
-                        backing: ListedBacking::Lazy {
-                            path,
-                            file,
-                            boot,
-                            generation: branded,
-                            grace_deadline,
-                            state: std::sync::OnceLock::new(),
-                        },
-                        sidecar,
-                    });
+        let owner = Erased::new(&alloc);
+        let (listed, extents) = with (alloc = owner.handle()) {
+            let mut listed = Vec::try_with_capacity(segments).map_err(|why| SnapshotError::allocation(segments, why))?;
+            for &space in reads {
+                for (manifest_row, at) in plain.staged_rows_in(space) {
+                    listed.try_push(Listed::mapped(plain, manifest_row, at, branded)?)
+                        .map_err(|err| SnapshotError::allocation(segments, err.why))?;
+                }
+                for (row, seg) in local_rows(space) {
+                    let entry = if let Some(at) = plain.mapped_row(row) {
+                        Listed::mapped(plain, row, at, branded)?
+                    } else {
+                        let file = plain.segment_file(seg.id);
+                        let path = root_dir.join(file.as_str());
+                        let sidecar = plain.sidecar_ref_for(&seg);
+                        Listed {
+                            manifest_row: row,
+                            seg,
+                            backing: ListedBacking::Lazy {
+                                path,
+                                file,
+                                boot,
+                                generation: branded,
+                                grace_deadline,
+                                state: std::sync::OnceLock::new(),
+                            },
+                            sidecar,
+                        }
+                    };
+                    listed.try_push(entry).map_err(|err| SnapshotError::allocation(segments, err.why))?;
                 }
             }
-        }
+            let extents = snapshot_extents(plain, &listed)?;
+            (listed, extents)
+        };
         Ok(Snapshot {
-            extents: snapshot_extents(plain, &listed)?,
+            extents,
             committed_rows: plain.named_rows().len(),
             listed,
+            alloc,
             sidecar_mapped,
             generation,
             plant: SnapshotPlant::None,
@@ -638,8 +658,9 @@ impl<A: Allocator> Snapshot<A> {
     }
 
     /// This snapshot with `view` of the shared arena beside its segments.
-    fn with_arena(self, view: Option<ArenaView>) -> Snapshot<A> {
-        Snapshot { arena: view, ..self }
+    fn with_arena(mut self, view: Option<ArenaView>) -> Snapshot<A> {
+        self.arena = view;
+        self
     }
 
     /// `(runs, blocks)` of the shared arena this snapshot sees: `(0, 0)` with none.

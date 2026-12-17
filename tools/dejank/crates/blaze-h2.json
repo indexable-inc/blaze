@@ -1,13 +1,28 @@
 {
   "crate": "blaze-h2",
   "status": "clean",
-  "lane": "H462",
+  "lane": "H555",
   "wave": 4,
   "last_pr": 4173,
   "zero_as_cast": true,
   "blaze_edition_as_cast_ready": true,
   "edition_2026_11_ready": true,
   "fixed": [
+    {
+      "pr": null,
+      "lane": "H555",
+      "severity": "P2",
+      "summary": "Use scoped frame and HPACK output buffers and explicit stream transitions in tests.",
+      "mechanism": "Name the imported variants and report failed test assumptions at the caller. Keep the buffer guard for stored connection and header state.",
+      "files": [
+        "crates/blaze-h2/src/stream.rs",
+        "crates/blaze-h2/src/tests/attacks.rs",
+        "crates/blaze-h2/src/tests/frames.rs",
+        "crates/blaze-h2/src/tests/hpack_props.rs",
+        "crates/blaze-h2/src/tests/hpack_rfc.rs",
+        "crates/blaze-h2/src/tests/mod.rs"
+      ]
+    },
     {
       "pr": 3913,
       "lane": "H47",
@@ -185,6 +200,7 @@
     "notes": "Self-contained #![no_std] #![blaze::sans_io] #![forbid(unsafe_code)] RFC 9113 HTTP/2 + RFC 7541 HPACK sans-IO machine over blaze-own; hardened in #3913 (H47), verified clean in #3957 (H79), and panic-free/DoS hardened in #4057 (H189). H365 keeps both directions of header validation in head.rs."
   },
   "conclusions": [
+    "H555 static review only. Removed 202 unwrap and expect calls, ten unwrap_err calls and four glob imports. The stored buffer still needs its guard.",
     "HPACK dynamic-table shrink enforcement, redundant integer rejection, and bounded queues close HPACK bomb and Rapid Reset/control-frame DoS vectors (#3913).",
     "Exhaustive stream state transitions and strict pseudo-header/Content-Length validation enforce RFC 9113 conformance (#3913).",
     "All 15 production modules hold zero panics, zero unchecked runtime indexing/slicing, bounded stream/output queues, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057).",

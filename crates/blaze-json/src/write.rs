@@ -9,7 +9,7 @@ use core::{alloc::Allocator, fmt};
 
 use blaze_data::{Order, Value, Visit, Walk};
 use blaze_own::{
-    Alloc, DropWith, Erased, LinearGuard, String, cap,
+    Alloc, DropWith, Erased, String, cap,
     planted::{NoPlant, Planted},
     replace_linear,
 };
@@ -164,15 +164,15 @@ impl fmt::Write for Output<'_, '_> {
 }
 
 /// Encode with a selectable round-trip control. Release the returned text with
-/// the same capability. The guard releases any partial text on a refused value.
+/// the same capability. Scope exit releases partial text on a refused value.
 pub fn to_string_planted<'a, A: Allocator>(
     value: &Value<A>,
     options: WriteOptions,
     plant: impl Planted<JsonPlant>,
 ) -> Result<cap::String, WriteError<Alloc<'a>>> using alloc: Alloc<'a> {
-    let mut text = LinearGuard::new(cap::String::new(), |s: cap::String| s.drop_with(alloc));
-    write_value(value, &mut Output { text: &mut *text, alloc }, options, alloc, plant)?;
-    Ok(LinearGuard::dismiss(text))
+    let mut text = cap::String::new();
+    write_value(value, &mut Output { text: &mut text, alloc }, options, alloc, plant)?;
+    Ok(text)
 }
 
 fn write_value<A: Allocator, B: Allocator + Clone>(

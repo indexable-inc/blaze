@@ -1,6 +1,6 @@
 {
   "crate": "blaze-pack",
-  "lane": "H546",
+  "lane": "H555",
   "edition_2026_11_ready": false,
   "edition_2026_11_blockers": [
     "src/pack.rs implements Deref for FileBytes. crates/blaze-fetch/examples/read.rs:71-72 and 118-119 use it for len and iter. Those callers need explicit as_slice() before removal."
@@ -10,6 +10,18 @@
   "wave": 3,
   "last_pr": 3973,
   "fixed": [
+    {
+      "pr": null,
+      "lane": "H555",
+      "severity": "P2",
+      "summary": "Use allocator-scoped cleanup for pack entries, folded paths and registry URLs.",
+      "mechanism": "Keep each capability vector under its own allocator through all early returns. Move registry URLs into the branded plan on success. Preserve public output types and the reusable compression buffer required by ZstdEncoder::compress_with_dict_into.",
+      "files": [
+        "crates/blaze-pack/src/pack.rs",
+        "crates/blaze-pack/src/plan.rs",
+        "crates/blaze-pack/src/tree.rs"
+      ]
+    },
     {
       "pr": null,
       "lane": "H546",

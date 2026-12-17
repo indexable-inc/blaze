@@ -5,6 +5,16 @@
   "last_pr": 4066,
   "fixed": [
     {
+      "lane": "H555",
+      "severity": "P2",
+      "summary": "Use capability vectors for CBOR test scratch storage and keep output allocators bound to their buffers.",
+      "mechanism": "Encoder, negative and bytes_head grow the supplied Vec through its own allocator. Pass a sink to write_into_planted so simulation scratch buffers can use DropWith. Preserve immutable failure bytes across simulation returns.",
+      "files": [
+        "crates/blaze-cbor/src/tests.rs",
+        "crates/blaze-cbor/src/value.rs"
+      ]
+    },
+    {
       "lane": "H531",
       "severity": "P2",
       "summary": "Shrink each CBOR stream frame by eight bytes and the decoder with a borrowed allocator by sixteen bytes on 64-bit targets.",
@@ -128,6 +138,7 @@
     "notes": "Self-contained #![no_std] deterministic CBOR codec; Wave-2 hardening complete across H43 (#3925) and H92 (#3947) with zero remaining P0/P1 issues."
   },
   "conclusions": [
+    "H555 static review found no external workspace callers of Encoder, negative, bytes_head or write_into_planted. Keep the Vec interfaces used by downstream writers and blaze_data::Value payloads. No builds or tests ran.",
     "H531 static audit on 64-bit targets: Frame goes from 32 to 24 bytes and Decoder with &Inline<1024> from 104 to 88. Encoder retains its completion state because rejected events also increment the event count. Public signatures and encoded bytes are unchanged. No builds or tests ran.",
     "Dense valid CBOR arrays and maps are bounded by cumulative value (1,048,576) and payload (256 MiB) budgets enforced before UTF-8 scanning or container reservations (#3947, H92).",
     "Array/Map/Bytes/Text pre-reservations are bounded by remaining input bytes and capped against OOM bombs; failed reads and allocation refusals preserve decoder cursor offset (#3925, #3947).",

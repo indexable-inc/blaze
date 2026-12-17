@@ -13,6 +13,20 @@ use blaze_sim::{Config, Tape};
 
 use crate::{HostPort, HostPortWhy, Url, UrlWhy};
 
+#[track_caller]
+fn ok<T, E: core::fmt::Debug>(r: Result<T, E>, msg: &str) -> T {
+    match r {
+        Ok(value) => value,
+        Err(error) => panic!("{msg}: {error:?}"),
+    }
+}
+
+#[track_caller]
+fn refused<T, E>(r: Result<T, E>) -> E {
+    let Err(error) = r else { panic!("expected input to be refused") };
+    error
+}
+
 /// A string of at most `most` bytes, each one of `alphabet`.
 fn word(tape: &Tape, alphabet: &[u8], most: u64) -> String {
     (0..tape.int_in(0..=most, "word len"))
@@ -24,7 +38,7 @@ fn word(tape: &Tape, alphabet: &[u8], most: u64) -> String {
 fn parse_of_host_and_port_is_new_of_them() {
     blaze_sim::check(Config::cases(500), |tape| {
         let host = word(tape, b"a0-.:", 10);
-        let port = u16::try_from(tape.int_in(0..=u64::from(u16::MAX), "port")).expect("bounded port");
+        let port = ok(u16::try_from(tape.int_in(0..=u64::from(u16::MAX), "port")), "bounded port");
         let joined = format!("{host}:{port}");
         let new = HostPort::new(&host, port).map_err(|error| error.why);
         let parsed = HostPort::parse(&joined).map_err(|error| error.why);
@@ -39,7 +53,7 @@ fn parse_of_host_and_port_is_new_of_them() {
 fn refused_host_counts_the_entire_port_suffix() {
     for len in [crate::host::GIVEN_MOST - 1, crate::host::GIVEN_MOST, crate::host::GIVEN_MOST + 1] {
         let host = "a".repeat(len);
-        let error = HostPort::new(&host, 65535).expect_err("oversized host");
+        let error = refused(HostPort::new(&host, 65535));
         assert!(error.given.is_refused());
         assert_eq!(error.given.needed(), len + ":65535".len());
     }
@@ -58,26 +72,26 @@ fn host_ports_by_example() {
     assert_eq!(why("[::1]"), Some(HostPortWhy::NoPort));
     assert_eq!(why("[::1:443"), Some(HostPortWhy::NoPort));
     assert_eq!(why("[::g]:443"), Some(HostPortWhy::BadBrackets));
-    let v6 = HostPort::parse("[::1]:443").expect("an IPv6 host and port");
+    let v6 = ok(HostPort::parse("[::1]:443"), "an IPv6 host and port");
     assert_eq!((v6.host(), v6.port()), ("[::1]", 443));
-    assert_eq!(v6.socket_addr(), Some("[::1]:443".parse().expect("a socket address")));
-    let v4 = HostPort::parse("127.0.0.1:8080").expect("an IPv4 host and port");
-    assert_eq!(v4.socket_addr(), Some("127.0.0.1:8080".parse().expect("a socket address")));
-    assert_eq!(HostPort::parse("localhost:80").expect("a host name").socket_addr(), None);
+    assert_eq!(v6.socket_addr(), Some(ok("[::1]:443".parse(), "a socket address")));
+    let v4 = ok(HostPort::parse("127.0.0.1:8080"), "an IPv4 host and port");
+    assert_eq!(v4.socket_addr(), Some(ok("127.0.0.1:8080".parse(), "a socket address")));
+    assert_eq!(ok(HostPort::parse("localhost:80"), "a host name").socket_addr(), None);
 }
 
 #[test]
 fn bracketed_hosts_are_ipv6_literals() {
     for host in ["[::]", "[1::]", "[1:2:3:4:5:6:7:8]", "[::ffff:192.0.2.1]", "[1:2:3:4:5:6:192.0.2.1]"] {
-        let at = HostPort::new(host, 443).expect("IPv6 literal");
+        let at = ok(HostPort::new(host, 443), "IPv6 literal");
         assert!(at.socket_addr().is_some(), "{host}");
     }
     for host in [
         "[a]", "[:::]", "[1::2::3]", "[12345::]", "[1:2:3:4:5:6:7]", "[1:2:3:4:5:6:7:8::]",
         "[::ffff:192.0.2.256]", "[::192.0.2.01]", "[::192.0.2]", "[192.0.2.1]", "[::1:]",
     ] {
-        assert_eq!(HostPort::new(host, 443).unwrap_err().why, HostPortWhy::BadBrackets, "{host}");
-        assert_eq!(Url::parse(&format!("https://{host}/")).unwrap_err().why, UrlWhy::BadAuthority);
+        assert_eq!(refused(HostPort::new(host, 443)).why, HostPortWhy::BadBrackets, "{host}");
+        assert_eq!(refused(Url::parse(&format!("https://{host}/"))).why, UrlWhy::BadAuthority);
     }
 }
 
@@ -86,8 +100,8 @@ fn numeric_hosts_require_four_decimal_octets() {
     const SHORT: Option<HostPortWhy> = crate::host::refused("127.1:80");
     assert_eq!(SHORT, Some(HostPortWhy::BadLabel));
     for host in ["127.1", "2130706433", "0177.0.0.1", "0X7f.1", "0x7f000001", "0x", "256.1.1.1", "a.123"] {
-        assert_eq!(HostPort::new(host, 80).unwrap_err().why, HostPortWhy::BadLabel, "{host}");
-        assert_eq!(Url::parse(&format!("http://{host}/")).unwrap_err().why, UrlWhy::BadAuthority);
+        assert_eq!(refused(HostPort::new(host, 80)).why, HostPortWhy::BadLabel, "{host}");
+        assert_eq!(refused(Url::parse(&format!("http://{host}/"))).why, UrlWhy::BadAuthority);
     }
     for host in ["0.0.0.0", "255.255.255.255", "127.1.example", "a.0xzzz", "api2"] {
         assert!(HostPort::new(host, 80).is_ok(), "{host}");
@@ -97,25 +111,25 @@ fn numeric_hosts_require_four_decimal_octets() {
 #[test]
 fn scheme_and_authority_agree() {
     for (raw, port) in [("ws://host/", 80), ("WSS://host/", 443), ("ftp://host/", 21), ("ws://host:8080/", 8080)] {
-        let url = Url::parse(raw).expect("network URL");
+        let url = ok(Url::parse(raw), "network URL");
         assert_eq!(url.origin().map(|origin| origin.at().port()), Some(port), "{raw}");
     }
     for raw in ["ws:path", "wss:///path", "ftp:user@host", "JaVaScRiPt://host:80/x", "data://host:80/x"] {
-        assert_eq!(Url::parse(raw).unwrap_err().why, UrlWhy::BadAuthority, "{raw}");
+        assert_eq!(refused(Url::parse(raw)).why, UrlWhy::BadAuthority, "{raw}");
     }
     for raw in ["javascript:void(0)", "data:text/plain,example"] {
-        assert!(Url::parse(raw).expect("opaque URL").origin().is_none());
+        assert!(ok(Url::parse(raw), "opaque URL").origin().is_none());
     }
-    assert_eq!(Url::parse("https://a@b@c").unwrap_err().why, UrlWhy::UserInfo);
+    assert_eq!(refused(Url::parse("https://a@b@c")).why, UrlWhy::UserInfo);
 }
 
 #[test]
 fn authority_and_target_syntax() {
     for raw in ["https:///p", "http:path", "https://?query", "http://[::1]:"] {
-        assert_eq!(Url::parse(raw).unwrap_err().why, UrlWhy::BadAuthority, "{raw}");
+        assert_eq!(refused(Url::parse(raw)).why, UrlWhy::BadAuthority, "{raw}");
     }
     for raw in ["https://h/%", "https://h/?%e", "https://h/#%gg", "mailto:%é", "https://h/\u{a0}", "https://h/\u{85}"] {
-        assert_eq!(Url::parse(raw).unwrap_err().why, UrlWhy::Forbidden, "{raw}");
+        assert_eq!(refused(Url::parse(raw)).why, UrlWhy::Forbidden, "{raw}");
     }
     for (raw, target) in [
         ("HTTP://h#fragment", "/"),
@@ -126,18 +140,19 @@ fn authority_and_target_syntax() {
         ("https://h/a/../%2e./b?@x", "/a/../%2e./b?@x"),
         ("file:///dir/name", "/dir/name"),
     ] {
-        let url = Url::parse(raw).expect("valid URL");
+        let url = ok(Url::parse(raw), "valid URL");
         let copy = url.clone();
         drop(url);
         assert_eq!((copy.as_str(), copy.target()), (raw, target));
-        assert_eq!(copy.scheme().as_str(), raw.split_once(':').unwrap().0.to_ascii_lowercase());
+        let Some((scheme, _)) = raw.split_once(':') else { panic!("missing scheme delimiter in {raw}") };
+        assert_eq!(copy.scheme().as_str(), scheme.to_ascii_lowercase());
     }
 }
 
 #[test]
 fn rejected_addresses_keep_credentials_out_of_diagnostics() {
     for raw in ["https://acct42:pass73@host/", "https://acct42:pass73@bad host/"] {
-        let error = Url::parse(raw).unwrap_err();
+        let error = refused(Url::parse(raw));
         assert_eq!(error.url, raw);
         let diagnostics = format!("{error} {error:?} {error:#?}");
         assert!(!diagnostics.contains("acct42"));
@@ -145,7 +160,7 @@ fn rejected_addresses_keep_credentials_out_of_diagnostics() {
         assert!(format!("{error}").contains(error.why.says()));
     }
     let raw = "acct42:pass73@proxy:443";
-    let error = HostPort::parse(raw).unwrap_err();
+    let error = refused(HostPort::parse(raw));
     assert_eq!(error.given.as_str(), raw);
     let diagnostics = format!("{error} {error:?} {error:#?}");
     assert!(!diagnostics.contains("acct42"));
@@ -176,16 +191,16 @@ fn hostile_urls_are_refused_by_name() {
         assert_eq!(why(raw), Some(UrlWhy::BadAuthority), "{raw:?}");
     }
     // IPv6 in brackets only: taken, with or without a port; bare, or with a zone, refused.
-    let v6 = Url::parse("https://[2001:db8::1]:8443/x").expect("a bracketed IPv6 address");
+    let v6 = ok(Url::parse("https://[2001:db8::1]:8443/x"), "a bracketed IPv6 address");
     assert_eq!(v6.origin().map(|it| (it.at().host(), it.at().port())), Some(("[2001:db8::1]", 8443)));
-    let v6 = Url::parse("https://[::1]/").expect("a bracketed IPv6 address, the scheme's port");
+    let v6 = ok(Url::parse("https://[::1]/"), "a bracketed IPv6 address, the scheme's port");
     assert_eq!(v6.origin().map(|it| it.at().port()), Some(443));
     assert_eq!(why("https://[fe80::1%25en0]/"), Some(UrlWhy::BadAuthority));
     assert_eq!(why("https://[::1/"), Some(UrlWhy::BadAuthority));
     // And what a fetch asks is taken as written.
-    let ok = Url::parse("https://static.crates.io/crates/serde/serde-1.0.0.crate").expect("a crate's URL");
-    assert_eq!((ok.scheme().as_str(), ok.target()), ("https", "/crates/serde/serde-1.0.0.crate"));
-    assert_eq!(ok.origin().map(|it| (it.at().host(), it.at().port())), Some(("static.crates.io", 443)));
+    let url = ok(Url::parse("https://static.crates.io/crates/serde/serde-1.0.0.crate"), "a crate's URL");
+    assert_eq!((url.scheme().as_str(), url.target()), ("https", "/crates/serde/serde-1.0.0.crate"));
+    assert_eq!(url.origin().map(|it| (it.at().host(), it.at().port())), Some(("static.crates.io", 443)));
 }
 
 #[test]
@@ -195,15 +210,15 @@ fn size_budget_includes_query_fragment_and_error_input() {
         let mut raw = format!("{prefix}{}", "a".repeat(URL_MOST - prefix.len()));
         assert!(Url::parse(&raw).is_ok());
         raw.push('x');
-        let error = Url::parse(&raw).unwrap_err();
+        let error = refused(Url::parse(&raw));
         assert_eq!(error.why, UrlWhy::TooLong);
         assert!(error.url.is_empty());
     }
     let scheme = "x".repeat(URL_MOST + 1);
-    let error = crate::Scheme::new(&scheme).unwrap_err();
+    let error = refused(crate::Scheme::new(&scheme));
     assert_eq!(error.why, UrlWhy::TooLong);
     assert!(error.url.is_empty());
-    assert_eq!(Url::parse(&scheme).unwrap_err().why, UrlWhy::TooLong);
+    assert_eq!(refused(Url::parse(&scheme)).why, UrlWhy::TooLong);
 }
 
 #[test]
@@ -212,13 +227,13 @@ fn authority_length_and_ip_boundaries() {
     let host = format!("{label}.{label}.{label}.{}", "y".repeat(61));
     assert_eq!(host.len(), crate::HOST_MOST);
     assert!(HostPort::parse(&format!("{host}:65535")).is_ok());
-    assert_eq!(HostPort::new(&format!("{host}z"), 1).unwrap_err().why, HostPortWhy::HostTooLong);
-    assert_eq!(HostPort::new(&format!("{label}z"), 1).unwrap_err().why, HostPortWhy::BadLabel);
+    assert_eq!(refused(HostPort::new(&format!("{host}z"), 1)).why, HostPortWhy::HostTooLong);
+    assert_eq!(refused(HostPort::new(&format!("{label}z"), 1)).why, HostPortWhy::BadLabel);
     let oversized = format!("h:{}", "0".repeat(1000));
     assert_eq!(crate::host::refused(&oversized), Some(HostPortWhy::AddressTooLong));
-    assert_eq!(HostPort::parse(&oversized).unwrap_err().given.needed(), oversized.len());
+    assert_eq!(refused(HostPort::parse(&oversized)).given.needed(), oversized.len());
     for host in ["[1:2:3:4:5:6::192.0.2.1]", "[::1]x", "127.0.0.1.", "h%40x", "h%3f", "h%23"] {
-        assert_eq!(Url::parse(&format!("https://{host}/")).unwrap_err().why, UrlWhy::BadAuthority);
+        assert_eq!(refused(Url::parse(&format!("https://{host}/"))).why, UrlWhy::BadAuthority);
     }
 }
 
@@ -226,10 +241,10 @@ fn authority_length_and_ip_boundaries() {
 fn escaped_controls_and_backslashes_are_forbidden_without_decoding_delimiters() {
     for escape in ["%00", "%09", "%0a", "%0D%0A", "%1f", "%7F", "%5c", "%5C", "%+1"] {
         for prefix in ["https://h/", "https://h?", "https://h/#"] {
-            assert_eq!(Url::parse(&format!("{prefix}{escape}")).unwrap_err().why, UrlWhy::Forbidden);
+            assert_eq!(refused(Url::parse(&format!("{prefix}{escape}"))).why, UrlWhy::Forbidden);
         }
     }
-    let url = Url::parse("https://h/%3F%23%2f%40?%250a#%25").expect("escaped data");
+    let url = ok(Url::parse("https://h/%3F%23%2f%40?%250a#%25"), "escaped data");
     assert_eq!(url.target(), "/%3F%23%2f%40?%250a");
 }
 
@@ -245,7 +260,7 @@ fn normalize_only_absolute_path_segments() {
         ("file:///a/b/..", "/a/"),
         ("mailto:user/../x", "user/../x"),
     ] {
-        let url = Url::parse(raw).expect("valid URL");
+        let url = ok(Url::parse(raw), "valid URL");
         assert_eq!(url.normalized_target().as_ref(), target, "{raw}");
         assert_eq!(url.as_str(), raw);
     }

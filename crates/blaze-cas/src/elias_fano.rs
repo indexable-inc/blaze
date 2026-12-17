@@ -455,14 +455,8 @@ impl<'a> EliasFanoView<'a> {
 mod tests {
     use super::{BLOCK, DIRECTORY, EliasFano, EliasFanoView, Error, HEADER, directory_end};
     use crate::{must_ok, must_some};
-    use blaze_own::{Alloc, Erased, cap::Vec, testing::FailAt};
+    use blaze_own::{Erased, cap::Vec, testing::FailAt};
     use blaze_sim::Config;
-
-    fn copy_image<'a>(bytes: &[u8], alloc: Alloc<'a>) -> impl core::ops::DerefMut<Target = Vec<u8>> + 'a {
-        let mut copy = crate::scratch_vec(bytes.len(), alloc);
-        with (alloc = alloc) { copy.extend_from_slice(bytes); }
-        copy
-    }
 
     fn elias_fano_oracle(values: &[u64], view: EliasFanoView<'_>) {
         assert_eq!(view.len(), values.len());
@@ -547,42 +541,45 @@ mod tests {
         let alloc = crate::plain::test_root();
         let mut offset = 1u64 << 35;
         let erased = Erased::new(&alloc);
-        let cx = erased.handle();
-        let mut units = crate::scratch_vec(8193, cx);
-        for i in 0..8192u64 {
-            offset += i % 4 + 1;
-            with (alloc = cx) { units.push(offset); }
+        with alloc = erased.handle() {
+            let mut units = Vec::with_capacity(8193);
+            for i in 0..8192u64 {
+                offset += i % 4 + 1;
+                units.push(offset);
+            }
+            let encoded = must_ok(EliasFano::encode(&units, &alloc), "encode offsets");
+            // Includes the complete header, directory and padding, not just payload.
+            assert!(encoded.as_bytes().len() * 8 < units.len() * 5);
+            let mut byte_offsets = Vec::with_capacity(units.len());
+            byte_offsets.extend_from_iter(units.iter().map(|&v| v * 64));
+            let unscaled = must_ok(EliasFano::encode(&byte_offsets, &alloc), "encode offsets");
+            assert!(unscaled.as_bytes().len() > encoded.as_bytes().len() + units.len() * 5 / 8);
+            units.push(u64::MAX);
+            let outlier = must_ok(EliasFano::encode(&units, &alloc), "encode offsets");
+            // A singleton in the next block adds only a directory entry. In
+            // particular it cannot increase any earlier block's low-bit width.
+            assert_eq!(outlier.as_bytes().len() - encoded.as_bytes().len(), DIRECTORY);
+            let old_payload = must_ok(directory_end(8192), "locate payload");
+            let new_payload = must_ok(directory_end(8193), "locate payload");
+            assert_eq!(&encoded.as_bytes()[old_payload..], &outlier.as_bytes()[new_payload..]);
+            assert_eq!(outlier.as_view().next_geq(u64::MAX), Some((8192, u64::MAX)));
         }
-        let encoded = must_ok(EliasFano::encode(&units, &alloc), "encode offsets");
-        // Includes the complete header, directory and padding, not just payload.
-        assert!(encoded.as_bytes().len() * 8 < units.len() * 5);
-        let mut byte_offsets = crate::scratch_vec(units.len(), cx);
-        with (alloc = cx) { byte_offsets.extend_from_iter(units.iter().map(|&v| v * 64)); }
-        let unscaled = must_ok(EliasFano::encode(&byte_offsets, &alloc), "encode offsets");
-        assert!(unscaled.as_bytes().len() > encoded.as_bytes().len() + units.len() * 5 / 8);
-        with (alloc = cx) { units.push(u64::MAX); }
-        let outlier = must_ok(EliasFano::encode(&units, &alloc), "encode offsets");
-        // A singleton in the next block adds only a directory entry. In
-        // particular it cannot increase any earlier block's low-bit width.
-        assert_eq!(outlier.as_bytes().len() - encoded.as_bytes().len(), DIRECTORY);
-        let old_payload = must_ok(directory_end(8192), "locate payload");
-        let new_payload = must_ok(directory_end(8193), "locate payload");
-        assert_eq!(&encoded.as_bytes()[old_payload..], &outlier.as_bytes()[new_payload..]);
-        assert_eq!(outlier.as_view().next_geq(u64::MAX), Some((8192, u64::MAX)));
     }
 
     #[test]
     fn elias_fano_dense_nonuniform_offsets_use_under_four_bits_per_entry() {
         let alloc = crate::plain::test_root();
         let erased = Erased::new(&alloc);
-        let mut units = crate::scratch_vec(8192, erased.handle());
-        with (alloc = erased.handle()) { units.extend_from_iter((0..8192u64).map(|i| (1u64 << 35) + i + i / 4)); }
-        let encoded = must_ok(EliasFano::encode(&units, &alloc), "encode offsets");
-        let view = must_ok(EliasFanoView::new(encoded.as_bytes()), "validate offsets");
-        let encoded_bits = view.as_bytes().len() * 8;
-        assert_eq!((encoded_bits, units.len()), (30_848, 8_192));
-        assert!(encoded_bits < units.len() * 4);
-        elias_fano_oracle(&units, view);
+        with alloc = erased.handle() {
+            let mut units = Vec::with_capacity(8192);
+            units.extend_from_iter((0..8192u64).map(|i| (1u64 << 35) + i + i / 4));
+            let encoded = must_ok(EliasFano::encode(&units, &alloc), "encode offsets");
+            let view = must_ok(EliasFanoView::new(encoded.as_bytes()), "validate offsets");
+            let encoded_bits = view.as_bytes().len() * 8;
+            assert_eq!((encoded_bits, units.len()), (30_848, 8_192));
+            assert!(encoded_bits < units.len() * 4);
+            elias_fano_oracle(&units, view);
+        }
     }
 
     #[test]
@@ -610,14 +607,14 @@ mod tests {
         // An mmap subrange need not be word-aligned. Borrow it as bytes, with
         // neither a copy nor a native-endian/aligned integer cast in the view.
         let erased = Erased::new(&root);
-        let mut unaligned = crate::scratch_vec(encoded.as_bytes().len() + 1, erased.handle());
-        with (alloc = erased.handle()) {
+        with alloc = erased.handle() {
+            let mut unaligned = Vec::with_capacity(encoded.as_bytes().len() + 1);
             unaligned.push(0xff);
             unaligned.extend_from_slice(encoded.as_bytes());
+            let view = must_ok(EliasFanoView::new(&unaligned[1..]), "validate offsets");
+            assert_eq!(view.as_bytes().as_ptr(), unaligned[1..].as_ptr());
+            elias_fano_oracle(&wide, view);
         }
-        let view = must_ok(EliasFanoView::new(&unaligned[1..]), "validate offsets");
-        assert_eq!(view.as_bytes().as_ptr(), unaligned[1..].as_ptr());
-        elias_fano_oracle(&wide, view);
     }
 
     #[test]
@@ -630,59 +627,61 @@ mod tests {
         for end in 0..encoded.as_bytes().len() {
             assert!(EliasFanoView::new(&encoded.as_bytes()[..end]).is_err());
         }
-        let mut bytes = copy_image(encoded.as_bytes(), cx);
-        with (alloc = cx) { bytes.push(0); }
-        assert!(matches!(EliasFanoView::new(&bytes), Err(Error::InvalidLayout)));
-        bytes.pop();
-        bytes[0] ^= 1;
-        assert!(matches!(EliasFanoView::new(&bytes), Err(Error::InvalidHeader)));
-        bytes[0] ^= 1;
-        bytes[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
-        assert!(EliasFanoView::new(&bytes).is_err());
-        bytes.copy_from_slice(encoded.as_bytes());
-        bytes[HEADER + 16..HEADER + 24].copy_from_slice(&u64::MAX.to_le_bytes());
-        assert!(EliasFanoView::new(&bytes).is_err());
-        bytes.copy_from_slice(encoded.as_bytes());
-        bytes[HEADER..HEADER + 8].copy_from_slice(&u64::MAX.to_le_bytes());
-        assert!(matches!(EliasFanoView::new(&bytes), Err(Error::InvalidValues)));
-        bytes.copy_from_slice(encoded.as_bytes());
-        // The last block now precedes the preceding block's maximum.
-        bytes[HEADER + DIRECTORY..HEADER + DIRECTORY + 16].fill(0);
-        assert!(matches!(EliasFanoView::new(&bytes), Err(Error::InvalidValues)));
+        with alloc = cx {
+            let mut bytes = Vec::from_slice(encoded.as_bytes());
+            bytes.push(0);
+            assert!(matches!(EliasFanoView::new(&bytes), Err(Error::InvalidLayout)));
+            bytes.pop();
+            bytes[0] ^= 1;
+            assert!(matches!(EliasFanoView::new(&bytes), Err(Error::InvalidHeader)));
+            bytes[0] ^= 1;
+            bytes[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+            assert!(EliasFanoView::new(&bytes).is_err());
+            bytes.copy_from_slice(encoded.as_bytes());
+            bytes[HEADER + 16..HEADER + 24].copy_from_slice(&u64::MAX.to_le_bytes());
+            assert!(EliasFanoView::new(&bytes).is_err());
+            bytes.copy_from_slice(encoded.as_bytes());
+            bytes[HEADER..HEADER + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+            assert!(matches!(EliasFanoView::new(&bytes), Err(Error::InvalidValues)));
+            bytes.copy_from_slice(encoded.as_bytes());
+            // The last block now precedes the preceding block's maximum.
+            bytes[HEADER + DIRECTORY..HEADER + DIRECTORY + 16].fill(0);
+            assert!(matches!(EliasFanoView::new(&bytes), Err(Error::InvalidValues)));
 
-        let small = must_ok(EliasFano::encode(&[0, 2, 5], &alloc), "encode offsets");
-        let mut bytes = copy_image(small.as_bytes(), cx);
-        let payload = must_ok(directory_end(3), "locate payload");
-        // width=0, high positions 0,3,7; clearing a one loses a rank.
-        assert_eq!(bytes[payload], 0b1000_1001);
-        bytes[payload] &= !1;
-        assert!(matches!(EliasFanoView::new(&bytes), Err(Error::InvalidValues)));
-        bytes.copy_from_slice(small.as_bytes());
-        bytes[payload] |= 2;
-        assert!(matches!(EliasFanoView::new(&bytes), Err(Error::InvalidValues)));
+            let small = must_ok(EliasFano::encode(&[0, 2, 5], &alloc), "encode offsets");
+            let mut bytes = Vec::from_slice(small.as_bytes());
+            let payload = must_ok(directory_end(3), "locate payload");
+            // width=0, high positions 0,3,7; clearing a one loses a rank.
+            assert_eq!(bytes[payload], 0b1000_1001);
+            bytes[payload] &= !1;
+            assert!(matches!(EliasFanoView::new(&bytes), Err(Error::InvalidValues)));
+            bytes.copy_from_slice(small.as_bytes());
+            bytes[payload] |= 2;
+            assert!(matches!(EliasFanoView::new(&bytes), Err(Error::InvalidValues)));
 
-        let padded = must_ok(EliasFano::encode(&[0, 3], &alloc), "encode offsets");
-        let mut bytes = copy_image(padded.as_bytes(), cx);
-        let payload = must_ok(directory_end(2), "locate payload");
-        bytes[payload] |= 0x80;
-        assert!(matches!(EliasFanoView::new(&bytes), Err(Error::InvalidLayout)));
-        let low_padded = must_ok(EliasFano::encode(&[0, 3, 7], &alloc), "encode offsets");
-        let mut bytes = copy_image(low_padded.as_bytes(), cx);
-        bytes[must_ok(directory_end(3), "locate payload")] |= 0x80;
-        assert!(matches!(EliasFanoView::new(&bytes), Err(Error::InvalidLayout)));
+            let padded = must_ok(EliasFano::encode(&[0, 3], &alloc), "encode offsets");
+            let mut bytes = Vec::from_slice(padded.as_bytes());
+            let payload = must_ok(directory_end(2), "locate payload");
+            bytes[payload] |= 0x80;
+            assert!(matches!(EliasFanoView::new(&bytes), Err(Error::InvalidLayout)));
+            let low_padded = must_ok(EliasFano::encode(&[0, 3, 7], &alloc), "encode offsets");
+            let mut bytes = Vec::from_slice(low_padded.as_bytes());
+            bytes[must_ok(directory_end(3), "locate payload")] |= 0x80;
+            assert!(matches!(EliasFanoView::new(&bytes), Err(Error::InvalidLayout)));
 
-        // Individually in-range low bits can still invert adjacent values.
-        let decreasing = must_ok(EliasFano::encode(&[0, 2, 3, 8], &alloc), "encode offsets");
-        let mut bytes = copy_image(decreasing.as_bytes(), cx);
-        bytes[must_ok(directory_end(4), "locate payload")] ^= (1 << 1) | (1 << 2);
-        assert!(matches!(EliasFanoView::new(&bytes), Err(Error::InvalidValues)));
-        // A hostile high part must be checked before narrowing to u64.
-        let full = must_ok(EliasFano::encode(&[0, u64::MAX], &alloc), "encode offsets");
-        let mut bytes = copy_image(full.as_bytes(), cx);
-        let high = bytes.len() - 1;
-        // Move the first rank to position 4, so the high part alone is 2^64.
-        bytes[high] = 0b0001_0000;
-        assert!(matches!(EliasFanoView::new(&bytes), Err(Error::InvalidValues)));
+            // Individually in-range low bits can still invert adjacent values.
+            let decreasing = must_ok(EliasFano::encode(&[0, 2, 3, 8], &alloc), "encode offsets");
+            let mut bytes = Vec::from_slice(decreasing.as_bytes());
+            bytes[must_ok(directory_end(4), "locate payload")] ^= (1 << 1) | (1 << 2);
+            assert!(matches!(EliasFanoView::new(&bytes), Err(Error::InvalidValues)));
+            // A hostile high part must be checked before narrowing to u64.
+            let full = must_ok(EliasFano::encode(&[0, u64::MAX], &alloc), "encode offsets");
+            let mut bytes = Vec::from_slice(full.as_bytes());
+            let high = bytes.len() - 1;
+            // Move the first rank to position 4, so the high part alone is 2^64.
+            bytes[high] = 0b0001_0000;
+            assert!(matches!(EliasFanoView::new(&bytes), Err(Error::InvalidValues)));
+        }
     }
 
     #[test]
@@ -692,30 +691,34 @@ mod tests {
         let cx = erased.handle();
         let values: [u64; BLOCK + 1] = core::array::from_fn(|i| blaze_int::Cast::<usize, u64>::widen(i) * 5);
         let encoded = must_ok(EliasFano::encode(&values, &alloc), "encode offsets");
-        let mut extended = copy_image(encoded.as_bytes(), cx);
-        extended[8] ^= 2;
-        let view = must_ok(EliasFanoView::new(&extended), "validate offsets");
-        assert_eq!(view.len(), BLOCK + 3);
-        assert_eq!(view.select(BLOCK + 2), Some(values[BLOCK]));
+        with alloc = cx {
+            let mut extended = Vec::from_slice(encoded.as_bytes());
+            extended[8] ^= 2;
+            let view = must_ok(EliasFanoView::new(&extended), "validate offsets");
+            assert_eq!(view.len(), BLOCK + 3);
+            assert_eq!(view.select(BLOCK + 2), Some(values[BLOCK]));
+        }
 
         blaze_sim::check(Config::cases(128), |tape| {
-            let mut bytes = copy_image(encoded.as_bytes(), cx);
-            let len = blaze_int::Cast::<usize, u64>::widen(bytes.len());
-            let at = must_ok(usize::try_from(tape.below(len, "elias_fano corrupt byte")), "byte index");
-            bytes[at] ^= 1 << tape.below(8, "elias_fano corrupt bit");
-            // Some mutations encode another valid monotone sequence. Every
-            // accepted image must have exactly the canonical re-encoding.
-            if let Ok(view) = EliasFanoView::new(&bytes) {
-                // Changing the count can extend the constant final block
-                // without adding a directory entry or any payload.
-                let mut decoded = [0u64; 2 * BLOCK];
-                assert!(view.len() <= decoded.len());
-                for (i, value) in decoded[..view.len()].iter_mut().enumerate() {
-                    *value = must_some(view.select(i), "select decoded offset");
+            with alloc = cx {
+                let mut bytes = Vec::from_slice(encoded.as_bytes());
+                let len = blaze_int::Cast::<usize, u64>::widen(bytes.len());
+                let at = must_ok(usize::try_from(tape.below(len, "elias_fano corrupt byte")), "byte index");
+                bytes[at] ^= 1 << tape.below(8, "elias_fano corrupt bit");
+                // Some mutations encode another valid monotone sequence. Every
+                // accepted image must have exactly the canonical re-encoding.
+                if let Ok(view) = EliasFanoView::new(&bytes) {
+                    // Changing the count can extend the constant final block
+                    // without adding a directory entry or any payload.
+                    let mut decoded = [0u64; 2 * BLOCK];
+                    assert!(view.len() <= decoded.len());
+                    for (i, value) in decoded[..view.len()].iter_mut().enumerate() {
+                        *value = must_some(view.select(i), "select decoded offset");
+                    }
+                    elias_fano_oracle(&decoded[..view.len()], view);
+                    let again = must_ok(EliasFano::encode(&decoded[..view.len()], &alloc), "encode offsets");
+                    assert_eq!(again.as_bytes(), bytes.as_slice());
                 }
-                elias_fano_oracle(&decoded[..view.len()], view);
-                let again = must_ok(EliasFano::encode(&decoded[..view.len()], &alloc), "encode offsets");
-                assert_eq!(again.as_bytes(), bytes.as_slice());
             }
         });
     }

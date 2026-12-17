@@ -3,7 +3,7 @@
 #![deny(blaze::sans_io_core)]
 
 use blaze_int::{Int, Narrowed};
-use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, cap::Vec, replace_linear};
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, cap::Vec, replace_linear};
 use core::alloc::Allocator;
 
 const HEADER: usize = 5;
@@ -144,18 +144,17 @@ impl<A: Allocator + Clone> RibbonFilter<A> {
         begin: impl FnOnce(usize) -> Option<Vec<u8>>,
     ) -> Option<Vec<u8>> using alloc: Alloc<'_> {
         let (starts, slots, len) = layout(keys.len(), width)?;
-        let mut frame = LinearGuard::new(begin(len)?, |v: Vec<u8>| v.drop_with(alloc));
+        let mut frame = begin(len)?;
         let prefix = frame.len();
         let end = prefix.checked_add(len)?;
         frame.extend_from_slice(&starts.to_le_bytes());
         frame.push(BAND_TAG | width.bits());
         frame.resize(end, 0);
         let planes = frame.get_mut(prefix + HEADER..end)?;
-        let pivots = match Vec::try_from_elem(0u128, slots) {
+        let mut pivots = match Vec::try_from_elem(0u128, slots) {
             Ok(pivots) => pivots,
             Err(AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. }) => return None,
         };
-        let mut pivots = LinearGuard::new(pivots, |v: Vec<u128>| v.drop_with(alloc));
         for key in keys {
             let (mut slot, mut row) = band(key, blaze_int::idx(starts));
             while row != 0 {
@@ -186,7 +185,7 @@ impl<A: Allocator + Clone> RibbonFilter<A> {
                 *byte = (*byte & !mask) | (u8::from(parity != 0) * mask);
             }
         }
-        Some(LinearGuard::dismiss(frame))
+        Some(frame)
     }
 
     pub fn as_bytes(&self) -> &[u8] {

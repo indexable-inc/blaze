@@ -31,6 +31,7 @@ use blaze_keyed::{
     store::{ENTRY, FOOTER, HEADER},
 };
 use blaze_mem::Frame;
+use blaze_own::{Alloc, cap};
 
 use super::{
     core::{GRACE_NS, LEASE_NS, Liveness, Plain, PlainConfig, Plant, ROOT_LIFE_NS, TAGS},
@@ -181,21 +182,27 @@ impl<'f> World<'f> {
             self.sim.poll(&mut done, Deadline::after(self.sim.now(), Duration::from_secs(1)));
         }
         let Some(Completion { done: Done::Listed(listed), .. }) = done.pop() else { panic!("a listing") };
-        let sizes: Vec<u64> = listed.into_iter().filter(|(name, meta)| !meta.dir && name.as_str().contains("/seg-")).map(|(name, _)| blaze_int::Cast::<usize, u64>::widen(self.sim.contents(&name).len())).collect();
-        (sizes.iter().sum(), blaze_int::Cast::<usize, u64>::widen(sizes.len()))
+        listed.into_iter().filter(|(name, meta)| !meta.dir && name.as_str().contains("/seg-"))
+            .fold((0u64, 0u64), |(bytes, count), (name, _)| {
+                (bytes + blaze_int::Cast::<usize, u64>::widen(self.sim.contents(&name).len()), count + 1)
+            })
     }
 }
 
 /// Which of `records` do not read back with their own bytes in a fresh reader.
-fn unreadable(w: &mut World<'_>, records: impl Iterator<Item = u32>) -> Result<Vec<u32>, String> {
+fn unreadable(w: &mut World<'_>, records: impl Iterator<Item = u32>) -> Result<cap::Vec<u32>, String> using alloc: Alloc<'_> {
     let r = w.open(Plant::None)?;
-    Ok(records.filter(|&n| r.get(&key(n)).map(|it| it.bytes.to_vec()) != Some(value(n))).collect())
+    let mut found = cap::Vec::new();
+    found.extend_from_iter(records.filter(|&n| r.get(&key(n)).map(|it| it.bytes.to_vec()) != Some(value(n))));
+    Ok(found)
 }
 
 /// Which of `records` still read in a fresh reader.
-pub(super) fn readable(w: &mut World<'_>, records: impl Iterator<Item = u32>) -> Result<Vec<u32>, String> {
+pub(super) fn readable(w: &mut World<'_>, records: impl Iterator<Item = u32>) -> Result<cap::Vec<u32>, String> using alloc: Alloc<'_> {
     let r = w.open(Plant::None)?;
-    Ok(records.filter(|&n| r.get(&key(n)).is_some()).collect())
+    let mut found = cap::Vec::new();
+    found.extend_from_iter(records.filter(|&n| r.get(&key(n)).is_some()));
+    Ok(found)
 }
 
 /// The live bytes: each record reached (its aligned payload and index entry), the roots' and
@@ -215,22 +222,25 @@ fn live_bytes(w: &mut World<'_>, records: impl Iterator<Item = u32>, extra: &[Ke
 }
 
 /// What the history showed: each claim broken, in words. Empty: every claim held.
-fn history(plant: Plant, root: &Frame) -> Result<Vec<String>, String> {
+fn history(plant: Plant, root: &Frame) -> Result<cap::Vec<String>, String> using alloc: Alloc<'_> {
     let mut w = World { sim: Sim::new(41, Faults::default()), next: 0, plant, root };
-    let mut problems = Vec::new_in(Global);
+    let mut problems = cap::Vec::new();
     // 1. The program's records, their index named by two roots of two lives; a plain root's
     // few; and dead records, all in one segment.
-    let mut puts: Vec<u32> = program().chain(plain()).chain(dead()).collect();
+    let mut puts = cap::Vec::new();
+    puts.extend_from_iter(program().chain(plain()).chain(dead()));
     puts.sort_unstable();
+    let mut named = cap::Vec::with_capacity(blaze_int::idx(PROGRAM));
+    named.extend_from_iter(program().map(key));
+    let mut direct = cap::Vec::with_capacity(blaze_int::idx(PLAIN));
+    direct.extend_from_iter(plain().map(key));
     let mut index = None;
     w.command(
         &puts,
         |store| {
-            let named: Vec<Key> = program().map(key).collect();
             let at = store.index(&named).map_err(|why| format!("the index: {why}"))?;
             store.root_through("program", &[at], ROOT_LIFE_NS).map_err(|why| format!("the program's root: {why}"))?;
             store.root_through("toolchain", &[at], 2 * ROOT_LIFE_NS).map_err(|why| format!("the toolchain's root: {why}"))?;
-            let direct: Vec<Key> = plain().map(key).collect();
             store.root_for("plain", &direct, ROOT_LIFE_NS).map_err(|why| format!("the plain root: {why}"))?;
             index = Some(at);
             Ok(())
@@ -251,7 +261,8 @@ fn history(plant: Plant, root: &Frame) -> Result<Vec<String>, String> {
     }
     // 2. Garbage commands, each folding a slice; the clock past every lease and grace.
     for g in 0..GARBAGE {
-        let garbage: Vec<u32> = (GARBAGE_FROM + g * 32..GARBAGE_FROM + (g + 1) * 32).collect();
+        let mut garbage = cap::Vec::with_capacity(32);
+        garbage.extend_from_iter(GARBAGE_FROM + g * 32..GARBAGE_FROM + (g + 1) * 32);
         w.command(&garbage, |_| Ok(()), true)?;
         w.sim.advance(MINUTE);
     }
@@ -314,9 +325,11 @@ fn history(plant: Plant, root: &Frame) -> Result<Vec<String>, String> {
 #[test]
 fn an_indexed_root_keeps_what_its_indexes_hold() {
     let root = test_root();
-    let problems = must_ok(history(Plant::None, &root), "run indexed root history");
-    assert!(problems.is_empty(), "{problems:?}");
-    std::println!("indexed roots: {PROGRAM} records through one index kept by 2 roots; {DEAD} dead swept; expiry lets go");
+    with alloc = Alloc::of(&root) {
+        let problems = must_ok(history(Plant::None, &root), "run indexed root history");
+        assert!(problems.is_empty(), "{:?}", problems.as_slice());
+        std::println!("indexed roots: {PROGRAM} records through one index kept by 2 roots; {DEAD} dead swept; expiry lets go");
+    }
 }
 
 /// The control (rule 23): reach that does not follow the indexes sweeps the program's records
@@ -325,7 +338,9 @@ fn an_indexed_root_keeps_what_its_indexes_hold() {
 #[test]
 fn reach_that_does_not_follow_an_index_is_caught() {
     let root = test_root();
-    let problems = must_ok(history(Plant::IndexNotFollowed, &root), "run history with unfollowed index");
-    assert!(problems.iter().any(|it| it.contains("a live root reaches do not read back")), "the planted reach was not caught: {problems:?}");
-    std::println!("indexed roots control: the index not followed: {}", problems[0]);
+    with alloc = Alloc::of(&root) {
+        let problems = must_ok(history(Plant::IndexNotFollowed, &root), "run history with unfollowed index");
+        assert!(problems.iter().any(|it| it.contains("a live root reaches do not read back")), "the planted reach was not caught: {:?}", problems.as_slice());
+        std::println!("indexed roots control: the index not followed: {}", problems[0]);
+    }
 }

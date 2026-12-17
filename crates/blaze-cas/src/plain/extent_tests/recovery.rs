@@ -7,6 +7,7 @@ use blaze_core::{FileName, sim::{Faults, Sim}};
 use blaze_ids::ContentId;
 use blaze_keyed::store::StoreError;
 use blaze_mem::Frame;
+use blaze_own::{Alloc, cap};
 
 use super::{NS, PAGE, PRIVATE_SYNC, seal_segment_in_place, segment_len, spec};
 use super::super::{
@@ -318,45 +319,47 @@ fn tier_merge_keeps_extents_separate_and_sweep_restores_the_original_singleton()
     // Interleave ordinary records with singletons that need different amounts
     // of padding when coalesced. The writer's lease keeps both streams live.
     let sizes = [1, 127, 128, 129, PAGE + 1];
-    let mut keys = Vec::new_in(&root);
-    for (n, size) in (1u8..).zip(sizes) {
-        must_ok(writer.put(Key(ContentId([n; 32])), NS, Tag(1), &[n]), "write ordinary record");
-        must_ok(writer.commit_with(&[]), "commit ordinary record");
-        keys.push(put(&mut writer, &vec![n; size]));
-    }
-    must_ok(writer.map_all_for_maintenance(), "map segments for maintenance");
-    let original = must_some(must_ok(writer.get_extent(keys[0]), "look up first extent"), "first extent").proof.segment();
-    for _ in 0..2 {
-        let slices = must_ok(writer.compact_foreground(1), "merge one stream");
-        assert!(slices[0].merged && !slices[0].aborted);
-    }
-    assert_eq!(writer.core().named_rows().len(), 2);
-    assert!(must_ok(writer.scrub(), "scrub merged segments").is_empty());
-    let merged = must_some(must_ok(writer.get_extent(keys[0]), "look up first extent"), "first extent").proof.segment();
-    assert_ne!(merged, original);
-    for (n, (&key, size)) in (1u8..).zip(keys.iter().zip(sizes)) {
-        let lend = must_some(must_ok(writer.get_extent(key), "look up merged extent"), "merged extent");
-        assert_eq!(lend.proof.segment(), merged);
-        assert_eq!(lend.file_offset % 16_384, 0);
-        assert_eq!(lend.bytes, vec![n; size].as_slice());
-        let found = must_some(must_ok(writer.get(&Key(ContentId([n; 32]))), "look up ordinary record"), "ordinary record");
-        assert_eq!(writer.got(found).bytes, &[n]);
-    }
-    must_ok(writer.root("survivor", &keys[..1]), "root first extent");
-    writer.release_lease();
-    must_ok(writer.commit_with(&[]), "commit survivor root");
-    for _ in 0..3 {
-        must_ok(writer.compact_foreground(1), "sweep sparse streams");
-    }
-    let mut sim = writer.into_driver();
-    sim.crash();
-    let mut reader = open(sim, 2, 2, &root);
-    assert!(must_ok(reader.scrub(), "scrub recovered segments").is_empty());
-    let kept = must_some(must_ok(reader.get_extent(keys[0]), "look up surviving extent"), "rooted singleton");
-    assert_eq!(kept.bytes, &[1]);
-    assert_eq!(kept.proof.segment(), original);
-    for &dead in &keys[1..] {
-        assert!(must_ok(reader.get_extent(dead), "look up swept extent").is_none());
+    with alloc = Alloc::of(&root) {
+        let mut keys = cap::Vec::with_capacity(sizes.len());
+        for (n, size) in (1u8..).zip(sizes) {
+            must_ok(writer.put(Key(ContentId([n; 32])), NS, Tag(1), &[n]), "write ordinary record");
+            must_ok(writer.commit_with(&[]), "commit ordinary record");
+            keys.push(put(&mut writer, &vec![n; size]));
+        }
+        must_ok(writer.map_all_for_maintenance(), "map segments for maintenance");
+        let original = must_some(must_ok(writer.get_extent(keys[0]), "look up first extent"), "first extent").proof.segment();
+        for _ in 0..2 {
+            let slices = must_ok(writer.compact_foreground(1), "merge one stream");
+            assert!(slices[0].merged && !slices[0].aborted);
+        }
+        assert_eq!(writer.core().named_rows().len(), 2);
+        assert!(must_ok(writer.scrub(), "scrub merged segments").is_empty());
+        let merged = must_some(must_ok(writer.get_extent(keys[0]), "look up first extent"), "first extent").proof.segment();
+        assert_ne!(merged, original);
+        for (n, (&key, size)) in (1u8..).zip(keys.iter().zip(sizes)) {
+            let lend = must_some(must_ok(writer.get_extent(key), "look up merged extent"), "merged extent");
+            assert_eq!(lend.proof.segment(), merged);
+            assert_eq!(lend.file_offset % 16_384, 0);
+            assert_eq!(lend.bytes, vec![n; size].as_slice());
+            let found = must_some(must_ok(writer.get(&Key(ContentId([n; 32]))), "look up ordinary record"), "ordinary record");
+            assert_eq!(writer.got(found).bytes, &[n]);
+        }
+        must_ok(writer.root("survivor", &keys[..1]), "root first extent");
+        writer.release_lease();
+        must_ok(writer.commit_with(&[]), "commit survivor root");
+        for _ in 0..3 {
+            must_ok(writer.compact_foreground(1), "sweep sparse streams");
+        }
+        let mut sim = writer.into_driver();
+        sim.crash();
+        let mut reader = open(sim, 2, 2, &root);
+        assert!(must_ok(reader.scrub(), "scrub recovered segments").is_empty());
+        let kept = must_some(must_ok(reader.get_extent(keys[0]), "look up surviving extent"), "rooted singleton");
+        assert_eq!(kept.bytes, &[1]);
+        assert_eq!(kept.proof.segment(), original);
+        for &dead in &keys[1..] {
+            assert!(must_ok(reader.get_extent(dead), "look up swept extent").is_none());
+        }
     }
 }
 

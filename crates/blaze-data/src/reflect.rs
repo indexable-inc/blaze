@@ -9,7 +9,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{AllocFailure, String as OwnString, Vec as OwnVec};
+use blaze_own::{AllocFailure, String as OwnString};
 
 use crate::{Int, Map, Value};
 
@@ -375,7 +375,7 @@ impl TypeReflect {
             OwnString::try_from_str_in("align", alloc)?,
             Value::Int(Int::from(blaze_own::blaze_int::Cast::<usize, u64>::widen(self.align))),
         )?);
-        let mut list = OwnVec::try_with_capacity_in(self.fields.len(), alloc)?;
+        let mut list = crate::ArrayBuilder::try_with_capacity(self.fields.len(), alloc)?;
         for &f in self.fields {
             let mut fobj = Map::new_in(alloc);
             drop(fobj.try_insert(
@@ -406,9 +406,9 @@ impl TypeReflect {
                 OwnString::try_from_str_in("align", alloc)?,
                 Value::Int(Int::from(blaze_own::blaze_int::Cast::<usize, u64>::widen(f.align))),
             )?);
-            list.try_push(Value::Map(fobj)).map_err(|r| r.why)?;
+            list.try_push_value(Value::Map(fobj)).map_err(|r| r.why)?;
         }
-        drop(root.try_insert(OwnString::try_from_str_in("fields", alloc)?, Value::List(list))?);
+        drop(root.try_insert(OwnString::try_from_str_in("fields", alloc)?, list.build())?);
         Ok(Value::Map(root))
     }
 }

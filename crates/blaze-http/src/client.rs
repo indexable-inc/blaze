@@ -1074,46 +1074,46 @@ impl<'a> Client<'a> {
             Ok(n) => n,
             Err(_) => return self.fail(id, Kind::TooBig { most: u64::MAX, said: None, decoded: false }),
         };
-        // One per exchange, its headers as blaze-h1 takes them: the client's, then the
-        // caller's, names as given (the client's in lower case, as hyper wrote them).
-        let mut headers = Scratch::new(alloc);
-        // At most three generated headers in addition to those from the caller.
-        if let Err(failure) = headers.try_reserve(exchange.request.headers.len().saturating_add(3)) {
-            let error = blaze_h1::Error { at: 0, why: blaze_h1::Why::Alloc(failure) };
-            return self.fail(id, Kind::Header(HeaderRefused::Written(error)));
-        }
-        if let Some(credentials) = proxy_authorization.as_deref() {
-            headers.push(("proxy-authorization", credentials));
-        }
-        headers.push(("user-agent", self.config.user_agent));
-        if exchange.request.gzip {
-            headers.push(("accept-encoding", "gzip"));
-        }
-        for (name, value) in exchange.request.headers.iter() {
-            // Only a forward proxy can receive caller-supplied proxy credentials.
-            if !name.as_str().eq_ignore_ascii_case("proxy-authorization")
-                || (forward.is_some() && proxy_authorization.is_none())
-            {
-                headers.push((name.as_str(), value.as_str()));
-            }
-        }
-        let head = blaze_h1::Request {
-            method: method.as_str(),
-            target,
-            host: &host,
-            range: exchange.request.range,
-            headers: headers.as_slice(),
-            body_len: (body > 0 || method.carries_body()).then_some(body),
-            close: false,
-        };
-        // One per exchange, its head and body as written.
-        let fields = headers.as_slice().iter().fold(target.len().saturating_add(host.len()), |n, (name, value)| {
-            n.saturating_add(name.len()).saturating_add(value.len()).saturating_add(4)
-        });
-        let over = blaze_h1::Error { at: 0, why: blaze_h1::Why::HeadOver { most: ANSWER.most_head } };
         let mut written = Scratch::new(alloc);
-        let result = if fields > MAX_HEAD { Err(over) } else { blaze_h1::write_request(&head, &mut written) };
-        drop(headers);
+        let over = blaze_h1::Error { at: 0, why: blaze_h1::Why::HeadOver { most: ANSWER.most_head } };
+        let result = with alloc = alloc.local() {
+            // One per exchange, its headers as blaze-h1 takes them: the client's, then the
+            // caller's, names as given (the client's in lower case, as hyper wrote them).
+            let mut headers = cap::Vec::new();
+            // At most three generated headers in addition to those from the caller.
+            if let Err(failure) = headers.try_reserve(exchange.request.headers.len().saturating_add(3)) {
+                let error = blaze_h1::Error { at: 0, why: blaze_h1::Why::Alloc(failure) };
+                return self.fail(id, Kind::Header(HeaderRefused::Written(error)));
+            }
+            if let Some(credentials) = proxy_authorization.as_deref() {
+                headers.push(("proxy-authorization", credentials));
+            }
+            headers.push(("user-agent", self.config.user_agent));
+            if exchange.request.gzip {
+                headers.push(("accept-encoding", "gzip"));
+            }
+            for (name, value) in exchange.request.headers.iter() {
+                // Only a forward proxy can receive caller-supplied proxy credentials.
+                if !name.as_str().eq_ignore_ascii_case("proxy-authorization")
+                    || (forward.is_some() && proxy_authorization.is_none())
+                {
+                    headers.push((name.as_str(), value.as_str()));
+                }
+            }
+            let head = blaze_h1::Request {
+                method: method.as_str(),
+                target,
+                host: &host,
+                range: exchange.request.range,
+                headers: headers.as_slice(),
+                body_len: (body > 0 || method.carries_body()).then_some(body),
+                close: false,
+            };
+            let fields = headers.as_slice().iter().fold(target.len().saturating_add(host.len()), |n, (name, value)| {
+                n.saturating_add(name.len()).saturating_add(value.len()).saturating_add(4)
+            });
+            if fields > MAX_HEAD { Err(over) } else { blaze_h1::write_request(&head, &mut written) }
+        };
         if let Err(e) = result {
             return self.fail(id, Kind::Header(HeaderRefused::Written(e)));
         }
@@ -1683,30 +1683,19 @@ fn deliver<'a>(
     let too_big = || Kind::TooBig { most, said: None, decoded: false };
     let Ok(count) = u64::try_from(data.len()) else { return Err(too_big()) };
     exchange.raw = exchange.raw.checked_add(count).filter(|n| *n <= most).ok_or_else(too_big)?;
-    let bytes = match exchange.gzip.as_mut() {
-        Some(gzip) => gzip.feed(&data, *data.allocator())?,
-        None => data,
-    };
-    give(exchange, bytes, events, request)
-}
-
-/// `bytes`, decoded, to the asker of `request` as an [`Event::Body`]; a gzip body's decoded
-/// bytes held to the bound. A full window stops the stall's clock until the asker takes some.
-fn give<'a>(
-    exchange: &mut Exchange<'a>,
-    bytes: Vec<u8, SharedAlloc<'a>>,
-    events: &mut cap::VecDeque<Event<'a>>,
-    request: RequestId,
-) -> Result<(), Kind<'a>> using alloc: Alloc<'_> {
-    if bytes.is_empty() {
-        return Ok(());
-    }
-    if exchange.gzip.is_some() {
-        let most = exchange.request.most;
+    let bytes = if let Some(gzip) = exchange.gzip.as_mut() {
+        let bytes = gzip.feed(&data, *data.allocator())?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
         let too_big = || Kind::TooBig { most, said: None, decoded: true };
         let Ok(count) = u64::try_from(bytes.len()) else { return Err(too_big()) };
         exchange.decoded = exchange.decoded.checked_add(count).filter(|n| *n <= most).ok_or_else(too_big)?;
-    }
+        bytes
+    } else {
+        data
+    };
+    // A full window stops the stall clock until the asker takes some bytes.
     exchange.unconsumed = exchange.unconsumed.checked_add(bytes.len()).ok_or(Kind::TooBig {
         most: exchange.request.most, said: None, decoded: exchange.gzip.is_some(),
     })?;

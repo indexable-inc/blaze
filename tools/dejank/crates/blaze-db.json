@@ -1,12 +1,28 @@
 {
   "crate": "blaze-db",
-  "lane": "H529",
+  "lane": "H555",
   "edition_2026_11_ready": true,
   "zero_as_cast": true,
   "status": "clean",
   "wave": 3,
   "last_pr": 3940,
   "fixed": [
+    {
+      "lane": "H555",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Use allocator scopes for database buffers and simulated volumes.",
+      "mechanism": "Return capability vectors from key, row and page helpers. Keep each allocation in scope through fallible operations and move completed values into their owners. Use capability boxes for simulated volumes and DropWith for the reference table.",
+      "files": [
+        "crates/blaze-db/src/btree.rs",
+        "crates/blaze-db/src/catalog.rs",
+        "crates/blaze-db/src/exec.rs",
+        "crates/blaze-db/src/lib.rs",
+        "crates/blaze-db/src/pager.rs",
+        "crates/blaze-db/src/record.rs",
+        "crates/blaze-db/src/tests.rs"
+      ]
+    },
     {
       "pr": 3890,
       "lane": "H17",
@@ -171,6 +187,7 @@
     "notes": "Self-contained #![no_std] #![blaze::sans_io] #![forbid(unsafe_code)] embedded SQL/B+Tree engine over BlockDriver; clean after H17 (#3890), H57 (#3911), and cross-crate durable-format audit H80 (#3940). H282 covers source-only Stage-0 compatibility changes. Source review found no workspace API mismatch."
   },
   "conclusions": [
+    "H555 static review only. No workspace dependents found. Four guard constructors remain for scan entries, groups, nested join and ordering buffers, and test sort keys. No builds or tests ran.",
     "H529 static review only. In the 64-bit rustc layout, the 64-slot default saves 262016 bytes of array payload while keeping the clock header at 48 bytes. Added an unexecuted replacement, high-address and invalidation regression test. No public or persisted layout changes.",
     "H460 static audit and edits only. No local builds, checks or tests ran. No external workspace callers of #4292's database APIs were found. Joins, DISTINCT and GROUP BY use hash lookups and preserve encounter order for output.",
     "Pager-owned TxState machine prevents post-commit rollback corruption (#3824) and partial-mutation rollback-only state prevents half-applied transactions (#3890).",

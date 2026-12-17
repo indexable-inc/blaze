@@ -22,7 +22,7 @@ use core::cmp::Ordering;
 use core::fmt;
 
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, Provide, String, Vec};
+use blaze_own::{Alloc, AllocFailure, Erased, Provide, String, Vec};
 
 use crate::{Map, Value, map::{INITIAL_ITEMS, MapBuildError, MapBuilder}};
 
@@ -682,8 +682,8 @@ fn merge_maps<A: Allocator + Copy>(
     max_depth: usize,
     storage: A,
 ) -> Result<Value<A>, PointerError> using alloc: Alloc<'_> {
-    let mut stack = LinearGuard::new(CapVec::<MergeFrame<A>>::new(), move |v| v.drop_with(alloc));
-    let mut pending = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+    let mut stack = CapVec::<MergeFrame<A>>::new();
+    let mut pending = CapVec::new();
     stack
         .try_push(merge_frame(None, root_target_map, root_patch_map, &mut pending, storage)?)
         .map_err(|r| PointerError::Alloc(r.why))?;
@@ -789,9 +789,8 @@ pub fn query<'a, A: Allocator + Copy>(
     out_alloc: A,
 ) -> Result<Vec<&'a Value<A>, A>, PointerError> {
     let erased = Erased::new(&out_alloc);
-    let scratch = erased.handle();
-    with alloc = scratch {
-        let mut steps = LinearGuard::new(CapVec::new(), move |v| v.drop_with(scratch));
+    with alloc = erased.handle() {
+        let mut steps = CapVec::new();
         parse_jsonpath_into(expr, limits.most_segments, &mut steps)?;
         eval_parsed_path(root, steps.as_slice(), expr, limits, out_alloc)
     }
@@ -813,8 +812,8 @@ fn eval_parsed_path<'a, A: Allocator + Copy>(
         return Err(PointerError::TooManyMatches { limit: 0 });
     }
     let mut result = Vec::new_in(storage);
-    let mut scratch = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
-    let mut worklist = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+    let mut scratch = CapVec::new();
+    let mut worklist = CapVec::new();
     // Alternate frontiers so the last step always writes directly into the public result.
     let mut in_result = steps.len() % 2 == 0;
     if in_result {
@@ -1398,7 +1397,7 @@ mod tests {
     use core::alloc::Allocator;
 
     use blaze_own::testing::{FailAt, heap};
-    use blaze_own::{String as OwnString, Vec as OwnVec, text::format};
+    use blaze_own::{String as OwnString, text::format};
     use blaze_sim::{Broke, Config, Tape};
 
     use crate::test_support::{ok, some};
@@ -1426,12 +1425,10 @@ mod tests {
         let h = heap();
         let alloc = h.alloc();
 
-        let mut foo = OwnVec::new_in(alloc);
-        foo.push(text("bar", alloc));
-        foo.push(text("baz", alloc));
+        let foo = Value::array_from([text("bar", alloc), text("baz", alloc)], alloc);
 
         let mut root_map = Map::new_in(alloc);
-        put(&mut root_map, "foo", Value::List(foo), alloc);
+        put(&mut root_map, "foo", foo, alloc);
         put(&mut root_map, "", int(0), alloc);
         put(&mut root_map, "a/b", int(1), alloc);
         put(&mut root_map, "c%d", int(2), alloc);
@@ -1478,10 +1475,9 @@ mod tests {
         let h = heap();
         let alloc = h.alloc();
 
-        let mut list = OwnVec::new_in(alloc);
-        list.push(int(10));
+        let list = Value::array_from([int(10)], alloc);
         let mut root_map = Map::new_in(alloc);
-        put(&mut root_map, "arr", Value::List(list), alloc);
+        put(&mut root_map, "arr", list, alloc);
         let mut doc = Value::Map(root_map);
 
         // Append via `-`, replace via index, mutate via `get_mut`.
@@ -1548,9 +1544,8 @@ mod tests {
         assert_eq!(r4, Ok(map1("b", text("c", alloc))));
 
         // 5. {"a":["b"]} + {"a":"c"} => {"a":"c"}
-        let mut l5 = OwnVec::new_in(alloc);
-        l5.push(text("b", alloc));
-        let r5 = merge_patch(map1("a", Value::List(l5)), map1("a", text("c", alloc)), 16, alloc);
+        let l5 = Value::array_from([text("b", alloc)], alloc);
+        let r5 = merge_patch(map1("a", l5), map1("a", text("c", alloc)), 16, alloc);
         assert_eq!(r5, Ok(map1("a", text("c", alloc))));
 
         // 6. {"a":{"b":"c"}} + {"a":{"b":"d","c":null}} => {"a":{"b":"d"}}
@@ -1582,13 +1577,11 @@ mod tests {
         assert_eq!(r9, Ok(Value::Map(exp9)));
 
         // 10. [1,2] + {"a":"b","c":null} => {"a":"b"}
-        let mut t10 = OwnVec::new_in(alloc);
-        t10.push(int(1));
-        t10.push(int(2));
+        let t10 = Value::array_from([int(1), int(2)], alloc);
         let mut p10 = Map::new_in(alloc);
         put(&mut p10, "a", text("b", alloc), alloc);
         put(&mut p10, "c", Value::Null, alloc);
-        let r10 = merge_patch(Value::List(t10), Value::Map(p10), 16, alloc);
+        let r10 = merge_patch(t10, Value::Map(p10), 16, alloc);
         assert_eq!(r10, Ok(map1("a", text("b", alloc))));
 
         // Depth limit enforced iteratively.
@@ -1603,11 +1596,7 @@ mod tests {
     fn descendant_budget_bounds_queued_children() {
         let allocations = |width: usize| {
             let counter = FailAt::never(heap().alloc());
-            let mut children = OwnVec::with_capacity_in(width, &counter);
-            for _ in 0..width {
-                children.push(Value::Null);
-            }
-            let doc = Value::List(children);
+            let doc = Value::array_from((0..width).map(|_| Value::Null), &counter);
             let before = counter.seen();
             let limits = PathLimits { most_steps: 1, ..PathLimits::SHIPPED };
             assert!(matches!(
@@ -1688,25 +1677,20 @@ mod tests {
         put(&mut b2, "author", text("Evelyn", alloc), alloc);
         put(&mut b2, "price", int(12), alloc);
 
-        let mut books = OwnVec::new_in(alloc);
-        books.push(Value::Map(b1));
-        books.push(Value::Map(b2));
+        let books = Value::array_from([Value::Map(b1), Value::Map(b2)], alloc);
 
         let mut bike = Map::new_in(alloc);
         put(&mut bike, "price", int(19), alloc);
 
         let mut store = Map::new_in(alloc);
-        put(&mut store, "book", Value::List(books), alloc);
+        put(&mut store, "book", books, alloc);
         put(&mut store, "bicycle", Value::Map(bike), alloc);
 
-        let mut items = OwnVec::new_in(alloc);
-        for i in 0i64..5 {
-            items.push(int(i * 10));
-        }
+        let items = Value::array_from((0i64..5).map(|i| int(i * 10)), alloc);
 
         let mut root_map = Map::new_in(alloc);
         put(&mut root_map, "store", Value::Map(store), alloc);
-        put(&mut root_map, "items", Value::List(items), alloc);
+        put(&mut root_map, "items", items, alloc);
         put(&mut root_map, "a.b", text("dotted", alloc), alloc);
         let doc = Value::Map(root_map);
 

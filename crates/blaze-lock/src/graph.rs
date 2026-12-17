@@ -226,13 +226,32 @@ pub(super) fn register_lock(meta: &super::Meta, row: WaitRow) -> Registered {
 /// `into`'s allocator leaves `into` empty.
 pub fn snapshot_into<A: Allocator>(into: &mut blaze_own::Vec<WaitRow, A>) -> Result<(), AllocFailure> {
     into.clear();
+    snapshot(
+        into.capacity(),
+        into,
+        |rows, count| {
+            rows.try_reserve(count)?;
+            Ok(rows.capacity())
+        },
+        |rows, row| rows.push(row),
+    )
+}
+
+// Start with an empty buffer. Only push while the entire snapshot fits so
+// the caller's allocator can never run under the registry lock.
+fn snapshot<B>(
+    mut capacity: usize,
+    into: &mut B,
+    reserve: impl Fn(&mut B, usize) -> Result<usize, AllocFailure>,
+    push: impl Fn(&mut B, WaitRow),
+) -> Result<(), AllocFailure> {
     loop {
         let waits = WAITS.lock();
         let count = waits.rows.len();
-        if count > into.capacity() {
+        if count > capacity {
             // The caller's allocator may itself take a named lock.
             drop(waits);
-            into.try_reserve(count)?;
+            capacity = reserve(into, count)?;
             continue;
         }
         for it in waits.rows.iter() {
@@ -245,7 +264,7 @@ pub fn snapshot_into<A: Allocator>(into: &mut blaze_own::Vec<WaitRow, A>) -> Res
             row.holder = row.holder.filter(|&holder| {
                 holder != 0 && (cfg!(target_thread_local) || holder != row.thread)
             });
-            into.push(row);
+            push(into, row);
         }
         return Ok(());
     }
@@ -263,8 +282,24 @@ pub(crate) fn lock(name: &'static str, mode: Mode, at: usize) -> Blocked {
 
 #[cfg(all(test, not(blaze_check), any(target_os = "linux", target_os = "macos", windows)))]
 mod tests {
-    use super::*;
-    use blaze_own::{Vec, testing::TestHeap};
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    use blaze_own::{Alloc, AllocFailure, cap::Vec, testing::heap};
+
+    use super::{Blocked, Mode, WaitRow, lock, register, register_lock, snapshot, thread_mark};
+
+    fn sample(rows: &mut Vec<WaitRow>) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+        rows.clear();
+        snapshot(
+            rows.capacity(),
+            rows,
+            |out, count| with alloc = alloc {
+                out.try_reserve(count)?;
+                Ok(out.capacity())
+            },
+            |out, row| with alloc = alloc { out.push(row) },
+        )
+    }
 
     #[test]
     fn registration_owns_the_sample_and_survives_swap_removal() -> Result<(), AllocFailure> {
@@ -279,13 +314,15 @@ mod tests {
         };
         drop(first);
         let third = register(on, 3, 0, None, None, None);
-        let mut rows = Vec::new_in(TestHeap);
-        snapshot_into(&mut rows)?;
-        assert!(rows.iter().any(|r| r.on == on && r.span == 2 && r.holder == Some(mark)));
-        drop(second);
-        snapshot_into(&mut rows)?;
-        assert!(!rows.iter().any(|r| r.on == on && r.span == 2));
-        assert!(rows.iter().any(|r| r.on == on && r.span == 3));
+        with alloc = heap().alloc() {
+            let mut rows = Vec::new();
+            sample(&mut rows)?;
+            assert!(rows.iter().any(|r| r.on == on && r.span == 2 && r.holder == Some(mark)));
+            drop(second);
+            sample(&mut rows)?;
+            assert!(!rows.iter().any(|r| r.on == on && r.span == 2));
+            assert!(rows.iter().any(|r| r.on == on && r.span == 3));
+        }
         drop(third);
         Ok(())
     }
@@ -293,27 +330,29 @@ mod tests {
     #[test]
     fn live_stamps_follow_handoffs_and_forgotten_waits_retire_with_lock() -> Result<(), AllocFailure> {
         let on = lock("graph.live", Mode::Lock, 1);
-        let mut rows = Vec::new_in(TestHeap);
-        {
-            let meta = crate::Meta::new("graph.live", false);
-            meta.waiting.store(1, Ordering::SeqCst);
-            let row = WaitRow {
-                thread: 1, span: 0, since_ns: 0, deadline_ns: None, on, holder: None, site: None,
-            };
-            // Model an abandoned token. Only Meta::drop may retire this row.
-            let _abandoned = core::mem::ManuallyDrop::new(register_lock(&meta, row));
-            for mark in [2, 0, 3, 1] {
-                meta.graph.publish(&meta, mark);
-                snapshot_into(&mut rows)?;
-                let Some(found) = rows.iter().find(|r| r.on == on) else {
-                    panic!("live wait missing from snapshot");
+        with alloc = heap().alloc() {
+            let mut rows = Vec::new();
+            {
+                let meta = crate::Meta::new("graph.live", false);
+                meta.waiting.store(1, Ordering::SeqCst);
+                let row = WaitRow {
+                    thread: 1, span: 0, since_ns: 0, deadline_ns: None, on, holder: None, site: None,
                 };
-                let expected = mark != 0 && (mark != 1 || cfg!(target_thread_local));
-                assert_eq!(found.holder, expected.then_some(mark));
+                // Model an abandoned token. Only Meta::drop may retire this row.
+                let _abandoned = core::mem::ManuallyDrop::new(register_lock(&meta, row));
+                for mark in [2, 0, 3, 1] {
+                    meta.graph.publish(&meta, mark);
+                    sample(&mut rows)?;
+                    let Some(found) = rows.iter().find(|r| r.on == on) else {
+                        panic!("live wait missing from snapshot");
+                    };
+                    let expected = mark != 0 && (mark != 1 || cfg!(target_thread_local));
+                    assert_eq!(found.holder, expected.then_some(mark));
+                }
             }
+            sample(&mut rows)?;
+            assert!(!rows.iter().any(|r| r.on == on));
         }
-        snapshot_into(&mut rows)?;
-        assert!(!rows.iter().any(|r| r.on == on));
         Ok(())
     }
 }

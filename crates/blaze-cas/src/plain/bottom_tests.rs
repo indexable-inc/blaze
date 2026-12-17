@@ -25,6 +25,7 @@ use blaze_core::{
 };
 use blaze_ids::ContentId;
 use blaze_keyed::kind::{Namespace, Tag};
+use blaze_own::{Alloc, DropWith, Erased, cap, replace_linear};
 use blaze_sim::{Broken, Config, Tape, check, controls};
 
 use super::{
@@ -110,9 +111,11 @@ fn key(n: u32) -> Key {
     Key(ContentId::of("bottom test key", &n.to_le_bytes()))
 }
 
-fn value(n: u32) -> Vec<u8> {
+fn value(n: u32) -> cap::Vec<u8> using alloc: Alloc<'_> {
     let len = 1 + (blaze_int::idx(n) * 37) % 700;
-    (0..len).map(|i| blaze_int::idx(n).wrapping_mul(31).wrapping_add(i).to_le_bytes()[0]).collect()
+    let mut bytes = cap::Vec::with_capacity(len);
+    bytes.extend_from_iter((0..len).map(|i| blaze_int::idx(n).wrapping_mul(31).wrapping_add(i).to_le_bytes()[0]));
+    bytes
 }
 
 fn cfg(opens: u64) -> PlainConfig<System> {
@@ -150,19 +153,27 @@ struct Round {
 #[derive(Debug)]
 struct Plan {
     seed: u64,
-    rounds: Vec<Round>,
+    rounds: cap::Vec<Round>,
 }
 
-fn plan(tape: &Tape, cuts: bool) -> Plan {
+impl<'a> DropWith<Alloc<'a>> for Plan {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.rounds.drop_with(alloc);
+    }
+}
+
+fn plan(tape: &Tape, cuts: bool) -> Plan using alloc: Alloc<'_> {
     let seed = tape.next_u64("sim seed");
-    let rounds = (0..1 + tape.below(6, "rounds"))
-        .map(|_| Round {
+    let mut rounds = cap::Vec::with_capacity(6);
+    for _ in 0..1 + tape.below(6, "rounds") {
+        rounds.push(Round {
             puts: 1 + must_ok(u32::try_from(tape.below(5, "puts")), "put count fits in u32"),
             compact: tape.below(4, "compact") == 0,
             cut: (cuts && tape.below(3, "cut") == 0).then(|| tape.int_in(0..=200u32, "cut after")),
             crash: cuts && tape.coin("crash"),
-        })
-        .collect();
+        });
+    }
     Plan { seed, rounds }
 }
 
@@ -174,18 +185,22 @@ struct Ledger {
 }
 
 /// Every key the ledger knows, and one never put, read and judged.
-fn judge<R: Rig>(store: &mut Driven<R, System>, ledger: &Ledger) -> Result<(), Broken<Bottomed>> {
+fn judge<R: Rig>(store: &mut Driven<R, System>, ledger: &Ledger) -> Result<(), Broken<Bottomed>> using alloc: Alloc<'_> {
     for key_n in 0..=ledger.next {
         let found = store.get(&key(key_n)).map_err(|e| broke("a read", e))?;
-        let bytes = found.map(|found| store.got(found).bytes.to_vec());
+        let bytes = found.map(|found| store.got(found).bytes);
         let acked = ledger.acked.contains_key(&key_n);
         let maybe = ledger.maybe.contains_key(&key_n);
         match bytes {
             None if acked => return Err(Broken::Oracle(Bottomed::Lost { key: key_n })),
             None => {}
             Some(_) if !acked && !maybe => return Err(Broken::Oracle(Bottomed::NeverPut { key: key_n })),
-            Some(bytes) if bytes != value(key_n) => return Err(Broken::Oracle(Bottomed::Differs { key: key_n })),
-            Some(_) => {}
+            Some(bytes) => {
+                let expected = value(key_n);
+                if bytes != expected.as_slice() {
+                    return Err(Broken::Oracle(Bottomed::Differs { key: key_n }));
+                }
+            }
         }
     }
     Ok(())
@@ -213,16 +228,26 @@ fn crash<R: Rig>(open: Driven<R, System>, plant: BottomPlant, opens: &mut u64) -
     store(bottom, *opens)
 }
 
+struct Readback(cap::Vec<Option<cap::Vec<u8>>>);
+
+impl<'a> DropWith<Alloc<'a>> for Readback {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.0.drop_with_alloc_elems(alloc);
+    }
+}
+
 /// The programme on `R`: what each judging read saw, for the differential check.
-fn run<R: Rig>(plan: &Plan, plant: BottomPlant) -> Result<Vec<Option<Vec<u8>>>, Broken<Bottomed>> {
+fn run<R: Rig>(plan: &Plan, plant: BottomPlant) -> Result<Readback, Broken<Bottomed>> using alloc: Alloc<'_> {
     let sim = Sim::new(plan.seed, Faults::default());
     let mut opens = 1;
     let mut store = store(R::open(sim, plant)?, opens)?;
     let mut ledger = Ledger::default();
-    for round in &plan.rounds {
+    for round in plan.rounds.iter() {
         let first = ledger.next;
         for n in first..first + round.puts {
-            store.put(key(n), Namespace::LOCAL, TAG, &value(n)).map_err(|why| Broken::Oracle(Bottomed::Put { key: n, why }))?;
+            let bytes = value(n);
+            store.put(key(n), Namespace::LOCAL, TAG, &bytes).map_err(|why| Broken::Oracle(Bottomed::Put { key: n, why }))?;
             ledger.maybe.insert(n, ());
         }
         ledger.next = first + round.puts;
@@ -252,25 +277,38 @@ fn run<R: Rig>(plan: &Plan, plant: BottomPlant) -> Result<Vec<Option<Vec<u8>>>, 
         }
         judge(&mut store, &ledger)?;
     }
-    let mut seen = Vec::new();
+    let mut seen = Readback(cap::Vec::with_capacity(blaze_int::idx(ledger.next) + 1));
     for n in 0..=ledger.next {
         let found = store.get(&key(n)).map_err(|e| broke("a read", e))?;
-        seen.push(found.map(|found| store.got(found).bytes.to_vec()));
+        let bytes = match found {
+            Some(found) => Some(cap::Vec::from_slice(store.got(found).bytes)),
+            None => None,
+        };
+        seen.0.push(bytes);
     }
     Ok(seen)
+}
+
+fn crash_case<R: Rig>(tape: &Tape) -> Result<(), Broken<Bottomed>> {
+    let owner = Erased::new(System);
+    with (alloc = owner.handle()) {
+        let plan = plan(tape, true);
+        let _seen = run::<R>(&plan, BottomPlant::None)?;
+        Ok(())
+    }
 }
 
 blaze_sim::kind_test! {
     /// The crash simulation on today's bottom: the oracle holds.
     simulation fn the_store_over_folders_keeps_what_it_acknowledged() {
-        check(Config::cases(100), |tape: &Tape| run::<OverDir<Sim>>(&plan(tape, true), BottomPlant::None).map(|_| ()));
+        check(Config::cases(100), crash_case::<OverDir<Sim>>);
     }
 }
 
 blaze_sim::kind_test! {
     /// The same simulation and oracle on one device.
     simulation fn the_store_over_one_device_keeps_what_it_acknowledged() {
-        check(Config::cases(100), |tape: &Tape| run::<Block>(&plan(tape, true), BottomPlant::None).map(|_| ()));
+        check(Config::cases(100), crash_case::<Block>);
     }
 }
 
@@ -278,12 +316,22 @@ blaze_sim::kind_test! {
     /// With no power cut the two bottoms read the same records with the same bytes.
     simulation fn both_bottoms_read_the_same() {
         check(Config::cases(100), |tape: &Tape| {
-            let plan = plan(tape, false);
-            let folders = run::<OverDir<Sim>>(&plan, BottomPlant::None)?;
-            let device = run::<Block>(&plan, BottomPlant::None)?;
-            match folders.iter().zip(&device).position(|(a, b)| a != b) {
-                None => Ok(()),
-                Some(key) => Err(Broken::Harness(format!("key {key}: the folders read {:?}, the device {:?}", folders[key].as_ref().map(Vec::len), device[key].as_ref().map(Vec::len)))),
+            let owner = Erased::new(System);
+            with (alloc = owner.handle()) {
+                let plan = plan(tape, false);
+                let folders = run::<OverDir<Sim>>(&plan, BottomPlant::None)?;
+                let device = run::<Block>(&plan, BottomPlant::None)?;
+                if folders.0.len() != device.0.len() {
+                    return Err(Broken::<Bottomed>::Harness(format!("folders returned {} reads, device returned {}", folders.0.len(), device.0.len())));
+                }
+                for (key, (a, b)) in folders.0.iter().zip(device.0.iter()).enumerate() {
+                    if a.as_deref() != b.as_deref() {
+                        let left = a.as_ref().map(cap::Vec::len);
+                        let right = b.as_ref().map(cap::Vec::len);
+                        return Err(Broken::Harness(format!("key {key}: the folders read {left:?}, the device {right:?}")));
+                    }
+                }
+                Ok(())
             }
         });
     }
@@ -525,18 +573,21 @@ fn stepped(tape: &Tape, plant: BottomPlant) -> Result<(), Broken<Bottomed>> {
 /// coordinator's run, and each under its limit.
 #[test]
 fn the_simulated_limits_hold_what_the_cases_draw() {
+    let owner = Erased::new(System);
     let mut most = super::bottom::HighWater::default();
     for seed in 0..64u64 {
-        let rounds = (0..6).map(|n| Round { puts: 5, compact: n % 2 == 1, cut: None, crash: n % 3 == 2 }).collect();
-        let plan = Plan { seed, rounds };
-        let sim = Sim::new(plan.seed, Faults::default());
+        let rounds = (0..6).map(|n| Round { puts: 5, compact: n % 2 == 1, cut: None, crash: n % 3 == 2 });
+        let sim = Sim::new(seed, Faults::default());
         let mut opens = 1;
         let block = must_ok(<Block as Rig>::open(sim, BottomPlant::None), "the device opens");
         let mut store = must_ok(store(block, opens), "the store opens");
-        for (r, round) in plan.rounds.iter().enumerate() {
+        for (r, round) in rounds.enumerate() {
             for n in 0..round.puts {
                 let n = must_ok(u32::try_from(r), "round fits in u32") * 5 + n;
-                must_ok(store.put(key(n), Namespace::LOCAL, TAG, &value(n)), "a put");
+                with (alloc = owner.handle()) {
+                    let bytes = value(n);
+                    must_ok(store.put(key(n), Namespace::LOCAL, TAG, &bytes), "a put");
+                }
             }
             must_ok(store.commit_with(&[]), "a commit");
             if round.compact {
@@ -573,8 +624,20 @@ struct FlipProbe {
     tear_next_slot: bool,
     hold_next_sync: bool,
     held_sync: Option<Completion>,
-    slot_offsets: Vec<u64>,
-    synthetic: Vec<Completion>,
+    events: ProbeEvents,
+}
+
+struct ProbeEvents {
+    slot_offsets: cap::Vec<u64>,
+    synthetic: cap::Vec<Completion>,
+}
+
+impl Drop for ProbeEvents {
+    fn drop(&mut self) {
+        let owner = Erased::new(System);
+        replace_linear(&mut self.slot_offsets, cap::Vec::new()).drop_with(owner.handle());
+        replace_linear(&mut self.synthetic, cap::Vec::new()).drop_with(owner.handle());
+    }
 }
 
 impl FlipProbe {
@@ -586,14 +649,14 @@ impl FlipProbe {
             tear_next_slot: false,
             hold_next_sync: false,
             held_sync: None,
-            slot_offsets: Vec::new(),
-            synthetic: Vec::new(),
+            events: ProbeEvents { slot_offsets: cap::Vec::new(), synthetic: cap::Vec::new() },
         }
     }
 
     fn release_held_sync(&mut self) {
         if let Some(done) = self.held_sync.take() {
-            self.synthetic.push(done);
+            let owner = Erased::new(System);
+            with (alloc = owner.handle()) { self.events.synthetic.push(done); }
         }
     }
 }
@@ -601,17 +664,20 @@ impl FlipProbe {
 impl Driver for FlipProbe {
     fn submit(&mut self, effects: &mut Vec<Effect>) {
         let mut forward: Vec<Effect> = Vec::with_capacity(effects.len());
+        let owner = Erased::new(System);
         for effect in effects.drain(..) {
             if self.fail_next_sync {
                 if let Effect::Sync { tag, .. } = &effect {
                     self.fail_next_sync = false;
-                    self.synthetic.push(Completion { tag: *tag, done: Done::Failed(IoError("injected sync failure".to_string())) });
+                    with (alloc = owner.handle()) {
+                        self.events.synthetic.push(Completion { tag: *tag, done: Done::Failed(IoError("injected sync failure".to_string())) });
+                    }
                     continue;
                 }
             }
             if let Effect::WriteAt { file, at, mut bytes, tag } = effect {
                 if at < 2 * self.super_bytes {
-                    self.slot_offsets.push(at);
+                    with (alloc = owner.handle()) { self.events.slot_offsets.push(at); }
                     if self.tear_next_slot {
                         self.tear_next_slot = false;
                         // Corrupt the slot bytes to simulate a torn superblock write.
@@ -631,10 +697,10 @@ impl Driver for FlipProbe {
     }
 
     fn poll(&mut self, out: &mut Vec<Completion>, until: Deadline) -> usize {
-        let mut count = 0;
-        if !self.synthetic.is_empty() {
-            count += self.synthetic.len();
-            out.append(&mut self.synthetic);
+        let mut count = self.events.synthetic.len();
+        self.events.synthetic.reverse();
+        while let Some(item) = self.events.synthetic.pop() {
+            out.push(item);
         }
         let mut got: Vec<Completion> = Vec::new();
         self.sim.poll(&mut got, until);
@@ -651,7 +717,7 @@ impl Driver for FlipProbe {
     }
 
     fn in_flight(&self) -> usize {
-        self.sim.in_flight() + usize::from(self.held_sync.is_some()) + self.synthetic.len()
+        self.sim.in_flight() + usize::from(self.held_sync.is_some()) + self.events.synthetic.len()
     }
 
     fn now(&self) -> Duration {
@@ -746,7 +812,7 @@ fn failed_flip_never_overwrites_last_durable_superblock() {
     let d0 = drive_one(&mut bottom, Effect::Write { file: file_n(0), bytes: bytes_n(0, 128), tag: EffectTag(1) }, EffectTag(1));
     assert!(matches!(d0, Done::Written), "file 0 write: {d0:?}");
     assert_eq!(bottom.generation(), Generation(1));
-    assert_eq!(bottom.inner().slot_offsets, vec![u64::from(limits.super_bytes)]);
+    assert_eq!(bottom.inner().events.slot_offsets.as_slice(), &[u64::from(limits.super_bytes)]);
 
     // Flip 2 (generation 2) fails during SyncData; generation 1 remains the only durable slot.
     bottom.inner().fail_next_sync = true;
@@ -759,7 +825,7 @@ fn failed_flip_never_overwrites_last_durable_superblock() {
     bottom.inner().tear_next_slot = true;
     let d2 = drive_one(&mut bottom, Effect::Write { file: file_n(2), bytes: bytes_n(2, 128), tag: EffectTag(3) }, EffectTag(3));
     assert!(matches!(d2, Done::Written), "file 2 write with torn slot bytes: {d2:?}");
-    assert_eq!(bottom.inner().slot_offsets, vec![u64::from(limits.super_bytes), 0]);
+    assert_eq!(bottom.inner().events.slot_offsets.as_slice(), &[u64::from(limits.super_bytes), 0]);
 
     let mut sim = bottom.into_inner().sim;
     sim.crash();
@@ -780,7 +846,7 @@ fn failed_flip_never_overwrites_last_durable_superblock() {
     let d_ok = drive_one(&mut reopened, Effect::Write { file: file_n(2), bytes: bytes_n(2, 128), tag: EffectTag(6) }, EffectTag(6));
     assert!(matches!(d_ok, Done::Written));
     assert_eq!(reopened.generation(), Generation(3));
-    assert_eq!(reopened.inner().slot_offsets, vec![0]);
+    assert_eq!(reopened.inner().events.slot_offsets.as_slice(), &[0]);
 
     let mut sim = reopened.into_inner().sim;
     sim.crash();
@@ -792,8 +858,8 @@ fn failed_flip_never_overwrites_last_durable_superblock() {
     let d3 = drive_one(&mut after_odd_in_zero, Effect::Write { file: file_n(3), bytes: bytes_n(3, 128), tag: EffectTag(7) }, EffectTag(7));
     assert!(matches!(d3, Done::Written));
     assert_eq!(
-        after_odd_in_zero.inner().slot_offsets,
-        vec![u64::from(limits.super_bytes)],
+        after_odd_in_zero.inner().events.slot_offsets.as_slice(),
+        &[u64::from(limits.super_bytes)],
         "generation 4 after reopening generation 3 from slot 0 must write to slot 1"
     );
 }

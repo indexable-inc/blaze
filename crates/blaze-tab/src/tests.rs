@@ -6,7 +6,7 @@
 use core::alloc::Allocator;
 
 use blaze_data::{Cursor, FromValue, Int, Map, ShapeError, ToValue, Value};
-use blaze_own::{Alloc, DropWith, Int as _, LinearGuard, String, Vec, cap};
+use blaze_own::{Alloc, DropWith, Int as _, String, Vec, cap};
 
 use crate::{
     Duplicates, Expected, FromTabError, KeyOrder, Limits, ReadError, Style, TableMode, What, WriteError, WriteOptions,
@@ -48,13 +48,12 @@ fn refuse(bytes: &[u8]) -> ReadError<Alloc<'static>> {
 
 fn round_trip(v: &V) -> String<Alloc<'static>> {
     let text = ok(write(v, heap()));
-    let alloc = heap();
-    let mut appended = LinearGuard::new(cap::String::new(), move |text| text.drop_with(alloc));
-    with alloc = alloc {
+    with alloc = heap() {
+        let mut appended = cap::String::new();
         appended.push_str("prefix:");
         ok(crate::write_into(v, &mut appended, WriteOptions::COMPACT));
+        assert_eq!(appended.as_str().strip_prefix("prefix:"), Some(text.as_str()));
     };
-    assert_eq!(appended.as_str().strip_prefix("prefix:"), Some(text.as_str()));
     let back = ok(read(text.as_bytes(), Limits::SHIPPED, heap()));
     assert_eq!(&back, v, "compact round-trip mismatch; text:\n{}", text.as_str());
 
@@ -67,11 +66,6 @@ fn round_trip(v: &V) -> String<Alloc<'static>> {
 #[test]
 fn lossless_round_trip_all_value_variants() {
     let a = heap();
-    let mut all_bytes = Vec::with_capacity_in(256, a);
-    for b in 0u8..=255u8 {
-        all_bytes.push(b);
-    }
-
     let mut root = Map::new_in(a);
     root.insert(String::from_str_in("null_val", a), V::Null);
     root.insert(String::from_str_in("bool_t", a), V::Bool(true));
@@ -90,7 +84,7 @@ fn lossless_round_trip_all_value_variants() {
     root.insert(String::from_str_in("float_max", a), V::Float(f64::MAX));
     root.insert(String::from_str_in("float_min", a), V::Float(f64::MIN));
     root.insert(String::from_str_in("bytes_empty", a), V::Bytes(Vec::new_in(a)));
-    root.insert(String::from_str_in("bytes_all", a), V::Bytes(all_bytes));
+    root.insert(String::from_str_in("bytes_all", a), V::Bytes(Vec::from_iter_in(0u8..=255, a)));
     root.insert(String::from_str_in("text_bare", a), V::Text(String::from_str_in("src/main.rs", a)));
     root.insert(String::from_str_in("text_url", a), V::Text(String::from_str_in("http://localhost:8080/v1", a)));
     root.insert(String::from_str_in("text_empty", a), V::Text(String::from_str_in("", a)));
@@ -107,7 +101,7 @@ fn lossless_round_trip_all_value_variants() {
     root.insert(String::from_str_in("key:with:colon", a), V::Int(Int::from_u64(7)));
     root.insert(String::from_str_in("null", a), V::Text(String::from_str_in("key_named_null", a)));
     root.insert(String::from_str_in("_", a), V::Text(String::from_str_in("key_named_underscore", a)));
-    root.insert(String::from_str_in("empty_list", a), V::List(Vec::new_in(a)));
+    root.insert(String::from_str_in("empty_list", a), V::empty_array(a));
     root.insert(String::from_str_in("empty_map", a), V::Map(Map::new_in(a)));
     root.insert(
         String::from_str_in("mixed_list", a),
@@ -405,11 +399,26 @@ impl<A: Allocator + Clone> ToValue<A> for Diagnostic<A> {
     }
 }
 
+#[blaze::linear]
+struct Diagnostics<'a>(cap::Vec<Diagnostic<Alloc<'a>>>);
+
+impl<'a> FromValue<Alloc<'a>> for Diagnostics<'a> {
+    fn from_value(c: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
+        with alloc = *c.alloc() {
+            let mut rows = cap::Vec::new();
+            for index in 0..c.list()?.len() {
+                rows.push(c.index(index)?.get::<Diagnostic<Alloc<'a>>>()?);
+            }
+            Ok(Self(rows))
+        }
+    }
+}
+
 #[test]
 fn typed_api_round_trip_and_strict_errors() {
     let a = heap();
-    let mut list = LinearGuard::new(cap::Vec::new(), move |list| list.drop_with_fn(&a, drop));
     with alloc = a {
+        let mut list = cap::Vec::new();
         list.push(Diagnostic {
             kind: String::from_str_in("error", a),
             file: String::from_str_in("src/lib.rs", a),
@@ -428,32 +437,27 @@ fn typed_api_round_trip_and_strict_errors() {
             code: None,
             suggestion: Some(String::from_str_in("prefix with `_`", a)),
         });
-    };
 
-    let compact = ok(write_typed(list.as_slice(), a));
-    let pretty = LinearGuard::new(
-        with alloc = a { ok(write_typed_pretty(list.as_slice())) },
-        move |text| text.drop_with(a),
-    );
-    assert!(compact.as_str().starts_with("[["));
-    assert!(pretty.as_str().contains('\n'));
-    let shallow = WriteOptions { most_depth: 1, ..WriteOptions::COMPACT };
-    let depth_result = with alloc = a { crate::write_typed_with(list.as_slice(), shallow) };
-    match depth_result {
-        Err(err) => assert_eq!(err.what, WriteWhat::TooDeep { most: 1 }),
-        Ok(text) => {
-            text.drop_with(a);
-            panic!("typed writer exceeded the depth limit");
+        let compact = ok(write_typed(list.as_slice(), a));
+        let pretty = ok(write_typed_pretty(list.as_slice()));
+        assert!(compact.as_str().starts_with("[["));
+        assert!(pretty.as_str().contains('\n'));
+        let shallow = WriteOptions { most_depth: 1, ..WriteOptions::COMPACT };
+        match crate::write_typed_with(list.as_slice(), shallow) {
+            Err(err) => assert_eq!(err.what, WriteWhat::TooDeep { most: 1 }),
+            Ok(text) => {
+                text.drop_with(a);
+                panic!("typed writer exceeded the depth limit");
+            }
         }
-    }
 
-    let back: Vec<Diagnostic<Alloc<'static>>, Alloc<'static>> =
-        ok(read_typed(compact.as_bytes(), Limits::SHIPPED, a));
-    assert_eq!(back.len(), 2);
-    assert_eq!(back[0].code.as_ref().map(String::as_str), Some("E0308"));
-    assert!(back[0].suggestion.is_none());
-    assert!(back[1].code.is_none());
-    assert_eq!(back[1].suggestion.as_ref().map(String::as_str), Some("prefix with `_`"));
+        let Diagnostics(back) = ok(read_typed(compact.as_bytes(), Limits::SHIPPED, a));
+        let [error, warning] = back.as_slice() else { panic!("expected two diagnostics") };
+        assert_eq!(error.code.as_ref().map(String::as_str), Some("E0308"));
+        assert!(error.suggestion.is_none());
+        assert!(warning.code.is_none());
+        assert_eq!(warning.suggestion.as_ref().map(String::as_str), Some("prefix with `_`"));
+    };
 
     // Unknown field is strictly refused with ShapeError.
     let bad_field = read_typed::<Diagnostic<Alloc<'static>>>(
@@ -666,8 +670,7 @@ fn benchmark_50_ci_diagnostics_at_least_40_percent_smaller_than_compact_json() {
     let codes = ["E0308", "E0499", "E0277", "E0004"];
     let suggestions = ["use try_from", "prefix with _", "add missing arm"];
 
-    let mut rows = Vec::with_capacity_in(50, a);
-    for i in 0usize..50 {
+    let rows = (0usize..50).map(|i| {
         let mut row = Map::new_in(a);
         let severity = if i % 4 == 0 { "warning" } else { "error" };
         row.insert(String::from_str_in("severity", a), V::Text(String::from_str_in(severity, a)));
@@ -687,10 +690,10 @@ fn benchmark_50_ci_diagnostics_at_least_40_percent_smaller_than_compact_json() {
                 V::Text(String::from_str_in(suggestions[i % suggestions.len()], a)),
             );
         }
-        rows.push(V::Map(row));
-    }
+        V::Map(row)
+    });
 
-    let doc = V::List(rows);
+    let doc = V::array_from(rows, a);
     let json_text = ok(blaze_json::to_string_in(&doc, blaze_json::WriteOptions::COMPACT, a));
     let tab_text = ok(write(&doc, a));
 
@@ -718,7 +721,7 @@ fn edge_cases_empty_table_quoted_headers_and_smallest_limits() {
     assert_eq!(refuse(b"# only a comment\n   ").what, What::End { expected: Expected::Value });
 
     // Zero-row table parses as an empty list.
-    assert_eq!(parse("[[a b];]"), V::List(Vec::new_in(a)));
+    assert_eq!(parse("[[a b];]"), V::empty_array(a));
 
     // Quoted column names (spaces, colons, reserved words) round-trip in tables.
     let v = V::array_from(
@@ -812,17 +815,16 @@ fn expanded_keys_have_one_budget_across_tables_and_skip_absences() {
 fn long_repeated_columns_stay_readable_after_writing() {
     assert_eq!(Limits::copied_key_budget(8192), 131_072);
     assert_eq!(Limits::copied_key_budget(usize::MAX), 256 << 20);
-    let mut rows = Vec::new_in(heap());
-    for _ in 0..257 {
+    let rows = (0..257).map(|_| {
         let mut key = String::new_in(heap());
         for _ in 0..256 {
             key.push('a');
         }
         let mut map = Map::new_in(heap());
         map.insert(key, V::Null);
-        rows.push(V::Map(map));
-    }
-    let mut first = V::List(rows);
+        V::Map(map)
+    });
+    let mut first = V::array_from(rows, heap());
     let text = round_trip(&first);
     assert!(text.as_str().starts_with("[{"));
 
@@ -831,10 +833,7 @@ fn long_repeated_columns_stay_readable_after_writing() {
         panic!("expected a list");
     };
     let second = list.split_off(128);
-    let mut siblings = Vec::new_in(heap());
-    siblings.push(first);
-    siblings.push(V::List(second));
-    let text = round_trip(&V::List(siblings));
+    let text = round_trip(&V::array_from([first, V::List(second)], heap()));
     assert!(text.as_str().starts_with("[[["));
     assert!(text.as_str().contains("]] [{"));
 }
@@ -913,9 +912,7 @@ fn oversized_headers_are_refused_and_wide_maps_stay_maps() {
     assert_eq!(error.what, What::TooMany { kind: "table columns", most: Limits::MOST_COLUMNS });
 
     row.insert(String::from_str_in("extra", a), V::Null);
-    let mut rows = Vec::new_in(a);
-    rows.push(V::Map(row));
-    let value = V::List(rows);
+    let value = V::array_from([V::Map(row)], a);
     let text = ok(write(&value, a));
     assert!(text.as_str().starts_with("[{"));
     assert_eq!(parse(text.as_str()), value);

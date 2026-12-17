@@ -1042,13 +1042,11 @@ enum CollectTo {
     Unified,
 }
 
-/// The head of a collected answer: its url, status and headers.
-type Head = (String<SharedAlloc<'static>>, u16, Vec<(String<SharedAlloc<'static>>, String<SharedAlloc<'static>>), SharedAlloc<'static>>);
-
 /// What an asker of a [`Handle`] gets its request's events by.
 enum Asker {
     Events(Sender<Event<'static>>),
-    Collect { key: u64, to: CollectTo, head: Option<Head>, body: Vec<u8, SharedAlloc<'static>> },
+    /// Collect directly in the outgoing answer once its head arrives.
+    Collect { key: u64, to: CollectTo, response: Option<Fetched<'static>> },
 }
 
 /// What a [`Handle`]'s askers post to its thread.
@@ -1079,8 +1077,6 @@ struct Shared {
 struct Owner {
     shared: Arc<Shared, SharedAlloc<'static>>,
     ids: AtomicU64,
-    /// The client's: what the handle makes for an asker (a collected body) is in it.
-    alloc: SharedAlloc<'static>,
 }
 
 impl Drop for Owner {
@@ -1147,7 +1143,7 @@ impl Handle {
             Ok(None) => return Err(SpawnError::Ended),
             Err(unanswered) => return Err(SpawnError::TimedOut(unanswered)),
         };
-        let owner = Owner { shared, ids: AtomicU64::new(0), alloc };
+        let owner = Owner { shared, ids: AtomicU64::new(0) };
         Ok(Handle { owner: Arc::new_in(owner, alloc) })
     }
 
@@ -1177,7 +1173,7 @@ impl Handle {
     /// Whole-response collection accepts at most 1 GiB, or the request's smaller limit.
     pub fn fetch(&self, request: Request<'static>, within: Duration, key: u64, to: &Sender<(u64, Fetched<'static>)>) {
         let id = self.id();
-        let asker = Asker::Collect { key, to: CollectTo::Direct(to.clone()), head: None, body: Vec::new_in(self.owner.alloc) };
+        let asker = Asker::Collect { key, to: CollectTo::Direct(to.clone()), response: None };
         self.owner.shared.inbox.post(Message::Ask { id, request, within: Some(within), asker });
     }
 
@@ -1458,7 +1454,7 @@ fn serve_with_peer(driver: &mut impl Driver, mut core: Loop<'static>, mut peer: 
                 Message::AskPeer { id, key, peer: is_peer, mut request, within } => {
                     request.most = request.most.min(COLLECT_LIMIT);
                     let until = Some(driver.now().saturating_add(within));
-                    askers.insert(id, Asker::Collect { key, to: CollectTo::Unified, head: None, body: Vec::new_in(alloc) });
+                    askers.insert(id, Asker::Collect { key, to: CollectTo::Unified, response: None });
                     if let Some(ps) = peer.as_mut() {
                         ps.key_to_req.insert(key, (is_peer, id));
                         if is_peer {
@@ -1588,7 +1584,8 @@ fn tell(
     key_to_req: Option<&mut BTreeMap<u64, (bool, RequestId), SharedAlloc<'static>>>,
     told: Told<'static>,
 ) {
-    let alloc = core.alloc;
+    // Both loops collect in the handle's allocator, including LAN peer answers.
+    let alloc = *askers.allocator();
     let id = match &told {
         Told::Event(event) => event.request(),
         Told::TimedOut(id) => *id,
@@ -1608,31 +1605,36 @@ fn tell(
         // An asker that went away has posted its cancel, which the loop reads next.
         (Asker::Events(events), Told::Event(event)) => mailbox::deliver(events, event),
         (Asker::Events(_), Told::TimedOut(_) | Told::Woke(_)) => {}
-        (Asker::Collect { key, to, head, body }, told) => {
+        (Asker::Collect { key, to, response }, told) => {
             let fetched = match told {
                 Told::Event(Event::Head { url, status, headers, .. }) => {
-                    *head = Some((url, status, headers));
+                    *response = Some(Fetched::Answered { url, status, headers, body: Vec::new_in(alloc) });
                     None
                 }
-                Told::Event(Event::Body { bytes, .. }) => {
-                    let len = bytes.len();
-                    let fits = body.len().checked_add(len).is_some_and(|n| u64::try_from(n).is_ok_and(|n| n <= COLLECT_LIMIT));
-                    if fits && body.try_extend_from_slice(&bytes).is_ok() {
-                        core.consumed(id, len);
-                        None
-                    } else {
+                Told::Event(Event::Body { bytes, .. }) => match response.as_mut() {
+                    Some(Fetched::Answered { url, body, .. }) => {
+                        let len = bytes.len();
+                        let fits = body.len().checked_add(len)
+                            .is_some_and(|n| u64::try_from(n).is_ok_and(|n| n <= COLLECT_LIMIT));
+                        if fits && body.try_extend_from_slice(&bytes).is_ok() {
+                            core.consumed(id, len);
+                            None
+                        } else {
+                            core.cancel(id);
+                            ends = true;
+                            let url = mem::replace(url, String::new_in(alloc));
+                            Some(Fetched::Failed(core.driver_error(url, "HTTP response collection exceeded available space")))
+                        }
+                    }
+                    None | Some(Fetched::Failed(_) | Fetched::TimedOut) => {
                         core.cancel(id);
                         ends = true;
-                        let url = head.take().map_or_else(|| core.text(""), |(url, ..)| url);
-                        Some(Fetched::Failed(core.driver_error(url, "HTTP response collection exceeded available space")))
+                        Some(Fetched::Failed(core.driver_error(core.text(""), "HTTP response body arrived before its head")))
                     }
-                }
-                Told::Event(Event::Done { .. }) => match head.take() {
-                    Some((url, status, headers)) => {
-                        Some(Fetched::Answered { url, status, headers, body: mem::replace(body, Vec::new_in(alloc)) })
-                    }
-                    None => Some(Fetched::Failed(core.driver_error(core.text(""), "HTTP response ended without a head"))),
                 },
+                Told::Event(Event::Done { .. }) => response.take().or_else(|| {
+                    Some(Fetched::Failed(core.driver_error(core.text(""), "HTTP response ended without a head")))
+                }),
                 Told::Event(Event::Failed { error, .. }) => Some(Fetched::Failed(error)),
                 Told::TimedOut(_) => Some(Fetched::TimedOut),
                 Told::Woke(_) => None,

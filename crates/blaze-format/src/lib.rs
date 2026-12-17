@@ -32,8 +32,9 @@ pub mod wire_codec;
 pub mod zero_copy;
 
 use core::alloc::Allocator;
-use core::mem::offset_of;
+use core::mem::size_of;
 
+use blaze_format_core::declared::{Fields, Reflected, assert_declared};
 use blaze_format_core::derive_record::usize_to_u64;
 use blaze_ids::ContentId;
 use blaze_own::{Erased, cap};
@@ -52,14 +53,39 @@ pub use blaze_format_core::{
 #[cfg(feature = "std")]
 pub use blaze_format_core::Aligned;
 
-record! {
-    /// A [`Spans`] buffer's root.
-    #[derive(Clone, Copy)]
-    pub struct SpansRoot: 1 {
-        anchor: ContentId,
-        spans: Slice<RelSpan>,
-    }
+/// A [`Spans`] buffer's root.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct SpansRoot {
+    anchor: ContentId,
+    spans: Slice<RelSpan>,
 }
+
+impl SpansRoot {
+    const ANCHOR: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("anchor");
+    const SPANS: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("spans");
+}
+
+const _: () = assert!(
+    size_of::<SpansRoot>() == size_of::<ContentId>() + size_of::<Slice<RelSpan>>(),
+    "SpansRoot has padding: order its fields by alignment",
+);
+
+impl declared::Declared for SpansRoot {
+    const SCHEMA: SchemaHash = schema_of(&[
+        Part::Str("SpansRoot"),
+        Part::U64(1),
+        Part::Str("anchor"),
+        Part::U64(usize_to_u64(Self::ANCHOR)),
+        Part::Schema(<ContentId as Record>::SCHEMA),
+        Part::Str("spans"),
+        Part::U64(usize_to_u64(Self::SPANS)),
+        Part::Schema(<Slice<RelSpan> as Record>::SCHEMA),
+    ]);
+    type Layout = Fields<(ContentId, (Slice<RelSpan>, ()))>;
+}
+
+const _: () = assert_declared::<SpansRoot>();
 
 /// Why a span could not be appended to its anchor's table.
 #[derive(Debug)]
@@ -168,7 +194,7 @@ impl<A: Allocator + Send + Sync + 'static> Persist for Spans<A> {
     fn write<P: WriterIn>(&self, out: &mut Writer<P>) -> u64 {
         let spans = out.push_slice(self.as_slice());
         let at = out.next::<SpansRoot>();
-        let field = at + usize_to_u64(offset_of!(SpansRoot, spans));
+        let field = at + usize_to_u64(SpansRoot::SPANS);
         let root = SpansRoot {
             anchor: self.anchor,
             spans: Slice::between(field, spans, self.spans.len()),
@@ -187,6 +213,9 @@ impl<A: Allocator + Send + Sync + 'static> Persist for Spans<A> {
 mod own_tests;
 #[cfg(test)]
 mod placed_tests;
+#[cfg(test)]
+#[path = "../../blaze-format-core/src/test_writer.rs"]
+mod test_writer;
 #[cfg(test)]
 mod tests;
 

@@ -11,7 +11,7 @@
 
 use blaze_ids::{ContentId, Hasher, git_oid::Oid};
 use blaze_manifest::lock::{Checksum, Lock, LockId, LockSource};
-use blaze_own::{Alloc, BTreeMap, BTreeSet, Brand, BrandedAlloc, DropWith, Int as _, LinearGuard, String, Vec, cap};
+use blaze_own::{Alloc, BTreeMap, BTreeSet, Brand, BrandedAlloc, DropWith, Int as _, String, Vec, cap};
 use blaze_text::{Put, PutDisplay as _, Show, Writes as _};
 
 /// The record key's domain of a registry crate's files. A change to the record's form
@@ -177,8 +177,6 @@ pub fn plan_with_registries<'l, 'a, 'id>(
         url.strip_prefix("sparse+").unwrap_or(url).trim_end_matches('/')
     }
     let mut units = Vec::new_in(alloc);
-    let registry_alloc = *reg_alloc.alloc();
-    let mut unit_registries = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(registry_alloc));
     let mut skipped = Vec::new_in(alloc);
     let mut paths = 0u32;
     // Index inputs once. Unit order and the repository chosen for a shared commit
@@ -188,68 +186,73 @@ pub fn plan_with_registries<'l, 'a, 'id>(
     for allowed in allowed_sparse_registries {
         registries.insert(normalize(allowed));
     }
-    for (at, package) in lock.packages.iter().enumerate() {
-        let name = package.name.as_str();
-        let line = package.line;
-        match &package.source {
-            LockSource::Path => paths = paths.saturating_add(1),
-            LockSource::Registry { url, sparse } => {
-                let registry_url = if package.source.is_crates_io() {
-                    None
-                } else if *sparse && registries.contains(normalize(url.as_str())) {
-                    Some(url.as_str())
-                } else {
-                    skipped.push(Skip::OtherRegistry { name, index: url.as_str() });
-                    continue;
-                };
-                let hex = match &package.checksum {
-                    Checksum::Sha256(hex) => hex.as_str(),
-                    Checksum::Absent => {
-                        skipped.push(Skip::NoChecksum { name });
+    // Version strings belong to the plan even when the registry storage is separate.
+    let plan_alloc = alloc;
+    with alloc = *reg_alloc.alloc() {
+        let mut unit_registries = cap::Vec::new();
+        for (at, package) in lock.packages.iter().enumerate() {
+            let name = package.name.as_str();
+            let line = package.line;
+            match &package.source {
+                LockSource::Path => paths = paths.saturating_add(1),
+                LockSource::Registry { url, sparse } => {
+                    let registry_url = if package.source.is_crates_io() {
+                        None
+                    } else if *sparse && registries.contains(normalize(url.as_str())) {
+                        Some(url.as_str())
+                    } else {
+                        skipped.push(Skip::OtherRegistry { name, index: url.as_str() });
+                        continue;
+                    };
+                    let hex = match &package.checksum {
+                        Checksum::Sha256(hex) => hex.as_str(),
+                        Checksum::Absent => {
+                            skipped.push(Skip::NoChecksum { name });
+                            continue;
+                        }
+                    };
+                    if !crate_name(name) {
+                        return Err(PlanRefused::Name { line, name });
+                    }
+                    let mut version = String::new_in(plan_alloc);
+                    version.put_display(&package.version);
+                    if !version_text(&version) {
+                        return Err(PlanRefused::Version { line, name });
+                    }
+                    let sha256 = hex32(hex.as_bytes()).ok_or(PlanRefused::Checksum { line, name })?;
+                    let index = u32::try_from(at).map_err(|cause| PlanRefused::PackageIndex { line, name, cause })?;
+                    units.push(Unit::Crate { package: LockId(index), name, version, sha256 });
+                    unit_registries.push(registry_url);
+                }
+                LockSource::Git { url, commit, .. } => {
+                    let repo = url.as_str();
+                    if !repo.starts_with("https://") {
+                        skipped.push(Skip::GitNotHttps { name, repo });
                         continue;
                     }
-                };
-                if !crate_name(name) {
-                    return Err(PlanRefused::Name { line, name });
-                }
-                let mut version = String::new_in(alloc);
-                version.put_display(&package.version);
-                if !version_text(&version) {
-                    return Err(PlanRefused::Version { line, name });
-                }
-                let sha256 = hex32(hex.as_bytes()).ok_or(PlanRefused::Checksum { line, name })?;
-                let index = u32::try_from(at).map_err(|cause| PlanRefused::PackageIndex { line, name, cause })?;
-                units.push(Unit::Crate { package: LockId(index), name, version, sha256 });
-                with alloc = registry_alloc { unit_registries.push(registry_url); }
-            }
-            LockSource::Git { url, commit, .. } => {
-                let repo = url.as_str();
-                if !repo.starts_with("https://") {
-                    skipped.push(Skip::GitNotHttps { name, repo });
-                    continue;
-                }
-                if !repo_url(repo) {
-                    return Err(PlanRefused::Repo { line, name });
-                }
-                let commit = commit_id(commit.as_str()).ok_or(PlanRefused::Commit { line, name })?;
-                let index = *git_units.get_or_insert_with(&commit, |key| (*key, units.len()));
-                if index == units.len() {
-                    units.push(Unit::Git { repo, commit, packages: 1 });
-                    with alloc = registry_alloc { unit_registries.push(None); }
-                } else {
-                    let Some(Unit::Git { packages, .. }) = units.get_mut(index) else {
-                        return Err(PlanRefused::Commit { line, name });
-                    };
-                    *packages = packages.saturating_add(1);
+                    if !repo_url(repo) {
+                        return Err(PlanRefused::Repo { line, name });
+                    }
+                    let commit = commit_id(commit.as_str()).ok_or(PlanRefused::Commit { line, name })?;
+                    let index = *git_units.get_or_insert_with(&commit, |key| (*key, units.len()));
+                    if index == units.len() {
+                        units.push(Unit::Git { repo, commit, packages: 1 });
+                        unit_registries.push(None);
+                    } else {
+                        let Some(Unit::Git { packages, .. }) = units.get_mut(index) else {
+                            return Err(PlanRefused::Commit { line, name });
+                        };
+                        *packages = packages.saturating_add(1);
+                    }
                 }
             }
         }
+        Ok(PlannedWithRegistries {
+            plan: Plan { units, skipped, packages: lock.packages.len().saturate::<u32>(), paths },
+            unit_registries,
+            _registry_brand: reg_alloc.brand(),
+        })
     }
-    Ok(PlannedWithRegistries {
-        plan: Plan { units, skipped, packages: lock.packages.len().saturate::<u32>(), paths },
-        unit_registries: LinearGuard::dismiss(unit_registries),
-        _registry_brand: reg_alloc.brand(),
-    })
 }
 
 fn crate_name(name: &str) -> bool {

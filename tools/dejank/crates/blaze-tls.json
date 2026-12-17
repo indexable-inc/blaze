@@ -1,13 +1,24 @@
 {
   "crate": "blaze-tls",
   "status": "clean",
-  "lane": "H531",
+  "lane": "H555",
   "wave": 4,
   "last_pr": 4173,
   "zero_as_cast": true,
   "blaze_edition_as_cast_ready": true,
   "edition_2026_11_ready": true,
   "fixed": [
+    {
+      "pr": null,
+      "lane": "H555",
+      "severity": "P2",
+      "summary": "Audit TLS vector ownership and imports.",
+      "mechanism": "TLS uses standard alloc vectors in tests and has no allocator-parameterized blaze_own vectors or LinearGuard uses. No source changes were needed.",
+      "files": [
+        "crates/blaze-tls/src/tests.rs",
+        "crates/blaze-tls/src/fuzz_tests.rs"
+      ]
+    },
     {
       "lane": "H531",
       "severity": "P2",
@@ -193,6 +204,7 @@
     "notes": "Self-contained #![no_std] #![forbid(unsafe_code)] sans-IO TLS 1.3, QUIC key schedule, and X.509 engine over blaze-pqc, blaze-ed25519, and blaze-sha256; clean after H46 (#3912), H78 (#3936), H79 (#3957), H123 (#3982), and H189 (#4057). H365 found no production allocator-owning vectors or macro_rules definitions."
   },
   "conclusions": [
+    "H555 static review only. No allocator-vector migration or guard removal was needed. Wildcard arms match wire values and slices.",
     "H531 static audit on 64-bit targets: RootCertStore goes from 24,848 to 24,608 bytes, AlpnList from 144 to 132 and SeenExtensions from 136 to 130. Public signatures and wire formats are unchanged. No builds or tests ran.",
     "H433 static audit only. No local builds or tests ran. PR #4266 changed no TLS source. HTTP/3 ticket encoding and decoding and QUIC packet sealing match the TLS Option and Result contracts.",
     "H433 follows blaze-c in #4258 with test-only extern crate alloc. Nested certificate chains, key shares and a 40,000-byte multi-record echo fixture retain heap storage without increasing stack use or adding a manifest dependency. Production stays allocation-free.",

@@ -91,8 +91,8 @@ pub const STATES: [State; 7] = [
 /// The state after `step`, or None when the table has no such edge (the connection decides
 /// which error that is, by the prose above).
 pub const fn next(state: State, step: Step) -> Option<State> {
-    use State::*;
-    use Step::*;
+    use State::{Closed, HalfClosedLocal, HalfClosedRemote, Idle, Open, ReservedLocal, ReservedRemote};
+    use Step::{RecvEnd, RecvHeaders, RecvPushPromise, RecvReset, SendEnd, SendHeaders, SendPushPromise, SendReset};
     Some(match (state, step) {
         (Idle, SendHeaders | RecvHeaders) => Open,
         (Idle, SendPushPromise) => ReservedLocal,

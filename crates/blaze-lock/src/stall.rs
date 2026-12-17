@@ -16,7 +16,7 @@
 use core::{alloc::Allocator, cell::Cell, fmt};
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::{AllocFailure, DropWith, Erased, LinearGuard, Vec, cap::Vec as CapVec};
+use blaze_own::{AllocFailure, Erased, Vec, cap};
 
 use super::Mode;
 
@@ -206,13 +206,6 @@ pub fn analyze_in<A: Allocator + Clone>(
     let mut by_thread: Map<u64, Option<(Cell<Visit<'_>>, &WaitRow)>, FixedState, A> =
         Map::try_new(MapOpts { hasher: FixedState, alloc: alloc.clone(), capacity: Some(n) })
             .map_err(refused)?;
-    let scratch = Erased::new(&alloc);
-    let mut path = LinearGuard::new(
-        with alloc = scratch.handle() {
-            CapVec::<&(Cell<Visit<'_>>, &WaitRow)>::try_with_capacity(n)
-        }.map_err(refused)?,
-        |v| v.drop_with(scratch.handle()),
-    );
     for row in waits {
         match by_thread.get_mut(&row.thread) {
             Some(slot) => *slot = None,
@@ -223,51 +216,57 @@ pub fn analyze_in<A: Allocator + Clone>(
         }
     }
     let old = |row: &WaitRow| now_ns.saturating_sub(row.since_ns) >= threshold_ns;
-    for row in waits {
-        let Some(Some(seed)) = by_thread.get(&row.thread) else {
-            continue;
-        };
-        path.clear();
-        let mut current = seed;
-        let direct = loop {
-            match current.0.get() {
-                Visit::Finished(direct) => break direct,
-                Visit::Walking(start) => {
-                    // Only this walk has Walking entries. Each recorded the length
-                    // immediately before pushing its row, and the path only grows.
-                    let members = path.as_slice().iter().skip(start).map(|entry| entry.1);
-                    if members.clone().all(|member| member.deadline_ns.is_none())
-                        && members.clone().any(old)
-                    {
-                        let mut cycle: Vec<WaitRow, A> =
-                            Vec::try_with_capacity_in(members.len(), alloc.clone())
-                                .map_err(refused)?;
-                        let mut least = 0;
-                        let mut least_thread = u64::MAX;
-                        for (index, member) in members.enumerate() {
-                            cycle.push(*member);
-                            if member.thread < least_thread {
-                                least_thread = member.thread;
-                                least = index;
+    let output = alloc;
+    let scratch = Erased::new(&output);
+    with alloc = scratch.handle() {
+        let mut path = cap::Vec::<&(Cell<Visit<'_>>, &WaitRow)>::try_with_capacity(n)
+            .map_err(refused)?;
+        for row in waits {
+            let Some(Some(seed)) = by_thread.get(&row.thread) else {
+                continue;
+            };
+            path.clear();
+            let mut current = seed;
+            let direct = loop {
+                match current.0.get() {
+                    Visit::Finished(direct) => break direct,
+                    Visit::Walking(start) => {
+                        // Only this walk has Walking entries. Each recorded the length
+                        // immediately before pushing its row, and the path only grows.
+                        let members = path.as_slice().iter().skip(start).map(|entry| entry.1);
+                        if members.clone().all(|member| member.deadline_ns.is_none())
+                            && members.clone().any(old)
+                        {
+                            let mut cycle: Vec<WaitRow, A> =
+                                Vec::try_with_capacity_in(members.len(), output.clone())
+                                    .map_err(refused)?;
+                            let mut least = 0;
+                            let mut least_thread = u64::MAX;
+                            for (index, member) in members.enumerate() {
+                                cycle.push(*member);
+                                if member.thread < least_thread {
+                                    least_thread = member.thread;
+                                    least = index;
+                                }
                             }
+                            cycle.rotate_left(least);
+                            stalls.push(Stall::Deadlock { cycle });
                         }
-                        cycle.rotate_left(least);
-                        stalls.push(Stall::Deadlock { cycle });
+                        break None;
                     }
-                    break None;
-                }
-                Visit::Fresh(holder) => {
-                    current.0.set(Visit::Walking(path.len()));
-                    with alloc = scratch.handle() { path.try_push(current) }.map_err(|err| refused(err.why))?;
-                    match by_thread.get(&holder) {
-                        Some(Some(next)) if next.1.holder.is_some() => current = next,
-                        Some(_) | None => break Some((current.1, holder)),
+                    Visit::Fresh(holder) => {
+                        current.0.set(Visit::Walking(path.len()));
+                        path.try_push(current).map_err(|err| refused(err.why))?;
+                        match by_thread.get(&holder) {
+                            Some(Some(next)) if next.1.holder.is_some() => current = next,
+                            Some(_) | None => break Some((current.1, holder)),
+                        }
                     }
                 }
+            };
+            for entry in path.as_slice() {
+                entry.0.set(Visit::Finished(direct));
             }
-        };
-        for entry in path.as_slice() {
-            entry.0.set(Visit::Finished(direct));
         }
     }
     // Count the entire convoy. Its oldest wait determines whether to report it.
@@ -318,7 +317,7 @@ pub fn analyze_in<A: Allocator + Clone>(
 mod tests {
     use blaze_own::testing::{FailAt, TestHeap};
 
-    use super::{AllocFailure, Blocked, CapVec, DropWith, LinearGuard, Stall, StallError, WaitRow, analyze_in};
+    use super::{AllocFailure, Blocked, Stall, StallError, WaitRow, analyze_in, cap};
 
     fn row(thread: u64, since_ns: u64, holder: Option<u64>) -> WaitRow {
         WaitRow {
@@ -397,21 +396,20 @@ mod tests {
 
     #[test]
     fn long_tail_never_enters_or_duplicates_the_cycle() -> Result<(), StallError> {
-        let alloc = blaze_own::testing::heap().alloc();
-        let mut rows = LinearGuard::new(CapVec::<WaitRow>::new(), |v| v.drop_with(alloc));
-        with alloc = alloc {
+        with alloc = blaze_own::testing::heap().alloc() {
+            let mut rows = cap::Vec::<WaitRow>::new();
             for thread in 1..4096 {
                 rows.push(row(thread, 0, Some(thread + 1)));
             }
             rows.push(row(4096, 0, Some(4095)));
+            let stalls = analyze_in(rows.as_slice(), 1, 1, TestHeap)?;
+            let [Stall::Deadlock { cycle }] = stalls.as_slice() else {
+                panic!("expected one cycle");
+            };
+            assert_eq!(cycle.as_slice(), &rows.as_slice()[4094..]);
+            rows.as_mut_slice().reverse();
+            assert_eq!(stalls, analyze_in(rows.as_slice(), 1, 1, TestHeap)?);
         }
-        let stalls = analyze_in(rows.as_slice(), 1, 1, TestHeap)?;
-        let [Stall::Deadlock { cycle }] = stalls.as_slice() else {
-            panic!("expected one cycle");
-        };
-        assert_eq!(cycle.as_slice(), &rows.as_slice()[4094..]);
-        rows.as_mut_slice().reverse();
-        assert_eq!(stalls, analyze_in(rows.as_slice(), 1, 1, TestHeap)?);
         Ok(())
     }
 }

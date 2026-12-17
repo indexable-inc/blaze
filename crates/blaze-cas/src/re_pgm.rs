@@ -16,7 +16,7 @@
 #![deny(blaze::sans_io_core)]
 
 use blaze_int::Int;
-use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, cap::Vec, replace_linear};
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, cap::Vec, replace_linear};
 use core::alloc::Allocator;
 use core::cmp::Ordering;
 use core::ops::Range;
@@ -121,6 +121,7 @@ fn tangent(hull: &[Point], cursor: &mut usize, point: Point, improve: Ordering) 
 
 /// The two supporting chords delimit the feasible cone. Each tangent advances
 /// along a hull, and every vertex removed from a hull is charged to its push.
+#[blaze::linear]
 struct Cone {
     upper: Vec<Point>,
     lower: Vec<Point>,
@@ -128,6 +129,14 @@ struct Cone {
     lower_cursor: usize,
     min: (Point, Point),
     max: (Point, Point),
+}
+
+impl<'a> DropWith<Alloc<'a>> for Cone {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.upper.drop_with(alloc);
+        self.lower.drop_with(alloc);
+    }
 }
 
 impl Cone {
@@ -335,19 +344,13 @@ impl<A: Allocator + Clone> RePgm<A> {
         epsilon: u16,
     ) -> Result<(Vec<u8>, usize), Error> using alloc: Alloc<'_> {
         let count = u32::try_from(len).map_err(Error::TooLarge)?;
-        let mut bytes = LinearGuard::new(
-            Vec::try_with_capacity(HEADER).map_err(Error::Allocation)?,
-            |v: Vec<u8>| v.drop_with(alloc),
-        );
+        let mut bytes = Vec::try_with_capacity(HEADER).map_err(Error::Allocation)?;
         bytes.extend_from_slice(MAGIC);
         bytes.extend_from_slice(&count.to_le_bytes());
         bytes.extend_from_slice(&epsilon.to_le_bytes());
         bytes.extend_from_slice(&[0; HEADER - 14]);
-        let mut cone = LinearGuard::new(Cone::new(), |cone: Cone| {
-            cone.upper.drop_with(alloc);
-            cone.lower.drop_with(alloc);
-        });
-        let mut directory = LinearGuard::new(Vec::new(), |v: Vec<(u32, u32)>| v.drop_with(alloc));
+        let mut cone = Cone::new();
+        let mut directory = Vec::new();
         if len != 0 {
             let mut start = HEADER;
             let mut size = fit(&mut cone, len, |i, _| key_at(i), epsilon, &mut bytes)?;
@@ -382,7 +385,7 @@ impl<A: Allocator + Clone> RePgm<A> {
         }
         let integrity = checksum(&bytes);
         bytes.get_mut(CHECKSUM_AT..HEADER).ok_or(Error::InvalidHeader)?.copy_from_slice(&integrity.to_le_bytes());
-        Ok((LinearGuard::dismiss(bytes), split))
+        Ok((bytes, split))
     }
 }
 
@@ -600,6 +603,7 @@ mod tests {
     };
     use crate::must_ok;
     use blaze_mem::{Kept, Tag};
+    use blaze_own::cap::Vec;
 
     fn check(view: RePgmView<'_>, keys: &[u64], values: &[usize], key: u64, epsilon: u16) {
         let (want, expected) = match keys.binary_search(&key) {
@@ -619,30 +623,36 @@ mod tests {
 
     fn check_keys(keys: &[u64], epsilon: u16) -> (usize, usize) {
         let owned = must_ok(RePgm::build(keys, epsilon, Kept(Tag::Store)), "build index");
-        let mut unaligned = std::vec![0];
-        unaligned.extend_from_slice(owned.as_bytes());
-        let view = must_ok(RePgmView::from_bytes(&unaligned[1..]), "borrow unaligned image");
-        let values: std::vec::Vec<_> = (0..keys.len()).collect();
-        for &key in keys {
-            for probe in [key.saturating_sub(1), key, key.saturating_add(1)] {
-                check(view, keys, &values, probe, epsilon);
+        with alloc = blaze_own::testing::heap().alloc() {
+            let mut unaligned = Vec::from_elem(0, 1);
+            unaligned.extend_from_slice(owned.as_bytes());
+            let view = must_ok(RePgmView::from_bytes(&unaligned[1..]), "borrow unaligned image");
+            let mut values = Vec::with_capacity(keys.len());
+            values.extend_from_iter(0..keys.len());
+            for &key in keys {
+                for probe in [key.saturating_sub(1), key, key.saturating_add(1)] {
+                    check(view, keys, &values, probe, epsilon);
+                }
             }
+            for key in [0, 1, u64::MAX - 1, u64::MAX] {
+                check(view, keys, &values, key, epsilon);
+            }
+            for pair in keys.windows(2) {
+                check(view, keys, &values, pair[0] + (pair[1] - pair[0]) / 2, epsilon);
+            }
+            (owned.as_bytes().len(), view.height())
         }
-        for key in [0, 1, u64::MAX - 1, u64::MAX] {
-            check(view, keys, &values, key, epsilon);
-        }
-        for pair in keys.windows(2) {
-            check(view, keys, &values, pair[0] + (pair[1] - pair[0]) / 2, epsilon);
-        }
-        (owned.as_bytes().len(), view.height())
     }
 
     #[test]
     fn re_pgm_edge_ranks_and_malformed_images() {
         for n in [0u64, 1, 2, 3, 16, 64] {
-            let keys: std::vec::Vec<_> = (0..n).map(|i| u64::MAX - (n - 1 - i) * 3).collect();
-            for epsilon in [0, 1, 8, u16::MAX] {
-                check_keys(&keys, epsilon);
+            with alloc = blaze_own::testing::heap().alloc() {
+                let mut keys = Vec::new();
+                keys.extend_from_iter((0..n).map(|i| u64::MAX - (n - 1 - i) * 3));
+                for epsilon in [0, 1, 8, u16::MAX] {
+                    check_keys(&keys, epsilon);
+                }
             }
         }
         for epsilon in [0, 1, u16::MAX] {
@@ -659,18 +669,20 @@ mod tests {
         for n in 0..bytes.len() {
             assert!(RePgmView::from_bytes(&bytes[..n]).is_err());
         }
-        let mut corrupted = bytes.to_vec();
-        for i in 0..corrupted.len() {
-            corrupted[i] ^= 1;
-            assert!(RePgmView::from_bytes(&corrupted).is_err(), "byte {i}");
-            corrupted[i] ^= 1;
-        }
-        for field in [HEADER + 16..HEADER + 24, bytes.len() - 4..bytes.len()] {
-            corrupted.copy_from_slice(bytes);
-            corrupted[field].fill(0);
-            let integrity = checksum(&corrupted);
-            corrupted[CHECKSUM_AT..HEADER].copy_from_slice(&integrity.to_le_bytes());
-            assert!(matches!(RePgmView::from_bytes(&corrupted), Err(Error::InvalidLayout)));
+        with alloc = blaze_own::testing::heap().alloc() {
+            let mut corrupted = Vec::from_slice(bytes);
+            for i in 0..corrupted.len() {
+                corrupted[i] ^= 1;
+                assert!(RePgmView::from_bytes(&corrupted).is_err(), "byte {i}");
+                corrupted[i] ^= 1;
+            }
+            for field in [HEADER + 16..HEADER + 24, bytes.len() - 4..bytes.len()] {
+                corrupted.copy_from_slice(bytes);
+                corrupted[field].fill(0);
+                let integrity = checksum(&corrupted);
+                corrupted[CHECKSUM_AT..HEADER].copy_from_slice(&integrity.to_le_bytes());
+                assert!(matches!(RePgmView::from_bytes(&corrupted), Err(Error::InvalidLayout)));
+            }
         }
     }
 
@@ -678,19 +690,21 @@ mod tests {
     fn re_pgm_rejects_corrupted_slope_numerator() {
         let keys = [0, 1, 2];
         let image = must_ok(RePgm::build(&keys, 0, Kept(Tag::Store)), "build index");
-        let mut bytes = image.as_bytes().to_vec();
-        let view = must_ok(RePgmView::from_bytes(&bytes), "validate original image");
-        assert_eq!(view.lower_bound(&keys, 1), 1);
-        let rise = HEADER + 24;
-        assert_ne!(u32_at(&bytes, rise), 0);
-        bytes[rise..rise + 4].fill(0);
-        assert!(matches!(RePgmView::from_bytes(&bytes), Err(Error::InvalidChecksum)));
+        with alloc = blaze_own::testing::heap().alloc() {
+            let mut bytes = Vec::from_slice(image.as_bytes());
+            let view = must_ok(RePgmView::from_bytes(&bytes), "validate original image");
+            assert_eq!(view.lower_bound(&keys, 1), 1);
+            let rise = HEADER + 24;
+            assert_ne!(u32_at(&bytes, rise), 0);
+            bytes[rise..rise + 4].fill(0);
+            assert!(matches!(RePgmView::from_bytes(&bytes), Err(Error::InvalidChecksum)));
 
-        let integrity = checksum(&bytes);
-        bytes[CHECKSUM_AT..HEADER].copy_from_slice(&integrity.to_le_bytes());
-        let flat = must_ok(RePgmView::from_bytes(&bytes), "structurally valid line");
-        assert_eq!(flat.get(&keys, &keys, 2), Some(&2));
-        assert_eq!(flat.rank(&keys, 3), keys.len());
+            let integrity = checksum(&bytes);
+            bytes[CHECKSUM_AT..HEADER].copy_from_slice(&integrity.to_le_bytes());
+            let flat = must_ok(RePgmView::from_bytes(&bytes), "structurally valid line");
+            assert_eq!(flat.get(&keys, &keys, 2), Some(&2));
+            assert_eq!(flat.rank(&keys, 3), keys.len());
+        }
 
         let view = image.as_view();
         assert_eq!(view.lower_bound(&keys[..1], 2), 1);
@@ -749,35 +763,37 @@ mod tests {
     fn re_pgm_metrics_100k() {
         const N: usize = 100_000;
         const EPSILON: u16 = 16;
-        let uniform: std::vec::Vec<_> = (0..blaze_int::Cast::<usize, u64>::widen(N)).map(|i| 11 + i * 4096).collect();
-        let skewed: std::vec::Vec<_> = (0..blaze_int::Cast::<usize, u64>::widen(N))
-            .map(|i| must_ok(u64::try_from(u128::from(i).pow(4) / 8), "skewed key") + i + 13)
-            .collect();
-        let mut clustered = std::vec::Vec::with_capacity(N);
-        let mut key = 17u64;
-        for i in 0..blaze_int::Cast::<usize, u64>::widen(N) {
-            let group = i / 73;
-            key += if i % 73 == 0 { 1 << (20 + group % 20) } else { 1 + group % 7 };
-            clustered.push(key);
-        }
         let mut metrics = [(0, 0); 3];
-        for (i, keys) in [uniform, skewed, clustered].iter().enumerate() {
-            let (bytes, height) = check_keys(keys, EPSILON);
-            assert!((1..=3).contains(&height));
-            assert!(bytes < N, "expected at least an eightfold reduction from 8 bytes/key");
-            if i != 0 {
-                assert!(height > 1, "exercise sampled routing on nonuniform keys");
-                let index = must_ok(RePgm::build(keys, EPSILON, Kept(Tag::Store)), "fit keys");
-                let view = index.as_view();
-                for entries in view.directory.windows(2 * DIRECTORY).step_by(DIRECTORY) {
-                    let child = blaze_int::idx(u32_at(entries, 0));
-                    let parent = blaze_int::idx(u32_at(entries, DIRECTORY));
-                    let step = blaze_int::idx(u32_at(entries, DIRECTORY + 4));
-                    assert_eq!(step, stride(child));
-                    assert!(step > 1 && parent <= crate::ceil_ratio(child, step));
-                }
+        with alloc = blaze_own::testing::heap().alloc() {
+            let mut uniform = Vec::with_capacity(N);
+            let mut skewed = Vec::with_capacity(N);
+            let mut clustered = Vec::with_capacity(N);
+            let mut key = 17u64;
+            for i in 0..blaze_int::Cast::<usize, u64>::widen(N) {
+                uniform.push(11 + i * 4096);
+                skewed.push(must_ok(u64::try_from(u128::from(i).pow(4) / 8), "skewed key") + i + 13);
+                let group = i / 73;
+                key += if i % 73 == 0 { 1 << (20 + group % 20) } else { 1 + group % 7 };
+                clustered.push(key);
             }
-            metrics[i] = (bytes, height);
+            for (i, keys) in [uniform.as_slice(), skewed.as_slice(), clustered.as_slice()].into_iter().enumerate() {
+                let (bytes, height) = check_keys(keys, EPSILON);
+                assert!((1..=3).contains(&height));
+                assert!(bytes < N, "expected at least an eightfold reduction from 8 bytes/key");
+                if i != 0 {
+                    assert!(height > 1, "exercise sampled routing on nonuniform keys");
+                    let index = must_ok(RePgm::build(keys, EPSILON, Kept(Tag::Store)), "fit keys");
+                    let view = index.as_view();
+                    for entries in view.directory.windows(2 * DIRECTORY).step_by(DIRECTORY) {
+                        let child = blaze_int::idx(u32_at(entries, 0));
+                        let parent = blaze_int::idx(u32_at(entries, DIRECTORY));
+                        let step = blaze_int::idx(u32_at(entries, DIRECTORY + 4));
+                        assert_eq!(step, stride(child));
+                        assert!(step > 1 && parent <= crate::ceil_ratio(child, step));
+                    }
+                }
+                metrics[i] = (bytes, height);
+            }
         }
         let [(u, uh), (s, sh), (c, ch)] = metrics;
         let window_limit = 2 * usize::from(EPSILON) + 1;

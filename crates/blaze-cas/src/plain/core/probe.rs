@@ -43,7 +43,7 @@ use core::alloc::Allocator;
 use blaze_core::Effect;
 use blaze_ids::ContentId;
 use blaze_int::Int;
-use blaze_own::Share;
+use blaze_own::{Erased, Share};
 use blaze_keyed::{
     kind::{Namespace, ReservedTag, Tag},
     store::StoreError,
@@ -227,9 +227,12 @@ impl<A: Allocator + Clone> Plain<A> {
             }
         }
         self.view.clear();
-        self.view.extend(segs.iter().enumerate().filter_map(|(row, seg)| {
-            (seg.local && !dropped.contains(&seg.id)).then_some(row)
-        }));
+        let storage = Erased::new(&self.alloc);
+        with (alloc = storage.handle()) {
+            self.view.extend_from_iter(segs.iter().enumerate().filter_map(|(row, seg)| {
+                (seg.local && !dropped.contains(&seg.id)).then_some(row)
+            }));
+        }
         self.view.sort_unstable_by_key(|&row| core::cmp::Reverse((segs.get(row).map(|seg| seg.count), row)));
         self.last_hit = None;
     }

@@ -38,7 +38,7 @@ use core::fmt;
 use blaze_format_core::derive_record::usize_to_u64;
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::blaze_int::{Int, idx};
-use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, Vec, cap};
+use blaze_own::{Alloc, AllocFailure, Erased, Vec, cap, swap_linear};
 
 use crate::{AlignedIn, FormatError, Record, open};
 
@@ -354,14 +354,13 @@ impl<'a> CheckedCodeFrame<'a> {
     }
 
     /// Decode and verify within the supplied limit. Errors leave `out` empty.
-    pub fn decode_into<A: Allocator + Copy>(
+    pub fn decode_into(
         &self,
         max_decoded_bytes: u64,
-        out: &mut Vec<u8, A>,
-        alloc: A,
-    ) -> Result<WireHeader, WireCodecError> {
+        out: &mut cap::Vec<u8>,
+    ) -> Result<WireHeader, WireCodecError> using alloc: Alloc<'_> {
         let Some(raw) = self.verified_raw_payload() else {
-            return decode_payload(self.wire, max_decoded_bytes, out, alloc);
+            return decode_payload_inner(self.wire, max_decoded_bytes, out, DecodePlant::None);
         };
         out.clear();
         self.header.decoded_len(max_decoded_bytes)?;
@@ -464,6 +463,53 @@ fn validate_method_flags(kind: PayloadKind, method: Method, flags: u8) -> Result
     Ok(())
 }
 
+// Write directly into the caller's storage, including the existing blaze-remote
+// buffers. Those grow with their own allocator, which may differ from scratch.
+trait FrameOutput: core::ops::DerefMut<Target = [u8]> {
+    fn clear(&mut self);
+    fn try_reserve(&mut self, additional: usize) -> Result<(), AllocFailure> using alloc: Alloc<'_>;
+    fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), AllocFailure> using alloc: Alloc<'_>;
+    fn try_resize_zeroed(&mut self, len: usize) -> Result<(), AllocFailure> using alloc: Alloc<'_>;
+}
+
+impl<A: Allocator> FrameOutput for Vec<u8, A> {
+    fn clear(&mut self) {
+        Vec::clear(self);
+    }
+
+    fn try_reserve(&mut self, additional: usize) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+        Vec::try_reserve(self, additional)
+    }
+
+    fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+        Vec::try_extend_from_slice(self, bytes)
+    }
+
+    fn try_resize_zeroed(&mut self, len: usize) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+        self.try_reserve(len.saturating_sub(self.len()))?;
+        self.resize(len, 0);
+        Ok(())
+    }
+}
+
+impl FrameOutput for cap::Vec<u8> {
+    fn clear(&mut self) {
+        cap::Vec::clear(self);
+    }
+
+    fn try_reserve(&mut self, additional: usize) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+        cap::Vec::try_reserve(self, additional)
+    }
+
+    fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+        cap::Vec::try_extend_from_slice(self, bytes)
+    }
+
+    fn try_resize_zeroed(&mut self, len: usize) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+        self.try_resize(len, 0)
+    }
+}
+
 /// Encode `raw` with schema-aware transforms and entropy coding into a self-verifying `BZWC01`
 /// wire frame in `out` (cleared first).
 ///
@@ -475,23 +521,31 @@ pub fn encode_payload<A: Allocator + Copy>(
     out: &mut Vec<u8, A>,
     alloc: A,
 ) -> Result<EncodedMeta, WireCodecError> {
+    let erased = Erased::new(alloc);
+    with alloc = erased.handle() { encode_frame(kind, raw, out) }
+}
+
+fn encode_frame(
+    kind: PayloadKind,
+    raw: &[u8],
+    out: &mut impl FrameOutput,
+) -> Result<EncodedMeta, WireCodecError> using alloc: Alloc<'_> {
     let digest = payload_digest(kind, raw);
     let raw_len_u64 = usize_to_u64(raw.len());
-    let erased = Erased::new(alloc);
-    let scratch = erased.handle();
 
     // Track the best candidate body that strictly beats raw length.
     let mut best_method = Method::Raw;
     let mut best_flags: u8 = 0;
-    let mut best_body: Vec<u8, A> = Vec::new_in(alloc);
-    let mut cand: Vec<u8, A> = Vec::new_in(alloc);
+    let mut best_body = cap::Vec::new();
+    let mut cand = cap::Vec::new();
 
-    let consider = |method: Method, flags: u8, body: &mut Vec<u8, A>, best_method: &mut Method, best_flags: &mut u8, best_body: &mut Vec<u8, A>| {
+    let consider = |method: Method, flags: u8, body: &mut cap::Vec<u8>, best_method: &mut Method,
+                    best_flags: &mut u8, best_body: &mut cap::Vec<u8>| {
         let best_len = if *best_method == Method::Raw { raw.len() } else { best_body.len() };
         if body.len() < best_len {
             *best_method = method;
             *best_flags = flags;
-            core::mem::swap(best_body, body);
+            swap_linear(best_body, body);
         }
         body.clear();
     };
@@ -514,20 +568,17 @@ pub fn encode_payload<A: Allocator + Copy>(
                 );
             }
             PayloadKind::SymbolIds => {
-                let encoded = with alloc = scratch { encode_dict_bitpack(raw, &mut cand) }?;
+                let encoded = encode_dict_bitpack(raw, &mut cand)?;
                 if encoded {
                     consider(Method::DictBitPack, 0, &mut cand, &mut best_method, &mut best_flags, &mut best_body);
                 }
                 rans4_encode_into(raw, &mut cand)?;
                 consider(Method::Rans4, 0, &mut cand, &mut best_method, &mut best_flags, &mut best_body);
-                with alloc = scratch { lz_rans4_encode(raw, &mut cand) }?;
+                lz_rans4_encode(raw, &mut cand)?;
                 consider(Method::LzRans4, 0, &mut cand, &mut best_method, &mut best_flags, &mut best_body);
             }
             PayloadKind::Aarch64Code => {
-                let mut transformed = LinearGuard::new(
-                    with alloc = scratch { cap::Vec::try_from_elem(0u8, raw.len()) }?,
-                    |v| v.drop_with(scratch),
-                );
+                let mut transformed = cap::Vec::try_from_elem(0u8, raw.len())?;
                 transform_aarch64_forward(raw, transformed.as_mut_slice());
                 rans4_encode_into(transformed.as_slice(), &mut cand)?;
                 consider(
@@ -538,7 +589,7 @@ pub fn encode_payload<A: Allocator + Copy>(
                     &mut best_flags,
                     &mut best_body,
                 );
-                with alloc = scratch { lz_rans4_encode(transformed.as_slice(), &mut cand) }?;
+                lz_rans4_encode(transformed.as_slice(), &mut cand)?;
                 consider(
                     Method::LzRans4,
                     FLAG_AARCH64_BCJ_TRANSPOSE,
@@ -549,10 +600,7 @@ pub fn encode_payload<A: Allocator + Copy>(
                 );
             }
             PayloadKind::X86_64Code => {
-                let mut transformed = LinearGuard::new(
-                    with alloc = scratch { cap::Vec::try_from_slice(raw) }?,
-                    |v| v.drop_with(scratch),
-                );
+                let mut transformed = cap::Vec::try_from_slice(raw)?;
                 transform_x86_64_forward(transformed.as_mut_slice());
                 rans4_encode_into(transformed.as_slice(), &mut cand)?;
                 consider(
@@ -563,7 +611,7 @@ pub fn encode_payload<A: Allocator + Copy>(
                     &mut best_flags,
                     &mut best_body,
                 );
-                with alloc = scratch { lz_rans4_encode(transformed.as_slice(), &mut cand) }?;
+                lz_rans4_encode(transformed.as_slice(), &mut cand)?;
                 consider(
                     Method::LzRans4,
                     FLAG_X86_64_BCJ,
@@ -576,7 +624,7 @@ pub fn encode_payload<A: Allocator + Copy>(
             PayloadKind::Tags | PayloadKind::RawBytes => {
                 rans4_encode_into(raw, &mut cand)?;
                 consider(Method::Rans4, 0, &mut cand, &mut best_method, &mut best_flags, &mut best_body);
-                with alloc = scratch { lz_rans4_encode(raw, &mut cand) }?;
+                lz_rans4_encode(raw, &mut cand)?;
                 consider(Method::LzRans4, 0, &mut cand, &mut best_method, &mut best_flags, &mut best_body);
             }
         }
@@ -623,7 +671,8 @@ pub fn decode_payload<A: Allocator + Copy>(
     out: &mut Vec<u8, A>,
     alloc: A,
 ) -> Result<WireHeader, WireCodecError> {
-    decode_payload_inner(wire, max_decoded_bytes, out, alloc, DecodePlant::None)
+    let erased = Erased::new(alloc);
+    with alloc = erased.handle() { decode_payload_inner(wire, max_decoded_bytes, out, DecodePlant::None) }
 }
 
 /// Unpack a `BZWC01` wire frame straight into 16-byte-aligned, mmap-ready `blaze-format`
@@ -636,10 +685,15 @@ pub fn decode_record<A: Allocator + Copy>(
 ) -> Result<(WireHeader, AlignedIn<A>), WireCodecError> {
     // AlignedIn rounds the copy up to whole blocks. The padded layout must fit too.
     let max_aligned = (isize::MAX.cast_unsigned() / crate::ALIGN) * crate::ALIGN;
-    let mut raw: Vec<u8, A> = Vec::new_in(alloc);
-    let header = decode_payload(wire, max_decoded_bytes.min(usize_to_u64(max_aligned)), &mut raw, alloc)?;
-    let aligned = AlignedIn::try_copy_from(raw.as_slice(), alloc)?;
-    Ok((header, aligned))
+    let erased = Erased::new(alloc);
+    let backing = alloc;
+    with alloc = erased.handle() {
+        let mut raw = cap::Vec::new();
+        let limit = max_decoded_bytes.min(usize_to_u64(max_aligned));
+        let header = decode_payload_inner(wire, limit, &mut raw, DecodePlant::None)?;
+        let aligned = AlignedIn::try_copy_from(raw.as_slice(), backing)?;
+        Ok((header, aligned))
+    }
 }
 
 /// Unpack a `BZWC01` wire frame into aligned `blaze-format` bytes AND verify it opens cleanly as
@@ -664,17 +718,31 @@ enum DecodePlant {
     SkipDigestVerify,
 }
 
-fn decode_payload_inner<A: Allocator + Copy>(
+fn decode_entropy(
+    method: Method,
+    body: &[u8],
+    len: usize,
+    out: &mut impl FrameOutput,
+) -> Result<(), WireCodecError> using alloc: Alloc<'_> {
+    if method == Method::Rans4 {
+        rans4_decode_into(body, len, out)
+    } else {
+        // Grow only as validated tokens produce bytes.
+        lz_rans4_decode(body, len, out)
+    }
+}
+
+fn decode_payload_inner(
     wire: &[u8],
     max_decoded_bytes: u64,
-    out: &mut Vec<u8, A>,
-    alloc: A,
+    out: &mut impl FrameOutput,
     plant: DecodePlant,
-) -> Result<WireHeader, WireCodecError> {
+) -> Result<WireHeader, WireCodecError> using alloc: Alloc<'_> {
     out.clear();
     let header = inspect_header(wire)?;
     let expected_len = header.decoded_len(max_decoded_bytes)?;
     let body = &wire[HEADER_LEN..];
+    let mut stage = cap::Vec::new();
 
     let result: Result<(), WireCodecError> = (|| {
         match header.method {
@@ -703,19 +771,14 @@ fn decode_payload_inner<A: Allocator + Copy>(
                 }
             }
             Method::DictBitPack => {
-                decode_dict_bitpack(body, expected_len, out, alloc)?;
+                decode_dict_bitpack(body, expected_len, out)?;
             }
             Method::Rans4 | Method::LzRans4 => {
                 let needs_post = (header.flags & (FLAG_AARCH64_BCJ_TRANSPOSE | FLAG_X86_64_BCJ)) != 0;
-                let mut stage = Vec::new_in(alloc);
-                let dst = if needs_post { &mut stage } else { &mut *out };
-                if header.method == Method::Rans4 {
-                    rans4_decode_into(body, expected_len, dst)?;
+                if !needs_post {
+                    decode_entropy(header.method, body, expected_len, out)?;
                 } else {
-                    // Grow only as validated tokens produce bytes.
-                    lz_rans4_decode(body, expected_len, dst, alloc)?;
-                }
-                if needs_post {
+                    decode_entropy(header.method, body, expected_len, &mut stage)?;
                     out.try_reserve(expected_len)?;
                     if (header.flags & FLAG_AARCH64_BCJ_TRANSPOSE) != 0 {
                         transform_aarch64_inverse(stage.as_slice(), out, plant)?;
@@ -737,7 +800,7 @@ fn decode_payload_inner<A: Allocator + Copy>(
         let skip_digest = false;
 
         if !skip_digest {
-            header.verify_digest(out.as_slice())?;
+            header.verify_digest(out)?;
         }
         Ok(())
     })();
@@ -758,7 +821,7 @@ fn packed_byte_len(count: usize, bit_width: u8) -> Option<usize> {
     total_bits.checked_add(7).map(|b| b / 8)
 }
 
-fn pack_bits_u64<A: Allocator>(values: &[u64], bit_width: u8, out: &mut Vec<u8, A>) -> Result<(), WireCodecError> {
+fn pack_bits_u64(values: &[u64], bit_width: u8, out: &mut cap::Vec<u8>) -> Result<(), WireCodecError> using alloc: Alloc<'_> {
     if bit_width == 0 || values.is_empty() {
         return Ok(());
     }
@@ -934,7 +997,7 @@ fn choose_min_delta_u64(deltas: &[u64]) -> (u64, u8) {
     (min_delta, bit_width)
 }
 
-fn encode_fastlanes_u32<A: Allocator>(raw: &[u8], out: &mut Vec<u8, A>) -> Result<(), WireCodecError> {
+fn encode_fastlanes_u32(raw: &[u8], out: &mut cap::Vec<u8>) -> Result<(), WireCodecError> using alloc: Alloc<'_> {
     let elem_count = raw.len() / 4;
     let tail_start = elem_count * 4;
     let mut vals = [0u32; FASTLANES_BLOCK];
@@ -969,11 +1032,11 @@ fn encode_fastlanes_u32<A: Allocator>(raw: &[u8], out: &mut Vec<u8, A>) -> Resul
     Ok(())
 }
 
-fn decode_fastlanes_u32<A: Allocator>(
+fn decode_fastlanes_u32(
     body: &[u8],
     expected_bytes: usize,
-    out: &mut Vec<u8, A>,
-) -> Result<(), WireCodecError> {
+    out: &mut impl FrameOutput,
+) -> Result<(), WireCodecError> using alloc: Alloc<'_> {
     let elem_count = expected_bytes / 4;
     let tail_len = expected_bytes % 4;
     let mut adj = [0u64; FASTLANES_BLOCK - 1];
@@ -1045,7 +1108,7 @@ fn decode_fastlanes_u32<A: Allocator>(
     Ok(())
 }
 
-fn encode_fastlanes_u64<A: Allocator>(raw: &[u8], out: &mut Vec<u8, A>) -> Result<(), WireCodecError> {
+fn encode_fastlanes_u64(raw: &[u8], out: &mut cap::Vec<u8>) -> Result<(), WireCodecError> using alloc: Alloc<'_> {
     let elem_count = raw.len() / 8;
     let tail_start = elem_count * 8;
     let mut vals = [0u64; FASTLANES_BLOCK];
@@ -1089,11 +1152,11 @@ fn encode_fastlanes_u64<A: Allocator>(raw: &[u8], out: &mut Vec<u8, A>) -> Resul
     Ok(())
 }
 
-fn decode_fastlanes_u64<A: Allocator>(
+fn decode_fastlanes_u64(
     body: &[u8],
     expected_bytes: usize,
-    out: &mut Vec<u8, A>,
-) -> Result<(), WireCodecError> {
+    out: &mut impl FrameOutput,
+) -> Result<(), WireCodecError> using alloc: Alloc<'_> {
     let elem_count = expected_bytes / 8;
     let tail_len = expected_bytes % 8;
     let mut adj = [0u64; FASTLANES_BLOCK - 1];
@@ -1196,9 +1259,9 @@ fn dict_bit_width(dict_len: usize) -> u8 {
 }
 
 /// Returns `Ok(true)` if a dictionary encoding was written to `out`, `Ok(false)` if not worthwhile.
-fn encode_dict_bitpack<A: Allocator + Copy>(
+fn encode_dict_bitpack(
     raw: &[u8],
-    out: &mut Vec<u8, A>,
+    out: &mut cap::Vec<u8>,
 ) -> Result<bool, WireCodecError> using alloc: Alloc<'_> {
     let elem_count = raw.len() / 4;
     if elem_count == 0 {
@@ -1206,7 +1269,7 @@ fn encode_dict_bitpack<A: Allocator + Copy>(
     }
     let tail_start = elem_count * 4;
 
-    let mut dict = LinearGuard::new(cap::Vec::<u32>::try_with_capacity(elem_count)?, |v| v.drop_with(alloc));
+    let mut dict = cap::Vec::<u32>::try_with_capacity(elem_count)?;
     for chunk in raw[..tail_start].chunks_exact(4) {
         dict.try_push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])).map_err(|r| r.why)?;
     }
@@ -1218,14 +1281,11 @@ fn encode_dict_bitpack<A: Allocator + Copy>(
     }
 
     // Encode the strictly ascending dictionary itself with FastLanes u32 delta+bit-packing.
-    let mut dict_raw = LinearGuard::new(
-        cap::Vec::<u8>::try_with_capacity(dict_len.saturating_mul(4))?,
-        |v| v.drop_with(alloc),
-    );
+    let mut dict_raw = cap::Vec::<u8>::try_with_capacity(dict_len.saturating_mul(4))?;
     for &sym in dict.as_slice() {
         dict_raw.try_extend_from_slice(&sym.to_le_bytes())?;
     }
-    let mut dict_wire = Vec::new_in(*out.allocator());
+    let mut dict_wire = cap::Vec::new();
     encode_fastlanes_u32(dict_raw.as_slice(), &mut dict_wire)?;
 
     let bit_width = dict_bit_width(dict_len);
@@ -1238,7 +1298,7 @@ fn encode_dict_bitpack<A: Allocator + Copy>(
     out.try_push(bit_width).map_err(|r| r.why)?;
 
     if bit_width > 0 {
-        let mut indices = LinearGuard::new(cap::Vec::<u64>::try_with_capacity(elem_count)?, |v| v.drop_with(alloc));
+        let mut indices = cap::Vec::<u64>::try_with_capacity(elem_count)?;
         for (index, chunk) in raw[..tail_start].chunks_exact(4).enumerate() {
             let id = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             let Ok(code) = dict.as_slice().binary_search(&id) else {
@@ -1256,12 +1316,11 @@ fn encode_dict_bitpack<A: Allocator + Copy>(
     Ok(true)
 }
 
-fn decode_dict_bitpack<A: Allocator + Copy>(
+fn decode_dict_bitpack(
     body: &[u8],
     expected_bytes: usize,
-    out: &mut Vec<u8, A>,
-    alloc: A,
-) -> Result<(), WireCodecError> {
+    out: &mut impl FrameOutput,
+) -> Result<(), WireCodecError> using alloc: Alloc<'_> {
     let elem_count = expected_bytes / 4;
     let tail_len = expected_bytes % 4;
     if elem_count == 0 {
@@ -1319,7 +1378,7 @@ fn decode_dict_bitpack<A: Allocator + Copy>(
         what: "DictBitPack dictionary byte size overflow",
         at: 0,
     })?;
-    let mut dict_bytes: Vec<u8, A> = Vec::try_with_capacity_in(dict_bytes_len, alloc)?;
+    let mut dict_bytes = cap::Vec::try_with_capacity(dict_bytes_len)?;
     decode_fastlanes_u32(dict_wire, dict_bytes_len, &mut dict_bytes)?;
     // The decoded length is exactly dict_len * 4. Reuse the little-endian words directly.
     let dict = dict_bytes.as_slice().as_chunks::<4>().0;
@@ -1463,11 +1522,11 @@ fn transform_aarch64_forward(raw: &[u8], dst: &mut [u8]) {
 }
 
 /// Reverse 4-byte instruction-lane transpose + AArch64 BCJ normalization into `out`.
-fn transform_aarch64_inverse<A: Allocator>(
+fn transform_aarch64_inverse(
     transposed: &[u8],
-    out: &mut Vec<u8, A>,
+    out: &mut impl FrameOutput,
     plant: DecodePlant,
-) -> Result<(), WireCodecError> {
+) -> Result<(), WireCodecError> using alloc: Alloc<'_> {
     #[cfg(test)]
     let skip_bcj = plant == DecodePlant::SkipBcjInverse;
     #[cfg(not(test))]
@@ -1513,11 +1572,11 @@ fn transform_x86_64_forward(buf: &mut [u8]) {
     }
 }
 
-fn transform_x86_64_inverse<A: Allocator>(
+fn transform_x86_64_inverse(
     encoded: &[u8],
-    out: &mut Vec<u8, A>,
+    out: &mut impl FrameOutput,
     plant: DecodePlant,
-) -> Result<(), WireCodecError> {
+) -> Result<(), WireCodecError> using alloc: Alloc<'_> {
     #[cfg(test)]
     let skip_bcj = plant == DecodePlant::SkipBcjInverse;
     #[cfg(not(test))]
@@ -1530,7 +1589,7 @@ fn transform_x86_64_inverse<A: Allocator>(
     if skip_bcj {
         return Ok(());
     }
-    let buf = out.as_mut_slice();
+    let buf = &mut **out;
     let mut pos = 0usize;
     while pos + 5 <= buf.len() {
         if buf[pos] == 0xE8 || buf[pos] == 0xE9 {
@@ -1581,7 +1640,7 @@ fn rans_starts(frequencies: &[u32; 256]) -> [u32; 256] {
 }
 
 /// Encode `input` with canonical 4-way interleaved 12-bit rANS into `out` (cleared first).
-pub fn rans4_encode_into<A: Allocator>(input: &[u8], out: &mut Vec<u8, A>) -> Result<(), WireCodecError> {
+pub fn rans4_encode_into(input: &[u8], out: &mut cap::Vec<u8>) -> Result<(), WireCodecError> using alloc: Alloc<'_> {
     out.clear();
     if input.is_empty() {
         return Ok(());
@@ -1660,17 +1719,16 @@ pub fn rans4_decode(input: &[u8], output: &mut [u8]) -> Result<(), WireCodecErro
     rans4_decode_with(input, output.len(), move || Ok(output))
 }
 
-fn rans4_decode_into<A: Allocator>(
+fn rans4_decode_into(
     input: &[u8],
     len: usize,
-    buf: &mut Vec<u8, A>,
-) -> Result<(), WireCodecError> {
+    buf: &mut impl FrameOutput,
+) -> Result<(), WireCodecError> using alloc: Alloc<'_> {
     buf.clear();
     rans4_decode_with(input, len, move || {
         let dst = buf;
-        dst.try_reserve(len)?;
-        dst.resize(len, 0);
-        Ok(dst.as_mut_slice())
+        dst.try_resize_zeroed(len)?;
+        Ok(&mut **dst)
     })
 }
 
@@ -1820,9 +1878,9 @@ fn read_varint_u32(bytes: &[u8], pos: &mut usize) -> Result<u32, WireCodecError>
     Err(WireCodecError::Malformed { what: "unterminated LZ77 varint", at: usize_to_u64(*pos) })
 }
 
-fn lz_rans4_encode<A: Allocator + Copy>(
+fn lz_rans4_encode(
     input: &[u8],
-    out: &mut Vec<u8, A>,
+    out: &mut cap::Vec<u8>,
 ) -> Result<(), WireCodecError> using alloc: Alloc<'_> {
     out.clear();
     if input.is_empty() {
@@ -1837,7 +1895,6 @@ fn lz_rans4_encode<A: Allocator + Copy>(
     let stream = |capacity: usize, small: usize| {
         cap::Vec::<u8>::try_with_capacity(capacity)
             .or_else(|_| cap::Vec::try_with_capacity(capacity.min(small)))
-            .map(|v| LinearGuard::new(v, move |v| v.drop_with(alloc)))
     };
     let mut tokens = stream(tok_cap, 4096)?;
     let mut literals = stream(input.len(), 4096)?;
@@ -1847,10 +1904,7 @@ fn lz_rans4_encode<A: Allocator + Copy>(
 
     let mut anchor = 0usize;
     if input.len() >= LZ_MIN_MATCH {
-        let mut table = LinearGuard::new(
-            cap::Vec::try_from_elem(u32::MAX, LZ_HASH_SIZE)?,
-            |v| v.drop_with(alloc),
-        );
+        let mut table = cap::Vec::try_from_elem(u32::MAX, LZ_HASH_SIZE)?;
         let tbl = table.as_mut_slice();
 
         let mut pos = 0usize;
@@ -1963,7 +2017,7 @@ fn lz_rans4_encode<A: Allocator + Copy>(
     let mut header_buf = [0u8; LZ_SUBSTREAM_COUNT * LZ_SUBSTREAM_HDR_BYTES];
     let sum_sub: usize = streams.iter().map(|s| s.len()).sum();
     let max_sub: usize = streams.iter().map(|s| s.len()).max().unwrap_or(0);
-    let mut scratch = Vec::new_in(*out.allocator());
+    let mut scratch = cap::Vec::new();
     let _ = scratch.try_reserve(max_sub.saturating_add(1024));
 
     let _ = out.try_reserve(header_buf.len().saturating_add(sum_sub));
@@ -1993,12 +2047,12 @@ fn lz_rans4_encode<A: Allocator + Copy>(
     Ok(())
 }
 
-fn decode_substream_or_borrow<'a, A: Allocator>(
+fn decode_substream_or_borrow<'a>(
     wire: &'a [u8],
     raw_len: usize,
     is_rans: u8,
-    buf: &'a mut Vec<u8, A>,
-) -> Result<&'a [u8], WireCodecError> {
+    buf: &'a mut cap::Vec<u8>,
+) -> Result<&'a [u8], WireCodecError> using alloc: Alloc<'_> {
     match is_rans {
         0 => {
             if wire.len() != raw_len {
@@ -2014,12 +2068,11 @@ fn decode_substream_or_borrow<'a, A: Allocator>(
     }
 }
 
-fn lz_rans4_decode<A: Allocator + Copy>(
+fn lz_rans4_decode(
     body: &[u8],
     expected_len: usize,
-    out: &mut Vec<u8, A>,
-    alloc: A,
-) -> Result<(), WireCodecError> {
+    out: &mut impl FrameOutput,
+) -> Result<(), WireCodecError> using alloc: Alloc<'_> {
     if expected_len == 0 {
         return Err(WireCodecError::Malformed { what: "LzRans4 requires non-empty output", at: 0 });
     }
@@ -2085,11 +2138,11 @@ fn lz_rans4_decode<A: Allocator + Copy>(
         });
     }
 
-    let mut tokens: Vec<u8, A> = Vec::new_in(alloc);
-    let mut literals: Vec<u8, A> = Vec::new_in(alloc);
-    let mut offsets_lo: Vec<u8, A> = Vec::new_in(alloc);
-    let mut offsets_hi: Vec<u8, A> = Vec::new_in(alloc);
-    let mut extra_lens: Vec<u8, A> = Vec::new_in(alloc);
+    let mut tokens = cap::Vec::new();
+    let mut literals = cap::Vec::new();
+    let mut offsets_lo = cap::Vec::new();
+    let mut offsets_hi = cap::Vec::new();
+    let mut extra_lens = cap::Vec::new();
 
     let tok_slice = decode_substream_or_borrow(
         &body[wire_starts[0]..wire_starts[0] + wire_lens[0]],
@@ -2195,9 +2248,8 @@ fn lz_rans4_decode<A: Allocator + Copy>(
             }
             let dst = out.len();
             let src = dst - offset;
-            out.try_reserve(match_len)?;
-            out.resize(new_len, 0);
-            let buf = out.as_mut_slice();
+            out.try_resize_zeroed(new_len)?;
+            let buf = &mut **out;
             if offset >= match_len {
                 buf.copy_within(src..src + match_len, dst);
             } else if offset == 1 {
@@ -2234,17 +2286,21 @@ fn lz_rans4_decode<A: Allocator + Copy>(
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::{Alloc, AllocFailure, Vec as OwnVec};
+    use core::mem::size_of;
+
+    use blaze_own::{Alloc, AllocFailure, cap::Vec};
     use blaze_sim::Config;
 
     use super::{
         DecodePlant, EncodedMeta, FLAG_AARCH64_BCJ_TRANSPOSE, FLAG_X86_64_BCJ, HEADER_LEN,
         Method, PayloadKind, VERSION, WireCodecError, decode_fastlanes_u32, decode_fastlanes_u64,
-        decode_payload, decode_payload_inner, decode_record, decode_typed_record, encode_fastlanes_u32,
-        encode_fastlanes_u64, encode_payload, inspect_code_frame, lz_rans4_encode, rans4_encode_into,
+        decode_payload_inner, decode_record, decode_typed_record, encode_fastlanes_u32,
+        encode_fastlanes_u64, encode_frame, inspect_code_frame, lz_rans4_encode, rans4_encode_into,
         usize_to_u64,
     };
-    use crate::{Own, Record, Slice, Writer, WriterOpts, must_ok, open, record};
+    use crate::declared::{Fields, Reflected, assert_declared};
+    use crate::test_writer::TestHeap;
+    use crate::{Part, Record, SchemaHash, Slice, Writer, WriterOpts, must_ok, open, schema_of};
 
     fn heap() -> Alloc<'static> {
         blaze_own::testing::heap().alloc()
@@ -2273,8 +2329,8 @@ mod tests {
 
     /// Synthesize a realistic AArch64 machine code stream (`CodeRecord`) with repeated prologues,
     /// `BL` calls to shared runtime helpers, `ADRP`+`ADD` page references, and `B` branches.
-    fn synthetic_aarch64_code(alloc: Alloc<'static>, blocks: usize) -> OwnVec<u8, Alloc<'static>> {
-        let mut raw = OwnVec::with_capacity_in(blocks * 32, alloc);
+    fn synthetic_aarch64_code(blocks: usize) -> Vec<u8> using alloc: Alloc<'_> {
+        let mut raw = Vec::with_capacity(blocks * 32);
         let mut pc = 0usize;
         for b in 0..blocks {
             // stp x29, x30, [sp, #-16]! ; mov x29, sp
@@ -2297,8 +2353,8 @@ mod tests {
     }
 
     /// Synthesize a realistic x86-64 machine code stream with repeated `E8 CALL rel32` and `E9 JMP rel32`.
-    fn synthetic_x86_64_code(alloc: Alloc<'static>, blocks: usize) -> OwnVec<u8, Alloc<'static>> {
-        let mut raw = OwnVec::with_capacity_in(blocks * 20, alloc);
+    fn synthetic_x86_64_code(blocks: usize) -> Vec<u8> using alloc: Alloc<'_> {
+        let mut raw = Vec::with_capacity(blocks * 20);
         let helpers: [i32; 3] = [0x1_0000, 0x1_0200, 0x1_0400];
         for b in 0..blocks {
             // push rbp; mov rbp, rsp; sub rsp, 0x20
@@ -2319,9 +2375,8 @@ mod tests {
         raw
     }
 
-    fn round_trip_assert(kind: PayloadKind, raw: &[u8], alloc: Alloc<'static>) -> (EncodedMeta, OwnVec<u8, Alloc<'static>>) {
-        let mut wire = OwnVec::new_in(alloc);
-        let meta = must_ok(encode_payload(kind, raw, &mut wire, alloc), "encode_payload");
+    fn round_trip_assert(kind: PayloadKind, raw: &[u8], wire: &mut Vec<u8>) -> EncodedMeta using alloc: Alloc<'_> {
+        let meta = must_ok(encode_frame(kind, raw, wire), "encode_frame");
         assert_eq!(meta.raw_len, raw.len());
         assert_eq!(meta.wire_len, wire.len());
         assert!(
@@ -2331,485 +2386,531 @@ mod tests {
             raw.len()
         );
 
-        let mut wire2 = OwnVec::new_in(alloc);
-        must_ok(encode_payload(kind, raw, &mut wire2, alloc), "deterministic re-encode");
+        let mut wire2 = Vec::new();
+        must_ok(encode_frame(kind, raw, &mut wire2), "deterministic re-encode");
         assert_eq!(wire.as_slice(), wire2.as_slice(), "encoding must be deterministic");
 
-        let mut decoded = OwnVec::new_in(alloc);
-        let hdr = must_ok(decode_payload(wire.as_slice(), usize_to_u64(raw.len()), &mut decoded, alloc), "decode_payload");
+        let mut decoded = Vec::new();
+        let hdr = must_ok(
+            decode_payload_inner(wire.as_slice(), usize_to_u64(raw.len()), &mut decoded, DecodePlant::None),
+            "decode payload",
+        );
         assert_eq!(hdr.kind, kind);
         assert_eq!(hdr.method, meta.method);
         assert_eq!(hdr.flags, meta.flags);
         assert_eq!(hdr.uncompressed_len, usize_to_u64(raw.len()));
         assert_eq!(hdr.digest, meta.digest);
         assert_eq!(decoded.as_slice(), raw, "lossless round-trip failed for {kind:?}");
-        (meta, wire)
+        meta
     }
 
     #[test]
     fn checked_raw_code_borrows_verified_bytes_and_enforces_limits() {
-        let alloc = heap();
-        let mut wire = OwnVec::new_in(alloc);
-        let mut out = OwnVec::new_in(alloc);
-        let raw = &[0x13, 0x37];
-        for kind in [PayloadKind::Aarch64Code, PayloadKind::X86_64Code] {
-            let meta = must_ok(encode_payload(kind, raw, &mut wire, alloc), "encode raw");
-            assert_eq!(meta.method, Method::Raw);
-            let frame = must_ok(inspect_code_frame(wire.as_slice()), "inspect raw");
-            assert_eq!(frame.header().kind, kind);
-            assert_eq!(frame.wire(), wire.as_slice());
-            assert_eq!(frame.body(), raw);
-            assert!(!frame.is_compressed());
-            assert_eq!(frame.verified_raw_payload(), Some(&wire.as_slice()[HEADER_LEN..]));
-            assert_eq!(frame.decode_into(2, &mut out, alloc), Ok(frame.header()));
-            assert_eq!(out.as_slice(), raw);
-            assert!(matches!(frame.decode_into(1, &mut out, alloc), Err(WireCodecError::TooLarge { .. })));
-            assert!(out.is_empty());
+        with alloc = heap() {
+            let mut wire = Vec::new();
+            let mut out = Vec::new();
+            let raw = &[0x13, 0x37];
+            for kind in [PayloadKind::Aarch64Code, PayloadKind::X86_64Code] {
+                let meta = must_ok(encode_frame(kind, raw, &mut wire), "encode raw");
+                assert_eq!(meta.method, Method::Raw);
+                let frame = must_ok(inspect_code_frame(wire.as_slice()), "inspect raw");
+                assert_eq!(frame.header().kind, kind);
+                assert_eq!(frame.wire(), wire.as_slice());
+                assert_eq!(frame.body(), raw);
+                assert!(!frame.is_compressed());
+                assert_eq!(frame.verified_raw_payload(), Some(&wire.as_slice()[HEADER_LEN..]));
+                assert_eq!(frame.decode_into(2, &mut out), Ok(frame.header()));
+                assert_eq!(out.as_slice(), raw);
+                assert!(matches!(frame.decode_into(1, &mut out), Err(WireCodecError::TooLarge { .. })));
+                assert!(out.is_empty());
 
-            wire[24] ^= 1;
-            assert!(matches!(inspect_code_frame(wire.as_slice()), Err(WireCodecError::DigestMismatch { .. })));
-            wire[24] ^= 1;
-            wire[16] = 1;
+                wire[24] ^= 1;
+                assert!(matches!(inspect_code_frame(wire.as_slice()), Err(WireCodecError::DigestMismatch { .. })));
+                wire[24] ^= 1;
+                wire[16] = 1;
+                assert!(matches!(inspect_code_frame(wire.as_slice()), Err(WireCodecError::Malformed { .. })));
+            }
+            must_ok(encode_frame(PayloadKind::RawBytes, raw, &mut wire), "encode data");
             assert!(matches!(inspect_code_frame(wire.as_slice()), Err(WireCodecError::Malformed { .. })));
         }
-        must_ok(encode_payload(PayloadKind::RawBytes, raw, &mut wire, alloc), "encode data");
-        assert!(matches!(inspect_code_frame(wire.as_slice()), Err(WireCodecError::Malformed { .. })));
     }
 
     #[test]
     fn checked_entropy_code_defers_payload_verification_until_decode() {
-        let alloc = heap();
-        let raw = [0x90u8; 256];
-        let mut wire = OwnVec::new_in(alloc);
-        let mut body = OwnVec::new_in(alloc);
-        let mut out = OwnVec::new_in(alloc);
-        for method in [Method::Rans4, Method::LzRans4] {
-            must_ok(encode_payload(PayloadKind::X86_64Code, &raw, &mut wire, alloc), "encode header");
-            // Force both methods independently of the encoder's size heuristic.
-            wire.truncate(HEADER_LEN);
-            wire[9] = method.to_byte();
-            wire[10] = 0;
-            assert!(matches!(inspect_code_frame(wire.as_slice()), Err(WireCodecError::Malformed { .. })));
-            if method == Method::Rans4 {
-                must_ok(rans4_encode_into(&raw, &mut body), "rANS");
-            } else {
-                must_ok(with alloc = alloc { lz_rans4_encode(&raw, &mut body) }, "LZ");
-            }
-            wire.extend_from_slice(body.as_slice());
-            let frame = must_ok(inspect_code_frame(wire.as_slice()), "inspect compressed");
-            assert!(frame.is_compressed());
-            assert_eq!(frame.body(), body.as_slice());
-            assert_eq!(frame.verified_raw_payload(), None);
-            assert_eq!(frame.decode_into(256, &mut out, alloc), Ok(frame.header()));
-            assert_eq!(out.as_slice(), &raw);
+        with alloc = heap() {
+            let raw = [0x90u8; 256];
+            let mut wire = Vec::new();
+            let mut body = Vec::new();
+            let mut out = Vec::new();
+            for method in [Method::Rans4, Method::LzRans4] {
+                must_ok(encode_frame(PayloadKind::X86_64Code, &raw, &mut wire), "encode header");
+                // Force both methods independently of the encoder's size heuristic.
+                wire.truncate(HEADER_LEN);
+                wire[9] = method.to_byte();
+                wire[10] = 0;
+                assert!(matches!(inspect_code_frame(wire.as_slice()), Err(WireCodecError::Malformed { .. })));
+                if method == Method::Rans4 {
+                    must_ok(rans4_encode_into(&raw, &mut body), "rANS");
+                } else {
+                    must_ok(lz_rans4_encode(&raw, &mut body), "LZ");
+                }
+                wire.extend_from_slice(body.as_slice());
+                let frame = must_ok(inspect_code_frame(wire.as_slice()), "inspect compressed");
+                assert!(frame.is_compressed());
+                assert_eq!(frame.body(), body.as_slice());
+                assert_eq!(frame.verified_raw_payload(), None);
+                assert_eq!(frame.decode_into(256, &mut out), Ok(frame.header()));
+                assert_eq!(out.as_slice(), &raw);
 
-            wire[24] ^= 1;
-            let frame = must_ok(inspect_code_frame(wire.as_slice()), "envelope only");
-            assert!(matches!(frame.decode_into(256, &mut out, alloc), Err(WireCodecError::DigestMismatch { .. })));
-            assert!(out.is_empty());
-            wire.as_mut_slice()[24..HEADER_LEN].fill(0);
-            assert!(matches!(inspect_code_frame(wire.as_slice()), Err(WireCodecError::Malformed { .. })));
+                wire[24] ^= 1;
+                let frame = must_ok(inspect_code_frame(wire.as_slice()), "envelope only");
+                assert!(matches!(frame.decode_into(256, &mut out), Err(WireCodecError::DigestMismatch { .. })));
+                assert!(out.is_empty());
+                wire.as_mut_slice()[24..HEADER_LEN].fill(0);
+                assert!(matches!(inspect_code_frame(wire.as_slice()), Err(WireCodecError::Malformed { .. })));
+            }
         }
     }
 
     #[test]
     fn empty_code_envelopes_agree_with_the_decoder() {
-        let alloc = heap();
-        let mut wire = OwnVec::new_in(alloc);
-        let mut out = OwnVec::new_in(alloc);
-        let meta = must_ok(encode_payload(PayloadKind::Aarch64Code, &[], &mut wire, alloc), "empty");
-        assert_eq!(meta.method, Method::Raw);
-        for method in [Method::Raw, Method::Rans4, Method::LzRans4] {
-            wire.truncate(HEADER_LEN);
-            wire[9] = method.to_byte();
-            let frame = inspect_code_frame(wire.as_slice());
-            assert_eq!(frame.is_ok(), method != Method::LzRans4);
-            assert_eq!(frame.is_ok(), decode_payload(wire.as_slice(), 0, &mut out, alloc).is_ok());
-            wire[24] ^= 1;
-            assert!(inspect_code_frame(wire.as_slice()).is_err());
-            assert!(decode_payload(wire.as_slice(), 0, &mut out, alloc).is_err());
-            wire[24] ^= 1;
-            wire.push(0);
-            assert!(inspect_code_frame(wire.as_slice()).is_err());
-            assert!(decode_payload(wire.as_slice(), 0, &mut out, alloc).is_err());
+        with alloc = heap() {
+            let mut wire = Vec::new();
+            let mut out = Vec::new();
+            let meta = must_ok(encode_frame(PayloadKind::Aarch64Code, &[], &mut wire), "empty");
+            assert_eq!(meta.method, Method::Raw);
+            for method in [Method::Raw, Method::Rans4, Method::LzRans4] {
+                wire.truncate(HEADER_LEN);
+                wire[9] = method.to_byte();
+                let frame = inspect_code_frame(wire.as_slice());
+                assert_eq!(frame.is_ok(), method != Method::LzRans4);
+                assert_eq!(frame.is_ok(), decode_payload_inner(wire.as_slice(), 0, &mut out, DecodePlant::None).is_ok());
+                wire[24] ^= 1;
+                assert!(inspect_code_frame(wire.as_slice()).is_err());
+                assert!(decode_payload_inner(wire.as_slice(), 0, &mut out, DecodePlant::None).is_err());
+                wire[24] ^= 1;
+                wire.push(0);
+                assert!(inspect_code_frame(wire.as_slice()).is_err());
+                assert!(decode_payload_inner(wire.as_slice(), 0, &mut out, DecodePlant::None).is_err());
+            }
         }
     }
 
     #[test]
     fn edge_inputs_round_trip_across_all_payload_kinds() {
-        let alloc = heap();
-        let all_kinds = [
-            PayloadKind::MonotonicU32,
-            PayloadKind::MonotonicU64,
-            PayloadKind::SymbolIds,
-            PayloadKind::Aarch64Code,
-            PayloadKind::X86_64Code,
-            PayloadKind::Tags,
-            PayloadKind::RawBytes,
-        ];
+        with alloc = heap() {
+            let all_kinds = [
+                PayloadKind::MonotonicU32,
+                PayloadKind::MonotonicU64,
+                PayloadKind::SymbolIds,
+                PayloadKind::Aarch64Code,
+                PayloadKind::X86_64Code,
+                PayloadKind::Tags,
+                PayloadKind::RawBytes,
+            ];
 
-        // Empty, 1-byte, 3-byte, 4-byte, 5-byte, 7-byte, 8-byte, non-multiple of 128, exact 128, 129, 257.
-        let lengths = [0usize, 1, 3, 4, 5, 7, 8, 15, 16, 17, 508, 512, 516, 1023, 1024, 1029];
-        let raw: [u8; 1029] = core::array::from_fn(|i| ((i * 37) ^ (i >> 3)).to_le_bytes()[0]);
-        for kind in all_kinds {
-            for &len in &lengths {
-                round_trip_assert(kind, &raw[..len], alloc);
+            // Empty, 1-byte, 3-byte, 4-byte, 5-byte, 7-byte, 8-byte, non-multiple of 128, exact 128, 129, 257.
+            let lengths = [0usize, 1, 3, 4, 5, 7, 8, 15, 16, 17, 508, 512, 516, 1023, 1024, 1029];
+            let raw: [u8; 1029] = core::array::from_fn(|i| ((i * 37) ^ (i >> 3)).to_le_bytes()[0]);
+            for kind in all_kinds {
+                for &len in &lengths {
+                    let mut wire = Vec::new();
+                    round_trip_assert(kind, &raw[..len], &mut wire);
+                }
             }
         }
     }
 
     #[test]
     fn bit_width_edge_cases_0_32_64_round_trip() {
-        let alloc = heap();
-        // bit_width == 0 (constant stride) for u32 and u64.
-        let mut const_u32 = [0u8; 300 * 4];
-        let mut const_u64 = [0u8; 300 * 8];
-        for (chunk, i) in const_u32.chunks_exact_mut(4).zip(0u32..) {
-            chunk.copy_from_slice(&(1000 + i * 8).to_le_bytes());
+        with alloc = heap() {
+            // bit_width == 0 (constant stride) for u32 and u64.
+            let mut const_u32 = [0u8; 300 * 4];
+            let mut const_u64 = [0u8; 300 * 8];
+            for (chunk, i) in const_u32.chunks_exact_mut(4).zip(0u32..) {
+                chunk.copy_from_slice(&(1000 + i * 8).to_le_bytes());
+            }
+            for (chunk, i) in const_u64.chunks_exact_mut(8).zip(0u64..) {
+                chunk.copy_from_slice(&(10_000_000_000 + i * 16).to_le_bytes());
+            }
+            let mut wire = Vec::new();
+            let m32 = round_trip_assert(PayloadKind::MonotonicU32, const_u32.as_slice(), &mut wire);
+            assert_eq!(m32.method, Method::FastLanesDelta);
+            assert!(m32.wire_len < const_u32.len() / 10, "constant stride u32 must pack with bit_width=0");
+
+            let m64 = round_trip_assert(PayloadKind::MonotonicU64, const_u64.as_slice(), &mut wire);
+            assert_eq!(m64.method, Method::FastLanesDelta);
+            assert!(m64.wire_len < const_u64.len() / 10, "constant stride u64 must pack with bit_width=0");
+
+            // bit_width == 32 (full u32 dynamic range inside one block) and bit_width == 64 (full u64).
+            let extreme_u32: [u32; 8] = [0, u32::MAX, 1, u32::MAX - 1, 0x8000_0000, 0x7FFF_FFFF, 0, u32::MAX];
+            let buf32 = extreme_u32.map(u32::to_le_bytes);
+            let buf32 = buf32.as_flattened();
+            // Directly exercise encode/decode_fastlanes_u32 with bit_width=32!
+            let mut fl32 = Vec::new();
+            must_ok(encode_fastlanes_u32(buf32, &mut fl32), "fl32");
+            let mut dec32 = Vec::new();
+            must_ok(decode_fastlanes_u32(fl32.as_slice(), buf32.len(), &mut dec32), "dec32");
+            assert_eq!(dec32.as_slice(), buf32);
+
+            let extreme_u64: [u64; 8] = [0, u64::MAX, 1, u64::MAX - 1, 1u64 << 63, (1u64 << 63) - 1, 0, u64::MAX];
+            let buf64 = extreme_u64.map(u64::to_le_bytes);
+            let buf64 = buf64.as_flattened();
+            let mut fl64 = Vec::new();
+            must_ok(encode_fastlanes_u64(buf64, &mut fl64), "fl64");
+            let mut dec64 = Vec::new();
+            must_ok(decode_fastlanes_u64(fl64.as_slice(), buf64.len(), &mut dec64), "dec64");
+            assert_eq!(dec64.as_slice(), buf64);
+
+            // Signed negative-delta jitter (non-monotonic spans) packs tightly without overflow.
+            let mut jitter = [0u8; 256 * 4];
+            let mut cur = 50_000u32;
+            for (chunk, i) in jitter.chunks_exact_mut(4).zip(0u32..) {
+                cur = if i % 2 == 0 { cur.wrapping_add(3) } else { cur.wrapping_sub(1) };
+                chunk.copy_from_slice(&cur.to_le_bytes());
+            }
+            let mj = round_trip_assert(PayloadKind::MonotonicU32, jitter.as_slice(), &mut wire);
+            assert_eq!(mj.method, Method::FastLanesDelta);
+            assert!(mj.wire_len < jitter.len() / 3);
         }
-        for (chunk, i) in const_u64.chunks_exact_mut(8).zip(0u64..) {
-            chunk.copy_from_slice(&(10_000_000_000 + i * 16).to_le_bytes());
-        }
-        let (m32, _) = round_trip_assert(PayloadKind::MonotonicU32, const_u32.as_slice(), alloc);
-        assert_eq!(m32.method, Method::FastLanesDelta);
-        assert!(m32.wire_len < const_u32.len() / 10, "constant stride u32 must pack with bit_width=0");
-
-        let (m64, _) = round_trip_assert(PayloadKind::MonotonicU64, const_u64.as_slice(), alloc);
-        assert_eq!(m64.method, Method::FastLanesDelta);
-        assert!(m64.wire_len < const_u64.len() / 10, "constant stride u64 must pack with bit_width=0");
-
-        // bit_width == 32 (full u32 dynamic range inside one block) and bit_width == 64 (full u64).
-        let extreme_u32: [u32; 8] = [0, u32::MAX, 1, u32::MAX - 1, 0x8000_0000, 0x7FFF_FFFF, 0, u32::MAX];
-        let buf32 = extreme_u32.map(u32::to_le_bytes);
-        let buf32 = buf32.as_flattened();
-        // Directly exercise encode/decode_fastlanes_u32 with bit_width=32!
-        let mut fl32 = OwnVec::new_in(alloc);
-        must_ok(encode_fastlanes_u32(buf32, &mut fl32), "fl32");
-        let mut dec32 = OwnVec::new_in(alloc);
-        must_ok(decode_fastlanes_u32(fl32.as_slice(), buf32.len(), &mut dec32), "dec32");
-        assert_eq!(dec32.as_slice(), buf32);
-
-        let extreme_u64: [u64; 8] = [0, u64::MAX, 1, u64::MAX - 1, 1u64 << 63, (1u64 << 63) - 1, 0, u64::MAX];
-        let buf64 = extreme_u64.map(u64::to_le_bytes);
-        let buf64 = buf64.as_flattened();
-        let mut fl64 = OwnVec::new_in(alloc);
-        must_ok(encode_fastlanes_u64(buf64, &mut fl64), "fl64");
-        let mut dec64 = OwnVec::new_in(alloc);
-        must_ok(decode_fastlanes_u64(fl64.as_slice(), buf64.len(), &mut dec64), "dec64");
-        assert_eq!(dec64.as_slice(), buf64);
-
-        // Signed negative-delta jitter (non-monotonic spans) packs tightly without overflow.
-        let mut jitter = [0u8; 256 * 4];
-        let mut cur = 50_000u32;
-        for (chunk, i) in jitter.chunks_exact_mut(4).zip(0u32..) {
-            cur = if i % 2 == 0 { cur.wrapping_add(3) } else { cur.wrapping_sub(1) };
-            chunk.copy_from_slice(&cur.to_le_bytes());
-        }
-        let (mj, _) = round_trip_assert(PayloadKind::MonotonicU32, jitter.as_slice(), alloc);
-        assert_eq!(mj.method, Method::FastLanesDelta);
-        assert!(mj.wire_len < jitter.len() / 3);
     }
 
     #[test]
     fn structured_columns_and_code_achieve_under_half_ratio() {
-        // Rule 23 (test-the-cause): verify structured transforms + entropy coding genuinely fire
-        // and achieve < 0.5x wire ratio (not falling back to `Method::Raw`).
-        let alloc = heap();
+        with alloc = heap() {
+            // Rule 23 (test-the-cause): verify structured transforms + entropy coding genuinely fire
+            // and achieve < 0.5x wire ratio (not falling back to `Method::Raw`).
 
-        // 1. MonotonicU32 spans column (1024 entries = 4096 B).
-        let mut spans = [0u8; 1024 * 4];
-        let mut pos = 128u32;
-        for (chunk, i) in spans.chunks_exact_mut(4).zip(0u32..) {
-            chunk.copy_from_slice(&pos.to_le_bytes());
-            pos += 4 + (i % 13);
+            // 1. MonotonicU32 spans column (1024 entries = 4096 B).
+            let mut spans = [0u8; 1024 * 4];
+            let mut pos = 128u32;
+            for (chunk, i) in spans.chunks_exact_mut(4).zip(0u32..) {
+                chunk.copy_from_slice(&pos.to_le_bytes());
+                pos += 4 + (i % 13);
+            }
+            let mut wire = Vec::new();
+            let meta_spans = round_trip_assert(PayloadKind::MonotonicU32, spans.as_slice(), &mut wire);
+            assert_eq!(meta_spans.method, Method::FastLanesDelta);
+            assert!(
+                meta_spans.wire_len * 2 < spans.len(),
+                "MonotonicU32 ratio must be < 0.5x: wire={} raw={}",
+                meta_spans.wire_len,
+                spans.len()
+            );
+
+            // 2. MonotonicU64 offsets column (512 entries = 4096 B).
+            let mut offs64 = [0u8; 512 * 8];
+            let mut off = 1_000_000_000u64;
+            for (chunk, i) in offs64.chunks_exact_mut(8).zip(0u64..) {
+                chunk.copy_from_slice(&off.to_le_bytes());
+                off += 16 + (i % 31);
+            }
+            let meta_u64 = round_trip_assert(PayloadKind::MonotonicU64, offs64.as_slice(), &mut wire);
+            assert_eq!(meta_u64.method, Method::FastLanesDelta);
+            assert!(
+                meta_u64.wire_len * 2 < offs64.len(),
+                "MonotonicU64 ratio must be < 0.5x: wire={} raw={}",
+                meta_u64.wire_len,
+                offs64.len()
+            );
+
+            // 3. SymbolIds column (1024 refs over 48 distinct DefIds = 4096 B).
+            let mut syms = [0u8; 1024 * 4];
+            for (chunk, i) in syms.chunks_exact_mut(4).zip(0u32..) {
+                let id = 10_000 + ((i * 7 + (i >> 2)) % 48) * 19;
+                chunk.copy_from_slice(&id.to_le_bytes());
+            }
+            let meta_syms = round_trip_assert(PayloadKind::SymbolIds, syms.as_slice(), &mut wire);
+            assert_eq!(meta_syms.method, Method::DictBitPack);
+            assert!(
+                meta_syms.wire_len * 2 < syms.len(),
+                "SymbolIds ratio must be < 0.5x: wire={} raw={}",
+                meta_syms.wire_len,
+                syms.len()
+            );
+
+            // 4. Aarch64Code stream (256 functions/blocks = 8192 B).
+            let arm64 = synthetic_aarch64_code(256);
+            let meta_arm = round_trip_assert(PayloadKind::Aarch64Code, arm64.as_slice(), &mut wire);
+            assert_ne!(meta_arm.method, Method::Raw);
+            assert_eq!(meta_arm.flags, FLAG_AARCH64_BCJ_TRANSPOSE);
+            assert!(
+                meta_arm.wire_len * 2 < arm64.len(),
+                "Aarch64Code ratio must be < 0.5x: wire={} raw={}",
+                meta_arm.wire_len,
+                arm64.len()
+            );
+
+            // 5. X86_64Code stream (256 blocks = 6144 B).
+            let x64 = synthetic_x86_64_code(256);
+            let meta_x64 = round_trip_assert(PayloadKind::X86_64Code, x64.as_slice(), &mut wire);
+            assert_ne!(meta_x64.method, Method::Raw);
+            assert_eq!(meta_x64.flags, FLAG_X86_64_BCJ);
+            assert!(
+                meta_x64.wire_len * 2 < x64.len(),
+                "X86_64Code ratio must be < 0.5x: wire={} raw={}",
+                meta_x64.wire_len,
+                x64.len()
+            );
+
+            // 6. Tags / IR opcodes stream (4096 bytes of skewed opcode tags).
+            let tags: [u8; 4096] = core::array::from_fn(|i| match i % 4 {
+                0 => 1,
+                1 => 2,
+                _ => (i % 7).to_le_bytes()[0],
+            });
+            let meta_tags = round_trip_assert(PayloadKind::Tags, tags.as_slice(), &mut wire);
+            assert_ne!(meta_tags.method, Method::Raw);
+            assert!(
+                meta_tags.wire_len * 2 < tags.len(),
+                "Tags ratio must be < 0.5x: wire={} raw={}",
+                meta_tags.wire_len,
+                tags.len()
+            );
+
+            // 7. Incompressible pseudorandom noise automatically picks Method::Raw (<= raw + 56 B).
+            let mut noise = [0u8; 2048];
+            let mut s = 0x9E37_79B9_7F4A_7C15_u64;
+            for byte in &mut noise {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                *byte = s.to_be_bytes()[0];
+            }
+            let meta_noise = round_trip_assert(PayloadKind::RawBytes, noise.as_slice(), &mut wire);
+            assert_eq!(meta_noise.method, Method::Raw);
+            assert_eq!(meta_noise.wire_len, noise.len() + HEADER_LEN);
         }
-        let (meta_spans, _) = round_trip_assert(PayloadKind::MonotonicU32, spans.as_slice(), alloc);
-        assert_eq!(meta_spans.method, Method::FastLanesDelta);
-        assert!(
-            meta_spans.wire_len * 2 < spans.len(),
-            "MonotonicU32 ratio must be < 0.5x: wire={} raw={}",
-            meta_spans.wire_len,
-            spans.len()
-        );
-
-        // 2. MonotonicU64 offsets column (512 entries = 4096 B).
-        let mut offs64 = [0u8; 512 * 8];
-        let mut off = 1_000_000_000u64;
-        for (chunk, i) in offs64.chunks_exact_mut(8).zip(0u64..) {
-            chunk.copy_from_slice(&off.to_le_bytes());
-            off += 16 + (i % 31);
-        }
-        let (meta_u64, _) = round_trip_assert(PayloadKind::MonotonicU64, offs64.as_slice(), alloc);
-        assert_eq!(meta_u64.method, Method::FastLanesDelta);
-        assert!(
-            meta_u64.wire_len * 2 < offs64.len(),
-            "MonotonicU64 ratio must be < 0.5x: wire={} raw={}",
-            meta_u64.wire_len,
-            offs64.len()
-        );
-
-        // 3. SymbolIds column (1024 refs over 48 distinct DefIds = 4096 B).
-        let mut syms = [0u8; 1024 * 4];
-        for (chunk, i) in syms.chunks_exact_mut(4).zip(0u32..) {
-            let id = 10_000 + ((i * 7 + (i >> 2)) % 48) * 19;
-            chunk.copy_from_slice(&id.to_le_bytes());
-        }
-        let (meta_syms, _) = round_trip_assert(PayloadKind::SymbolIds, syms.as_slice(), alloc);
-        assert_eq!(meta_syms.method, Method::DictBitPack);
-        assert!(
-            meta_syms.wire_len * 2 < syms.len(),
-            "SymbolIds ratio must be < 0.5x: wire={} raw={}",
-            meta_syms.wire_len,
-            syms.len()
-        );
-
-        // 4. Aarch64Code stream (256 functions/blocks = 8192 B).
-        let arm64 = synthetic_aarch64_code(alloc, 256);
-        let (meta_arm, _) = round_trip_assert(PayloadKind::Aarch64Code, arm64.as_slice(), alloc);
-        assert_ne!(meta_arm.method, Method::Raw);
-        assert_eq!(meta_arm.flags, FLAG_AARCH64_BCJ_TRANSPOSE);
-        assert!(
-            meta_arm.wire_len * 2 < arm64.len(),
-            "Aarch64Code ratio must be < 0.5x: wire={} raw={}",
-            meta_arm.wire_len,
-            arm64.len()
-        );
-
-        // 5. X86_64Code stream (256 blocks = 6144 B).
-        let x64 = synthetic_x86_64_code(alloc, 256);
-        let (meta_x64, _) = round_trip_assert(PayloadKind::X86_64Code, x64.as_slice(), alloc);
-        assert_ne!(meta_x64.method, Method::Raw);
-        assert_eq!(meta_x64.flags, FLAG_X86_64_BCJ);
-        assert!(
-            meta_x64.wire_len * 2 < x64.len(),
-            "X86_64Code ratio must be < 0.5x: wire={} raw={}",
-            meta_x64.wire_len,
-            x64.len()
-        );
-
-        // 6. Tags / IR opcodes stream (4096 bytes of skewed opcode tags).
-        let tags: [u8; 4096] = core::array::from_fn(|i| match i % 4 {
-            0 => 1,
-            1 => 2,
-            _ => (i % 7).to_le_bytes()[0],
-        });
-        let (meta_tags, _) = round_trip_assert(PayloadKind::Tags, tags.as_slice(), alloc);
-        assert_ne!(meta_tags.method, Method::Raw);
-        assert!(
-            meta_tags.wire_len * 2 < tags.len(),
-            "Tags ratio must be < 0.5x: wire={} raw={}",
-            meta_tags.wire_len,
-            tags.len()
-        );
-
-        // 7. Incompressible pseudorandom noise automatically picks Method::Raw (<= raw + 56 B).
-        let mut noise = [0u8; 2048];
-        let mut s = 0x9E37_79B9_7F4A_7C15_u64;
-        for byte in &mut noise {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            *byte = s.to_be_bytes()[0];
-        }
-        let (meta_noise, _) = round_trip_assert(PayloadKind::RawBytes, noise.as_slice(), alloc);
-        assert_eq!(meta_noise.method, Method::Raw);
-        assert_eq!(meta_noise.wire_len, noise.len() + HEADER_LEN);
     }
 
     #[test]
     fn security_corruption_truncation_and_size_bomb_refused() {
-        let alloc = heap();
-        let arm64 = synthetic_aarch64_code(alloc, 32);
-        let (_, wire) = round_trip_assert(PayloadKind::Aarch64Code, arm64.as_slice(), alloc);
+        with alloc = heap() {
+            let arm64 = synthetic_aarch64_code(32);
+            let mut wire = Vec::new();
+            round_trip_assert(PayloadKind::Aarch64Code, arm64.as_slice(), &mut wire);
 
-        // 1. Declared uncompressed size bomb MUST be rejected BEFORE allocating.
-        let mut bomb = OwnVec::with_capacity_in(wire.len(), alloc);
-        bomb.extend_from_slice(wire.as_slice());
-        bomb.as_mut_slice()[16..24].copy_from_slice(&(1u64 << 50).to_le_bytes());
-        let mut out = OwnVec::new_in(alloc);
-        assert!(matches!(
-            decode_payload(bomb.as_slice(), 64 << 20, &mut out, alloc),
-            Err(WireCodecError::TooLarge { what: "declared uncompressed payload", .. })
-        ));
-        assert!(out.is_empty());
-
-        // Caller cap exact-1 below real size is also refused before allocation.
-        assert!(matches!(
-            decode_payload(wire.as_slice(), usize_to_u64(arm64.len() - 1), &mut out, alloc),
-            Err(WireCodecError::TooLarge { what: "declared uncompressed payload", .. })
-        ));
-
-        // 2. Every truncation prefix of `wire` must fail cleanly.
-        for cut in 0..wire.len() {
-            assert!(
-                decode_payload(&wire.as_slice()[..cut], usize_to_u64(arm64.len() * 2), &mut out, alloc).is_err(),
-                "truncation at {cut} must be refused"
-            );
+            // 1. Declared uncompressed size bomb MUST be rejected BEFORE allocating.
+            let mut bomb = Vec::with_capacity(wire.len());
+            bomb.extend_from_slice(wire.as_slice());
+            bomb.as_mut_slice()[16..24].copy_from_slice(&(1u64 << 50).to_le_bytes());
+            let mut out = Vec::new();
+            assert!(matches!(
+                decode_payload_inner(bomb.as_slice(), 64 << 20, &mut out, DecodePlant::None),
+                Err(WireCodecError::TooLarge { what: "declared uncompressed payload", .. })
+            ));
             assert!(out.is_empty());
-        }
 
-        // 3. Flipping EVERY SINGLE BYTE in the wire frame must fail cleanly!
-        let mut mutated = OwnVec::with_capacity_in(wire.len(), alloc);
-        for pos in 0..wire.len() {
-            mutated.clear();
-            mutated.extend_from_slice(wire.as_slice());
-            mutated.as_mut_slice()[pos] ^= 0x01;
-            assert!(
-                decode_payload(mutated.as_slice(), usize_to_u64(arm64.len() * 2), &mut out, alloc).is_err(),
-                "bit flip at wire byte {pos} slipped past BZWC01 verification"
-            );
-            assert!(out.is_empty(), "failed decode must leave output empty");
+            // Caller cap exact-1 below real size is also refused before allocation.
+            assert!(matches!(
+                decode_payload_inner(wire.as_slice(), usize_to_u64(arm64.len() - 1), &mut out, DecodePlant::None),
+                Err(WireCodecError::TooLarge { what: "declared uncompressed payload", .. })
+            ));
+
+            // 2. Every truncation prefix of `wire` must fail cleanly.
+            let limit = usize_to_u64(arm64.len() * 2);
+            for cut in 0..wire.len() {
+                assert!(
+                    decode_payload_inner(&wire.as_slice()[..cut], limit, &mut out, DecodePlant::None).is_err(),
+                    "truncation at {cut} must be refused"
+                );
+                assert!(out.is_empty());
+            }
+
+            // 3. Flipping EVERY SINGLE BYTE in the wire frame must fail cleanly!
+            let mut mutated = Vec::with_capacity(wire.len());
+            for pos in 0..wire.len() {
+                mutated.clear();
+                mutated.extend_from_slice(wire.as_slice());
+                mutated.as_mut_slice()[pos] ^= 0x01;
+                assert!(
+                    decode_payload_inner(mutated.as_slice(), limit, &mut out, DecodePlant::None).is_err(),
+                    "bit flip at wire byte {pos} slipped past BZWC01 verification"
+                );
+                assert!(out.is_empty(), "failed decode must leave output empty");
+            }
         }
     }
 
     #[test]
     fn previous_magic_and_version_are_refused() {
-        let alloc = heap();
-        let (_, wire) = round_trip_assert(PayloadKind::RawBytes, b"hello BZWC01 wire codec", alloc);
+        with alloc = heap() {
+            let mut wire = Vec::new();
+            round_trip_assert(PayloadKind::RawBytes, b"hello BZWC01 wire codec", &mut wire);
 
-        let mut bad_magic = OwnVec::with_capacity_in(wire.len(), alloc);
-        bad_magic.extend_from_slice(wire.as_slice());
-        bad_magic.as_mut_slice()[0..6].copy_from_slice(b"BZWC00");
-        let mut out = OwnVec::new_in(alloc);
-        assert!(matches!(
-            decode_payload(bad_magic.as_slice(), 1024, &mut out, alloc),
-            Err(WireCodecError::BadMagic { found: [b'B', b'Z', b'W', b'C', b'0', b'0'] })
-        ));
+            let mut bad_magic = Vec::with_capacity(wire.len());
+            bad_magic.extend_from_slice(wire.as_slice());
+            bad_magic.as_mut_slice()[0..6].copy_from_slice(b"BZWC00");
+            let mut out = Vec::new();
+            assert!(matches!(
+                decode_payload_inner(bad_magic.as_slice(), 1024, &mut out, DecodePlant::None),
+                Err(WireCodecError::BadMagic { found: [b'B', b'Z', b'W', b'C', b'0', b'0'] })
+            ));
 
-        let mut bad_ver = OwnVec::with_capacity_in(wire.len(), alloc);
-        bad_ver.extend_from_slice(wire.as_slice());
-        bad_ver.as_mut_slice()[6..8].copy_from_slice(&0u16.to_le_bytes());
-        assert!(matches!(
-            decode_payload(bad_ver.as_slice(), 1024, &mut out, alloc),
-            Err(WireCodecError::UnsupportedVersion { found: 0, wanted: VERSION })
-        ));
-    }
-
-    #[test]
-    fn planted_bug_controls_catch_skipped_bcj_inverse_and_skipped_digest() {
-        let alloc = heap();
-
-        // Plant 1: Skipping AArch64 BCJ reverse transform MUST be caught immediately by BLAKE3!
-        let arm64 = synthetic_aarch64_code(alloc, 16);
-        let (_, wire_arm) = round_trip_assert(PayloadKind::Aarch64Code, arm64.as_slice(), alloc);
-        let mut out = OwnVec::new_in(alloc);
-        assert!(
-            matches!(
-                decode_payload_inner(
-                    wire_arm.as_slice(),
-                    usize_to_u64(arm64.len()),
-                    &mut out,
-                    alloc,
-                    DecodePlant::SkipBcjInverse,
-                ),
-                Err(WireCodecError::DigestMismatch { .. })
-            ),
-            "planted SkipBcjInverse on Aarch64Code must be caught by BLAKE3 oracle"
-        );
-
-        // Plant 1b: Skipping x86-64 BCJ reverse transform MUST be caught immediately by BLAKE3!
-        let x64 = synthetic_x86_64_code(alloc, 16);
-        let (_, wire_x64) = round_trip_assert(PayloadKind::X86_64Code, x64.as_slice(), alloc);
-        assert!(
-            matches!(
-                decode_payload_inner(
-                    wire_x64.as_slice(),
-                    usize_to_u64(x64.len()),
-                    &mut out,
-                    alloc,
-                    DecodePlant::SkipBcjInverse,
-                ),
-                Err(WireCodecError::DigestMismatch { .. })
-            ),
-            "planted SkipBcjInverse on X86_64Code must be caught by BLAKE3 oracle"
-        );
-
-        // Plant 2: Corrupted digest on a Raw frame is caught normally, but slips through ONLY
-        // when SkipDigestVerify is planted (proving the oracle tests the actual BLAKE3 check!).
-        let raw_payload = b"raw incompressible-short";
-        let (meta_raw, wire_raw) = round_trip_assert(PayloadKind::RawBytes, raw_payload, alloc);
-        assert_eq!(meta_raw.method, Method::Raw);
-        let mut tampered = OwnVec::with_capacity_in(wire_raw.len(), alloc);
-        tampered.extend_from_slice(wire_raw.as_slice());
-        // Flip the last payload byte.
-        let last = tampered.len() - 1;
-        tampered.as_mut_slice()[last] ^= 0x80;
-        assert!(matches!(
-            decode_payload(tampered.as_slice(), 1024, &mut out, alloc),
-            Err(WireCodecError::DigestMismatch { .. })
-        ));
-        assert!(
-            decode_payload_inner(
-                tampered.as_slice(),
-                1024,
-                &mut out,
-                alloc,
-                DecodePlant::SkipDigestVerify,
-            )
-            .is_ok(),
-            "planted SkipDigestVerify must expose the tampered payload (proving check is live)"
-        );
-        assert_ne!(out.as_slice(), raw_payload);
-    }
-
-    record! {
-        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-        struct WireSampleRecord: 1 {
-            offsets: Slice<u32>,
-            checksum: u64,
+            let mut bad_ver = Vec::with_capacity(wire.len());
+            bad_ver.extend_from_slice(wire.as_slice());
+            bad_ver.as_mut_slice()[6..8].copy_from_slice(&0u16.to_le_bytes());
+            assert!(matches!(
+                decode_payload_inner(bad_ver.as_slice(), 1024, &mut out, DecodePlant::None),
+                Err(WireCodecError::UnsupportedVersion { found: 0, wanted: VERSION })
+            ));
         }
     }
 
     #[test]
+    fn planted_bug_controls_catch_skipped_bcj_inverse_and_skipped_digest() {
+        with alloc = heap() {
+
+            // Plant 1: Skipping AArch64 BCJ reverse transform MUST be caught immediately by BLAKE3!
+            let arm64 = synthetic_aarch64_code(16);
+            let mut wire_arm = Vec::new();
+            round_trip_assert(PayloadKind::Aarch64Code, arm64.as_slice(), &mut wire_arm);
+            let mut out = Vec::new();
+            assert!(
+                matches!(
+                    decode_payload_inner(
+                        wire_arm.as_slice(),
+                        usize_to_u64(arm64.len()),
+                        &mut out,
+                        DecodePlant::SkipBcjInverse,
+                    ),
+                    Err(WireCodecError::DigestMismatch { .. })
+                ),
+                "planted SkipBcjInverse on Aarch64Code must be caught by BLAKE3 oracle"
+            );
+
+            // Plant 1b: Skipping x86-64 BCJ reverse transform MUST be caught immediately by BLAKE3!
+            let x64 = synthetic_x86_64_code(16);
+            let mut wire_x64 = Vec::new();
+            round_trip_assert(PayloadKind::X86_64Code, x64.as_slice(), &mut wire_x64);
+            assert!(
+                matches!(
+                    decode_payload_inner(
+                        wire_x64.as_slice(),
+                        usize_to_u64(x64.len()),
+                        &mut out,
+                        DecodePlant::SkipBcjInverse,
+                    ),
+                    Err(WireCodecError::DigestMismatch { .. })
+                ),
+                "planted SkipBcjInverse on X86_64Code must be caught by BLAKE3 oracle"
+            );
+
+            // Plant 2: Corrupted digest on a Raw frame is caught normally, but slips through ONLY
+            // when SkipDigestVerify is planted (proving the oracle tests the actual BLAKE3 check!).
+            let raw_payload = b"raw incompressible-short";
+            let mut wire_raw = Vec::new();
+            let meta_raw = round_trip_assert(PayloadKind::RawBytes, raw_payload, &mut wire_raw);
+            assert_eq!(meta_raw.method, Method::Raw);
+            let mut tampered = Vec::with_capacity(wire_raw.len());
+            tampered.extend_from_slice(wire_raw.as_slice());
+            // Flip the last payload byte.
+            let last = tampered.len() - 1;
+            tampered.as_mut_slice()[last] ^= 0x80;
+            assert!(matches!(
+                decode_payload_inner(tampered.as_slice(), 1024, &mut out, DecodePlant::None),
+                Err(WireCodecError::DigestMismatch { .. })
+            ));
+            assert!(
+                decode_payload_inner(
+                    tampered.as_slice(),
+                    1024,
+                    &mut out,
+                    DecodePlant::SkipDigestVerify,
+                )
+                .is_ok(),
+                "planted SkipDigestVerify must expose the tampered payload (proving check is live)"
+            );
+            assert_ne!(out.as_slice(), raw_payload);
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    #[repr(C)]
+    struct WireSampleRecord {
+        offsets: Slice<u32>,
+        checksum: u64,
+    }
+
+    impl WireSampleRecord {
+        const OFFSETS: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("offsets");
+        const CHECKSUM: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("checksum");
+    }
+
+    const _: () = assert!(
+        size_of::<WireSampleRecord>() == size_of::<Slice<u32>>() + size_of::<u64>(),
+        "WireSampleRecord has padding: order its fields by alignment",
+    );
+
+    impl crate::declared::Declared for WireSampleRecord {
+        const SCHEMA: SchemaHash = schema_of(&[
+            Part::Str("WireSampleRecord"),
+            Part::U64(1),
+            Part::Str("offsets"),
+            Part::U64(usize_to_u64(Self::OFFSETS)),
+            Part::Schema(<Slice<u32> as Record>::SCHEMA),
+            Part::Str("checksum"),
+            Part::U64(usize_to_u64(Self::CHECKSUM)),
+            Part::Schema(<u64 as Record>::SCHEMA),
+        ]);
+        type Layout = Fields<(Slice<u32>, (u64, ()))>;
+    }
+
+    const _: () = assert_declared::<WireSampleRecord>();
+
+    #[test]
     fn decode_record_reports_refusal_of_the_final_aligned_copy() {
-        let raw = [0u8; crate::ALIGN + 1];
-        let (_, wire) = round_trip_assert(PayloadKind::MonotonicU32, &raw, heap());
-        // The decoded byte vector succeeds. Refuse the two aligned blocks it is copied into.
-        let alloc = blaze_own::testing::FailAt::at(blaze_own::testing::Counting::new(heap()), 1);
-        assert!(matches!(
-            decode_record(wire.as_slice(), usize_to_u64(raw.len()), &alloc),
-            Err(WireCodecError::Alloc(AllocFailure::Refused { layout, .. }))
-                if layout.align() == crate::ALIGN && layout.size() == 2 * crate::ALIGN
-        ));
-        alloc.inner().assert_empty();
+        with alloc = heap() {
+            let raw = [0u8; crate::ALIGN + 1];
+            let mut wire = Vec::new();
+            round_trip_assert(PayloadKind::MonotonicU32, &raw, &mut wire);
+            // The decoded byte vector succeeds. Refuse the two aligned blocks it is copied into.
+            let failing = blaze_own::testing::FailAt::at(blaze_own::testing::Counting::new(heap()), 1);
+            assert!(matches!(
+                decode_record(wire.as_slice(), usize_to_u64(raw.len()), &failing),
+                Err(WireCodecError::Alloc(AllocFailure::Refused { layout, .. }))
+                    if layout.align() == crate::ALIGN && layout.size() == 2 * crate::ALIGN
+            ));
+            failing.inner().assert_empty();
+        }
     }
 
     #[test]
     fn decode_record_unpacks_aligned_blaze_format_record_zero_copy() {
-        let alloc = heap();
-        let mut writer = Writer::new(WriterOpts {
-            schema: WireSampleRecord::SCHEMA,
-            alloc: Own(alloc),
-            capacity: None,
-        });
-        let vals: [u32; 64] = core::array::from_fn(|i| 100 + must_ok(u32::try_from(i), "test offset") * 4);
-        let slice_ref = writer.push_slice(&vals);
-        let at = writer.next::<WireSampleRecord>();
-        let field = at + usize_to_u64(core::mem::offset_of!(WireSampleRecord, offsets));
-        let root = WireSampleRecord {
-            offsets: Slice::between(field, slice_ref, vals.len()),
-            checksum: 0xDEAD_BEEF_CAFE_BABE,
-        };
-        let written = writer.push(&root);
-        let bytes = writer.finish(written);
+        with alloc = heap() {
+            let mut writer = Writer::new(WriterOpts {
+                schema: WireSampleRecord::SCHEMA,
+                alloc: TestHeap,
+                capacity: None,
+            });
+            let vals: [u32; 64] = core::array::from_fn(|i| 100 + must_ok(u32::try_from(i), "test offset") * 4);
+            let slice_ref = writer.push_slice(&vals);
+            let at = writer.next::<WireSampleRecord>();
+            let field = at + usize_to_u64(WireSampleRecord::OFFSETS);
+            let root = WireSampleRecord {
+                offsets: Slice::between(field, slice_ref, vals.len()),
+                checksum: 0xDEAD_BEEF_CAFE_BABE,
+            };
+            let written = writer.push(&root);
+            let bytes = writer.finish(written);
 
-        let mut wire = OwnVec::new_in(alloc);
-        must_ok(encode_payload(PayloadKind::RawBytes, bytes.as_slice(), &mut wire, alloc), "encode record");
+            let mut wire = Vec::new();
+            must_ok(encode_frame(PayloadKind::RawBytes, bytes.as_slice(), &mut wire), "encode record");
 
-        let (hdr, aligned) = must_ok(
-            decode_typed_record::<WireSampleRecord, _>(wire.as_slice(), usize_to_u64(bytes.len()), alloc),
-            "decode aligned record",
-        );
-        assert_eq!(hdr.uncompressed_len, usize_to_u64(bytes.len()));
-        assert!(aligned.as_ptr().addr().is_multiple_of(crate::ALIGN), "record must be ALIGN-aligned for mmap/zero-copy");
-        let opened = must_ok(open::<WireSampleRecord>(&aligned), "zero-copy open");
-        assert_eq!(opened.checksum, 0xDEAD_BEEF_CAFE_BABE);
-        assert_eq!(opened.offsets.get(&aligned), &vals);
+            let (hdr, aligned) = must_ok(
+                decode_typed_record::<WireSampleRecord, _>(wire.as_slice(), usize_to_u64(bytes.len()), heap()),
+                "decode aligned record",
+            );
+            assert_eq!(hdr.uncompressed_len, usize_to_u64(bytes.len()));
+            assert!(aligned.as_ptr().addr().is_multiple_of(crate::ALIGN), "record must be ALIGN-aligned for mmap/zero-copy");
+            let opened = must_ok(open::<WireSampleRecord>(&aligned), "zero-copy open");
+            assert_eq!(opened.checksum, 0xDEAD_BEEF_CAFE_BABE);
+            assert_eq!(opened.offsets.get(&aligned), &vals);
+        }
     }
 
     #[test]
     fn dst_property_round_trips_all_five_payload_families() {
-        let alloc = heap();
         let kinds = [
             PayloadKind::MonotonicU32,
             PayloadKind::MonotonicU64,
@@ -2820,85 +2921,88 @@ mod tests {
             PayloadKind::RawBytes,
         ];
         blaze_sim::check(Config::cases(96), |tape| {
-            let kind = kinds[must_ok(usize::try_from(tape.below(usize_to_u64(kinds.len()), "payload kind")), "kind index")];
-            let len = must_ok(usize::try_from(tape.below(1536, "payload len")), "bounded draw");
-            let structured = tape.one_in(2, "structured");
-            let mut raw = OwnVec::with_capacity_in(len, alloc);
+            with alloc = heap() {
+                let kind = kinds[must_ok(usize::try_from(tape.below(usize_to_u64(kinds.len()), "payload kind")), "kind index")];
+                let len = must_ok(usize::try_from(tape.below(1536, "payload len")), "bounded draw");
+                let structured = tape.one_in(2, "structured");
+                let mut raw = Vec::with_capacity(len);
 
-            if structured {
-                match kind {
-                    PayloadKind::MonotonicU32 => {
-                        let mut v = must_ok(u32::try_from(tape.below(10_000, "base u32")), "bounded draw");
-                        for _ in 0..(len / 4) {
-                            raw.extend_from_slice(&v.to_le_bytes());
-                            v = v.wrapping_add(must_ok(u32::try_from(tape.below(64, "delta")), "bounded draw"));
+                if structured {
+                    match kind {
+                        PayloadKind::MonotonicU32 => {
+                            let mut v = must_ok(u32::try_from(tape.below(10_000, "base u32")), "bounded draw");
+                            for _ in 0..(len / 4) {
+                                raw.extend_from_slice(&v.to_le_bytes());
+                                v = v.wrapping_add(must_ok(u32::try_from(tape.below(64, "delta")), "bounded draw"));
+                            }
+                            for _ in 0..(len % 4) {
+                                raw.push(must_ok(u8::try_from(tape.below(256, "tail")), "bounded draw"));
+                            }
                         }
-                        for _ in 0..(len % 4) {
-                            raw.push(must_ok(u8::try_from(tape.below(256, "tail")), "bounded draw"));
+                        PayloadKind::MonotonicU64 => {
+                            let mut v = tape.below(1_000_000, "base u64");
+                            for _ in 0..(len / 8) {
+                                raw.extend_from_slice(&v.to_le_bytes());
+                                v = v.wrapping_add(tape.below(128, "delta64"));
+                            }
+                            for _ in 0..(len % 8) {
+                                raw.push(must_ok(u8::try_from(tape.below(256, "tail")), "bounded draw"));
+                            }
                         }
-                    }
-                    PayloadKind::MonotonicU64 => {
-                        let mut v = tape.below(1_000_000, "base u64");
-                        for _ in 0..(len / 8) {
-                            raw.extend_from_slice(&v.to_le_bytes());
-                            v = v.wrapping_add(tape.below(128, "delta64"));
+                        PayloadKind::SymbolIds => {
+                            let vocab = 1 + must_ok(u32::try_from(tape.below(32, "vocab")), "bounded draw");
+                            for _ in 0..(len / 4) {
+                                let sym = 500 + must_ok(u32::try_from(tape.below(u64::from(vocab), "sym")), "bounded draw") * 17;
+                                raw.extend_from_slice(&sym.to_le_bytes());
+                            }
+                            for _ in 0..(len % 4) {
+                                raw.push(must_ok(u8::try_from(tape.below(256, "tail")), "bounded draw"));
+                            }
                         }
-                        for _ in 0..(len % 8) {
-                            raw.push(must_ok(u8::try_from(tape.below(256, "tail")), "bounded draw"));
+                        PayloadKind::Aarch64Code => {
+                            let words = len / 4;
+                            for pc in 0..words {
+                                let pick = tape.below(4, "arm op");
+                                let insn = match pick {
+                                    0 => aarch64_bl(pc, 512),
+                                    1 => aarch64_b(pc, 256),
+                                    2 => aarch64_adrp(pc, 16, must_ok(u32::try_from(pc), "test offset") & 3),
+                                    _ => 0xD65F_03C0_u32,
+                                };
+                                raw.extend_from_slice(&insn.to_le_bytes());
+                            }
+                            for _ in 0..(len % 4) {
+                                raw.push(must_ok(u8::try_from(tape.below(256, "tail")), "bounded draw"));
+                            }
                         }
-                    }
-                    PayloadKind::SymbolIds => {
-                        let vocab = 1 + must_ok(u32::try_from(tape.below(32, "vocab")), "bounded draw");
-                        for _ in 0..(len / 4) {
-                            let sym = 500 + must_ok(u32::try_from(tape.below(u64::from(vocab), "sym")), "bounded draw") * 17;
-                            raw.extend_from_slice(&sym.to_le_bytes());
+                        PayloadKind::X86_64Code => {
+                            while raw.len() < len {
+                                if raw.len() + 5 <= len && tape.one_in(2, "call/jmp") {
+                                    raw.push(if tape.one_in(2, "e8") { 0xE8 } else { 0xE9 });
+                                    let next = must_ok(i32::try_from(raw.len() + 4), "test offset");
+                                    let rel = 0x4000_i32.wrapping_sub(next);
+                                    raw.extend_from_slice(&rel.to_le_bytes());
+                                } else {
+                                    raw.push(must_ok(u8::try_from(tape.below(16, "x86 byte")), "bounded draw"));
+                                }
+                            }
                         }
-                        for _ in 0..(len % 4) {
-                            raw.push(must_ok(u8::try_from(tape.below(256, "tail")), "bounded draw"));
-                        }
-                    }
-                    PayloadKind::Aarch64Code => {
-                        let words = len / 4;
-                        for pc in 0..words {
-                            let pick = tape.below(4, "arm op");
-                            let insn = match pick {
-                                0 => aarch64_bl(pc, 512),
-                                1 => aarch64_b(pc, 256),
-                                2 => aarch64_adrp(pc, 16, must_ok(u32::try_from(pc), "test offset") & 3),
-                                _ => 0xD65F_03C0_u32,
-                            };
-                            raw.extend_from_slice(&insn.to_le_bytes());
-                        }
-                        for _ in 0..(len % 4) {
-                            raw.push(must_ok(u8::try_from(tape.below(256, "tail")), "bounded draw"));
-                        }
-                    }
-                    PayloadKind::X86_64Code => {
-                        while raw.len() < len {
-                            if raw.len() + 5 <= len && tape.one_in(2, "call/jmp") {
-                                raw.push(if tape.one_in(2, "e8") { 0xE8 } else { 0xE9 });
-                                let next = must_ok(i32::try_from(raw.len() + 4), "test offset");
-                                let rel = 0x4000_i32.wrapping_sub(next);
-                                raw.extend_from_slice(&rel.to_le_bytes());
-                            } else {
-                                raw.push(must_ok(u8::try_from(tape.below(16, "x86 byte")), "bounded draw"));
+                        PayloadKind::Tags | PayloadKind::RawBytes => {
+                            let alpha = 1 + tape.below(16, "alphabet");
+                            for _ in 0..len {
+                                raw.push(must_ok(u8::try_from(tape.below(alpha, "sym")), "bounded draw"));
                             }
                         }
                     }
-                    PayloadKind::Tags | PayloadKind::RawBytes => {
-                        let alpha = 1 + tape.below(16, "alphabet");
-                        for _ in 0..len {
-                            raw.push(must_ok(u8::try_from(tape.below(alpha, "sym")), "bounded draw"));
-                        }
+                } else {
+                    for _ in 0..len {
+                        raw.push(must_ok(u8::try_from(tape.below(256, "rand byte")), "bounded draw"));
                     }
                 }
-            } else {
-                for _ in 0..len {
-                    raw.push(must_ok(u8::try_from(tape.below(256, "rand byte")), "bounded draw"));
-                }
-            }
 
-            round_trip_assert(kind, raw.as_slice(), alloc);
+                let mut wire = Vec::new();
+                round_trip_assert(kind, raw.as_slice(), &mut wire);
+            }
         });
     }
 }

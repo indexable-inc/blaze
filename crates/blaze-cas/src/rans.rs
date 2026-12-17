@@ -4,7 +4,7 @@
 #![deny(blaze::sans_io_core)]
 
 use blaze_int::{Int, Narrowed};
-use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec};
+use blaze_own::{Alloc, AllocFailure, cap::Vec};
 
 const SCALE: u32 = 12;
 const TOTAL: u32 = 1 << SCALE;
@@ -64,10 +64,7 @@ pub fn encode(input: &[u8]) -> Result<Vec<u8>, Error> using alloc: Alloc<'_> {
     let frequencies = frequencies(input);
     let present = frequencies.iter().filter(|&&frequency| frequency != 0).count();
     let header = if present == 1 { 3 } else { 2 + present * 3 + LANES * 4 };
-    let mut out = LinearGuard::new(
-        Vec::try_with_capacity(header).map_err(Error::Allocation)?,
-        |v: Vec<u8>| v.drop_with(alloc),
-    );
+    let mut out = Vec::try_with_capacity(header).map_err(Error::Allocation)?;
     out.extend_from_slice(&present.narrow::<u16>().map_err(Error::Narrow)?.to_le_bytes());
     for (symbol, &frequency) in (0..=u8::MAX).zip(frequencies.iter()).filter(|&(_, &frequency)| frequency != 0) {
         out.push(symbol);
@@ -76,7 +73,7 @@ pub fn encode(input: &[u8]) -> Result<Vec<u8>, Error> using alloc: Alloc<'_> {
         }
     }
     if present == 1 {
-        return Ok(LinearGuard::dismiss(out));
+        return Ok(out);
     }
     out.resize(header, 0);
     let starts = starts(&frequencies);
@@ -112,7 +109,7 @@ pub fn encode(input: &[u8]) -> Result<Vec<u8>, Error> using alloc: Alloc<'_> {
     for (bytes, state) in initial.chunks_exact_mut(4).zip(states) {
         bytes.copy_from_slice(&state.to_le_bytes());
     }
-    Ok(LinearGuard::dismiss(out))
+    Ok(out)
 }
 
 /// Decode into a slice of the exact original length. On error the slice may
@@ -197,47 +194,52 @@ pub fn decode(input: &[u8], output: &mut [u8]) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
-    extern crate alloc;
-
     use super::{Error, TOTAL, decode, encode, frequencies};
     use crate::must_ok;
-    use blaze_own::{DropWith, Erased, LinearGuard, cap::Vec, testing::FailAt};
+    use blaze_own::{Erased, cap::Vec, testing::FailAt};
     use blaze_sim::Config;
 
     fn round_trip(input: &[u8]) -> usize {
-        let alloc = crate::plain::test_root();
-        let erased = Erased::new(&alloc);
-        let cx = erased.handle();
-        let encoded = must_ok(with (alloc = cx) { encode(input) }, "encode rANS input");
-        let encoded = LinearGuard::new(encoded, |v: Vec<u8>| v.drop_with(cx));
-        let model = frequencies(input);
-        assert_eq!(model.iter().sum::<u32>(), if input.is_empty() { 0 } else { TOTAL });
-        for &symbol in input {
-            assert_ne!(model[usize::from(symbol)], 0);
+        with alloc = blaze_own::testing::heap().alloc() {
+            let encoded = must_ok(encode(input), "encode rANS input");
+            let model = frequencies(input);
+            assert_eq!(model.iter().sum::<u32>(), if input.is_empty() { 0 } else { TOTAL });
+            for &symbol in input {
+                assert_ne!(model[usize::from(symbol)], 0);
+            }
+            let mut decoded = Vec::from_elem(0, input.len());
+            must_ok(decode(&encoded, &mut decoded), "decode rANS input");
+            assert_eq!(decoded.as_slice(), input);
+            encoded.len()
         }
-        let mut decoded = alloc::vec![0; input.len()];
-        must_ok(decode(&encoded, &mut decoded), "decode rANS input");
-        assert_eq!(decoded.as_slice(), input);
-        encoded.len()
     }
 
     #[test]
     fn rans_round_trips_short_constant_and_seeded_inputs() {
-        for len in [0, 1, 2, 3, 4, 5, 15, 16, 17, 255, 256, 257, 4095, 4096, 4097] {
-            assert_eq!(round_trip(&alloc::vec![255; len]), if len == 0 { 0 } else { 3 });
-            for seed in 1..=16u32 {
-                let mut state = seed;
-                let input: alloc::vec::Vec<_> = (0..len).map(|_| {
-                    state ^= state << 13;
-                    state ^= state >> 17;
-                    state ^= state << 5;
-                    state.to_be_bytes()[0]
-                }).collect();
-                round_trip(&input);
-                round_trip(&input.iter().map(|byte| byte & 7).collect::<alloc::vec::Vec<_>>());
+        with alloc = blaze_own::testing::heap().alloc() {
+            for len in [0, 1, 2, 3, 4, 5, 15, 16, 17, 255, 256, 257, 4095, 4096, 4097] {
+                let constant = Vec::from_elem(255, len);
+                assert_eq!(round_trip(&constant), if len == 0 { 0 } else { 3 });
+                for seed in 1..=16u32 {
+                    let mut state = seed;
+                    let mut input = Vec::with_capacity(len);
+                    input.extend_from_iter((0..len).map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 17;
+                        state ^= state << 5;
+                        state.to_be_bytes()[0]
+                    }));
+                    round_trip(&input);
+                    for byte in input.iter_mut() {
+                        *byte &= 7;
+                    }
+                    round_trip(&input);
+                }
             }
+            let mut alphabet = Vec::with_capacity(256);
+            alphabet.extend_from_iter(0..=u8::MAX);
+            round_trip(&alphabet);
         }
-        round_trip(&(0..=u8::MAX).collect::<alloc::vec::Vec<_>>());
     }
 
     #[test]
@@ -245,10 +247,12 @@ mod tests {
         blaze_sim::check(Config::cases(128), |tape| {
             let len = must_ok(usize::try_from(tape.below(1025, "rANS input length")), "input length");
             let alphabet = 1 + tape.below(256, "rANS alphabet size");
-            let input: alloc::vec::Vec<_> = (0..len)
-                .map(|_| must_ok(u8::try_from(tape.below(alphabet, "rANS symbol")), "input symbol"))
-                .collect();
-            round_trip(&input);
+            with alloc = blaze_own::testing::heap().alloc() {
+                let mut input = Vec::with_capacity(len);
+                input.extend_from_iter((0..len)
+                    .map(|_| must_ok(u8::try_from(tape.below(alphabet, "rANS symbol")), "input symbol")));
+                round_trip(&input);
+            }
         });
     }
 
@@ -259,49 +263,48 @@ mod tests {
         for at in [0, 1] {
             let alloc = FailAt::at(&root, at);
             let erased = Erased::new(&alloc);
-            let cx = erased.handle();
-            let result = with (alloc = cx) { encode(&input) }
-                .map(|v| LinearGuard::new(v, |v: Vec<u8>| v.drop_with(cx)));
-            assert!(matches!(result, Err(Error::Allocation(_))));
+            with alloc = erased.handle() {
+                let result = encode(&input);
+                assert!(matches!(&result, Err(Error::Allocation(_))));
+            }
             assert_eq!(alloc.seen(), at + 1);
         }
     }
 
     #[test]
     fn rans_compresses_structured_record_columns() {
-        let mut input = alloc::vec::Vec::new();
-        for row in 0..4096u32 {
-            for field in [row % 13, row, row / 4, 0, 0, 0, 0, 0] {
-                input.extend_from_slice(&field.to_le_bytes());
+        with alloc = blaze_own::testing::heap().alloc() {
+            let mut input = Vec::new();
+            for row in 0..4096u32 {
+                for field in [row % 13, row, row / 4, 0, 0, 0, 0, 0] {
+                    input.extend_from_slice(&field.to_le_bytes());
+                }
             }
+            let encoded_bytes = round_trip(&input);
+            assert_eq!((encoded_bytes, input.len()), (25_954, 131_072));
+            assert!(encoded_bytes * 2 < input.len());
         }
-        let encoded_bytes = round_trip(&input);
-        assert_eq!((encoded_bytes, input.len()), (25_954, 131_072));
-        assert!(encoded_bytes * 2 < input.len());
     }
 
     #[test]
     fn rans_rejects_bad_models_states_and_stream_lengths() {
-        let input: alloc::vec::Vec<_> = (0..7u8).cycle().take(1025).collect();
-        let alloc = crate::plain::test_root();
-        let erased = Erased::new(&alloc);
-        let cx = erased.handle();
-        let encoded = must_ok(with (alloc = cx) { encode(&input) }, "encode rANS input");
-        let encoded = LinearGuard::new(encoded, |v: Vec<u8>| v.drop_with(cx));
-        let mut output = alloc::vec![0; input.len()];
-        for len in 0..encoded.len() {
-            assert!(matches!(decode(&encoded[..len], &mut output), Err(Error::Length | Error::Model | Error::State)));
+        with alloc = blaze_own::testing::heap().alloc() {
+            let mut input = Vec::with_capacity(1025);
+            input.extend_from_iter((0..7u8).cycle().take(1025));
+            let encoded = must_ok(encode(&input), "encode rANS input");
+            let mut output = Vec::from_elem(0, input.len());
+            for len in 0..encoded.len() {
+                assert!(matches!(decode(&encoded[..len], &mut output), Err(Error::Length | Error::Model | Error::State)));
+            }
+            let mut bad = encoded.clone_in();
+            bad[3..5].fill(0);
+            assert_eq!(decode(&bad, &mut output), Err(Error::Model));
+            let mut bad = encoded.clone_in();
+            bad[23..27].fill(0);
+            assert_eq!(decode(&bad, &mut output), Err(Error::State));
+            let mut bad = encoded;
+            bad.push(0);
+            assert_eq!(decode(&bad, &mut output), Err(Error::Length));
         }
-        let copy = with (alloc = cx) { encoded.clone_in() };
-        let mut bad = LinearGuard::new(copy, |v: Vec<u8>| v.drop_with(cx));
-        bad[3..5].fill(0);
-        assert_eq!(decode(&bad, &mut output), Err(Error::Model));
-        let copy = with (alloc = cx) { encoded.clone_in() };
-        let mut bad = LinearGuard::new(copy, |v: Vec<u8>| v.drop_with(cx));
-        bad[23..27].fill(0);
-        assert_eq!(decode(&bad, &mut output), Err(Error::State));
-        let mut bad = encoded;
-        with (alloc = cx) { bad.push(0); }
-        assert_eq!(decode(&bad, &mut output), Err(Error::Length));
     }
 }

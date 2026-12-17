@@ -62,12 +62,7 @@ mod path {
         fn to_value(&self, alloc: A) -> Value<A> {
             match self.to_str() {
                 Some(text) => text.to_value(alloc),
-                None => {
-                    let bytes = self.as_os_str().as_bytes();
-                    let mut out = Vec::with_capacity_in(bytes.len(), alloc);
-                    out.extend_from_slice(bytes);
-                    Value::Bytes(out)
-                }
+                None => Value::Bytes(Vec::from_slice_in(self.as_os_str().as_bytes(), alloc)),
             }
         }
     }

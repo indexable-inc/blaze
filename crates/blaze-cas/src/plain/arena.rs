@@ -45,7 +45,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use blaze_int::Int;
 use blaze_keyed::kind::{Namespace, Tag};
 use blaze_mem::{AppendVec, Kept, MemError, OsError, Tag as MemTag};
-use blaze_own::{AllocFailure, Arc, DropWith, Erased, LinearGuard, Share, cap::Vec, replace_linear};
+use blaze_own::{AllocFailure, Arc, Erased, Share, cap::Vec, replace_linear};
 
 use super::lent::LentError;
 
@@ -358,15 +358,14 @@ impl ArenaView {
             [slab] => ArenaViewSlabs::One(SlabView::of(slab)),
             [_, _, ..] => {
                 let owner = Erased::new(alloc);
-                let views = with (alloc = owner.handle()) { Vec::try_with_capacity(slabs.len()) };
-                let views = views.map_err(|failure| LentError::ArenaReserve {
-                    what: "snapshot slab views", wanted: slabs.len(), why: Some(ArenaMemError::Allocation(failure)),
-                })?;
-                let mut views = LinearGuard::new(views, |v: Vec<SlabView>| v.drop_with(owner.handle()));
-                with (alloc = owner.handle()) {
+                let views = with (alloc = owner.handle()) {
+                    let mut views = Vec::try_with_capacity(slabs.len()).map_err(|failure| LentError::ArenaReserve {
+                        what: "snapshot slab views", wanted: slabs.len(), why: Some(ArenaMemError::Allocation(failure)),
+                    })?;
                     views.extend_from_iter(slabs.iter().map(SlabView::of));
-                }
-                ArenaViewSlabs::Many { views: LinearGuard::dismiss(views), alloc }
+                    views
+                };
+                ArenaViewSlabs::Many { views, alloc }
             }
         };
         Ok(Some(Self { slabs }))

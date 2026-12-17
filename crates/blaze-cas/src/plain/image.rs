@@ -25,10 +25,10 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use core::alloc::Allocator;
-
 use blaze_ids::ContentId;
 use blaze_int::Int;
+use blaze_own::{Alloc, AllocFailure, DropWith, cap::{CompactVec, Vec}};
+
 use super::core::Placed;
 use crate::Key;
 
@@ -45,21 +45,18 @@ pub struct Placement {
 }
 
 /// The code records one run placed before `main`, in order, for the program `manifest` names.
-pub struct StartupImage<A: Allocator> {
+#[derive(PartialEq, Debug)]
+#[blaze::linear]
+pub struct StartupImage {
     pub manifest: ContentId,
-    pub placed: Vec<Placement, A>,
+    /// The placement count on disk is a u32.
+    pub placed: CompactVec<Placement>,
 }
 
-// By hand: a derive would ask the allocator for `PartialEq` and `Debug`, which a handle lacks.
-impl<A: Allocator> PartialEq for StartupImage<A> {
-    fn eq(&self, other: &Self) -> bool {
-        self.manifest == other.manifest && self.placed.as_slice() == other.placed.as_slice()
-    }
-}
-
-impl<A: Allocator> core::fmt::Debug for StartupImage<A> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("StartupImage").field("manifest", &self.manifest).field("placed", &self.placed.as_slice()).finish()
+impl<'a> DropWith<Alloc<'a>> for StartupImage {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.placed.drop_with(alloc);
     }
 }
 
@@ -73,7 +70,7 @@ pub enum ImageError {
     /// Shorter than its header or than the rows it says it holds.
     Short { len: u64, wanted: u64 },
     /// The validated rows did not fit in the caller's allocator.
-    Alloc { rows: usize, why: std::collections::TryReserveError },
+    Alloc { rows: usize, why: AllocFailure },
     /// Another magic: not a startup image.
     Magic,
     /// Another format of it: refused naming both (rule 26: the image is rebuilt by the next
@@ -98,7 +95,7 @@ impl core::fmt::Display for ImageError {
     }
 }
 
-impl<A: Allocator> StartupImage<A> {
+impl StartupImage {
     /// The key of the image of the program `manifest` names.
     pub fn key_for(manifest: &ContentId) -> Key {
         Key(ContentId::of("blaze startup image", &manifest.0))
@@ -106,7 +103,7 @@ impl<A: Allocator> StartupImage<A> {
 
     /// Its bytes in the caller's buffer. Leave the optional hint empty if the
     /// row count or the encoded buffer cannot be represented.
-    pub fn encode_into<B: Allocator>(&self, out: &mut Vec<u8, B>) {
+    pub fn encode_into(&self, out: &mut Vec<u8>) using alloc: Alloc<'_> {
         out.clear();
         let Ok(count) = u32::try_from(self.placed.len()) else { return };
         let Some(size) = ROW.checked_mul(self.placed.len()).and_then(|rows| HEADER.checked_add(rows)) else { return };
@@ -118,7 +115,7 @@ impl<A: Allocator> StartupImage<A> {
         out.extend_from_slice(&self.manifest.0);
         out.extend_from_slice(&count.to_le_bytes());
         out.extend_from_slice(&[0u8; 4]);
-        for it in &self.placed {
+        for it in self.placed.iter() {
             out.extend_from_slice(&it.slot.to_le_bytes());
             out.extend_from_slice(&[0u8; 4]);
             out.extend_from_slice(&it.code.0);
@@ -126,7 +123,7 @@ impl<A: Allocator> StartupImage<A> {
     }
 
     /// The image `bytes` hold for the program `manifest` names, its rows in `alloc`.
-    pub fn decode_in(bytes: &[u8], manifest: &ContentId, alloc: A) -> Result<StartupImage<A>, ImageError> {
+    pub fn decode_in(bytes: &[u8], manifest: &ContentId) -> Result<Self, ImageError> using alloc: Alloc<'_> {
         let short = || ImageError::Short { len: bytes.len().widen_to::<u64>(), wanted: HEADER.widen_to::<u64>() };
         let u32_at = |at: usize| {
             bytes.get(at..).and_then(crate::prefix::<4>).copied().map(u32::from_le_bytes).ok_or_else(short)
@@ -156,14 +153,14 @@ impl<A: Allocator> StartupImage<A> {
         if bytes.len().widen_to::<u64>() != wanted {
             return Err(ImageError::Short { len: bytes.len().widen_to::<u64>(), wanted });
         }
-        let mut placed = Vec::new_in(alloc);
-        placed.try_reserve_exact(n).map_err(|why| ImageError::Alloc { rows: n, why })?;
+        let mut placed = CompactVec::try_with_capacity(n).map_err(|why| ImageError::Alloc { rows: n, why })?;
         for i in 0..n {
             let at = HEADER + ROW * i;
             if u32_at(at + 4)? != 0 {
                 return Err(ImageError::NotZero { at: (at + 4).widen_to::<u64>() });
             }
-            placed.push(Placement { slot: u32_at(at)?, code: id_at(at + 8)? });
+            let row = Placement { slot: u32_at(at)?, code: id_at(at + 8)? };
+            placed.try_push(row).map_err(|err| ImageError::Alloc { rows: n, why: err.why })?;
         }
         Ok(StartupImage { manifest: *manifest, placed })
     }
@@ -174,16 +171,22 @@ impl<A: Allocator> StartupImage<A> {
     /// beside each. Rows the store does not hold are left out: the child asks for them as it
     /// would with no image. Into `out`, cleared first (the caller's frame).
     /// An unencodable row count yields no hint.
-    pub fn read_order<B: Allocator>(&self, mut locate: impl FnMut(&Key) -> Option<Placed>, out: &mut Vec<(u32, Placed), B>) {
+    pub fn read_order(&self, mut locate: impl FnMut(&Key) -> Option<Placed>, out: &mut Vec<(u32, Placed)>)
+        -> Result<(), AllocFailure> using alloc: Alloc<'_>
+    {
         out.clear();
-        let Ok(count) = u32::try_from(self.placed.len()) else { return };
-        for (i, it) in (0..count).zip(&self.placed) {
+        let Ok(count) = u32::try_from(self.placed.len()) else { return Ok(()) };
+        for (i, it) in (0..count).zip(self.placed.iter()) {
             if let Some(placed) = locate(&Key(it.code)) {
-                out.push((i, placed));
+                if let Err(err) = out.try_push((i, placed)) {
+                    out.clear();
+                    return Err(err.why);
+                }
             }
         }
         // Equal places (a record placed in two slots) keep the image's order: the row's index
         // breaks the tie, so the unstable sort (no buffer of its own) is deterministic.
         out.sort_unstable_by(|(i, a), (j, b)| a.segment.0.cmp(&b.segment.0).then(a.at.cmp(&b.at)).then(i.cmp(j)));
+        Ok(())
     }
 }

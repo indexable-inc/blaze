@@ -171,12 +171,11 @@ const _: () = assert!(core::mem::size_of::<DeleteStep>() == 32);
 
 impl<'a> LeafNode<'a> {
     fn insert(&mut self, pos: usize, key: &[u8], value: &[u8]) -> Result<(), DbError> {
-        let alloc = self.alloc;
-        with (alloc = alloc) {
+        with (alloc = self.alloc) {
             self.entries.try_reserve(1)?;
-            let key = LinearGuard::new(Vec::try_from_slice(key)?, |v: Vec<u8>| v.drop_with(alloc));
+            let key = Vec::try_from_slice(key)?;
             let value = Vec::try_from_slice(value)?;
-            self.entries.insert_shift(pos, (LinearGuard::dismiss(key), value));
+            self.entries.insert_shift(pos, (key, value));
         }
         Ok(())
     }
@@ -211,19 +210,15 @@ impl<'a> InternalNode<'a> {
         middle: Option<PageRef>,
         #[blaze::consumes] sep_key: Vec<u8>,
         right: PageRef,
-    ) -> Result<(), DbError> {
-        let alloc = self.alloc;
-        let sep_key = LinearGuard::new(sep_key, |v: Vec<u8>| v.drop_with(alloc));
-        with (alloc = alloc) {
-            let added = if middle.is_some() { 2 } else { 1 };
-            self.keys.try_reserve(added)?;
-            self.children.try_reserve(added)?;
-            self.keys.insert_shift(index, LinearGuard::dismiss(sep_key));
-            self.children.insert_shift(index + 1, right);
-            if let Some(mid) = middle {
-                self.keys.insert_shift(index, Vec::try_from_slice(key)?);
-                self.children.insert_shift(index + 1, mid);
-            }
+    ) -> Result<(), DbError> using alloc: Alloc<'a> {
+        let added = if middle.is_some() { 2 } else { 1 };
+        self.keys.try_reserve(added)?;
+        self.children.try_reserve(added)?;
+        self.keys.insert_shift(index, sep_key);
+        self.children.insert_shift(index + 1, right);
+        if let Some(mid) = middle {
+            self.keys.insert_shift(index, Vec::try_from_slice(key)?);
+            self.children.insert_shift(index + 1, mid);
         }
         Ok(())
     }
@@ -256,22 +251,12 @@ pub fn get<D: BlockDriver, A: Allocator + Copy>(
     pager: &mut Pager<D, A>,
     root_pba: PageRef,
     key: &[u8],
-) -> Result<Option<LinearGuard<Vec<u8>, impl FnOnce(Vec<u8>) + use<D, A>>>, DbError> {
+) -> Result<Option<Vec<u8>>, DbError> using alloc: Alloc<'_> {
     if root_pba == PageRef::EMPTY {
         pager.require_readable()?;
         return Ok(None);
     }
-    let alloc = pager.allocator();
-    let erased = Erased::new(alloc);
-    let value = with (alloc = erased.handle()) {
-        get_recursive(pager, root_pba, key, Path::root(&Cell::new(None)))
-    }?;
-    let Some(bytes) = value else {
-        return Ok(None);
-    };
-    Ok(Some(LinearGuard::new(bytes, move |v: Vec<u8>| {
-        v.drop_with(Erased::new(alloc).handle());
-    })))
+    get_recursive(pager, root_pba, key, Path::root(&Cell::new(None)))
 }
 
 fn get_recursive<D: BlockDriver, A: Allocator + Copy>(
@@ -352,10 +337,9 @@ fn insert_active<D: BlockDriver, A: Allocator + Copy>(
             Ok(InsertOutcome { root_pba: new_pba, replaced })
         }
         InsertStep::Split { left_pba, middle, sep_key, right_pba, replaced } => {
-            let sep_key = LinearGuard::new(sep_key, |v: Vec<u8>| v.drop_with(alloc));
             let mut root = InternalNode::new(if middle.is_some() { 2 } else { 1 })?;
             root.children.push(left_pba);
-            root.insert_split(0, key, middle, LinearGuard::dismiss(sep_key), right_pba)?;
+            root.insert_split(0, key, middle, sep_key, right_pba)?;
             let new_root = write_internal_node(pager, &root)?;
             Ok(InsertOutcome { root_pba: new_root, replaced })
         }
@@ -458,14 +442,13 @@ fn insert_recursive<D: BlockDriver, A: Allocator + Copy>(
                         page: node_pba.pba,
                         reason: "missing promoted separator",
                     })?;
-                    let promoted_key = LinearGuard::new(promoted_key, |v: Vec<u8>| v.drop_with(alloc));
                     let my_left_pba = write_internal_node(pager, &internal)?;
                     let my_right_pba = write_internal_node(pager, &right_internal)?;
                     pager.retire_page(node_pba.pba)?;
                     Ok(InsertStep::Split {
                         left_pba: my_left_pba,
                         middle: None,
-                        sep_key: LinearGuard::dismiss(promoted_key),
+                        sep_key: promoted_key,
                         right_pba: my_right_pba,
                         replaced,
                     })
@@ -773,19 +756,13 @@ pub fn count<D: BlockDriver, A: Allocator + Copy>(
 pub fn collect_pages<D: BlockDriver, A: Allocator + Copy>(
     pager: &mut Pager<D, A>,
     root_pba: PageRef,
-) -> Result<LinearGuard<Vec<u64>, impl FnOnce(Vec<u64>) + use<D, A>>, DbError> {
-    let alloc = pager.allocator();
-    let mut out = LinearGuard::new(Vec::new(), move |pages: Vec<u64>| {
-        pages.drop_with(Erased::new(alloc).handle());
-    });
+) -> Result<Vec<u64>, DbError> using alloc: Alloc<'_> {
+    let mut out = Vec::new();
     if root_pba == PageRef::EMPTY {
         pager.require_readable()?;
         return Ok(out);
     }
-    let erased = Erased::new(alloc);
-    with (alloc = erased.handle()) {
-        collect_pages_recursive(pager, root_pba, &mut out, Path::root(&Cell::new(None)))?;
-    }
+    collect_pages_recursive(pager, root_pba, &mut out, Path::root(&Cell::new(None)))?;
     Ok(out)
 }
 
@@ -1296,7 +1273,7 @@ mod tests {
         collect_pages, copy_into, count, delete, finalize_btree_page, get, insert, read_verified_page,
         scan_all, write_internal_node,
     };
-    use blaze_own::{Erased, cap::Vec, testing::TestHeap};
+    use blaze_own::{Erased, cap::Vec, testing::{TestHeap, heap}};
     use bstd::storage::{Block4K, SimBlockVol};
     use crate::{DbError, DriverRef, PageRef, Pager, must_ok};
 
@@ -1347,7 +1324,9 @@ mod tests {
         let expected = DbError::CorruptPage { page: extra.pba, reason: "unequal B+Tree leaf depths" };
         assert_eq!(scan_all(&mut pager, root).err(), Some(expected));
         assert_eq!(count(&mut pager, root), Err(expected));
-        assert_eq!(collect_pages(&mut pager, root).err(), Some(expected));
+        with (alloc = erased.handle()) {
+            assert!(matches!(collect_pages(&mut pager, root), Err(err) if err == expected));
+        }
         assert_eq!(delete(&mut pager, root, b"a"), Err(expected));
         must_ok(pager.rollback_tx(), "roll back transaction");
     }
@@ -1361,12 +1340,14 @@ mod tests {
             let leaf =
                 must_ok(insert(&mut pager, PageRef::EMPTY, b"a", &[1; 2500]), "insert key").root_pba;
             let root = must_ok(insert(&mut pager, leaf, b"b", &[2; 2500]), "insert key").root_pba;
-            let pages = must_ok(collect_pages(&mut pager, root), "collect tree pages");
-            let page = pages.as_slice()[sibling];
-            must_ok(pager.retire_page(page), "retire page");
-            let expected = DbError::CorruptPage { page, reason: "free or unstaged page" };
-            assert_eq!(get(&mut pager, root, key).err(), Some(expected));
-            assert_eq!(insert(&mut pager, root, key, b"new").err(), Some(expected));
+            with (alloc = heap().alloc()) {
+                let pages = must_ok(collect_pages(&mut pager, root), "collect tree pages");
+                let page = pages.as_slice()[sibling];
+                must_ok(pager.retire_page(page), "retire page");
+                let expected = DbError::CorruptPage { page, reason: "free or unstaged page" };
+                assert!(matches!(get(&mut pager, root, key), Err(err) if err == expected));
+                assert_eq!(insert(&mut pager, root, key, b"new").err(), Some(expected));
+            }
             must_ok(pager.rollback_tx(), "roll back transaction");
         }
     }
@@ -1401,7 +1382,9 @@ mod tests {
             let root = finalize_btree_page(&mut block, kind, count, pba, pager.active_txg());
             must_ok(pager.write_page(root, block), "write page");
             let expected = DbError::CorruptPage { page: pba, reason };
-            assert_eq!(get(&mut pager, root, b"a").err(), Some(expected));
+            with (alloc = heap().alloc()) {
+                assert!(matches!(get(&mut pager, root, b"a"), Err(err) if err == expected));
+            }
             assert_eq!(read_verified_page(&mut pager, root), Err(expected));
         }
     }

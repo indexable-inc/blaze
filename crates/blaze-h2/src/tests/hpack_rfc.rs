@@ -8,9 +8,9 @@
 
 use alloc::vec::Vec;
 
-use crate::Buffer;
+use blaze_own::cap;
 
-use super::{alloc, bytes, cat, hex, show};
+use super::{alloc, bytes, cat, hex, ok, show, some};
 use crate::{
     head::{Field, Fields},
     hpack::{
@@ -62,11 +62,13 @@ fn sequence(name: &str, strings: Strings, max: u32, steps: &[Step<'_>]) {
     for (k, step) in steps.iter().enumerate() {
         let fields: Vec<Field<'_>> =
             step.fields.iter().map(|(n, v)| Field::new(n.as_bytes(), v.as_bytes())).collect();
-        let mut out = Buffer::new_in(alloc());
-        with alloc = out.alloc() { encoder.encode(fields.iter().copied(), out.vec_mut()).expect("encode"); }
-        assert_eq!(bytes(out.as_slice()), step.block, "{name} block {}: the encoder's bytes differ from the RFC's", k + 1);
+        with alloc = alloc() {
+            let mut out = cap::Vec::new();
+            ok(encoder.encode(fields.iter().copied(), &mut out), "encode");
+            assert_eq!(bytes(out.as_slice()), step.block, "{name} block {}: the encoder's bytes differ from the RFC's", k + 1);
+        }
         let mut got = Fields::new_in(alloc());
-        decoder.decode(&step.block, &mut got, u32::MAX).expect("decode");
+        ok(decoder.decode(&step.block, &mut got, u32::MAX), "decode");
         let got: Pairs = got.iter().map(|f| (f.name.to_vec(), f.value.to_vec())).collect();
         assert_eq!(got, pairs(step.fields), "{name} block {}: decoded\n{}", k + 1, show(&got));
         assert_eq!(table_pairs(encoder.table()), pairs(step.table), "{name} block {}: encoder's table", k + 1);
@@ -81,9 +83,11 @@ fn sequence(name: &str, strings: Strings, max: u32, steps: &[Step<'_>]) {
 fn c1_integers() {
     let cases: [(u32, u8, &[u8]); 3] = [(10, 5, &[0x0a]), (1337, 5, &[0x1f, 0x9a, 0x0a]), (42, 8, &[0x2a])];
     for (value, n, want) in cases {
-        let mut out = Buffer::new_in(alloc());
-        with alloc = out.alloc() { put_int(out.vec_mut(), 0, n, value).expect("put"); }
-        assert_eq!(bytes(out.as_slice()), want, "{value} with a {n}-bit prefix");
+        with alloc = alloc() {
+            let mut out = cap::Vec::new();
+            ok(put_int(&mut out, 0, n, value), "put");
+            assert_eq!(bytes(out.as_slice()), want, "{value} with a {n}-bit prefix");
+        }
         let mut at = 0;
         assert_eq!(get_int(want, &mut at, n), Ok(value));
         assert_eq!(at, want.len());
@@ -119,7 +123,7 @@ fn c2_2_literal_without_indexing() {
     let block = cat(&[&[0x04, 0x0c], b"/sample/path"]);
     let mut decoder = Decoder::new(4096, alloc());
     let mut got = Fields::new_in(alloc());
-    decoder.decode(&block, &mut got, u32::MAX).expect("decode");
+    ok(decoder.decode(&block, &mut got, u32::MAX), "decode");
     assert_eq!(got.get(0), Some(Field::new(b":path", b"/sample/path")));
     assert_eq!(got.len(), 1);
     assert_eq!(decoder.table().len(), 0);
@@ -131,14 +135,14 @@ fn c2_2_literal_without_indexing() {
 fn c2_3_literal_never_indexed() {
     let block = cat(&[&[0x10, 0x08], b"password", &[0x06], b"secret"]);
     let mut encoder = Encoder::agreed(4096, Strings::Raw, alloc());
-    let mut out = Buffer::new_in(alloc());
-    with alloc = out.alloc() {
-        encoder.encode([Field::sensitive(b"password", b"secret")].into_iter(), out.vec_mut()).expect("encode");
+    with alloc = alloc() {
+        let mut out = cap::Vec::new();
+        ok(encoder.encode([Field::sensitive(b"password", b"secret")].into_iter(), &mut out), "encode");
+        assert_eq!(bytes(out.as_slice()), block);
     }
-    assert_eq!(bytes(out.as_slice()), block);
     let mut decoder = Decoder::new(4096, alloc());
     let mut got = Fields::new_in(alloc());
-    decoder.decode(&block, &mut got, u32::MAX).expect("decode");
+    ok(decoder.decode(&block, &mut got, u32::MAX), "decode");
     assert_eq!(got.get(0), Some(Field::sensitive(b"password", b"secret")));
     assert_eq!(decoder.table().len(), 0);
     assert_eq!(encoder.table().len(), 0);
@@ -322,12 +326,14 @@ fn the_huffman_code_is_appendix_b() {
 #[test]
 fn every_byte_round_trips_through_huffman() {
     let all: Vec<u8> = (0..=255).collect();
-    let mut coded = Buffer::new_in(alloc());
-    with alloc = coded.alloc() { huffman::encode(&all, coded.vec_mut()).expect("encode"); }
-    assert_eq!(coded.as_slice().len(), huffman::encoded_len(&all));
-    let mut back = Buffer::new_in(alloc());
-    with alloc = back.alloc() { huffman::decode(coded.as_slice(), back.vec_mut()).expect("decode"); }
-    assert_eq!(bytes(back.as_slice()), all);
+    with alloc = alloc() {
+        let mut coded = cap::Vec::new();
+        ok(huffman::encode(&all, &mut coded), "encode");
+        assert_eq!(coded.as_slice().len(), huffman::encoded_len(&all));
+        let mut back = cap::Vec::new();
+        ok(huffman::decode(coded.as_slice(), &mut back), "decode");
+        assert_eq!(bytes(back.as_slice()), all);
+    }
 }
 
 /// Section 5.2's three refusals.
@@ -335,8 +341,10 @@ fn every_byte_round_trips_through_huffman() {
 fn bad_huffman_is_refused() {
     use crate::hpack::Halt;
     let refused = |input: &[u8]| {
-        let mut out = Buffer::new_in(alloc());
-        with alloc = out.alloc() { huffman::decode(input, out.vec_mut()).err() }
+        with alloc = alloc() {
+            let mut out = cap::Vec::new();
+            huffman::decode(input, &mut out).err()
+        }
     };
     // '0' is 00000; padded with zeros, not EOS's ones.
     assert_eq!(refused(&[0b0000_0000]), Some(Halt::Fault(HpackFault::HuffmanPadding)));
@@ -352,7 +360,10 @@ fn bad_huffman_is_refused() {
 /// written from memory of the Appendix).
 #[test]
 fn the_static_table_is_appendix_a() {
-    let at = |i: usize| (core::str::from_utf8(STATIC[i - 1].0).unwrap(), core::str::from_utf8(STATIC[i - 1].1).unwrap());
+    let at = |i: usize| {
+        let &(name, value) = some(STATIC.get(i - 1), "static table entry");
+        (ok(core::str::from_utf8(name), "field name"), ok(core::str::from_utf8(value), "field value"))
+    };
     assert_eq!(STATIC.len(), 61);
     assert_eq!(at(1), (":authority", ""));
     assert_eq!(at(2), (":method", "GET"));
@@ -403,17 +414,21 @@ fn size_updates_are_checked() {
 #[test]
 fn integer_boundaries_and_redundant_groups() {
     for n in 1..=8 {
-        let mut out = Buffer::new_in(alloc());
-        with alloc = out.alloc() { put_int(out.vec_mut(), 0, n, u32::MAX).expect("maximum"); }
-        assert_eq!(get_int(out.as_slice(), &mut 0, n), Ok(u32::MAX));
-        let mut flagged = Buffer::new_in(alloc());
-        with alloc = flagged.alloc() { put_int(flagged.vec_mut(), 0xff, n, 0).expect("flagged zero"); }
-        assert_eq!(flagged.as_slice(), &[!(u8::MAX >> (8 - n))]);
-        assert_eq!(get_int(flagged.as_slice(), &mut 0, n), Ok(0));
+        with alloc = alloc() {
+            let mut out = cap::Vec::new();
+            ok(put_int(&mut out, 0, n, u32::MAX), "maximum");
+            assert_eq!(get_int(out.as_slice(), &mut 0, n), Ok(u32::MAX));
+            let mut flagged = cap::Vec::new();
+            ok(put_int(&mut flagged, 0xff, n, 0), "flagged zero");
+            assert_eq!(flagged.as_slice(), &[!(u8::MAX >> (8 - n))]);
+            assert_eq!(get_int(flagged.as_slice(), &mut 0, n), Ok(0));
+        }
     }
     for n in [0, 9, 32, 255] {
-        let mut out = Buffer::new_in(alloc());
-        with alloc = out.alloc() { assert!(put_int(out.vec_mut(), 0, n, 1).is_err()); }
+        with alloc = alloc() {
+            let mut out = cap::Vec::new();
+            assert!(put_int(&mut out, 0, n, 1).is_err());
+        }
         assert_eq!(get_int(&[1], &mut 0, n), Err(HpackFault::IntegerOverflow));
     }
     assert_eq!(get_int(&[31, 0], &mut 0, 5), Ok(31));
@@ -429,14 +444,14 @@ fn acknowledged_shrink_survives_a_raise_before_the_next_block() {
     use crate::hpack::Halt;
     let mut decoder = Decoder::new(100, alloc());
     let mut fields = Fields::new_in(alloc());
-    decoder.decode(&hex("40 01 61 01 62"), &mut fields, 34).expect("seed table");
+    ok(decoder.decode(&hex("40 01 61 01 62"), &mut fields, 34), "seed table");
     decoder.set_allowed(0);
     decoder.set_allowed(100);
     assert_eq!(
         decoder.decode(&hex("3f 45"), &mut fields, 0),
         Err(Halt::Fault(HpackFault::SizeOverMax { size: 100, most: 0 }))
     );
-    decoder.decode(&hex("20 3f 45"), &mut fields, 0).expect("minimum then final");
+    ok(decoder.decode(&hex("20 3f 45"), &mut fields, 0), "minimum then final");
     assert_eq!(decoder.table().max(), 100);
     assert_eq!(decoder.table().size(), 0);
 }
@@ -465,21 +480,21 @@ fn a_large_list_budget_does_not_lift_the_decoded_field_limit() -> Result<(), cra
         for (len, over) in [(65_503usize, false), (65_504, true)] {
             let value = alloc::vec![b'a'; len];
             let mut encoder = Encoder::agreed(4096, strings, alloc());
-            let mut block = Buffer::new_in(alloc());
-            let fields = [Field::new(b"x", &value), Field::new(b"y", b"z")];
-            with alloc = block.alloc() {
-                encoder.encode(fields.into_iter(), block.vec_mut())?;
+            with alloc = alloc() {
+                let mut block = cap::Vec::new();
+                let fields = [Field::new(b"x", &value), Field::new(b"y", b"z")];
+                encoder.encode(fields.into_iter(), &mut block)?;
+                let mut decoder = Decoder::new(4096, super::alloc());
+                let mut got = Fields::new_in(super::alloc());
+                let decoded = decoder.decode(block.as_slice(), &mut got, u32::MAX)?;
+                assert_eq!(decoded.over, over);
+                assert_eq!(decoded.list_size, if over { 65_537 + 34 } else { 65_536 + 34 });
+                assert_eq!(got.len(), if over { 0 } else { 2 });
+                // The following incremental insertion survives even on the discarded stream.
+                let mut next = Fields::new_in(super::alloc());
+                decoder.decode(&[0xbe], &mut next, 34)?;
+                assert_eq!(next.get(0), Some(Field::new(b"y", b"z")));
             }
-            let mut decoder = Decoder::new(4096, alloc());
-            let mut got = Fields::new_in(alloc());
-            let decoded = decoder.decode(block.as_slice(), &mut got, u32::MAX)?;
-            assert_eq!(decoded.over, over);
-            assert_eq!(decoded.list_size, if over { 65_537 + 34 } else { 65_536 + 34 });
-            assert_eq!(got.len(), if over { 0 } else { 2 });
-            // The following incremental insertion survives even on the discarded stream.
-            let mut next = Fields::new_in(alloc());
-            decoder.decode(&[0xbe], &mut next, 34)?;
-            assert_eq!(next.get(0), Some(Field::new(b"y", b"z")));
         }
     }
     Ok(())
@@ -492,7 +507,7 @@ fn discarded_literals_still_validate_and_update_the_table() {
     let mut fields = Fields::new_in(alloc());
     // "a: b" fits the table. "a: 00" uses its indexed name and exceeds it by one.
     let block = hex("40 01 61 01 62 7e 82 00 3f");
-    let decoded = d.decode(&block, &mut fields, 0).expect("count discarded literals");
+    let decoded = ok(d.decode(&block, &mut fields, 0), "count discarded literals");
     assert_eq!(decoded.list_size, 69);
     assert!(decoded.over);
     assert_eq!(fields.iter().count(), 0);

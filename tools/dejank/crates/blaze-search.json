@@ -5,6 +5,18 @@
   "last_pr": 4278,
   "fixed": [
     {
+      "pr": null,
+      "lane": "H555",
+      "severity": "P2",
+      "summary": "Use capability vectors for global PageRank and scope scratch maps and output buffers to their allocators.",
+      "mechanism": "Share the personalized PageRank implementation, use blaze-data array builders for wire values, and let DropWith clean up allocation failures. Keep guards for branded scratch vectors and per-string token teardown. Replace test unwrap and expect calls with explicit pattern matches.",
+      "files": [
+        "crates/blaze-search/src/engine.rs",
+        "crates/blaze-search/src/graph.rs",
+        "crates/blaze-search/src/tests.rs"
+      ]
+    },
+    {
       "pr": 3894,
       "lane": "H50",
       "severity": "P1",
@@ -165,6 +177,8 @@
     "H414 static review found no macro definitions, allow attributes or production casts. Search separates words at ->, |> and .match. No workspace callers outside blaze-search use upsert_doc or match IndexError. Added IndexError::Allocation. Kept allocator-bearing bfind and wire signatures. Tests await CI.",
     "H446 edition_2026_11_ready=true (static review only). The engine and model already use blaze-2026.11. No source changes required.",
     "H466 P2 (engine.rs, graph.rs, normalize.rs, tests.rs). Stabilize query scoring and PageRank when evidence repeats. Order branch terms before scoring, rank distinct external documents and canonicalize underflow ties. Deduplicate cochange peers, accumulate incoming rank in f64 and bound iterations.",
-    "H466 edition_2026_11_ready=true (static review only). Han tokenization now includes extensions G and H. Refresh indexes containing these characters. Added unrun tests for repeated peers, parallel edges, dangling mass, extreme damping and repeated multilingual queries."
-  ]
+    "H466 edition_2026_11_ready=true (static review only). Han tokenization now includes extensions G and H. Refresh indexes containing these characters. Added unrun tests for repeated peers, parallel edges, dangling mass, extreme damping and repeated multilingual queries.",
+    "H555 static review only. The bfind driver and tests consume the allocator-bearing encode_bsg1 result. No external compute_pagerank callers were found."
+  ],
+  "lane": "H555"
 }

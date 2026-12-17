@@ -5,10 +5,10 @@ use core::alloc::Allocator;
 use core::cmp::Ordering;
 use core::fmt;
 
-use blaze_data::{Int, Map as DataMap, ToValue, Value};
+use blaze_data::{ArrayBuilder, Int, Map as DataMap, ToValue, Value};
 use blaze_hash::cap::{Map, OrderMap, OrderSet};
 use blaze_own::cap::{self, BrandedVec};
-use blaze_own::{Alloc, AllocFailure, BrandedAlloc, DropWith, Erased, LinearGuard, String, Vec, replace_linear};
+use blaze_own::{Alloc, AllocFailure, BrandedAlloc, DropWith, Erased, LinearGuard, String, replace_linear};
 
 use crate::graph::{EntityGraph, authority_boost};
 use crate::model::{ActorKind, DocId, DocInput, DocKind, Edge, FieldKind, SignalEvent};
@@ -371,7 +371,7 @@ impl SearchResponse {
             Value::Int(Int::from_u64(self.elapsed_us)),
         );
 
-        let mut hits_list = Vec::with_capacity_in(self.hits.len().min(MAX_INITIAL_ROWS), alloc.clone());
+        let mut hits_list = ArrayBuilder::with_capacity(self.hits.len().min(MAX_INITIAL_ROWS), alloc.clone());
         for hit in self.hits.iter() {
             let mut row = DataMap::new_in(alloc.clone());
             row.insert(
@@ -428,17 +428,17 @@ impl SearchResponse {
             );
 
             let mut terms =
-                Vec::with_capacity_in(hit.matched_terms.len().min(MAX_INITIAL_ROWS), alloc.clone());
+                ArrayBuilder::with_capacity(hit.matched_terms.len().min(MAX_INITIAL_ROWS), alloc.clone());
             for t in hit.matched_terms.iter() {
-                terms.push(Value::Text(String::from_str_in(t.as_str(), alloc.clone())));
+                terms.push_value(Value::Text(String::from_str_in(t.as_str(), alloc.clone())));
             }
             row.insert(
                 String::from_str_in("matched_terms", alloc.clone()),
-                Value::List(terms),
+                terms.build(),
             );
-            hits_list.push(Value::Map(row));
+            hits_list.push_value(Value::Map(row));
         }
-        root.insert(String::from_str_in("hits", alloc.clone()), Value::List(hits_list));
+        root.insert(String::from_str_in("hits", alloc.clone()), hits_list.build());
 
         let mut facets_map = DataMap::new_in(alloc.clone());
         facets_map.insert(
@@ -469,7 +469,7 @@ fn facets_to_value_in<B: Allocator + Clone>(
     facets: &[FacetCount],
     alloc: B,
 ) -> Value<B> {
-    let mut list = Vec::with_capacity_in(facets.len().min(MAX_INITIAL_ROWS), alloc.clone());
+    let mut list = ArrayBuilder::with_capacity(facets.len().min(MAX_INITIAL_ROWS), alloc.clone());
     for fc in facets {
         let mut m = DataMap::new_in(alloc.clone());
         m.insert(
@@ -480,9 +480,9 @@ fn facets_to_value_in<B: Allocator + Clone>(
             String::from_str_in("count", alloc.clone()),
             Value::Int(Int::from_u64(u64::try_from(fc.count).unwrap_or(u64::MAX))),
         );
-        list.push(Value::Map(m));
+        list.push_value(Value::Map(m));
     }
-    Value::List(list)
+    list.build()
 }
 
 #[inline]
@@ -627,110 +627,110 @@ impl<A: Allocator + Clone> SearchEngine<A> {
         let initial_terms = self.index.terms.len();
         // Tokenize all fields into per-term per-field counts and track dominant script.
         let scratch = Erased::new(self.index.alloc.clone());
-        let mut doc_terms = LinearGuard::new(Map::<u32, [u16; FieldKind::COUNT]>::new(), |v| {
-            v.drop_with(scratch.handle());
-        });
-        let mut field_lengths = [0u32; FieldKind::COUNT];
-        let mut script_counts = [0u32; 9];
+        with alloc = scratch.handle() {
+            let mut doc_terms = Map::<u32, [u16; FieldKind::COUNT]>::new();
+            let mut field_lengths = [0u32; FieldKind::COUNT];
+            let mut script_counts = [0u32; 9];
 
-        let mut failure = None;
-        for field in input.fields {
-            let f_idx = field.kind.index();
-            for ch in field.text.chars() {
-                let sc = ScriptKind::classify_char(ch);
-                if sc != ScriptKind::Other {
-                    if let Some(c) = script_counts.get_mut(sc.index()) {
+            let mut failure = None;
+            for field in input.fields {
+                let f_idx = field.kind.index();
+                for ch in field.text.chars() {
+                    let sc = ScriptKind::classify_char(ch);
+                    if sc != ScriptKind::Other {
+                        if let Some(c) = script_counts.get_mut(sc.index()) {
+                            *c = c.saturating_add(1);
+                        }
+                    }
+                }
+                for_each_token(field.text, |tok, _, _, _| with alloc = scratch.handle() {
+                    if failure.is_some() || tok.is_empty() {
+                        return;
+                    }
+                    if let Some(len_slot) = field_lengths.get_mut(f_idx) {
+                        *len_slot = len_slot.saturating_add(1);
+                    }
+                    let term_id = match self.intern_term(tok) {
+                        Ok(id) => id,
+                        Err(err) => {
+                            failure = Some(err);
+                            return;
+                        }
+                    };
+                    let counts = match doc_terms.try_entry(term_id) {
+                        Ok(entry) => entry.or_insert([0u16; FieldKind::COUNT]),
+                        Err(refused) => {
+                            failure = Some(IndexError::Allocation(refused.why));
+                            return;
+                        }
+                    };
+                    if let Some(c) = counts.get_mut(f_idx) {
                         *c = c.saturating_add(1);
                     }
+                });
+                if failure.is_some() {
+                    break;
                 }
             }
-            for_each_token(field.text, |tok, _, _, _| with alloc = scratch.handle() {
-                if failure.is_some() || tok.is_empty() {
-                    return;
-                }
-                if let Some(len_slot) = field_lengths.get_mut(f_idx) {
-                    *len_slot = len_slot.saturating_add(1);
-                }
-                let term_id = match self.intern_term(tok) {
-                    Ok(id) => id,
-                    Err(err) => {
-                        failure = Some(err);
-                        return;
-                    }
-                };
-                let counts = match doc_terms.try_entry(term_id) {
-                    Ok(entry) => entry.or_insert([0u16; FieldKind::COUNT]),
-                    Err(refused) => {
-                        failure = Some(IndexError::Allocation(refused.why));
-                        return;
-                    }
-                };
-                if let Some(c) = counts.get_mut(f_idx) {
-                    *c = c.saturating_add(1);
-                }
-            });
-            if failure.is_some() {
-                break;
-            }
-        }
 
-        let prepared = match failure {
-            Some(err) => Err(err),
-            None => self.prepare_doc(&input, doc_id, existing.is_some(), &doc_terms),
-        };
-        if let Err(error) = prepared {
-            // No posting or document has changed. Remove only this attempt's new terms.
-            let owner = Erased::new(&self.index.alloc);
-            let alloc = owner.handle();
-            while self.index.terms.len() > initial_terms {
-                let (term, _) = self.index.terms.pop().ok_or(IndexError::TermIdsExhausted)?;
-                term.drop_with(alloc);
-                self.index.postings.pop().drop_with(alloc);
-            }
-            return Err(error);
-        }
-        if let Some(id) = existing {
-            self.remove_doc_postings(id)?;
-        }
-        let index = &mut self.index;
-        let owner = Erased::new(&index.alloc);
-        let dominant = dominant_script_from_counts(&script_counts);
-        for (total, &added) in index.total_field_lengths.iter_mut().zip(field_lengths.iter()) {
-            *total = total.saturating_add(u64::from(added));
-        }
-
-        let Some(rec) = index.docs.get_mut_at(doc_id.index()) else {
-            return Err(IndexError::DocumentIdsExhausted);
-        };
-        if existing.is_some() {
-            with alloc = owner.handle() {
-                rec.namespace.clear();
-                rec.namespace.push_str(input.namespace);
-            }
-        }
-        for (&term_id, &field_tf) in doc_terms.iter() {
-            let term_index = usize::try_from(term_id).map_err(IndexError::TermIndex)?;
-            let Some(list) = index.postings.get_mut_at(term_index) else {
-                return Err(IndexError::TermIdsExhausted);
+            let prepared = match failure {
+                Some(err) => Err(err),
+                None => self.prepare_doc(&input, doc_id, existing.is_some(), &doc_terms),
             };
-            // Each pair is unique and both IDs fit in u32. Neither list contains
-            // this pair yet, so each length is strictly below 2^32.
-            let doc_slot = u32::try_from(rec.indexed_terms.len())
-                .map_err(IndexError::TermIndex)?;
-            let slot = u32::try_from(list.len())
-                .map_err(IndexError::DocumentIndex)?;
-            with alloc = owner.handle() {
-                rec.indexed_terms.push((term_id, slot));
-                list.push(Posting { doc_id, field_tf, doc_slot });
+            if let Err(error) = prepared {
+                // No posting or document has changed. Remove only this attempt's new terms.
+                let owner = Erased::new(&self.index.alloc);
+                let storage = owner.handle();
+                while self.index.terms.len() > initial_terms {
+                    let (term, _) = self.index.terms.pop().ok_or(IndexError::TermIdsExhausted)?;
+                    term.drop_with(storage);
+                    self.index.postings.pop().drop_with(storage);
+                }
+                return Err(error);
             }
+            if let Some(id) = existing {
+                self.remove_doc_postings(id)?;
+            }
+            let index = &mut self.index;
+            let owner = Erased::new(&index.alloc);
+            let dominant = dominant_script_from_counts(&script_counts);
+            for (total, &added) in index.total_field_lengths.iter_mut().zip(field_lengths.iter()) {
+                *total = total.saturating_add(u64::from(added));
+            }
+
+            let Some(rec) = index.docs.get_mut_at(doc_id.index()) else {
+                return Err(IndexError::DocumentIdsExhausted);
+            };
+            if existing.is_some() {
+                with alloc = owner.handle() {
+                    rec.namespace.clear();
+                    rec.namespace.push_str(input.namespace);
+                }
+            }
+            for (&term_id, &field_tf) in doc_terms.iter() {
+                let term_index = usize::try_from(term_id).map_err(IndexError::TermIndex)?;
+                let Some(list) = index.postings.get_mut_at(term_index) else {
+                    return Err(IndexError::TermIdsExhausted);
+                };
+                // Each pair is unique and both IDs fit in u32. Neither list contains
+                // this pair yet, so each length is strictly below 2^32.
+                let doc_slot = u32::try_from(rec.indexed_terms.len())
+                    .map_err(IndexError::TermIndex)?;
+                let slot = u32::try_from(list.len())
+                    .map_err(IndexError::DocumentIndex)?;
+                with alloc = owner.handle() {
+                    rec.indexed_terms.push((term_id, slot));
+                    list.push(Posting { doc_id, field_tf, doc_slot });
+                }
+            }
+
+            rec.kind = input.kind;
+            rec.script = dominant;
+            rec.updated_ms = input.updated_ms;
+            rec.field_lengths = field_lengths;
+
+            Ok(doc_id)
         }
-
-        rec.kind = input.kind;
-        rec.script = dominant;
-        rec.updated_ms = input.updated_ms;
-        rec.field_lengths = field_lengths;
-
-        Ok(doc_id)
     }
 
     // Reserve every destination before detaching the old postings. A failed growth
@@ -763,23 +763,19 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             } else {
                 index.doc_ids.try_reserve(1).map_err(IndexError::Allocation)?;
                 index.docs.try_reserve(1).map_err(IndexError::Allocation)?;
-                let namespace = LinearGuard::new(
-                    cap::String::try_from_str(input.namespace).map_err(IndexError::Allocation)?,
-                    |v| v.drop_with(alloc),
-                );
-                let indexed_terms = LinearGuard::new(
-                    cap::Vec::<(u32, u32)>::try_with_capacity(terms.len()).map_err(IndexError::Allocation)?,
-                    |v| v.drop_with(alloc),
-                );
+                let namespace = cap::String::try_from_str(input.namespace)
+                    .map_err(IndexError::Allocation)?;
+                let indexed_terms = cap::Vec::<(u32, u32)>::try_with_capacity(terms.len())
+                    .map_err(IndexError::Allocation)?;
                 let uri = cap::String::try_from_str(input.uri).map_err(IndexError::Allocation)?;
                 index.doc_ids.insert(uri, id);
                 index.docs.push(DocRecord {
-                    namespace: LinearGuard::dismiss(namespace),
+                    namespace,
                     kind: input.kind,
                     script: ScriptKind::Other,
                     updated_ms: input.updated_ms,
                     field_lengths: [0; FieldKind::COUNT],
-                    indexed_terms: LinearGuard::dismiss(indexed_terms),
+                    indexed_terms,
                 });
             }
             Ok(())
@@ -930,8 +926,12 @@ impl<A: Allocator + Clone> SearchEngine<A> {
         }
 
         // Ensure authority vector is ready (global cached or seed-biased PPR).
-        let ppr_override = if !query.focal_seeds.is_empty() {
-            let ranks = with alloc = output {
+        let personalized = !query.focal_seeds.is_empty();
+        if !personalized && self.graph.authority_doc_count != Some(doc_count) {
+            self.recompute_authority();
+        }
+        with alloc = output {
+            let ranks = if personalized {
                 self.graph.personalized_pagerank(
                     doc_count,
                     query.focal_seeds,
@@ -939,22 +939,15 @@ impl<A: Allocator + Clone> SearchEngine<A> {
                     DEFAULT_PAGERANK_ITERS,
                     DEFAULT_PAGERANK_EPS,
                 )
+            } else {
+                cap::Vec::new()
             };
-            Some(LinearGuard::new(ranks, |v| v.drop_with(output)))
-        } else {
-            if self.graph.authority_doc_count != Some(doc_count) {
-                self.recompute_authority();
-            }
-            None
-        };
-
-        let authority = match ppr_override.as_ref() {
-            Some(v) => v.as_slice(),
-            None => self.graph.authority.as_slice(),
-        };
-        BrandedAlloc::scope(&self.index.alloc, |cx| {
-            with alloc = output { self.rank(query, authority, cx) }
-        })
+            let authority = if personalized { ranks.as_slice() } else { self.graph.authority.as_slice() };
+            let owner = Erased::new(&self.index.alloc);
+            BrandedAlloc::scope(&self.index.alloc, |cx| {
+                with alloc = owner.handle() { self.rank(query, authority, cx, output) }
+            })
+        }
     }
 
     fn rank(
@@ -962,6 +955,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
         query: &SearchQuery<'_>,
         authority_slice: &[f32],
         cx: &BrandedAlloc<'_, &A>,
+        output: Alloc<'_>,
     ) -> SearchResponse using alloc: Alloc<'_> {
         let doc_count = self.index.docs.len();
         let single_branch = [QueryBranch::new(query.text, None, 1.0)];
@@ -991,20 +985,19 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             external_raw: 0.0,
             matched_term_ids: LinearGuard::new(BrandedVec::<u32>::new(), |v| v.drop_with(cx)),
         };
-        let owner = Erased::new(&self.index.alloc);
-        let scratch = owner.handle();
-        let mut candidates = LinearGuard::new(Map::<DocId, CandidateAcc<_>>::new(), |v| v.drop_with(scratch));
+        let scratch = alloc;
+        let mut candidates = Map::<DocId, CandidateAcc<_>>::new();
 
         // Collect unique query signatures for Navboost lookup across main query + branches.
-        let mut query_sigs = LinearGuard::new(OrderSet::new(), |v| v.drop_with(scratch));
+        let mut query_sigs = OrderSet::new();
         let main_sig = query_signature(query.text);
         if main_sig != 0 {
-            with alloc = scratch { query_sigs.insert(main_sig); }
+            query_sigs.insert(main_sig);
         }
 
         // Filters are shared by all branches. A term's first posting walk therefore
         // records every matching document, even if later branches score it again.
-        let mut last_branch = LinearGuard::new(Map::new(), |v| v.drop_with(scratch));
+        let mut last_branch = Map::new();
         let mut branch_terms = LinearGuard::new(BrandedVec::new(), |v| v.drop_with(cx));
         let mut ranked = LinearGuard::new(BrandedVec::new(), |v| v.drop_with(cx));
         for (branch_idx, branch) in branches.iter().enumerate() {
@@ -1013,7 +1006,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             }
             let b_sig = query_signature(branch.terms);
             if b_sig != 0 {
-                with alloc = scratch { query_sigs.insert(b_sig); }
+                query_sigs.insert(b_sig);
             }
 
             // Collect unique term IDs for this branch.
@@ -1033,7 +1026,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             // Floating-point sums must visit the same terms in the same
             // order for every permutation of a bag-of-words query.
             branch_terms.sort_unstable_by_key(|entry| entry.0);
-            let mut branch_scores = LinearGuard::new(Map::<DocId, f32>::new(), |v| v.drop_with(scratch));
+            let mut branch_scores = Map::<DocId, f32>::new();
 
             for &(tid, first_branch) in branch_terms.iter() {
                 let term_index = usize::try_from(tid).unwrap_or(usize::MAX);
@@ -1069,12 +1062,10 @@ impl<A: Allocator + Clone> SearchEngine<A> {
                     let term_score =
                         idf * (weighted_tf * (BM25_K1 + 1.0)) / (weighted_tf + BM25_K1);
 
-                    with alloc = scratch {
-                        *branch_scores.entry(posting.doc_id).or_insert(0.0) += term_score;
-                    }
+                    *branch_scores.entry(posting.doc_id).or_insert(0.0) += term_score;
 
                     if first_branch {
-                        let cand = with alloc = scratch { candidates.entry(posting.doc_id).or_insert_with(new_candidate) };
+                        let cand = candidates.entry(posting.doc_id).or_insert_with(new_candidate);
                         cand.matched_term_ids.push(cx, tid);
                     }
                 }
@@ -1115,7 +1106,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
                 if !Self::matches_filters(rec, query) {
                     continue;
                 }
-                let cand = with alloc = scratch { candidates.entry(doc_id).or_insert_with(new_candidate) };
+                let cand = candidates.entry(doc_id).or_insert_with(new_candidate);
                 cand.external_raw = cand.external_raw.max(score);
             }
             // Only distinct documents consume scratch space and rank slots.
@@ -1161,126 +1152,128 @@ impl<A: Allocator + Clone> SearchEngine<A> {
         let total_matched = candidates.len();
         let mut kind_counts = [0usize; 9];
         let mut script_counts = [0usize; 9];
-        let mut ns_counts = LinearGuard::new(Map::<&str, usize>::new(), |v| v.drop_with(scratch));
+        let mut ns_counts = Map::<&str, usize>::new();
 
-        let w = query.weights;
-        let mut scored = cap::Vec::with_capacity(total_matched.min(MAX_INITIAL_ROWS));
+        with alloc = output {
+            let w = query.weights;
+            let mut scored = cap::Vec::with_capacity(total_matched.min(MAX_INITIAL_ROWS));
 
-        for (&doc_id, cand) in candidates.iter() {
-            let Some((uri, _)) = self.index.doc_ids.get_index(doc_id.index()) else {
-                continue;
-            };
-            let Some(rec) = self.index.docs.get(doc_id.index()) else {
-                continue;
-            };
+            for (&doc_id, cand) in candidates.iter() {
+                let Some((uri, _)) = self.index.doc_ids.get_index(doc_id.index()) else {
+                    continue;
+                };
+                let Some(rec) = self.index.docs.get(doc_id.index()) else {
+                    continue;
+                };
 
-            if let Some(c) = kind_counts.get_mut(rec.kind.index()) {
-                *c += 1;
-            }
-            if let Some(c) = script_counts.get_mut(rec.script.index()) {
-                *c += 1;
-            }
-            with alloc = scratch {
-                *ns_counts.entry(rec.namespace.as_str()).or_insert(0) += 1;
-            }
-
-            let pr = authority_slice.get(doc_id.index()).copied().unwrap_or(1.0);
-            let raw_frecency =
-                self.ledger
-                    .frecency_score(doc_id, query.now_ms, query.frecency_half_life_ms);
-            let mut raw_navboost = 0.0f32;
-            for &sig in query_sigs.iter() {
-                raw_navboost += self.ledger.navboost_score(
-                    sig,
-                    doc_id,
-                    query.now_ms,
-                    query.navboost_half_life_ms,
-                );
-            }
-            raw_navboost = raw_navboost.clamp(-5.0, 5.0);
-            let raw_recency =
-                decay_factor(rec.updated_ms, query.now_ms, query.recency_half_life_ms);
-
-            // Wide products prevent finite branch and signal weights overflowing
-            // before the log or cancelling in the sum as infinity - infinity.
-            let weighted = |weight: f32, value: f64| {
-                if weight.is_finite() { f64::from(weight) * value } else { 0.0 }
-            };
-            let lexical = weighted(w.lexical, blaze_math::ln(1.0 + cand.lexical_raw));
-            let rrf = weighted(w.lexical, cand.rrf_raw * (f64::from(rrf_k) + 1.0));
-            let graph_authority = weighted(w.graph_authority, f64::from(authority_boost(pr)));
-            let frecency = weighted(w.frecency, f64::from(signed_log1p(raw_frecency)));
-            let navboost_vote = weighted(w.navboost_vote, f64::from(raw_navboost));
-            let recency = weighted(w.recency, f64::from(raw_recency));
-            let external = weighted(w.external, f64::from(cand.external_raw));
-            let total = narrow(
-                lexical + rrf + graph_authority + frecency + navboost_vote + recency + external,
-            );
-            // Signed zero and underflow must tie by document ID.
-            let total = if total.is_normal() { total } else { 0.0 };
-
-            let mut matched_terms = cap::Vec::with_capacity(cand.matched_term_ids.len().min(MAX_INITIAL_ROWS));
-            for &tid in cand.matched_term_ids.iter() {
-                if let Some((t, _)) = self.index.terms.get_index(usize::try_from(tid).unwrap_or(usize::MAX)) {
-                    matched_terms.push(cap::String::from_str(t.as_str()));
+                if let Some(c) = kind_counts.get_mut(rec.kind.index()) {
+                    *c += 1;
                 }
+                if let Some(c) = script_counts.get_mut(rec.script.index()) {
+                    *c += 1;
+                }
+                with alloc = scratch {
+                    *ns_counts.entry(rec.namespace.as_str()).or_insert(0) += 1;
+                }
+
+                let pr = authority_slice.get(doc_id.index()).copied().unwrap_or(1.0);
+                let raw_frecency =
+                    self.ledger
+                        .frecency_score(doc_id, query.now_ms, query.frecency_half_life_ms);
+                let mut raw_navboost = 0.0f32;
+                for &sig in query_sigs.iter() {
+                    raw_navboost += self.ledger.navboost_score(
+                        sig,
+                        doc_id,
+                        query.now_ms,
+                        query.navboost_half_life_ms,
+                    );
+                }
+                raw_navboost = raw_navboost.clamp(-5.0, 5.0);
+                let raw_recency =
+                    decay_factor(rec.updated_ms, query.now_ms, query.recency_half_life_ms);
+
+                // Wide products prevent finite branch and signal weights overflowing
+                // before the log or cancelling in the sum as infinity - infinity.
+                let weighted = |weight: f32, value: f64| {
+                    if weight.is_finite() { f64::from(weight) * value } else { 0.0 }
+                };
+                let lexical = weighted(w.lexical, blaze_math::ln(1.0 + cand.lexical_raw));
+                let rrf = weighted(w.lexical, cand.rrf_raw * (f64::from(rrf_k) + 1.0));
+                let graph_authority = weighted(w.graph_authority, f64::from(authority_boost(pr)));
+                let frecency = weighted(w.frecency, f64::from(signed_log1p(raw_frecency)));
+                let navboost_vote = weighted(w.navboost_vote, f64::from(raw_navboost));
+                let recency = weighted(w.recency, f64::from(raw_recency));
+                let external = weighted(w.external, f64::from(cand.external_raw));
+                let total = narrow(
+                    lexical + rrf + graph_authority + frecency + navboost_vote + recency + external,
+                );
+                // Signed zero and underflow must tie by document ID.
+                let total = if total.is_normal() { total } else { 0.0 };
+
+                let mut matched_terms = cap::Vec::with_capacity(cand.matched_term_ids.len().min(MAX_INITIAL_ROWS));
+                for &tid in cand.matched_term_ids.iter() {
+                    if let Some((t, _)) = self.index.terms.get_index(usize::try_from(tid).unwrap_or(usize::MAX)) {
+                        matched_terms.push(cap::String::from_str(t.as_str()));
+                    }
+                }
+                matched_terms.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+
+                scored.push(SearchHit {
+                    doc_id,
+                    uri: cap::String::from_str(uri.as_str()),
+                    namespace: cap::String::from_str(rec.namespace.as_str()),
+                    kind: rec.kind,
+                    script: rec.script,
+                    score: total,
+                    breakdown: ScoreBreakdown {
+                        lexical: narrow(lexical),
+                        rrf: narrow(rrf),
+                        graph_authority: narrow(graph_authority),
+                        frecency: narrow(frecency),
+                        navboost_vote: narrow(navboost_vote),
+                        recency: narrow(recency),
+                        external: narrow(external),
+                        total,
+                    },
+                    matched_terms,
+                });
             }
-            matched_terms.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
 
-            scored.push(SearchHit {
-                doc_id,
-                uri: cap::String::from_str(uri.as_str()),
-                namespace: cap::String::from_str(rec.namespace.as_str()),
-                kind: rec.kind,
-                script: rec.script,
-                score: total,
-                breakdown: ScoreBreakdown {
-                    lexical: narrow(lexical),
-                    rrf: narrow(rrf),
-                    graph_authority: narrow(graph_authority),
-                    frecency: narrow(frecency),
-                    navboost_vote: narrow(navboost_vote),
-                    recency: narrow(recency),
-                    external: narrow(external),
-                    total,
-                },
-                matched_terms,
+            scored.sort_unstable_by(|a, b| {
+                cmp_f32_desc(a.score, b.score).then_with(|| a.doc_id.cmp(&b.doc_id))
             });
-        }
+            // Truncating the backing vector alone would leak each discarded hit's strings.
+            while scored.len() > query.limit {
+                scored.pop().drop_with(output);
+            }
 
-        scored.sort_unstable_by(|a, b| {
-            cmp_f32_desc(a.score, b.score).then_with(|| a.doc_id.cmp(&b.doc_id))
-        });
-        // Truncating the backing vector alone would leak each discarded hit's strings.
-        while scored.len() > query.limit {
-            scored.pop().drop_with(alloc);
-        }
-
-        let top_kinds = build_enum_facets(
-            DocKind::ALL.iter().map(|k| (k.as_str(), kind_counts.get(k.index()).copied().unwrap_or(0))),
-        );
-        let top_scripts = build_enum_facets(
-            ScriptKind::ALL
-                .iter()
-                .map(|s| (s.as_str(), script_counts.get(s.index()).copied().unwrap_or(0))),
-        );
-        let mut top_namespaces =
-            cap::Vec::with_capacity(ns_counts.len().min(MAX_INITIAL_ROWS));
-        for (&ns, &count) in ns_counts.iter() {
-            top_namespaces.push(FacetCount {
-                label: cap::String::from_str(ns),
-                count,
+            let top_kinds = build_enum_facets(
+                DocKind::ALL.iter().map(|k| (k.as_str(), kind_counts.get(k.index()).copied().unwrap_or(0))),
+            );
+            let top_scripts = build_enum_facets(
+                ScriptKind::ALL
+                    .iter()
+                    .map(|s| (s.as_str(), script_counts.get(s.index()).copied().unwrap_or(0))),
+            );
+            let mut top_namespaces =
+                cap::Vec::with_capacity(ns_counts.len().min(MAX_INITIAL_ROWS));
+            for (&ns, &count) in ns_counts.iter() {
+                top_namespaces.push(FacetCount {
+                    label: cap::String::from_str(ns),
+                    count,
+                });
+            }
+            top_namespaces.sort_unstable_by(|a, b| {
+                b.count.cmp(&a.count).then_with(|| a.label.as_str().cmp(b.label.as_str()))
             });
-        }
-        top_namespaces.sort_unstable_by(|a, b| {
-            b.count.cmp(&a.count).then_with(|| a.label.as_str().cmp(b.label.as_str()))
-        });
 
-        SearchResponse {
-            hits: scored,
-            facets: SearchFacets { top_kinds, top_namespaces, top_scripts },
-            total_matched,
-            elapsed_us: 0,
+            SearchResponse {
+                hits: scored,
+                facets: SearchFacets { top_kinds, top_namespaces, top_scripts },
+                total_matched,
+                elapsed_us: 0,
+            }
         }
     }
 }

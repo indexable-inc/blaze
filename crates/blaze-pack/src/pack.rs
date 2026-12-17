@@ -39,7 +39,7 @@ use core::fmt;
 use core::ops::Deref;
 
 use blaze_ids::LtHash16;
-use blaze_own::{Alloc, AllocFailure, Bump, DropWith, Int as _, LinearGuard, Vec, cap, replace_linear};
+use blaze_own::{Alloc, AllocFailure, Bump, DropWith, Int as _, Vec, cap, replace_linear};
 use blaze_text::{Put, PutDisplay as _, Show, Writes as _};
 use blaze_zstd::{
     CompressOpts, Level, ZstdDict, ZstdEncoder, ZstdError, ZstdLimits, decompress_in,
@@ -739,10 +739,8 @@ impl<'a, S: Sink> Builder<'a, S> {
         self.index.rows.sort_unstable_by_key(|row| path_bytes_at(paths, row.path_at, row.path_len));
         let alloc = self.index.alloc;
         let tree_digest = with alloc = alloc {
-            let mut entries = LinearGuard::new(
-                cap::Vec::try_with_capacity(self.index.rows.len().min(4096)).map_err(PackRefused::Alloc)?,
-                |v| v.drop_with(alloc),
-            );
+            let mut entries = cap::Vec::try_with_capacity(self.index.rows.len().min(4096))
+                .map_err(PackRefused::Alloc)?;
             for row in self.index.rows.iter() {
                 let path = path_at_len(&self.index.paths, row.path_at, row.path_len)?;
                 entries.try_push(tree::TreeEntry { path, kind: row.mode, blake3: Blake3(row.blake3), len: row.raw_len })
