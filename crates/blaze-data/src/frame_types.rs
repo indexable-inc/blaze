@@ -40,7 +40,7 @@ impl<A: Allocator + Clone, K: AsRef<str>, V: ToValue<A>> ToValue<A> for cap::Fla
         let entries = self.as_slice();
         let mut map = Map::with_capacity_in(entries.len(), alloc.clone());
         for (key, value) in entries {
-            // Distinct keys can spell the same text. As in value! maps, the last value wins.
+            // Distinct keys can spell the same text. The last value wins.
             let key = String::from_str_in(key.as_ref(), alloc.clone());
             drop(map.insert(key, value.to_value(alloc.clone())));
         }

@@ -2,10 +2,11 @@
 //! numbers, escapes and surrogate pairs, invalid UTF-8; the writers' exact text; the round
 //! trips with their planted-bug controls; and the reader's caps, each drawn and reached.
 
+use core::alloc::Allocator;
 use core::fmt;
 use core::iter::repeat_n;
 
-use blaze_data::{Int, Map, Value, value};
+use blaze_data::{Cursor, FromValue, Int, Map, ShapeError, ToValue, Value};
 use blaze_own::{Alloc, CollectIn, DropWith, LinearGuard, String, Vec, cap, format_in};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Point, Tape, check, controls};
 
@@ -25,12 +26,55 @@ fn heap() -> Alloc<'static> {
 type V = Value<Alloc<'static>>;
 
 /// A plain struct for the typed shortcuts.
-struct Run<A: core::alloc::Allocator> {
+struct Run<A: Allocator> {
     suite: String<A>,
     timeout: u32,
-    ids: Option<blaze_own::Vec<u64, A>>,
+    ids: Option<Vec<u64, A>>,
 }
-blaze_data::fields!(for<A> Run<A> { suite, timeout; ids });
+
+impl<A: Allocator + Clone> FromValue<A> for Run<A> {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
+        c.fields(|f| {
+            Ok(Self {
+                suite: f.take("suite")?,
+                timeout: f.take("timeout")?,
+                ids: f.take_opt("ids")?,
+            })
+        })
+    }
+}
+
+impl<A: Allocator + Clone> ToValue<A> for Run<A> {
+    fn to_value(&self, alloc: A) -> Value<A> {
+        Value::record(alloc)
+            .field("suite", &self.suite)
+            .field("timeout", &self.timeout)
+            .opt_field("ids", &self.ids)
+            .build()
+    }
+}
+
+#[track_caller]
+fn ok<T, E: fmt::Debug>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("unexpected error: {error:?}"),
+    }
+}
+
+#[track_caller]
+fn err<T: fmt::Debug, E>(result: Result<T, E>) -> E {
+    match result {
+        Err(error) => error,
+        Ok(value) => panic!("unexpected success: {value:?}"),
+    }
+}
+
+#[track_caller]
+fn some<T>(value: Option<T>) -> T {
+    let Some(value) = value else { panic!("expected a value") };
+    value
+}
 
 /// Compare the capability writers with the explicit allocator entry point.
 #[test]
@@ -38,18 +82,18 @@ fn typed_shortcuts_read_strictly_and_write() {
     use crate::{FromJsonError, from_slice_in, to_string_of_in};
 
     let read = |bytes: &[u8]| from_slice_in::<Run<Alloc<'static>>, Alloc<'static>>(bytes, Limits::SHIPPED, heap());
-    let run = read(br#"{"suite": "unit", "timeout": 30}"#).unwrap();
+    let run = ok(read(br#"{"suite": "unit", "timeout": 30}"#));
     let a = heap();
-    let compact = with alloc = a { crate::to_string(&run) }.unwrap();
+    let compact = ok(with alloc = a { crate::to_string(&run) });
     let compact = LinearGuard::new(compact, |s: cap::String| s.drop_with(a));
-    let pretty = with alloc = a { crate::to_string_pretty(&run) }.unwrap();
+    let pretty = ok(with alloc = a { crate::to_string_pretty(&run) });
     let pretty = LinearGuard::new(pretty, |s: cap::String| s.drop_with(a));
-    assert_eq!(compact.as_str(), to_string_of_in(&run, WriteOptions::COMPACT, a).unwrap().as_str());
-    assert_eq!(pretty.as_str(), to_string_of_in(&run, WriteOptions::PRETTY, a).unwrap().as_str());
+    assert_eq!(compact.as_str(), ok(to_string_of_in(&run, WriteOptions::COMPACT, a)).as_str());
+    assert_eq!(pretty.as_str(), ok(to_string_of_in(&run, WriteOptions::PRETTY, a)).as_str());
     assert_eq!((run.suite.as_str(), run.timeout, run.ids.is_none()), ("unit", 30, true));
-    assert_eq!(to_string_of_in(&run, WriteOptions::COMPACT, heap()).unwrap().as_str(), r#"{"suite":"unit","timeout":30}"#);
+    assert_eq!(ok(to_string_of_in(&run, WriteOptions::COMPACT, heap())).as_str(), r#"{"suite":"unit","timeout":30}"#);
     assert_eq!(
-        to_string_of_in(&run, WriteOptions::PRETTY, heap()).unwrap().as_str(),
+        ok(to_string_of_in(&run, WriteOptions::PRETTY, heap())).as_str(),
         "{\n  \"suite\": \"unit\",\n  \"timeout\": 30\n}"
     );
 
@@ -78,14 +122,28 @@ fn refused(text: &[u8]) -> Error {
 }
 
 fn compact(value: &V) -> TestString {
-    to_string_in(value, WriteOptions::COMPACT, heap()).unwrap()
+    ok(to_string_in(value, WriteOptions::COMPACT, heap()))
 }
 
 #[test]
 fn values_read_as_written() {
     let v = read(r#" {"a": [1, -2, 2.5, "x", true, false, null], "b": {}, "c": []} "#);
-    assert_eq!(v, value!(in heap(); {"a": [1, -2, 2.5, "x", true, false, null], "b": {}, "c": []}));
-    let keys = v.as_map().unwrap().iter().map(|(k, _)| k).collect_in(heap());
+    let items = V::array(heap())
+        .item(&1u64)
+        .item(&-2i64)
+        .item(&2.5f64)
+        .item("x")
+        .item(&true)
+        .item(&false)
+        .value(V::Null)
+        .build();
+    let expected = V::record(heap())
+        .entry("a", items)
+        .entry("b", V::empty_object(heap()))
+        .entry("c", V::empty_array(heap()))
+        .build();
+    assert_eq!(v, expected);
+    let keys = some(v.as_map()).iter().map(|(k, _)| k).collect_in(heap());
     assert_eq!(keys.as_slice(), ["a", "b", "c"], "the text's order");
     assert_eq!(read("0"), V::Int(Int::from_u64(0)));
     assert_eq!(read("-0.0").as_f64().map(f64::to_bits), Some((-0.0f64).to_bits()));
@@ -122,29 +180,29 @@ fn extreme_exponents_and_long_fractions_respect_the_token_budget() {
 fn number_limits_stop_each_run_and_errors_are_terminal() {
     let limits = Limits { most_number_len: 4, ..Limits::SHIPPED };
     for text in ["12345.", "1.234e", "1e+23"] {
-        assert_eq!(read_in(text.as_bytes(), limits, heap()).unwrap_err().what, What::NumberTooLong { most: 4 });
+        assert_eq!(err(read_in(text.as_bytes(), limits, heap())).what, What::NumberTooLong { most: 4 });
     }
     assert!(read_in(b"1e+2", limits, heap()).is_ok());
     for text in ["1e400 null", "18446744073709551616 true", r#"{"bad" "ok":1}"#] {
-        let mut reader = Reader::new_in(text.as_bytes(), Limits::SHIPPED, heap()).unwrap();
+        let mut reader = ok(Reader::new_in(text.as_bytes(), Limits::SHIPPED, heap()));
         if text.starts_with('{') {
             assert!(matches!(reader.next(), Ok(Some(crate::Item { event: Event::StartMap, .. }))));
         }
-        let first = reader.next().unwrap_err();
+        let first = err(reader.next());
         assert_eq!(reader.next(), Err(first));
     }
 }
 
 #[test]
 fn escapes_and_surrogate_pairs() {
-    assert_eq!(read(r#""\"\\\/\b\f\n\r\té\u0000""#), value!(in heap(); "\"\\/\u{8}\u{c}\n\r\té\u{0}"));
-    assert_eq!(read(r#""\uD83D\uDE00""#), value!(in heap(); "\u{1F600}"));
-    assert_eq!(read(r#""\uDBFF\uDFFF""#), value!(in heap(); "\u{10FFFF}"));
+    assert_eq!(read(r#""\"\\\/\b\f\n\r\té\u0000""#), V::text("\"\\/\u{8}\u{c}\n\r\té\u{0}", heap()));
+    assert_eq!(read(r#""\uD83D\uDE00""#), V::text("\u{1F600}", heap()));
+    assert_eq!(read(r#""\uDBFF\uDFFF""#), V::text("\u{10FFFF}", heap()));
     assert_eq!(refused(br#""\uDBFF\uD800""#), Error { at: 1, what: What::LoneSurrogate });
     assert_eq!(refused(r#""\uD83D\ué000""#.as_bytes()).what, What::LoneSurrogate);
     assert_eq!(refused(r#"{"😀":1,"\uD83D\uDE00":2}"#.as_bytes()).what, What::DuplicateKey);
-    assert_eq!(read(r#""😀""#), value!(in heap(); "\u{1F600}"));
-    assert_eq!(read("\"é😀\""), value!(in heap(); "é😀"));
+    assert_eq!(read(r#""😀""#), V::text("\u{1F600}", heap()));
+    assert_eq!(read("\"é😀\""), V::text("é😀", heap()));
     assert_eq!(refused(br#""\ud800""#), Error { at: 1, what: What::LoneSurrogate });
     assert_eq!(refused(br#""\ud800A""#), Error { at: 1, what: What::LoneSurrogate });
     assert_eq!(refused(br#""\udc00""#), Error { at: 1, what: What::LoneSurrogate });
@@ -178,8 +236,8 @@ fn escaped_keys_compare_after_decoding_beyond_the_reservation_cap() {
     text.push_str("\":1}");
     assert_eq!(refused(text.as_bytes()), Error { at, what: What::DuplicateKey });
     let last = Limits { duplicates: Duplicates::LastWins, ..Limits::SHIPPED };
-    let value = read_in(text.as_bytes(), last, heap()).unwrap();
-    let map = value.as_map().unwrap();
+    let value = ok(read_in(text.as_bytes(), last, heap()));
+    let map = some(value.as_map());
     assert_eq!(map.len(), 1);
     assert_eq!(map.iter().next().map(|(key, v)| (key.len(), v.as_u64())), Some((4097, Some(1))));
 }
@@ -235,9 +293,9 @@ fn what_rfc_8259_leaves_out_is_refused() {
     at("[1", 2, What::End { expected: Expected::CommaOrEndList });
     at("{\"a\":1", 6, What::End { expected: Expected::CommaOrEndMap });
     let last = Limits { duplicates: Duplicates::LastWins, ..Limits::SHIPPED };
-    let v = read_in(b"{\"a\":1,\"b\":0,\"a\":2}", last, heap()).unwrap();
+    let v = ok(read_in(b"{\"a\":1,\"b\":0,\"a\":2}", last, heap()));
     assert_eq!(v.get("a").and_then(V::as_u64), Some(2));
-    assert_eq!(v.as_map().unwrap().iter().next().map(|(k, _)| k), Some("a"), "the first place is kept");
+    assert_eq!(some(v.as_map()).iter().next().map(|(k, _)| k), Some("a"), "the first place is kept");
 }
 
 #[test]
@@ -251,7 +309,7 @@ fn nesting_is_bounded() {
     assert!(read_in(deep(128).as_bytes(), Limits::SHIPPED, heap()).is_ok());
     assert_eq!(refused(deep(129).as_bytes()), Error { at: 128, what: What::TooDeep { most: 128 } });
     let small = Limits { most_bytes: 3, ..Limits::SHIPPED };
-    assert_eq!(read_in(b"[1] ", small, heap()).unwrap_err().what, What::TooLarge { len: 4, most: 3 });
+    assert_eq!(err(read_in(b"[1] ", small, heap())).what, What::TooLarge { len: 4, most: 3 });
 }
 
 /// `n` levels, lists and maps by turns, around a `0`.
@@ -272,27 +330,27 @@ fn deep_nesting_reads_writes_and_drops_at_one_million_levels() {
     for (n, limits) in [(128, Limits::SHIPPED), (1_000_000, Limits { most_depth: 1_000_000, ..Limits::SHIPPED })] {
         let alloc = heap();
         let text = nested_text(n);
-        let value = read_in(text.as_bytes(), limits, alloc).unwrap();
-        let written = to_string_in(&value, WriteOptions::COMPACT, alloc).unwrap();
+        let value = ok(read_in(text.as_bytes(), limits, alloc));
+        let written = ok(to_string_in(&value, WriteOptions::COMPACT, alloc));
         assert_eq!(written.as_str(), text.as_str(), "write(read(text)) is the text");
         // Indentation is quadratic at depth. Reuse the compact output for the deep case.
-        let input = if n <= 128 { to_string_in(&value, WriteOptions::PRETTY, alloc).unwrap() } else { written };
+        let input = if n <= 128 { ok(to_string_in(&value, WriteOptions::PRETTY, alloc)) } else { written };
         drop(value);
         // Compared as text: `==` on values recurses, the one walk here that may.
-        let again = read_in(input.as_bytes(), limits, alloc).unwrap().copy_in(alloc);
-        assert_eq!(to_string_in(&again, WriteOptions::COMPACT, alloc).unwrap().as_str(), text.as_str());
+        let again = ok(read_in(input.as_bytes(), limits, alloc)).copy_in(alloc);
+        assert_eq!(ok(to_string_in(&again, WriteOptions::COMPACT, alloc)).as_str(), text.as_str());
         drop(again);
         let mut out = String::new_in(alloc);
         let mut writer = Writer::new_in(&mut out, alloc);
-        let mut reader = Reader::new_in(text.as_bytes(), limits, alloc).unwrap();
-        while let Some(item) = reader.next().unwrap() {
-            writer.event(&item.event).unwrap();
+        let mut reader = ok(Reader::new_in(text.as_bytes(), limits, alloc));
+        while let Some(item) = ok(reader.next()) {
+            ok(writer.event(&item.event));
         }
-        writer.finish().unwrap();
+        ok(writer.finish());
         assert_eq!(out.as_str(), text.as_str(), "the event writer at the same depth");
         let past = nested_text(n + 1);
         // Avoid recursively formatting a million-level value if the depth check regresses.
-        let error = read_in(past.as_bytes(), limits, alloc).map(drop).unwrap_err();
+        let error = err(read_in(past.as_bytes(), limits, alloc).map(drop));
         assert_eq!(error.what, What::TooDeep { most: n });
     }
 }
@@ -309,17 +367,23 @@ fn errors_carry_line_and_column() {
 
 #[test]
 fn the_writer_is_deterministic() {
-    let v = value!(in heap(); {"b": 1, "a": {"d": [1, 2.5, 1e100, 0.1], "c": "q\"\\\n\u{1}é"}, "": null});
+    let numbers = V::array(heap()).item(&1u64).item(&2.5f64).item(&1e100f64).item(&0.1f64).build();
+    let inner = V::record(heap()).entry("d", numbers).field("c", "q\"\\\n\u{1}é").build();
+    let v = V::record(heap()).field("b", &1u64).entry("a", inner).entry("", V::Null).build();
     assert_eq!(compact(&v), r#"{"":null,"a":{"c":"q\"\\\n\u0001é","d":[1,2.5,1e100,0.1]},"b":1}"#);
     let insertion = WriteOptions { keys: KeyOrder::Insertion, ..WriteOptions::COMPACT };
     assert_eq!(
-        to_string_in(&v, insertion, heap()).unwrap().as_str(),
+        ok(to_string_in(&v, insertion, heap())).as_str(),
         r#"{"b":1,"a":{"d":[1,2.5,1e100,0.1],"c":"q\"\\\n\u0001é"},"":null}"#
     );
-    let pretty = to_string_in(&value!(in heap(); {"a": [1, {}], "b": []}), WriteOptions::PRETTY, heap()).unwrap();
+    let nested = V::record(heap())
+        .entry("a", V::array(heap()).item(&1u64).value(V::empty_object(heap())).build())
+        .entry("b", V::empty_array(heap()))
+        .build();
+    let pretty = ok(to_string_in(&nested, WriteOptions::PRETTY, heap()));
     assert_eq!(pretty.as_str(), "{\n  \"a\": [\n    1,\n    {}\n  ],\n  \"b\": []\n}");
     let one = WriteOptions { style: Style::Pretty { indent: 1 }, ..WriteOptions::PRETTY };
-    assert_eq!(to_string_in(&value!(in heap(); []), one, heap()).unwrap().as_str(), "[]");
+    assert_eq!(ok(to_string_in(&V::empty_array(heap()), one, heap())).as_str(), "[]");
     assert_eq!(compact(&V::Float(1.0)), "1.0");
     assert_eq!(compact(&V::Float(-0.0)), "-0.0");
 }
@@ -328,13 +392,13 @@ fn the_writer_is_deterministic() {
 fn pretty_indent_tracks_each_level_past_shipped_depth() {
     let limits = Limits { most_depth: 256, ..Limits::SHIPPED };
     let input = nested_text(256);
-    let v = read_in(input.as_bytes(), limits, heap()).unwrap();
-    let text = to_string_in(&v, WriteOptions::PRETTY, heap()).unwrap();
+    let v = ok(read_in(input.as_bytes(), limits, heap()));
+    let text = ok(to_string_in(&v, WriteOptions::PRETTY, heap()));
     for (line, content) in text.as_str().lines().enumerate() {
         let depth = 256 - line.abs_diff(256);
         assert_eq!(content.len() - content.trim_start().len(), 2 * depth);
     }
-    assert_eq!(compact(&read_in(text.as_bytes(), limits, heap()).unwrap()), input);
+    assert_eq!(compact(&ok(read_in(text.as_bytes(), limits, heap()))), input);
 }
 
 #[test]
@@ -349,12 +413,12 @@ fn custom_base64_symbols_cannot_break_json_strings() {
         bytes: BytesAs::Base64(Engine::new(alphabet, Padding::Padded)),
         ..WriteOptions::COMPACT
     };
-    let text = to_string_in(&value, options(&SPECIAL), heap()).unwrap();
+    let text = ok(to_string_in(&value, options(&SPECIAL), heap()));
     let mut decoded = String::from_str_in("\"\\\n", heap());
     decoded.extend(repeat_n('"', 63));
     decoded.push_str("==");
     assert_eq!(read(text.as_str()), V::Text(decoded));
-    let text = to_string_in(&value, options(&NUL), heap()).unwrap();
+    let text = ok(to_string_in(&value, options(&NUL), heap()));
     let mut decoded = String::from_str_in("\0BC", heap());
     decoded.extend(repeat_n('\0', 63));
     decoded.push_str("==");
@@ -363,9 +427,10 @@ fn custom_base64_symbols_cannot_break_json_strings() {
 
 #[test]
 fn what_json_cannot_say_is_refused_by_path() {
-    let mut v = value!(in heap(); {"a": [0, null]});
-    v.get_mut("a").unwrap().as_list_mut().unwrap()[1] = Value::Bytes(blaze_own::Vec::from_slice_in(b"hi", heap()));
-    let error = to_string_in(&v, WriteOptions::COMPACT, heap()).unwrap_err();
+    let bytes = V::Bytes(Vec::from_slice_in(b"hi", heap()));
+    let items = V::array(heap()).item(&0u64).value(bytes).build();
+    let v = V::record(heap()).entry("a", items).build();
+    let error = err(to_string_in(&v, WriteOptions::COMPACT, heap()));
     assert_eq!((error.path(), error.what), ("a[1]", Unwritable::Bytes));
     let a = heap();
     let result = with alloc = a { crate::to_string(&v) };
@@ -377,12 +442,12 @@ fn what_json_cannot_say_is_refused_by_path() {
         }
     }
     let base64 = WriteOptions { bytes: BytesAs::Base64(blaze_base64::STANDARD), ..WriteOptions::COMPACT };
-    assert_eq!(to_string_in(&v, base64, heap()).unwrap().as_str(), r#"{"a":[0,"aGk="]}"#);
-    let nan = value!(in heap(); {"x y": f64::NAN});
-    let error = to_string_in(&nan, WriteOptions::COMPACT, heap()).unwrap_err();
+    assert_eq!(ok(to_string_in(&v, base64, heap())).as_str(), r#"{"a":[0,"aGk="]}"#);
+    let nan = V::record(heap()).field("x y", &f64::NAN).build();
+    let error = err(to_string_in(&nan, WriteOptions::COMPACT, heap()));
     assert_eq!(format_in!(heap(), "{error}"), r#""x y": NaN has no JSON form"#);
     for x in [f64::INFINITY, f64::NEG_INFINITY] {
-        let error = to_string_in(&V::Float(x), WriteOptions::COMPACT, heap()).unwrap_err();
+        let error = err(to_string_in(&V::Float(x), WriteOptions::COMPACT, heap()));
         assert_eq!(error.what, Unwritable::NonFinite(x));
     }
 }
@@ -390,9 +455,9 @@ fn what_json_cannot_say_is_refused_by_path() {
 #[test]
 fn the_reader_streams_events() {
     let text = br#"{"a": [1, "x\n"], "b": "y"}"#;
-    let mut reader = Reader::new_in(text, Limits::SHIPPED, heap()).unwrap();
+    let mut reader = ok(Reader::new_in(text, Limits::SHIPPED, heap()));
     let mut seen = Vec::new_in(heap());
-    while let Some(item) = reader.next().unwrap() {
+    while let Some(item) = ok(reader.next()) {
         let shown = match item.event {
             Event::Key(k) | Event::Text(k) => format_in!(heap(), "{}:{}{}", item.at, k.raw(), if k.as_plain().is_some() { "" } else { "*" }),
             Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) |
@@ -411,16 +476,16 @@ fn the_event_writer_checks_its_order() {
     let mut out = String::new_in(heap());
     let mut writer = Writer::new_in(&mut out, heap());
     let a = crate::Str::plain("a");
-    assert_eq!(writer.event(&Event::Key(a)).unwrap_err().what, StreamWhat::KeyHere);
-    writer.event(&Event::StartMap).unwrap();
-    assert_eq!(writer.event(&Event::Null).unwrap_err().what, StreamWhat::ValueWithoutKey);
-    writer.event(&Event::Key(a)).unwrap();
-    assert_eq!(writer.event(&Event::EndMap).unwrap_err().what, StreamWhat::Unbalanced);
-    writer.event(&Event::Float(f64::INFINITY)).unwrap_err();
-    writer.event(&Event::Bool(true)).unwrap();
-    writer.event(&Event::EndMap).unwrap();
-    assert_eq!(writer.event(&Event::Null).unwrap_err().what, StreamWhat::AfterEnd);
-    writer.finish().unwrap();
+    assert_eq!(err(writer.event(&Event::Key(a))).what, StreamWhat::KeyHere);
+    ok(writer.event(&Event::StartMap));
+    assert_eq!(err(writer.event(&Event::Null)).what, StreamWhat::ValueWithoutKey);
+    ok(writer.event(&Event::Key(a)));
+    assert_eq!(err(writer.event(&Event::EndMap)).what, StreamWhat::Unbalanced);
+    err(writer.event(&Event::Float(f64::INFINITY)));
+    ok(writer.event(&Event::Bool(true)));
+    ok(writer.event(&Event::EndMap));
+    assert_eq!(err(writer.event(&Event::Null)).what, StreamWhat::AfterEnd);
+    ok(writer.finish());
     assert_eq!(out.as_str(), r#"{"a":true}"#);
 }
 

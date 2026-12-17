@@ -967,12 +967,16 @@ fn cli_start_profile_reports_metered_cpu_and_jit_spans() {
             } else {
                 parse_run_last_table(&telemetry)
             };
-            let cpu = table.col_index("cpu_ms").expect("cpu_ms");
-            let leak = table.col_index("cold_fast_leak").expect("cold_fast_leak");
+            let Some(cpu) = table.col_index("cpu_ms") else { panic!("missing cpu_ms column") };
+            let Some(leak) = table.col_index("cold_fast_leak") else {
+                panic!("missing cold_fast_leak column");
+            };
             for (phase, expected) in [("check", 0.4), ("program_run", 1120.0), ("run.jit_loop", 10.0)] {
-                let row = table.rows.iter()
+                let Some(row) = table.rows.iter()
                     .find(|row| cell_text(row.as_slice().first()) == Some(phase))
-                    .expect("CLI phase");
+                else {
+                    panic!("missing CLI phase {phase}");
+                };
                 assert_eq!(cell_as_f64(row.as_slice().get(cpu)), Some(expected));
                 assert!(matches!(&row[leak], CellValue::Bool(v) if *v == (phase == "run.jit_loop")));
             }
@@ -1049,9 +1053,9 @@ fn kpi_ledger_preserves_tab_errors_and_bounds_expanded_keys() {
                 repo_tab: Some(CompactString::from_str("[[crate]; [app]]")),
                 local_tab: Some(CompactString::from_str(text)),
             };
-            let error = parse_kpis_table(&ledger, None)
-                .map(|table| table.free())
-                .expect_err("invalid local KPI ledger");
+            let Err(error) = parse_kpis_table(&ledger, None).map(|table| table.free()) else {
+                panic!("accepted invalid local KPI ledger: {text}");
+            };
             assert!(error.as_str().contains("local orc/kpis.tab"));
             assert!(error.as_str().contains(cause));
             assert!(error.as_str().contains("at byte"));
@@ -1427,8 +1431,10 @@ fn changepoints_weight_only_shared_strata() {
                 panic!("expected changepoint table");
             }
         };
-        let raw = result.col_index("raw_delta").expect("raw_delta");
-        let adjusted = result.col_index("adjusted_delta").expect("adjusted_delta");
+        let Some(raw) = result.col_index("raw_delta") else { panic!("missing raw_delta column") };
+        let Some(adjusted) = result.col_index("adjusted_delta") else {
+            panic!("missing adjusted_delta column");
+        };
         let expected = [(0.0, 0.0), (8.67, 2.0), (3.0, 3.0), (10.0, 4.0)];
         assert_eq!(result.rows.len(), expected.len());
         for (row, (before, after)) in result.rows.iter().zip(expected) {

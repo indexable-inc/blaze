@@ -16,13 +16,18 @@
 //! | `List` | values in order |
 //! | `Map` | a [`Map`]: text keys, unique, in insertion order, with a sorted view |
 //!
-//! Reading a value into a type is [`FromValue`] over a [`Cursor`], whose errors name the path
-//! (`a.b[3]: expected text, found integer`); writing a type into one is [`ToValue`]. Both are
-//! written by hand today. They are shaped for docs/plan/design/std.md's `bstd::data`, where
-//! `Encode`/`Decode` come from a type's fields by reflection: a struct's `from_value` is one
-//! [`Cursor::fields`] with one `take(name)` per field, and its `to_value` one `Map::insert` per
-//! field, which is exactly what a field walk generates and what [`fields!`] writes today.
-//! Reflection will implement these traits, not replace them.
+//! Build values without macros using [`Value::object_from`] for key-value pairs and
+//! [`Value::array_from`] for items. [`Value::object_from_fields`] accepts [`Field`]s with
+//! borrowed names. A repeated name replaces the value at its original position.
+//!
+//! For incremental construction, [`Value::record`] starts a [`RecordBuilder`] and
+//! [`Value::array`] starts an [`ArrayBuilder`]. Both accept existing values or convert
+//! borrowed inputs with [`ToValue`]. Call `build()` to finish. For example,
+//! `Value::record(alloc).field("id", &7u64).opt_field("label", &label).build()`
+//! omits the label when it is `None`.
+//!
+//! Implement [`FromValue`] with [`Cursor::fields`] and one [`Fields::take`] per required
+//! field. Errors name the path (`a.b[3]: expected text, found integer`).
 //!
 //! Reading is strict by default: a key no field takes, a kind read as another, an integer
 //! outside its type and a name outside an enum's variants are each refused with the path;
@@ -37,8 +42,8 @@
 //! list or map uses the outer container's allocator for the traversal and all descendants.
 //! Equality and diagnostic formatting borrow the outer allocator for their iterative walks.
 //!
-//! [`value!`] builds a value from JSON-like syntax (`value!(in alloc; {"a": [1, x, null]})`),
-//! taking the allocator first as everything here does.
+//! The legacy `value!` and `fields!` macros remain exported for compatibility until
+//! external callers migrate.
 
 #![no_std]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
@@ -53,8 +58,7 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-// First, and textually scoped, so the crate's own modules call its macros by name.
-#[macro_use]
+mod builder;
 mod macros;
 mod frame_types;
 mod lossy;
@@ -77,6 +81,30 @@ mod lossy_tests;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod test_support {
+    #[track_caller]
+    pub(crate) fn ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => panic!("expected success, got {error:?}"),
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn some<T>(option: Option<T>) -> T {
+        let Some(value) = option else { panic!("expected Some, got None") };
+        value
+    }
+
+    #[track_caller]
+    pub(crate) fn err<T, E>(result: Result<T, E>) -> E {
+        let Err(error) = result else { panic!("expected an error, got Ok") };
+        error
+    }
+}
+
+pub use builder::{ArrayBuilder, Field, RecordBuilder};
 pub use lossy::{
     Decoded, FromValueLossy, IsolatedList, ItemOutcome, LossyFields, LossyPlant,
     decode_list_isolated, decode_lossy, decode_strict, decode_versioned_str, merge_unknown_into,

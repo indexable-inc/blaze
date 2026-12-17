@@ -80,6 +80,14 @@
         "crates/blaze-json/src/lib.rs",
         "crates/blaze-json/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H504",
+      "summary": "Build JSON fixtures with blaze_data builders and implement FromValue and ToValue explicitly for Run.",
+      "mechanism": "Decode Run with Cursor::fields and omit absent ids with opt_field. Replace unwrap and expect calls with explicit test assertions.",
+      "files": [
+        "crates/blaze-json/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -103,7 +111,8 @@
     "H410 retained to_string_in(&Value<A>, WriteOptions, B) -> Result<String<B>, WriteError<B>> for tools/{bfind/src/format.rs:1258,astlog/cli/src/main.rs:607,882,897}, crates/blaze-{repl/src/pipeline.rs:3398,4146,repl/src/session_wire.rs:297,432,repl/src/lib.rs:402,script/src/json.rs:88,term-api/src/protocol.rs:70,mcp/src/lib.rs:837,ecs/src/column.rs:99,audit/src/report.rs:48,52,tool-size/src/size_command.rs:223,std/src/bridge.rs:370,std/src/spec.rs:437,std/src/grant.rs:264,std/src/jwt.rs:322,326,sh/src/builtins.rs:1032,cli/src/bin_shelf.rs:232,cli/src/doctor_command.rs:726,cli/src/store_usage.rs:1004,report/src/render.rs:153,tool-top/src/top_command.rs:615,ecs-explorer/src/explorer.rs:730,743,ecs-explorer/src/ui/mod.rs:1265,tool-repl/src/repl_command.rs:1966,bstd-convert/src/report.rs:374,bstd-convert/src/questions.rs:222,ctx/src/format.rs:106,search/src/engine.rs:318} and crates/harness/{harness/src/messages.rs:297,harness/src/runs.rs:600,harness/src/json.rs:57,71,75,harness-native/src/prefs.rs:135,harness-native/src/world_api.rs:352,474,harness-native/src/app/chat.rs:1073,harness-native/src/app/world.rs:92,harness-native/src/app/learn/page.rs:188,harness-native/src/proto.rs:73,harness-browser/src/cdp_ids/dst.rs:67,harness-browser/src/cdp_ids.rs:322,harness-browser/src/host.rs:431,harness-proto/src/fixtures.rs:280}.",
     "H410 retained WriteError<A> and automatic teardown for tools/{astlog/cli/src/main.rs:242,bfind/src/format.rs:522}, crates/blaze-{api/src/lib.rs:1451,ctx/src/format.rs:58,search/src/engine.rs:316} and crates/harness/{harness-native/src/prefs.rs:34,harness/src/json.rs:56,harness-chat-library/src/source/parser.rs:53,harness-browser/src/cdp_ids.rs:322}. No external path field access found.",
     "H447 static review of #4279 across crates, apps, scripts and tools found no caller mismatches for to_string, to_string_pretty, the planted writer replacement or WriteError::path(). Local capability buffers use the supplied allocator for cleanup. No remaining source blockers found. No build or tests run.",
-    "H480 Failed readers stop before skipping whitespace. Unicode escape errors identify the first invalid or missing hex digit. Added tests for malformed escapes, extreme exponents, long fractions and duplicate decoded keys beyond the reservation cap. No builds or tests run."
+    "H480 Failed readers stop before skipping whitespace. Unicode escape errors identify the first invalid or missing hex digit. Added tests for malformed escapes, extreme exponents, long fractions and duplicate decoded keys beyond the reservation cap. No builds or tests run.",
+    "H504 Run retains strict field decoding and optional ids. Static review only. No builds or tests run."
   ],
   "edition_2026_11_ready": true
 }

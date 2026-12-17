@@ -197,6 +197,17 @@
         "crates/blaze-repl/src/syntax.rs",
         "crates/blaze-repl/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H504",
+      "severity": "P2",
+      "summary": "Remove 103 unwrap, expect and expect_err calls from REPL tests.",
+      "mechanism": "Match Option and Result explicitly in session, pipeline and run report tests, including cases that require an error.",
+      "files": [
+        "crates/blaze-repl/src/pipeline.rs",
+        "crates/blaze-repl/src/runs.rs",
+        "crates/blaze-repl/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -220,6 +231,7 @@
     "H392 Preserved option diagnostics and unified session paths. Kept cap storage, blaze-data wire containers and externally used session path signatures. The generated cell macro emits modules. No blaze-std dependency.",
     "H413 ReplSession defaults to blaze-2026.11 and accepts explicit 2024. The interactive CellBalance reader in blaze-tool-repl is separate from the core continuation query and remains unchanged.",
     "H444 Static review. Reviewed #4277 pipeline, syntax, session rendering and tests against both blaze-tool-repl stage callers. They handle and release ReplError. The generated entry points match the selected edition and preserve the driver splice marker. No source fix or edition regression identified. No direct blaze-std dependency.",
-    "H465 Static review added rollback and recovery coverage for type function redefinition and failed pipeline input, plus malformed closure snapshots, duplicate escaped request keys and concatenated frames. No builds or tests executed."
+    "H465 Static review added rollback and recovery coverage for type function redefinition and failed pipeline input, plus malformed closure snapshots, duplicate escaped request keys and concatenated frames. No builds or tests executed.",
+    "H504 Static review found all affected calls in tests. REPL runtime behavior is unchanged."
   ]
 }

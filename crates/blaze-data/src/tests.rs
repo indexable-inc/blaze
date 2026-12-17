@@ -1,12 +1,16 @@
-//! `value!` in the forms today's `json!` call sites use, typed reading's paths, and the map
+//! Builders for the shapes today's JSON call sites use, typed reading's paths, and the map
 //! against a model with its planted-bug control.
 
-use core::fmt;
+use core::{alloc::Allocator, fmt};
 
 use blaze_own::{Alloc, String, Vec, planted::Planted, text::format};
 use blaze_sim::{Broken, Config, Expect, NoPlant, Plant, Tape, controls};
 
-use crate::{Cursor, DataPlant, FromValue, Int, Kind, Map, Shape, ShapeError, ToValue, Value};
+use crate::test_support::{err, ok, some};
+use crate::{
+    ArrayBuilder, Cursor, DataPlant, Field, FromValue, Int, Kind, Map, RecordBuilder, Shape, ShapeError,
+    ToValue, Value,
+};
 
 /// The tests' allocator: blaze-own's test heap.
 pub(crate) type Heap = Alloc<'static>;
@@ -25,20 +29,20 @@ fn extracting_list_and_bytes_transfers_the_original_buffers() {
     let data = bytes.as_ptr();
     let list = Vec::from_array_in([Value::Null, Value::Bytes(bytes)], heap());
     let items = list.as_ptr();
-    let mut children = Value::List(list).into_list().unwrap();
+    let mut children = some(Value::List(list).into_list());
     assert_eq!(children.as_ptr(), items);
-    let bytes = children.pop().unwrap().into_bytes().unwrap();
+    let bytes = some(some(children.pop()).into_bytes());
     assert_eq!(bytes.as_ptr(), data);
     assert_eq!(bytes.as_slice(), b"hi");
-    assert!(children.pop().unwrap().into_bytes().is_none());
+    assert!(some(children.pop()).into_bytes().is_none());
     assert!(Value::<Heap>::Null.into_list().is_none());
 }
 
 #[test]
 fn invalid_names_the_type_and_the_reason() {
-    let value = value!(in heap(); {"v": "x"});
+    let value = Value::record(heap()).field("v", "x").build();
     let root = Cursor::root(&value, heap());
-    let error = root.field("v").unwrap().invalid("version", &"no digits at byte 0");
+    let error = ok(root.field("v")).invalid("version", &"no digits at byte 0");
     assert_eq!(error.shape, Shape::Invalid { ty: "version" });
     assert_eq!(shown(error), "v: not a version: no digits at byte 0");
 }
@@ -48,54 +52,94 @@ pub(crate) fn text(s: &str) -> String<Heap> {
 }
 
 #[test]
-fn the_macro_takes_the_forms_the_tree_uses() {
+fn builders_cover_the_shapes_the_tree_uses() {
     let pid = 7u32;
     let name = text("link");
     let none: Option<u64> = None;
     let key = "dynamic";
     let on = true;
-    let v = value!(in heap(); {
-        "ph": "X",
-        "pid": pid,
-        "name": name,
-        "args": [1, 2.5, null, true, "x", -3, [], {}],
-        "none": none,
-        (key): if on { "yes" } else { "no" },
-        "nested": {"a": {"b": [false, {"c": null}]}},
-        "op": if pid == 0 { Value::Null } else { value!(in heap(); "text") },
-    });
-    assert_eq!(v.get("ph").unwrap(), &"X");
-    assert_eq!(*v.get("pid").unwrap(), 7u64);
-    assert_eq!(v.get("name").unwrap(), "link", "a String is read by reference, not moved");
+    let args = Value::array(heap())
+        .item(&1)
+        .item(&2.5)
+        .value(Value::Null)
+        .item(&true)
+        .item("x")
+        .item(&-3)
+        .value(Value::empty_array(heap()))
+        .value(Value::empty_object(heap()))
+        .build();
+    let nested = at_a_b_value(Value::array_from(
+        [Value::Bool(false), Value::object_from([("c", Value::Null)], heap())],
+        heap(),
+    ));
+    let v = Value::record(heap())
+        .field("ph", "X")
+        .field("pid", &pid)
+        .field("name", &name)
+        .entry("args", args)
+        .field("none", &none)
+        .field(key, if on { "yes" } else { "no" })
+        .entry("nested", nested)
+        .entry("op", if pid == 0 { Value::Null } else { Value::text("text", heap()) })
+        .build();
+    assert_eq!(some(v.get("ph")), &"X");
+    assert_eq!(*some(v.get("pid")), 7u64);
+    assert_eq!(some(v.get("name")), "link", "a String is read by reference, not moved");
     assert_eq!(name.as_str(), "link");
-    let args = v.get("args").unwrap().as_list().unwrap();
+    let args = some(some(v.get("args")).as_list());
     assert_eq!(args.len(), 8);
-    assert_eq!(args[1].as_f64(), Some(2.5));
-    assert!(args[2].is_null());
-    assert_eq!(args[5].as_i64(), Some(-3));
-    assert_eq!(args[6].as_list().map(<[_]>::len), Some(0));
-    assert_eq!(args[7].as_map().map(Map::len), Some(0));
-    assert!(v.get("none").unwrap().is_null());
-    assert_eq!(v.get("dynamic").unwrap(), &"yes");
-    assert_eq!(v.get("op").unwrap(), &"text");
-    let keys = Vec::from_iter_in(v.as_map().unwrap().iter().map(|(k, _)| k), heap());
+    assert_eq!(some(args.get(1)).as_f64(), Some(2.5));
+    assert!(some(args.get(2)).is_null());
+    assert_eq!(some(args.get(5)).as_i64(), Some(-3));
+    assert_eq!(some(args.get(6)).as_list().map(<[_]>::len), Some(0));
+    assert_eq!(some(args.get(7)).as_map().map(Map::len), Some(0));
+    assert!(some(v.get("none")).is_null());
+    assert_eq!(some(v.get("dynamic")), &"yes");
+    assert_eq!(some(v.get("op")), &"text");
+    let keys = Vec::from_iter_in(some(v.as_map()).iter().map(|(k, _)| k), heap());
     assert_eq!(keys, ["ph", "pid", "name", "args", "none", "dynamic", "nested", "op"], "insertion order");
-    let sorted = Vec::from_iter_in(v.as_map().unwrap().sorted().map(|(k, _)| k), heap());
+    let sorted = Vec::from_iter_in(some(v.as_map()).sorted().map(|(k, _)| k), heap());
     assert_eq!(sorted, ["args", "dynamic", "name", "nested", "none", "op", "ph", "pid"]);
-    assert!(value!(in heap(); null).is_null());
-    assert_eq!(value!(in heap(); [1, 2,]).as_list().map(<[_]>::len), Some(2), "a trailing comma");
-    assert_eq!(value!(in heap(); {"a": 1, "a": 2}).get("a").unwrap(), &2u64, "the later key wins");
-    let inner = value!(in heap(); {"k": [1]});
-    let outer = value!(in heap(); {"inner": inner, "again": inner});
-    assert_eq!(outer.get("again").unwrap(), &inner);
+    assert!(Value::<Heap>::Null.is_null());
+    let pair = Value::array_from([1, 2,].map(|n| Value::from_in(&n, heap())), heap());
+    assert_eq!(pair.as_list().map(<[_]>::len), Some(2), "a trailing comma");
+    let duplicate = Value::object_from(
+        [("a", Value::from_in(&1i64, heap())), ("b", Value::Null), ("a", Value::from_in(&2i64, heap()))],
+        heap(),
+    );
+    assert_eq!(some(duplicate.get("a")), &2u64, "the later key wins");
+    assert!(some(duplicate.as_map()).iter().map(|(k, _)| k).eq(["a", "b"]));
+    let inner = Value::record(heap()).field("k", &[1]).build();
+    let outer = Value::object_from_fields(
+        [Field::new("inner", inner.clone()), Field::of("again", &inner, heap())],
+        heap(),
+    );
+    assert_eq!(some(outer.get("again")), &inner);
+}
+
+#[test]
+fn mutable_builders_return_containers_and_skip_absent_updates() {
+    let mut array = ArrayBuilder::with_capacity(2, heap());
+    array.push_item("a").push_value(Value::Bool(true));
+    let items = array.build_vec();
+    assert_eq!(items.as_slice(), &[Value::text("a", heap()), Value::Bool(true)]);
+
+    let mut record = RecordBuilder::with_capacity(2, heap());
+    record.push_entry("items", Value::List(items)).push_field("size", &2);
+    record.push_opt_field("size", &None::<u32>);
+    let map = record.build_map();
+    assert_eq!(map.len(), 2);
+    assert_eq!(some(map.get("size")).as_u64(), Some(2));
+    assert_eq!(some(map.get("items")).as_list().map(<[_]>::len), Some(2));
 }
 
 #[test]
 fn debug_is_cbor_diagnostic_notation() {
     let mut bytes = Vec::new_in(heap());
     bytes.extend_from_slice(&[0, 255]);
-    let mut v = value!(in heap(); {"a": [1, 2.5, null, "q\""], "z": {}});
-    v.as_map_mut().unwrap().insert(text("b"), Value::Bytes(bytes));
+    let list = Value::array(heap()).item(&1).item(&2.5).value(Value::Null).item("q\"").build();
+    let mut v = Value::object_from([("a", list), ("z", Value::empty_object(heap()))], heap());
+    some(v.as_map_mut()).insert(text("b"), Value::Bytes(bytes));
     assert_eq!(format(heap(), format_args!("{v:?}")), r#"{"a": [1, 2.5, null, "q\""], "z": {}, "b": h'00ff'}"#);
     assert_eq!(format(heap(), format_args!("{:?}", Value::<Heap>::Float(f64::NAN))), "NaN");
 }
@@ -110,7 +154,7 @@ fn integers_are_exact_and_floats_compare_by_bits() {
     assert_eq!(Int::from_u64((1 << 53) + 1).as_f64_exact(), None);
     assert_eq!(Value::<Heap>::Float(f64::NAN), Value::<Heap>::Float(f64::NAN));
     assert_ne!(Value::<Heap>::Float(0.0), Value::<Heap>::Float(-0.0));
-    assert_ne!(Value::<Heap>::Float(1.0), value!(in heap(); 1), "a float is not an integer");
+    assert_ne!(Value::<Heap>::Float(1.0), Value::from_in(&1, heap()), "a float is not an integer");
 }
 
 /// A test type read and written by hand, as reflection will.
@@ -138,46 +182,75 @@ fn read(v: &Value<Heap>) -> Result<Run, String<Heap>> {
 
 #[test]
 fn typed_reading_names_the_path() {
-    let run = read(&value!(in heap(); {"suite": "uv", "ids": ["a"]})).unwrap();
+    let suite = || Value::record(heap()).field("suite", "uv");
+    let run = ok(read(&suite().field("ids", &["a"]).build()));
     assert_eq!(run, Run { suite: text("uv"), timeout_minutes: 300, ids: Vec::from_array_in([text("a")], heap()) });
-    assert_eq!(read(&value!(in heap(); [1])).unwrap_err(), "the value: expected map, found list");
-    assert_eq!(read(&value!(in heap(); {})).unwrap_err(), "suite: missing");
+    assert_eq!(err(read(&Value::from_in(&[1], heap()))), "the value: expected map, found list");
+    assert_eq!(err(read(&Value::empty_object(heap()))), "suite: missing");
     assert_eq!(
-        read(&value!(in heap(); {"suite": "uv", "zeta": 1})).unwrap_err(),
+        err(read(&suite().field("zeta", &1).build())),
         r#"the value: unknown field "zeta"; known: "suite", "timeout_minutes", "ids""#
     );
     assert_eq!(
-        read(&value!(in heap(); {"suite": "uv", "ids": ["a", 2]})).unwrap_err(),
+        err(read(&suite().entry("ids", Value::array(heap()).item("a").item(&2).build()).build())),
         "ids[1]: expected text, found integer"
     );
     assert_eq!(
-        read(&value!(in heap(); {"suite": "uv", "timeout_minutes": 5000000000u64})).unwrap_err(),
+        err(read(&suite().field("timeout_minutes", &5_000_000_000u64).build())),
         "timeout_minutes: out of range for u32"
     );
-    let deep = value!(in heap(); {"a": {"b": [0, 1, 2, {"x.y": true}]}});
+    let mut list = Value::array(heap());
+    list.push_item(&0).push_item(&1).push_item(&2);
+    list.push_value(Value::record(heap()).field("x.y", &true).build());
+    let deep = at_a_b_value(list.build());
     let root = Cursor::root(&deep, heap());
-    let a = root.field("a").unwrap();
-    let b = a.field("b").unwrap();
-    let three = b.index(3).unwrap();
-    let error = three.field("x.y").unwrap().text().unwrap_err();
+    let a = ok(root.field("a"));
+    let b = ok(a.field("b"));
+    let three = ok(b.index(3));
+    let error = err(ok(three.field("x.y")).text());
     assert_eq!(shown(error), r#"a.b[3]."x.y": expected text, found bool"#);
-    assert_eq!(b.index(9).unwrap_err().shape, Shape::NoIndex { len: 4 });
-    assert_eq!(root.field("a").unwrap().expected(Kind::Text).shape, Shape::Expected { expected: Kind::Text, found: Kind::Map });
+    assert_eq!(err(b.index(9)).shape, Shape::NoIndex { len: 4 });
+    assert_eq!(a.expected(Kind::Text).shape, Shape::Expected { expected: Kind::Text, found: Kind::Map });
 }
 
-/// A plain struct through `fields!`: both fields optional, so only the unknown-field check
-/// speaks.
-struct Paint<A: core::alloc::Allocator> {
+/// Both fields are optional, so only the unknown-field check speaks.
+struct Paint<A: Allocator> {
     color: Option<String<A>>,
     size: Option<u32>,
 }
-fields!(for<A> Paint<A> { ; color, size });
+
+impl<A: Allocator + Clone> FromValue<A> for Paint<A> {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
+        c.fields(|f| Ok(Self { color: f.take_opt("color")?, size: f.take_opt("size")? }))
+    }
+}
+
+impl<A: Allocator + Clone> ToValue<A> for Paint<A> {
+    fn to_value(&self, alloc: A) -> Value<A> {
+        Value::record(alloc).opt_field("color", &self.color).opt_field("size", &self.size).build()
+    }
+}
 
 /// One required field, for the missing-but-near case.
-struct Pen<A: core::alloc::Allocator> {
+struct Pen<A: Allocator> {
     color: String<A>,
 }
-fields!(for<A> Pen<A> { color });
+
+impl<A: Allocator + Clone> FromValue<A> for Pen<A> {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
+        c.fields(|f| Ok(Self { color: f.take("color")? }))
+    }
+}
+
+impl<A: Allocator + Clone> ToValue<A> for Pen<A> {
+    fn to_value(&self, alloc: A) -> Value<A> {
+        Value::record(alloc).field("color", &self.color).build()
+    }
+}
+
+fn at_a_b_value(value: Value<Heap>) -> Value<Heap> {
+    Value::object_from([("a", Value::object_from([("b", value)], heap()))], heap())
+}
 
 fn at_a_b<T: FromValue<Heap>>(v: &Value<Heap>) -> Result<T, String<Heap>> {
     let root = Cursor::root(v, heap());
@@ -188,62 +261,63 @@ fn at_a_b<T: FromValue<Heap>>(v: &Value<Heap>) -> Result<T, String<Heap>> {
 
 #[test]
 fn reading_is_strict_by_default() {
-    let paint = at_a_b::<Paint<Heap>>(&value!(in heap(); {"a": {"b": {"color": "red", "size": 3}}})).unwrap();
+    let paint_value = |name| at_a_b_value(Value::record(heap()).field(name, "red").field("size", &3).build());
+    let paint = ok(at_a_b::<Paint<Heap>>(&paint_value("color")));
     assert_eq!((paint.color.as_deref(), paint.size), (Some("red"), Some(3)));
     assert_eq!(
-        at_a_b::<Paint<Heap>>(&value!(in heap(); {"a": {"b": {"colour": "red", "size": 3}}})).err().unwrap(),
+        err(at_a_b::<Paint<Heap>>(&paint_value("colour"))),
         r#"a.b: unknown field "colour" (did you mean "color"?); known: "color", "size""#,
         "the exact text: every extra key, the nearest known name, the known names"
     );
+    let unknown = at_a_b_value(Value::record(heap()).field("colour", &1).field("zzz", &2).build());
     assert_eq!(
-        at_a_b::<Paint<Heap>>(&value!(in heap(); {"a": {"b": {"colour": 1, "zzz": 2}}})).err().unwrap(),
+        err(at_a_b::<Paint<Heap>>(&unknown)),
         r#"a.b: unknown fields "colour" (did you mean "color"?), "zzz"; known: "color", "size""#
     );
+    let typo = at_a_b_value(Value::record(heap()).field("colour", "red").build());
     assert_eq!(
-        at_a_b::<Pen<Heap>>(&value!(in heap(); {"a": {"b": {"colour": "red"}}})).err().unwrap(),
+        err(at_a_b::<Pen<Heap>>(&typo)),
         r#"a.b.color: missing (found unknown field "colour")"#
     );
     let written = Paint::<Heap> { color: None, size: Some(2) }.to_value(heap());
-    assert_eq!(written, value!(in heap(); {"size": 2}), "`None` is left out");
+    assert_eq!(written, Value::record(heap()).field("size", &2).build(), "`None` is left out");
 
     // The opt-out is named at the call and hands the extra keys back.
-    let v = value!(in heap(); {"color": "red", "extra": 1});
-    let (color, extra) = Cursor::root(&v, heap())
-        .fields_allowing_extra(|f| f.take::<String<Heap>>("color"))
-        .unwrap();
+    let v = Value::record(heap()).field("color", "red").field("extra", &1).build();
+    let (color, extra) = ok(Cursor::root(&v, heap()).fields_allowing_extra(|f| f.take::<String<Heap>>("color")));
     assert_eq!((color.as_str(), extra.keys.as_slice()), ("red", ["extra"].as_slice()));
 
     // No coercion between kinds; an integer outside its type is refused.
-    let one = value!(in heap(); 1);
+    let one = Value::from_in(&1, heap());
     let get = |v: &Value<Heap>| Cursor::root(v, heap()).get::<bool>().map_err(shown);
-    assert_eq!(get(&one).unwrap_err(), "the value: expected bool, found integer", "`1` is no `true`");
-    let text_one = value!(in heap(); "1");
+    assert_eq!(err(get(&one)), "the value: expected bool, found integer", "`1` is no `true`");
+    let text_one = Value::text("1", heap());
     assert_eq!(
-        shown(Cursor::root(&text_one, heap()).get::<u32>().unwrap_err()),
+        shown(err(Cursor::root(&text_one, heap()).get::<u32>())),
         "the value: expected integer, found text",
         "a number in a string is text"
     );
-    let float_one = value!(in heap(); 1.0);
+    let float_one = Value::from_in(&1.0, heap());
     assert_eq!(
-        shown(Cursor::root(&float_one, heap()).get::<i64>().unwrap_err()),
+        shown(err(Cursor::root(&float_one, heap()).get::<i64>())),
         "the value: expected integer, found float"
     );
     assert_eq!(
-        shown(Cursor::root(&one, heap()).get::<f64>().unwrap_err()),
+        shown(err(Cursor::root(&one, heap()).get::<f64>())),
         "the value: expected float, found integer"
     );
-    assert_eq!(Cursor::root(&one, heap()).f64_or_int().unwrap(), 1.0, "only when asked by name");
-    let big = value!(in heap(); 300);
-    assert_eq!(shown(Cursor::root(&big, heap()).get::<u8>().unwrap_err()), "the value: out of range for u8");
+    assert_eq!(ok(Cursor::root(&one, heap()).f64_or_int()), 1.0, "only when asked by name");
+    let big = Value::from_in(&300, heap());
+    assert_eq!(shown(err(Cursor::root(&big, heap()).get::<u8>())), "the value: out of range for u8");
 
     // An enum's unknown name lists the known ones.
-    let blue = value!(in heap(); "Blue");
+    let blue = Value::text("Blue", heap());
     assert_eq!(
-        shown(Cursor::root(&blue, heap()).one_of(&["red", "blue"]).unwrap_err()),
+        shown(err(Cursor::root(&blue, heap()).one_of(&["red", "blue"]))),
         r#"the value: unknown variant "Blue" (did you mean "blue"?); known: "red", "blue""#
     );
-    let red = value!(in heap(); "red");
-    assert_eq!(Cursor::root(&red, heap()).one_of(&["red", "blue"]).unwrap(), 0);
+    let red = Value::text("red", heap());
+    assert_eq!(ok(Cursor::root(&red, heap()).one_of(&["red", "blue"])), 0);
 }
 
 /// Exercise the same depths on the runner stack and, with the std adapter, on 64 KiB.
@@ -290,7 +364,7 @@ fn map_growth_failure_keeps_the_index_and_take_needs_no_growth() {
         assert!(map.try_insert(key, Value::Null).is_err());
         assert!(map.is_empty());
         assert!(map.get("key").is_none());
-        assert!(map.try_insert(String::from_str_in("key", &alloc), Value::Null).unwrap().is_none());
+        assert!(ok(map.try_insert(String::from_str_in("key", &alloc), Value::Null)).is_none());
         let before = alloc.seen();
         let taken = map.take();
         assert_eq!(alloc.seen(), before);
@@ -309,11 +383,11 @@ fn nested_map_clone_preserves_entries_and_sorted_index() {
     map.insert_planted(text("a"), Value::Null, DataPlant::DuplicateOnHit);
     let original = Value::List(Vec::from_array_in([Value::Map(map)], heap()));
     let copy = original.clone();
-    let source = original.at(0).unwrap().as_map().unwrap();
-    let cloned = copy.at(0).unwrap().as_map().unwrap();
+    let source = some(some(original.at(0)).as_map());
+    let cloned = some(some(copy.at(0)).as_map());
     assert!(cloned.iter().eq(source.iter()));
     assert!(cloned.sorted().eq(source.sorted()));
-    assert_eq!(cloned.get("m").unwrap().as_bool(), Some(true));
+    assert_eq!(some(cloned.get("m")).as_bool(), Some(true));
 }
 
 #[test]
@@ -331,7 +405,7 @@ fn builder_bounds_capacity_hints_and_walks_deep_values() {
             build.end();
         }
         assert!(!build.alloc_failed());
-        let doc = build.finish().unwrap();
+        let doc = some(build.finish());
         assert_eq!(depth_of(&doc), 4098);
         assert_eq!(doc, doc.clone());
     });
@@ -365,9 +439,9 @@ fn deep_values_copy_and_drop() {
 #[test]
 fn to_value_covers_the_standard_shapes() {
     let list = [1u8, 2, 3];
-    assert_eq!(list.to_value(heap()), value!(in heap(); [1, 2, 3]));
-    assert_eq!('é'.to_value(heap()), value!(in heap(); "é"));
-    assert_eq!(Some(1i64).to_value(heap()), value!(in heap(); 1));
+    assert_eq!(list.to_value(heap()), Value::array_from([1, 2, 3].map(|n| Value::from_in(&n, heap())), heap()));
+    assert_eq!('é'.to_value(heap()), Value::text("é", heap()));
+    assert_eq!(Some(1i64).to_value(heap()), Value::from_in(&1, heap()));
     assert_eq!(None::<i64>.to_value(heap()), Value::<Heap>::Null);
     assert_eq!(i64::MIN.to_value(heap()).as_i64(), Some(i64::MIN));
 }
@@ -412,7 +486,7 @@ fn map_agrees(tape: &Tape, plant: impl Planted<DataPlant>) -> Result<(), Broken<
     let mut first_seen = Vec::<&str, Heap>::new_in(heap());
     let ops = tape.vec(0..=24, "ops", |t| (t.coin("remove"), *t.one_of(&keys, "key"), t.range(0..100, "n")));
     for (remove, key, n) in ops {
-        let (_, slot) = model.iter_mut().find(|(k, _)| *k == key).unwrap();
+        let (_, slot) = some(model.iter_mut().find(|(k, _)| *k == key));
         if remove {
             let got = map.remove(key).and_then(|v| v.as_u64());
             let want = slot.take();

@@ -5,7 +5,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_data::{Int, Map, Value, value};
+use blaze_data::{Cursor, FromValue, Int, Map, ShapeError, ToValue, Value};
 use blaze_own::{Alloc, DropWith, Int as _, LinearGuard, String, Vec, cap, format_in};
 
 use crate::{
@@ -19,6 +19,22 @@ fn heap() -> Alloc<'static> {
 
 type V = Value<Alloc<'static>>;
 
+#[track_caller]
+fn ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("expected success, got {error:?}"),
+    }
+}
+
+#[track_caller]
+fn failure<T: core::fmt::Debug, E>(result: Result<T, E>) -> E {
+    match result {
+        Err(error) => error,
+        Ok(value) => panic!("expected error, got {value:?}"),
+    }
+}
+
 fn parse(text: &str) -> V {
     match read(text.as_bytes(), Limits::SHIPPED, heap()) {
         Ok(v) => v,
@@ -27,26 +43,23 @@ fn parse(text: &str) -> V {
 }
 
 fn refuse(bytes: &[u8]) -> ReadError<Alloc<'static>> {
-    match read(bytes, Limits::SHIPPED, heap()) {
-        Ok(v) => panic!("expected error, got {v:?}"),
-        Err(err) => err,
-    }
+    failure(read(bytes, Limits::SHIPPED, heap()))
 }
 
 fn round_trip(v: &V) -> String<Alloc<'static>> {
-    let text = write(v, heap()).expect("compact write failed");
+    let text = ok(write(v, heap()));
     let alloc = heap();
     let mut appended = LinearGuard::new(cap::String::new(), move |text| text.drop_with(alloc));
     with alloc = alloc {
         appended.push_str("prefix:");
-        crate::write_into(v, &mut appended, WriteOptions::COMPACT).expect("cap append failed");
+        ok(crate::write_into(v, &mut appended, WriteOptions::COMPACT));
     };
     assert_eq!(appended.as_str().strip_prefix("prefix:"), Some(text.as_str()));
-    let back = read(text.as_bytes(), Limits::SHIPPED, heap()).expect("compact read-back failed");
+    let back = ok(read(text.as_bytes(), Limits::SHIPPED, heap()));
     assert_eq!(&back, v, "compact round-trip mismatch; text:\n{}", text.as_str());
 
-    let pretty = write_pretty(v, heap()).expect("pretty write failed");
-    let back_pretty = read(pretty.as_bytes(), Limits::SHIPPED, heap()).expect("pretty read-back failed");
+    let pretty = ok(write_pretty(v, heap()));
+    let back_pretty = ok(read(pretty.as_bytes(), Limits::SHIPPED, heap()));
     assert_eq!(&back_pretty, v, "pretty round-trip mismatch; text:\n{}", pretty.as_str());
     text
 }
@@ -98,7 +111,17 @@ fn lossless_round_trip_all_value_variants() {
     root.insert(String::from_str_in("empty_map", a), V::Map(Map::new_in(a)));
     root.insert(
         String::from_str_in("mixed_list", a),
-        value!(in a; [null, true, false, -42, 3.5, "hi there", "bare_id", [], {}]),
+        V::array(a)
+            .value(V::Null)
+            .item(&true)
+            .item(&false)
+            .item(&-42i64)
+            .item(&3.5f64)
+            .item("hi there")
+            .item("bare_id")
+            .value(V::empty_array(a))
+            .value(V::empty_object(a))
+            .build(),
     );
 
     let v = V::Map(root);
@@ -127,7 +150,7 @@ fn numeric_separators_hex_formatting_and_string_ergonomics() {
     // Hex bytes accept whitespace, underscores, and mixed case; canonical write is lowercase compact.
     let bytes = parse("0x[DE AD_be\n\tef 00 FF]");
     assert_eq!(bytes.as_bytes(), Some(&[0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0xFF][..]));
-    assert_eq!(write(&bytes, heap()).unwrap().as_str(), "0x[deadbeef00ff]");
+    assert_eq!(ok(write(&bytes, heap())).as_str(), "0x[deadbeef00ff]");
 
     // Unicode escapes (both Rust `\u{...}` and JSON `\uXXXX` surrogate pairs), line continuation, and triple quotes.
     assert_eq!(parse(r#""\u{1F600} \uD83D\uDE00 \0""#).as_str(), Some("😀 😀 \0"));
@@ -141,17 +164,31 @@ fn numeric_separators_hex_formatting_and_string_ergonomics() {
 #[test]
 fn homogeneous_table_pretty_and_compact() {
     let a = heap();
-    let v = value!(in a; [
-        {"kind": "error", "file": "src/main.rs", "line": 12, "col": 5, "message": "mismatched types"},
-        {"kind": "warning", "file": "Cargo.toml", "line": 8, "col": 1, "message": "unused dep"},
-    ]);
+    let v = V::array_from(
+        [
+            V::record(a)
+                .field("kind", "error")
+                .field("file", "src/main.rs")
+                .field("line", &12)
+                .field("col", &5)
+                .field("message", "mismatched types")
+                .build(),
+            V::record(a)
+                .field("kind", "warning")
+                .field("file", "Cargo.toml")
+                .field("line", &8)
+                .field("col", &1)
+                .field("message", "unused dep")
+                .build(),
+        ],
+        a,
+    );
 
-    let pretty_insertion = write_with(
+    let pretty_insertion = ok(write_with(
         &v,
         WriteOptions { style: Style::Pretty { indent: 2 }, keys: KeyOrder::Insertion, ..WriteOptions::PRETTY },
         a,
-    )
-    .unwrap();
+    ));
 
     assert_eq!(
         pretty_insertion.as_str(),
@@ -162,12 +199,12 @@ fn homogeneous_table_pretty_and_compact() {
     assert_eq!(back, v);
 
     // Single-row list of maps also compresses to a table.
-    let one = value!(in a; [{"a": 1, "b": "ok"}]);
+    let one = V::array_from([V::record(a).field("a", &1).field("b", "ok").build()], a);
     let one_text = round_trip(&one);
     assert_eq!(one_text.as_str(), "[[a b];[1 ok]]");
 
     // TableMode::Off writes standard map list instead.
-    let off = write_with(&one, WriteOptions { tables: TableMode::Off, ..WriteOptions::COMPACT }, a).unwrap();
+    let off = ok(write_with(&one, WriteOptions { tables: TableMode::Off, ..WriteOptions::COMPACT }, a));
     assert_eq!(off.as_str(), "[{a:1 b:ok}]");
     assert_eq!(parse(off.as_str()), one);
 }
@@ -175,12 +212,15 @@ fn homogeneous_table_pretty_and_compact() {
 #[test]
 fn sparse_union_schema_table_distinguishes_absent_from_null_and_underscore_text() {
     let a = heap();
-    let v = value!(in a; [
-        {"id": 1, "msg": "ok"},
-        {"id": 2, "msg": "warn", "note": null},
-        {"id": 3, "msg": "fix", "note": "use &str"},
-        {"id": 4, "msg": "literal", "note": "_"},
-    ]);
+    let v = V::array_from(
+        [
+            V::record(a).field("id", &1).field("msg", "ok").build(),
+            V::record(a).field("id", &2).field("msg", "warn").entry("note", V::Null).build(),
+            V::record(a).field("id", &3).field("msg", "fix").field("note", "use &str").build(),
+            V::record(a).field("id", &4).field("msg", "literal").field("note", "_").build(),
+        ],
+        a,
+    );
 
     let compact = round_trip(&v);
     assert_eq!(
@@ -189,38 +229,49 @@ fn sparse_union_schema_table_distinguishes_absent_from_null_and_underscore_text(
     );
 
     let parsed = parse(compact.as_str());
-    let rows = parsed.as_list().unwrap();
+    let Some([first, second, third, fourth]) = parsed.as_list() else {
+        panic!("expected four rows");
+    };
     // Row 0: `note` MUST be absent (not present as null!)
-    assert!(!rows[0].as_map().unwrap().contains_key("note"));
+    assert!(first.as_map().is_some_and(|map| !map.contains_key("note")));
     // Row 1: `note` MUST be present with Value::Null
-    assert_eq!(rows[1].get("note"), Some(&V::Null));
+    assert_eq!(second.get("note"), Some(&V::Null));
     // Row 2: `note` is "use &str"
-    assert_eq!(rows[2].get("note").and_then(Value::as_str), Some("use &str"));
+    assert_eq!(third.get("note").and_then(Value::as_str), Some("use &str"));
     // Row 3: `note` is literal string "_"
-    assert_eq!(rows[3].get("note").and_then(Value::as_str), Some("_"));
+    assert_eq!(fourth.get("note").and_then(Value::as_str), Some("_"));
 
     // TableMode::HomogeneousOnly does NOT compress sparse rows.
     let nuon_style =
-        write_with(&v, WriteOptions { tables: TableMode::HomogeneousOnly, ..WriteOptions::COMPACT }, a).unwrap();
+        ok(write_with(&v, WriteOptions { tables: TableMode::HomogeneousOnly, ..WriteOptions::COMPACT }, a));
     assert!(nuon_style.as_str().starts_with("[{"));
     assert_eq!(parse(nuon_style.as_str()), v);
 
     // Completely disjoint schemas (0 shared keys) stay as maps even under TableMode::Auto.
-    let disjoint = value!(in a; [{"a": 1}, {"b": 2}]);
+    let disjoint = V::array_from(
+        [
+            V::record(a).field("a", &1).build(),
+            V::record(a).field("b", &2).build(),
+        ],
+        a,
+    );
     let disjoint_text = round_trip(&disjoint);
     assert_eq!(disjoint_text.as_str(), "[{a:1} {b:2}]");
 
     // Very sparse schema (< 50% coverage: 5 present out of 12 cells = 41.7%) stays as maps.
-    let too_sparse = value!(in a; [
-        {"k": 1, "a": 1},
-        {"k": 2, "b": 2},
-        {"k": 3, "c": 3, "d": 4},
-    ]);
+    let too_sparse = V::array_from(
+        [
+            V::record(a).field("k", &1).field("a", &1).build(),
+            V::record(a).field("k", &2).field("b", &2).build(),
+            V::record(a).field("k", &3).field("c", &3).field("d", &4).build(),
+        ],
+        a,
+    );
     let too_sparse_text = round_trip(&too_sparse);
     assert!(too_sparse_text.as_str().starts_with("[{"));
 
     // Empty maps list stays as maps `[{} {}]`.
-    let empties = value!(in a; [{}, {}]);
+    let empties = V::array_from([V::empty_object(a), V::empty_object(a)], a);
     let empties_text = round_trip(&empties);
     assert_eq!(empties_text.as_str(), "[{} {}]");
 }
@@ -230,7 +281,7 @@ fn sparse_rows_clear_cells_after_nested_values() {
     let rows = parse("[[z a];[[1] 2] [_ _] [3 _]]");
     assert_eq!(round_trip(&rows).as_str(), "[[a z];[2 [1]] [_ _] [_ 3]]");
     let options = WriteOptions { keys: KeyOrder::Insertion, ..WriteOptions::COMPACT };
-    assert_eq!(write_with(&rows, options, heap()).unwrap().as_str(), "[[z a];[[1] 2] [_ _] [3 _]]");
+    assert_eq!(ok(write_with(&rows, options, heap())).as_str(), "[[z a];[[1] 2] [_ _] [3 _]]");
     let err = refuse(br#"[[z a "\u0061"];]"#);
     assert_eq!(err.what, What::DuplicateColumn);
     assert_eq!(err.at, 6);
@@ -239,31 +290,42 @@ fn sparse_rows_clear_cells_after_nested_values() {
 #[test]
 fn nested_tables_in_tables_and_nested_lists() {
     let a = heap();
-    let v = value!(in a; [
-        {
-            "order": "ord-1",
-            "items": [
-                {"sku": "A1", "qty": 2},
-                {"sku": "B2", "qty": 5, "gift": true},
-            ],
-        },
-        {
-            "order": "ord-2",
-        },
-    ]);
+    let items = V::array_from(
+        [
+            V::record(a).field("sku", "A1").field("qty", &2).build(),
+            V::record(a).field("sku", "B2").field("qty", &5).field("gift", &true).build(),
+        ],
+        a,
+    );
+    let v = V::array_from(
+        [
+            V::record(a)
+                .field("order", "ord-1")
+                .entry("items", items)
+                .build(),
+            V::record(a).field("order", "ord-2").build(),
+        ],
+        a,
+    );
 
     let compact = round_trip(&v);
     assert!(compact.as_str().contains("[[gift qty sku];"));
     assert!(compact.as_str().contains("[_ ord-2]"));
 
     // Nested regular lists `[[a b] [c d]]` and `[[] []]` are NOT mistaken for tables.
-    let nested_lists = value!(in a; [["a", "b"], ["c", "d"]]);
+    let nested_lists = V::array_from(
+        [
+            V::array(a).item("a").item("b").build(),
+            V::array(a).item("c").item("d").build(),
+        ],
+        a,
+    );
     let nl_text = round_trip(&nested_lists);
     assert_eq!(nl_text.as_str(), "[[a b] [c d]]");
 
     // A table wrapped directly inside an outer list `[[[x]; [1]]]`.
     let wrapped_table = parse("[[[x]; [1]]]");
-    assert_eq!(wrapped_table, value!(in a; [[{"x": 1}]]));
+    assert_eq!(wrapped_table, V::array_from([V::array_from([V::record(a).field("x", &1).build()], a)], a));
 }
 
 #[test]
@@ -286,16 +348,20 @@ fn comments_and_optional_commas_everywhere() {
 
     let v = parse(input);
     let a = heap();
+    let rows = V::array_from(
+        [
+            V::record(a).field("id", &1).field("name", "alice").build(),
+            V::record(a).field("id", &2).build(),
+        ],
+        a,
+    );
     assert_eq!(
         v,
-        value!(in a; {
-            "tags": ["alpha", "beta", "gamma"],
-            "meta": {"a": 1, "b": 2},
-            "rows": [
-                {"id": 1, "name": "alice"},
-                {"id": 2},
-            ],
-        })
+        V::record(a)
+            .entry("tags", V::array(a).item("alpha").item("beta").item("gamma").build())
+            .entry("meta", V::record(a).field("a", &1).field("b", &2).build())
+            .entry("rows", rows)
+            .build()
     );
 }
 
@@ -308,7 +374,36 @@ struct Diagnostic<A: Allocator> {
     code: Option<String<A>>,
     suggestion: Option<String<A>>,
 }
-blaze_data::fields!(for<A> Diagnostic<A> { kind, file, line, col, message; code, suggestion });
+
+impl<A: Allocator + Clone> FromValue<A> for Diagnostic<A> {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
+        c.fields(|f| {
+            Ok(Self {
+                kind: f.take("kind")?,
+                file: f.take("file")?,
+                line: f.take("line")?,
+                col: f.take("col")?,
+                message: f.take("message")?,
+                code: f.take_opt("code")?,
+                suggestion: f.take_opt("suggestion")?,
+            })
+        })
+    }
+}
+
+impl<A: Allocator + Clone> ToValue<A> for Diagnostic<A> {
+    fn to_value(&self, alloc: A) -> Value<A> {
+        Value::record(alloc)
+            .field("kind", &self.kind)
+            .field("file", &self.file)
+            .field("line", &self.line)
+            .field("col", &self.col)
+            .field("message", &self.message)
+            .opt_field("code", &self.code)
+            .opt_field("suggestion", &self.suggestion)
+            .build()
+    }
+}
 
 #[test]
 fn typed_api_round_trip_and_strict_errors() {
@@ -335,9 +430,9 @@ fn typed_api_round_trip_and_strict_errors() {
         });
     };
 
-    let compact = write_typed(list.as_slice(), a).unwrap();
+    let compact = ok(write_typed(list.as_slice(), a));
     let pretty = LinearGuard::new(
-        with alloc = a { write_typed_pretty(list.as_slice()).unwrap() },
+        with alloc = a { ok(write_typed_pretty(list.as_slice())) },
         move |text| text.drop_with(a),
     );
     assert!(compact.as_str().starts_with("[["));
@@ -353,7 +448,7 @@ fn typed_api_round_trip_and_strict_errors() {
     }
 
     let back: Vec<Diagnostic<Alloc<'static>>, Alloc<'static>> =
-        read_typed(compact.as_bytes(), Limits::SHIPPED, a).unwrap();
+        ok(read_typed(compact.as_bytes(), Limits::SHIPPED, a));
     assert_eq!(back.len(), 2);
     assert_eq!(back[0].code.as_ref().map(String::as_str), Some("E0308"));
     assert!(back[0].suggestion.is_none());
@@ -391,7 +486,7 @@ fn adversarial_errors_report_offset_line_col_and_path() {
     assert_eq!(refuse(b"\"\xed\xa0\x80\"").what, What::Utf8); // Encoded U+D800.
 
     // TooLarge
-    let too_big = read(b"[1 2 3]", Limits { most_bytes: 3, ..Limits::SHIPPED }, heap()).unwrap_err();
+    let too_big = failure(read(b"[1 2 3]", Limits { most_bytes: 3, ..Limits::SHIPPED }, heap()));
     assert_eq!(too_big.what, What::TooLarge { len: 7, most: 3 });
 
     // Duplicate key in nested map reports exact path and line:col!
@@ -403,12 +498,11 @@ fn adversarial_errors_report_offset_line_col_and_path() {
     assert!(rendered.as_str().contains("4:5") && rendered.as_str().contains("outer.k"));
 
     // Duplicates::LastWins accepts duplicate keys.
-    let last_wins = read(
+    let last_wins = ok(read(
         b"{a: 1 a: 2}",
         Limits { duplicates: Duplicates::LastWins, ..Limits::SHIPPED },
         heap(),
-    )
-    .unwrap();
+    ));
     assert_eq!(last_wins.get("a").and_then(Value::as_u64), Some(2));
 
     // Duplicate table column
@@ -499,10 +593,10 @@ fn adversarial_errors_report_offset_line_col_and_path() {
 fn depth_limits_enforced_iteratively_without_stack_overflow() {
     let a = heap();
     let table = "{rows:[[x];[1]]}";
-    let err = read(table.as_bytes(), Limits { most_depth: 2, ..Limits::SHIPPED }, a).unwrap_err();
+    let err = failure(read(table.as_bytes(), Limits { most_depth: 2, ..Limits::SHIPPED }, a));
     assert_eq!(err.path.as_str(), "rows[0]");
     let options = WriteOptions { most_depth: 2, ..WriteOptions::COMPACT };
-    let err = write_with(&parse(table), options, a).unwrap_err();
+    let err = failure(write_with(&parse(table), options, a));
     assert_eq!(err.path(), "rows[0]");
 
     // 129 nested lists exceeds shipped MOST_DEPTH (128).
@@ -526,22 +620,22 @@ fn depth_limits_enforced_iteratively_without_stack_overflow() {
     for _ in 0..depth {
         deep.push(']');
     }
-    let v = read(deep.as_bytes(), Limits { most_depth: depth, ..Limits::SHIPPED }, a).unwrap();
+    let v = ok(read(deep.as_bytes(), Limits { most_depth: depth, ..Limits::SHIPPED }, a));
 
     // Writer enforces most_depth with a typed WriteError naming the path.
     let w_err: WriteError<Alloc<'static>> =
-        write_with(&v, WriteOptions { most_depth: 5, ..WriteOptions::COMPACT }, a).unwrap_err();
+        failure(write_with(&v, WriteOptions { most_depth: 5, ..WriteOptions::COMPACT }, a));
     assert_eq!(w_err.what, WriteWhat::TooDeep { most: 5 });
     assert_eq!(w_err.path(), "[0][0][0][0][0]");
 
     // Writer succeeds at 400 levels without stack overflow.
-    let written = write_with(&v, WriteOptions { most_depth: depth, ..WriteOptions::COMPACT }, a).unwrap();
+    let written = ok(write_with(&v, WriteOptions { most_depth: depth, ..WriteOptions::COMPACT }, a));
     assert_eq!(written.as_str(), deep.as_str());
-    let pretty = write_with(&v, WriteOptions { most_depth: depth, ..WriteOptions::PRETTY }, a).unwrap();
+    let pretty = ok(write_with(&v, WriteOptions { most_depth: depth, ..WriteOptions::PRETTY }, a));
     for (level, line) in pretty.as_str().lines().take(depth + 1).enumerate() {
         assert_eq!(line.len(), 2 * level + 1);
     }
-    assert_eq!(pretty.as_str().lines().nth(depth).unwrap().trim_start(), "1");
+    assert_eq!(pretty.as_str().lines().nth(depth).map(str::trim_start), Some("1"));
 }
 
 #[test]
@@ -591,11 +685,11 @@ fn benchmark_50_ci_diagnostics_at_least_40_percent_smaller_than_compact_json() {
     }
 
     let doc = V::List(rows);
-    let json_text = blaze_json::to_string_in(&doc, blaze_json::WriteOptions::COMPACT, a).unwrap();
-    let tab_text = write(&doc, a).unwrap();
+    let json_text = ok(blaze_json::to_string_in(&doc, blaze_json::WriteOptions::COMPACT, a));
+    let tab_text = ok(write(&doc, a));
 
     // Verify lossless round-trip on the full 50-item sparse-schema diagnostic table!
-    let tab_back = read(tab_text.as_bytes(), Limits::SHIPPED, a).unwrap();
+    let tab_back = ok(read(tab_text.as_bytes(), Limits::SHIPPED, a));
     assert_eq!(tab_back, doc);
     assert!(tab_text.as_str().starts_with("[[code col file line message package rule severity suggestion];"));
 
@@ -621,10 +715,13 @@ fn edge_cases_empty_table_quoted_headers_and_smallest_limits() {
     assert_eq!(parse("[[a b];]"), V::List(Vec::new_in(a)));
 
     // Quoted column names (spaces, colons, reserved words) round-trip in tables.
-    let v = value!(in a; [
-        {"col one": 1, "a:b": "x", "null": true},
-        {"col one": 2, "a:b": "y", "null": false},
-    ]);
+    let v = V::array_from(
+        [
+            V::record(a).field("col one", &1).field("a:b", "x").field("null", &true).build(),
+            V::record(a).field("col one", &2).field("a:b", "y").field("null", &false).build(),
+        ],
+        a,
+    );
     let compact = round_trip(&v);
     assert_eq!(compact.as_str(), "[[\"a:b\" \"col one\" \"null\"];[x 1 true] [y 2 false]]");
 
@@ -633,11 +730,14 @@ fn edge_cases_empty_table_quoted_headers_and_smallest_limits() {
     assert_eq!(round_trip(&escaped).as_str(), r#"[[a z];["x\"y" "_"]]"#);
 
     // KeyOrder::Insertion preserves first-seen column order on sparse tables.
-    let sparse = value!(in a; [
-        {"z": 1, "a": 2},
-        {"a": 3, "m": 4},
-    ]);
-    let ins = write_with(&sparse, WriteOptions { keys: KeyOrder::Insertion, ..WriteOptions::COMPACT }, a).unwrap();
+    let sparse = V::array_from(
+        [
+            V::record(a).field("z", &1).field("a", &2).build(),
+            V::record(a).field("a", &3).field("m", &4).build(),
+        ],
+        a,
+    );
+    let ins = ok(write_with(&sparse, WriteOptions { keys: KeyOrder::Insertion, ..WriteOptions::COMPACT }, a));
     assert_eq!(ins.as_str(), "[[z a m];[1 2 _] [_ 3 4]]");
     assert_eq!(parse(ins.as_str()), sparse);
 
@@ -646,19 +746,22 @@ fn edge_cases_empty_table_quoted_headers_and_smallest_limits() {
     assert_eq!(parse("-0.0").as_f64().map(f64::to_bits), Some((-0.0f64).to_bits()));
 
     // Special floats inside tables round-trip losslessly.
-    let floats = value!(in a; [
-        {"k": "a", "v": f64::NAN},
-        {"k": "b", "v": f64::INFINITY},
-        {"k": "c", "v": f64::NEG_INFINITY},
-        {"k": "d", "v": -0.0f64},
-    ]);
+    let floats = V::array_from(
+        [
+            V::record(a).field("k", "a").field("v", &f64::NAN).build(),
+            V::record(a).field("k", "b").field("v", &f64::INFINITY).build(),
+            V::record(a).field("k", "c").field("v", &f64::NEG_INFINITY).build(),
+            V::record(a).field("k", "d").field("v", &-0.0f64).build(),
+        ],
+        a,
+    );
     let floats_text = round_trip(&floats);
     assert_eq!(floats_text.as_str(), "[[k v];[a nan] [b inf] [c -inf] [d -0.0]]");
 
     // Limits::SMALLEST accepts a 1-byte scalar and refuses 2-byte inputs.
-    assert_eq!(read(b"7", Limits::SMALLEST, a).unwrap().as_u64(), Some(7));
+    assert_eq!(ok(read(b"7", Limits::SMALLEST, a)).as_u64(), Some(7));
     assert_eq!(
-        read(b"12", Limits::SMALLEST, a).unwrap_err().what,
+        failure(read(b"12", Limits::SMALLEST, a)).what,
         What::TooLarge { len: 2, most: 1 }
     );
 }
@@ -693,7 +796,7 @@ fn expanded_keys_have_one_budget_across_tables_and_skip_absences() {
             if last == "_" {
                 assert!(result.is_ok());
             } else {
-                assert_eq!(result.unwrap_err().what, What::TooLarge { len: 65_792, most: 65_536 });
+                assert_eq!(failure(result).what, What::TooLarge { len: 65_792, most: 65_536 });
             }
         }
     }
@@ -718,7 +821,10 @@ fn long_repeated_columns_stay_readable_after_writing() {
     assert!(text.as_str().starts_with("[{"));
 
     // Both tables fit alone. Together they exceed the shared budget by one key.
-    let second = first.as_list_mut().unwrap().split_off(128);
+    let Some(list) = first.as_list_mut() else {
+        panic!("expected a list");
+    };
+    let second = list.split_off(128);
     let mut siblings = Vec::new_in(heap());
     siblings.push(first);
     siblings.push(V::List(second));
@@ -732,7 +838,7 @@ fn special_floats_respect_number_limit() {
     for token in ["inf", "nan", "-inf"] {
         let most = token.len() - 1;
         let limits = Limits { most_number_len: most, ..Limits::SHIPPED };
-        let err = read(token.as_bytes(), limits, heap()).unwrap_err();
+        let err = failure(read(token.as_bytes(), limits, heap()));
         assert_eq!(err.what, What::NumberTooLong { most });
     }
 }
@@ -741,7 +847,7 @@ fn special_floats_respect_number_limit() {
 fn empty_containers_consume_write_depth() {
     for text in ["[[]]", "[{}]", "{a:[]}"] {
         let options = WriteOptions { most_depth: 1, ..WriteOptions::COMPACT };
-        let err = write_with(&parse(text), options, heap()).unwrap_err();
+        let err = failure(write_with(&parse(text), options, heap()));
         assert_eq!(err.what, WriteWhat::TooDeep { most: 1 });
     }
 }
@@ -759,7 +865,7 @@ fn sparse_coverage_is_bounded_and_exact_at_integer_limits() {
 fn malformed_unicode_reports_the_first_bad_scalar() {
     for text in [r#""中\u12é""#, r#""中\uD800\u12é""#] {
         let err = refuse(text.as_bytes());
-        assert_eq!(err.at, text.find('é').unwrap());
+        assert_eq!(Some(err.at), text.find('é'));
         assert_eq!(err.what, What::Unexpected { found: 'é', expected: Expected::HexDigit });
     }
     round_trip(&parse(r#"[["é\n😀"];["中\tβ"]]"#));
@@ -804,7 +910,7 @@ fn oversized_headers_are_refused_and_wide_maps_stay_maps() {
     let mut rows = Vec::new_in(a);
     rows.push(V::Map(row));
     let value = V::List(rows);
-    let text = write(&value, a).unwrap();
+    let text = ok(write(&value, a));
     assert!(text.as_str().starts_with("[{"));
     assert_eq!(parse(text.as_str()), value);
 }
@@ -829,7 +935,7 @@ fn controls_cannot_hide_in_comments_strings_or_continuations() {
 fn number_budget_stops_before_malformed_tail() {
     let limits = Limits { most_number_len: 4, ..Limits::SHIPPED };
     for number in ["12345_", "-1.23_", "1e+23_"] {
-        let err = read(number.as_bytes(), limits, heap()).unwrap_err();
+        let err = failure(read(number.as_bytes(), limits, heap()));
         assert_eq!((err.at, err.what), (0, What::NumberTooLong { most: 4 }));
     }
     assert!(read(b"1e+2", limits, heap()).is_ok());

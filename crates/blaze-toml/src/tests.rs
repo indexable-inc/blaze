@@ -8,7 +8,7 @@
 
 use core::fmt;
 
-use blaze_data::{Int, Map, Value, value};
+use blaze_data::{Int, Map, Value};
 use blaze_own::{Alloc, BrandedAlloc, CollectIn, DropWith, LinearGuard, String, cap, format_in, format_into};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Point, Tape};
 
@@ -23,6 +23,26 @@ type TestString = String<Alloc<'static>>;
 /// The test's allocator (D102): the process heap's handle, never `Global`.
 fn heap() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
+}
+
+#[track_caller]
+fn ok<T, E: fmt::Debug>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("unexpected error: {error:?}"),
+    }
+}
+
+#[track_caller]
+fn some<T>(value: Option<T>) -> T {
+    let Some(value) = value else { panic!("expected a value") };
+    value
+}
+
+#[track_caller]
+fn err<T, E>(result: Result<T, E>) -> E {
+    let Err(error) = result else { panic!("expected an error") };
+    error
 }
 
 fn repeated(part: &str, count: usize) -> TestString {
@@ -48,7 +68,7 @@ fn refused(text: &str) -> Error {
 
 fn refused_in(text: &str, limits: Limits) -> Error {
     // A depth regression must not recursively format the entire accepted tree.
-    Document::with_parsed(text, limits, heap(), |_| ()).unwrap_err()
+    err(Document::with_parsed(text, limits, heap(), |_| ()))
 }
 
 #[test]
@@ -57,7 +77,7 @@ fn long_headers_preserve_list_order_and_array_depth() {
         let text = format_in!(heap(), "{key} = [{{ n = 1 }}, {{ n = 2 }}, {{ n = 3 }}]");
         let value = lower(&text);
         let mut out = String::new_in(heap());
-        write_document(value.as_map().unwrap(), &mut out, DocumentOptions::CARGO).unwrap();
+        ok(write_document(some(value.as_map()), &mut out, DocumentOptions::CARGO));
         assert_eq!(out.as_str().matches(key.as_str()).count(), 3);
         assert_eq!(lower(out.as_str()), value);
 
@@ -65,7 +85,7 @@ fn long_headers_preserve_list_order_and_array_depth() {
         let text = format_in!(heap(), "[{key}]\na = {}1{}\n", repeated("[", depth), repeated("]", depth));
         let value = lower(&text);
         let mut out = String::new_in(heap());
-        write_document(value.as_map().unwrap(), &mut out, DocumentOptions::CARGO).unwrap();
+        ok(write_document(some(value.as_map()), &mut out, DocumentOptions::CARGO));
         assert_eq!(lower(out.as_str()), value);
     }
 }
@@ -73,42 +93,42 @@ fn long_headers_preserve_list_order_and_array_depth() {
 #[test]
 fn inline_insert_cannot_use_a_removed_entry_as_its_separator_anchor() {
     with_doc("a = { x = 1 # comment\n}", |doc| {
-        let table = doc.root().get("a").unwrap();
+        let table = some(doc.root().get("a"));
         let mut edit = Edit::new_in(doc, heap());
-        edit.remove(table.get("x").unwrap()).unwrap();
-        edit.set(table, "y", &value!(in heap(); 2)).unwrap();
-        assert!(matches!(edit.finish().unwrap_err().what, EditWhat::Overlap { .. }));
+        ok(edit.remove(some(table.get("x"))));
+        ok(edit.set(table, "y", &Value::from_in(&2, heap())));
+        assert!(matches!(err(edit.finish()).what, EditWhat::Overlap { .. }));
     });
 }
 
 #[test]
 fn edit_rejects_duplicate_definitions_and_split_scalars() {
     with_doc("[a]\n[b]\nx = 1\n", |doc| {
-        let table = doc.root().get("b").unwrap();
+        let table = some(doc.root().get("b"));
         let mut edit = Edit::new_in(doc, heap());
-        edit.remove(table).unwrap();
-        edit.set(table, "y", &value!(in heap(); 2)).unwrap();
-        assert!(matches!(edit.finish().unwrap_err().what, EditWhat::Overlap { .. }));
+        ok(edit.remove(table));
+        ok(edit.set(table, "y", &Value::from_in(&2, heap())));
+        assert!(matches!(err(edit.finish()).what, EditWhat::Overlap { .. }));
     });
     with_doc("a = { x = 1 }\nb = [# note\n]", |doc| {
-        for table in [doc.root(), doc.root().get("a").unwrap()] {
+        for table in [doc.root(), some(doc.root().get("a"))] {
             let mut edit = Edit::new_in(doc, heap());
             for key in ["é", "z", "é"] {
-                edit.set(table, key, &value!(in heap(); 1)).unwrap();
+                ok(edit.set(table, key, &Value::from_in(&1, heap())));
             }
-            assert!(matches!(edit.finish().unwrap_err().what, EditWhat::Overlap { .. }));
+            assert!(matches!(err(edit.finish()).what, EditWhat::Overlap { .. }));
         }
         let mut edit = Edit::new_in(doc, heap());
         for _ in 0..2 {
-            edit.push(doc.root().get("b").unwrap(), &value!(in heap(); 1)).unwrap();
+            ok(edit.push(some(doc.root().get("b")), &Value::from_in(&1, heap())));
         }
-        assert!(matches!(edit.finish().unwrap_err().what, EditWhat::Overlap { .. }));
+        assert!(matches!(err(edit.finish()).what, EditWhat::Overlap { .. }));
     });
-    Document::with_parsed_planted("x = 1 # é", Limits::CARGO, heap(), TomlPlant::BodyEndShort, |doc| {
+    ok(Document::with_parsed_planted("x = 1 # é", Limits::CARGO, heap(), TomlPlant::BodyEndShort, |doc| {
         let mut edit = Edit::new_in(doc, heap());
-        edit.set(doc.root(), "y", &value!(in heap(); 2)).unwrap();
-        assert!(matches!(edit.finish().unwrap_err().what, EditWhat::Overlap { .. }));
-    }).unwrap();
+        ok(edit.set(doc.root(), "y", &Value::from_in(&2, heap())));
+        assert!(matches!(err(edit.finish()).what, EditWhat::Overlap { .. }));
+    }));
 }
 
 #[test]
@@ -148,29 +168,53 @@ sub.x = 1
 [products.more]
 k = 2
 "#;
-    let expected = value!(in heap(); {
-        "title": "TOML",
-        "num": [31, 15, 5, -17, 5, 1000, 0, 0],
-        "fl": [1.5, -2000.0, 6.626e-34, f64::INFINITY, f64::NEG_INFINITY, 1e10],
-        "s": ["lit\\n", "multi line", "raw\n", "\u{e9}\u{1F600}", "two \"\" quotes\"\""],
-        "dotted": {"a": {"b": true, "c": false}},
-        "quoted key": 1,
-        "": "empty key",
-        "arr": [1, 2],
-        "inl": {"x": 1, "y": {"z": []}},
-        "server": {"host": "x", "alpha": {"ip": "10.0.0.1"}},
-        "products": [{"name": "a"}, {"name": "b", "sub": {"x": 1}, "more": {"k": 2}}]
-    });
+    let flags = Value::record(heap()).field("b", &true).field("c", &false).build();
+    let inl = Value::record(heap())
+        .field("x", &1)
+        .entry("y", Value::record(heap()).entry("z", Value::empty_array(heap())).build())
+        .build();
+    let server = Value::record(heap())
+        .field("host", "x")
+        .entry("alpha", Value::record(heap()).field("ip", "10.0.0.1").build())
+        .build();
+    let products = Value::array(heap())
+        .value(Value::record(heap()).field("name", "a").build())
+        .value(
+            Value::record(heap())
+                .field("name", "b")
+                .entry("sub", Value::record(heap()).field("x", &1).build())
+                .entry("more", Value::record(heap()).field("k", &2).build())
+                .build(),
+        )
+        .build();
+    let expected = Value::record(heap())
+        .field("title", "TOML")
+        .field("num", &[31i64, 15, 5, -17, 5, 1000, 0, 0])
+        .field("fl", &[1.5f64, -2000.0, 6.626e-34, f64::INFINITY, f64::NEG_INFINITY, 1e10])
+        .field("s", &["lit\\n", "multi line", "raw\n", "\u{e9}\u{1F600}", "two \"\" quotes\"\""])
+        .entry("dotted", Value::record(heap()).entry("a", flags).build())
+        .field("quoted key", &1)
+        .field("", "empty key")
+        .field("arr", &[1, 2])
+        .entry("inl", inl)
+        .entry("server", server)
+        .entry("products", products)
+        .build();
     assert_eq!(lower(text), expected);
     with_doc(text, |doc| {
         let keys = doc.root().children().map(|item| item.key()).collect_in(heap());
         assert_eq!(keys[..3], ["title", "num", "fl"], "the text's order");
     });
     assert_eq!(lower("n = nan").get("n").and_then(Value::as_f64).map(f64::is_nan), Some(true));
-    assert_eq!(lower("a = 9223372036854775807\nb = -9223372036854775808"), value!(in heap(); {"a": i64::MAX, "b": i64::MIN}));
-    assert_eq!(lower(""), value!(in heap(); {}));
-    assert_eq!(lower("a = 1\r\nb = 2\r\n"), value!(in heap(); {"a": 1, "b": 2}), "CRLF");
-    assert_eq!(lower("[a.b]\nc = 1\n[a]\nd = 2"), value!(in heap(); {"a": {"b": {"c": 1}, "d": 2}}), "implicit, then defined");
+    assert_eq!(
+        lower("a = 9223372036854775807\nb = -9223372036854775808"),
+        Value::record(heap()).field("a", &i64::MAX).field("b", &i64::MIN).build()
+    );
+    assert_eq!(lower(""), Value::empty_object(heap()));
+    assert_eq!(lower("a = 1\r\nb = 2\r\n"), Value::record(heap()).field("a", &1).field("b", &2).build(), "CRLF");
+    let b = Value::record(heap()).field("c", &1).build();
+    let a = Value::record(heap()).entry("b", b).field("d", &2).build();
+    assert_eq!(lower("[a.b]\nc = 1\n[a]\nd = 2"), Value::record(heap()).entry("a", a).build(), "implicit, then defined");
 }
 
 #[test]
@@ -179,13 +223,13 @@ fn datetimes_are_typed_and_checked() {
         "odt = 1979-05-27T07:32:00.999999-07:00\nz = 1979-05-27 07:32:00Z\nld = 2024-02-29\nlt = 00:32:00.5\nldt = 1979-05-27t07:32:60",
         |doc| {
             let shown =
-                doc.root().children().map(|item| format_in!(heap(), "{}", item.as_datetime().unwrap())).collect_in(heap());
+                doc.root().children().map(|item| format_in!(heap(), "{}", some(item.as_datetime()))).collect_in(heap());
             assert_eq!(
                 shown.as_slice(),
                 ["1979-05-27T07:32:00.999999-07:00", "1979-05-27T07:32:00Z", "2024-02-29", "00:32:00.5", "1979-05-27T07:32:60"]
             );
-            assert_eq!(doc.root().get("ld").unwrap().kind(), Kind::Datetime);
-            assert_eq!(doc.to_value_in(heap()).get("lt"), Some(&value!(in heap(); "00:32:00.5")), "lowered as RFC 3339 text");
+            assert_eq!(some(doc.root().get("ld")).kind(), Kind::Datetime);
+            assert_eq!(doc.to_value_in(heap()).get("lt"), Some(&Value::text("00:32:00.5", heap())), "lowered as RFC 3339 text");
         },
     );
     assert_eq!(refused("a = 2026-02-29"), Error { at: 4, what: What::NoSuchDatetime });
@@ -196,7 +240,7 @@ fn datetimes_are_typed_and_checked() {
     }
     assert_eq!(
         lower("a = 2000-02-29t23:59:59.9999999999z"),
-        value!(in heap(); {"a": "2000-02-29T23:59:59.999999999Z"})
+        Value::record(heap()).field("a", "2000-02-29T23:59:59.999999999Z").build()
     );
     assert_eq!(refused("a = 1979-05-27T07:3"), Error { at: 19, what: What::End { expected: Expected::DatetimePart } });
 }
@@ -263,13 +307,20 @@ fn refusals_name_the_byte_and_the_first_place() {
 #[test]
 fn toml_1_1_forms_read() {
     let text = "[package.metadata]\nexample = {\n    enabled = true, # why\n    nested = { a = 1,\n      b = [1, 2], },\n}\nafter = 1\n";
+    let nested = Value::record(heap()).field("a", &1).field("b", &[1, 2]).build();
+    let example = Value::record(heap()).field("enabled", &true).entry("nested", nested).build();
+    let metadata = Value::record(heap()).entry("example", example).field("after", &1).build();
+    let package = Value::record(heap()).entry("metadata", metadata).build();
+    assert_eq!(lower(text), Value::record(heap()).entry("package", package).build());
     assert_eq!(
-        lower(text),
-        value!(in heap(); {"package": {"metadata": {"example": {"enabled": true, "nested": {"a": 1, "b": [1, 2]}}, "after": 1}}})
+        lower("a = {\n}\nb = { # c\n x = 1 # d\n , y = 2 }"),
+        Value::record(heap())
+            .entry("a", Value::empty_object(heap()))
+            .entry("b", Value::record(heap()).field("x", &1).field("y", &2).build())
+            .build()
     );
-    assert_eq!(lower("a = {\n}\nb = { # c\n x = 1 # d\n , y = 2 }"), value!(in heap(); {"a": {}, "b": {"x": 1, "y": 2}}));
     with_doc(text, |doc| {
-        let example = doc.root().get("package").unwrap().get("metadata").unwrap().get("example").unwrap();
+        let example = some(doc.root().get("package").and_then(|p| p.get("metadata")).and_then(|m| m.get("example")));
         assert_eq!(
             &text[example.span()],
             "{\n    enabled = true, # why\n    nested = { a = 1,\n      b = [1, 2], },\n}",
@@ -278,11 +329,11 @@ fn toml_1_1_forms_read() {
     });
     assert_eq!(
         lower("s = \"a\\eb\\x41\\xe9\"\n\"k\\x2d\\e\" = \"\"\"\n\\e\\x7a\"\"\""),
-        value!(in heap(); {"s": "a\u{1b}bA\u{e9}", "k-\u{1b}": "\u{1b}z"})
+        Value::record(heap()).field("s", "a\u{1b}bA\u{e9}").field("k-\u{1b}", "\u{1b}z").build()
     );
     with_doc("lt = 07:32\nldt = 1979-05-27T07:32\nodt = 1979-05-27 07:32Z\noff = 1979-05-27T07:32+05:30", |doc| {
         let shown =
-            doc.root().children().map(|item| format_in!(heap(), "{}", item.as_datetime().unwrap())).collect_in(heap());
+            doc.root().children().map(|item| format_in!(heap(), "{}", some(item.as_datetime()))).collect_in(heap());
         assert_eq!(shown.as_slice(), ["07:32:00", "1979-05-27T07:32:00", "1979-05-27T07:32:00Z", "1979-05-27T07:32:00+05:30"]);
     });
 }
@@ -291,8 +342,8 @@ fn toml_1_1_forms_read() {
 /// read from the text, so every result is TOML and keeps its comments.
 #[test]
 fn edits_keep_a_toml_1_1_inline_table() {
-    let set = |text: &str| edited(text, |doc, e| e.set(doc.root().get("a").unwrap(), "k", &value!(in heap(); 3)).unwrap());
-    let removed = |text: &str, key: &str| edited(text, |doc, e| e.remove(doc.root().get("a").unwrap().get(key).unwrap()).unwrap());
+    let set = |text: &str| edited(text, |doc, e| ok(e.set(some(doc.root().get("a")), "k", &Value::from_in(&3, heap()))));
+    let removed = |text: &str, key: &str| edited(text, |doc, e| ok(e.remove(some(some(doc.root().get("a")).get(key)))));
     let cases: &[(TestString, &str)] = &[
         (removed("a = {\n  x = 1, # one\n  y = 2,\n}\n", "x"), "a = {\n  # one\n  y = 2,\n}\n"),
         (removed("a = { x = 1 # one\n  , y = 2 }\n", "x"), "a = {  # one\n  y = 2 }\n"),
@@ -318,9 +369,10 @@ fn edits_keep_a_toml_1_1_inline_table() {
         assert_eq!(out, want);
         with_doc(out, |_| ());
     }
-    assert_eq!(lower(&set("a = {\n  # note\n}\n")), value!(in heap(); {"a": {"k": 3}}));
+    let a = Value::record(heap()).field("k", &3).build();
+    assert_eq!(lower(&set("a = {\n  # note\n}\n")), Value::record(heap()).entry("a", a).build());
     assert_eq!(
-        edited("members = [\n  # note\n]\n", |doc, e| e.push(doc.root().get("members").unwrap(), &value!(in heap(); "z")).unwrap()),
+        edited("members = [\n  # note\n]\n", |doc, e| ok(e.push(some(doc.root().get("members")), &Value::text("z", heap())))),
         "members = [\n  # note\n\"z\"\n]\n"
     );
 }
@@ -429,7 +481,7 @@ fn dotted_keys_multiply_inline_depth_without_recursing() {
         assert_eq!(doc.len(), 2 + limits.most_depth * limits.most_key_parts);
         let value = doc.to_value_in(heap());
         let mut out = LinearGuard::new(cap::String::new(), |s| s.drop_with(heap()));
-        (with alloc = heap() { write_inline(value.get("a").unwrap(), &mut out) }).unwrap();
+        ok(with alloc = heap() { write_inline(some(value.get("a")), &mut out) });
         assert_eq!(out.as_str().matches("{ ").count(), limits.most_depth * limits.most_key_parts);
     });
 }
@@ -439,17 +491,17 @@ fn deep_nesting_reads_lowers_writes_and_drops_at_one_million_levels() {
     for (n, limits) in [(64, Limits::CARGO), (1_000_000, Limits { most_depth: 1_000_000, ..Limits::CARGO })] {
         let inner = nested_toml(n);
         let text = format_in!(heap(), "a = {inner}\n");
-        let value = Document::with_parsed(&text, limits, heap(), |doc| doc.to_value_in(heap())).unwrap();
+        let value = ok(Document::with_parsed(&text, limits, heap(), |doc| doc.to_value_in(heap())));
         let mut out = LinearGuard::new(cap::String::new(), |s| s.drop_with(heap()));
-        (with alloc = heap() { write_inline(value.get("a").unwrap(), &mut out) }).unwrap();
+        ok(with alloc = heap() { write_inline(some(value.get("a")), &mut out) });
         assert_eq!(out.as_str(), inner.as_str(), "write(lower(read(text))) is the text");
         drop(out);
         let mut document = String::new_in(heap());
-        write_document(value.as_map().unwrap(), &mut document, DocumentOptions::CARGO).unwrap();
+        ok(write_document(some(value.as_map()), &mut document, DocumentOptions::CARGO));
         drop(value);
-        let again = Document::with_parsed(document.as_str(), limits, heap(), |doc| doc.to_map_in(heap())).unwrap();
+        let again = ok(Document::with_parsed(document.as_str(), limits, heap(), |doc| doc.to_map_in(heap())));
         let mut out = LinearGuard::new(cap::String::new(), |s| s.drop_with(heap()));
-        (with alloc = heap() { write_inline(again.get("a").unwrap(), &mut out) }).unwrap();
+        ok(with alloc = heap() { write_inline(some(again.get("a")), &mut out) });
         assert_eq!(out.as_str(), inner.as_str(), "the document written reads back the same");
         drop(out);
         drop(again);
@@ -462,16 +514,16 @@ fn deep_nesting_reads_lowers_writes_and_drops_at_one_million_levels() {
 fn spans_are_the_text_as_written() {
     let text = "[package]\nname = \"x\" # c\n\"a b\".c = 'y'\n[dependencies]\nserde = { version = \"1\" }\n";
     with_doc(text, |doc| {
-        let package = doc.root().get("package").unwrap();
+        let package = some(doc.root().get("package"));
         assert_eq!(&text[package.span()], "[package]");
         assert_eq!(package.origin(), Origin::Header);
-        let name = package.get("name").unwrap();
+        let name = some(package.get("name"));
         assert_eq!((&text[name.key_span()], &text[name.span()]), ("name", "\"x\""));
         assert_eq!(name.line_col(), (2, 8));
-        let ab = package.get("a b").unwrap();
+        let ab = some(package.get("a b"));
         assert_eq!((&text[ab.key_span()], ab.origin()), ("\"a b\"", Origin::Dotted));
-        assert_eq!(ab.get("c").unwrap().as_str(), Some("y"));
-        let serde = doc.root().get("dependencies").unwrap().get("serde").unwrap();
+        assert_eq!(some(ab.get("c")).as_str(), Some("y"));
+        let serde = some(some(doc.root().get("dependencies")).get("serde"));
         assert_eq!((&text[serde.span()], serde.origin()), ("{ version = \"1\" }", Origin::Inline));
         assert_eq!(serde.parent().map(|p| p.key()), Some("dependencies"));
     });
@@ -505,18 +557,19 @@ name = "a"
 path = "src/a.rs"
 "#;
     let v = lower(text);
-    assert_eq!(v.get("package").and_then(|p| p.get("version")), Some(&value!(in heap(); {"workspace": true})));
-    let targets = v.get("target").and_then(Value::as_map).unwrap();
+    assert_eq!(v.get("package").and_then(|p| p.get("version")), Some(&Value::record(heap()).field("workspace", &true).build()));
+    let targets = some(v.get("target").and_then(Value::as_map));
     let keys = targets.iter().map(|(k, _)| k).collect_in(heap());
     assert_eq!(keys.as_slice(), ["cfg(unix)", "cfg(target_os = \"macos\")"]);
     assert_eq!(
         v.get("profile").and_then(|p| p.get("dev")).and_then(|d| d.get("package")).and_then(|p| p.get("*")),
-        Some(&value!(in heap(); {"opt-level": 3}))
+        Some(&Value::record(heap()).field("opt-level", &3).build())
     );
-    assert_eq!(v.get("bin"), Some(&value!(in heap(); [{"name": "a", "path": "src/a.rs"}])));
+    let bin = Value::record(heap()).field("name", "a").field("path", "src/a.rs").build();
+    assert_eq!(v.get("bin"), Some(&Value::array_from([bin], heap())));
     with_doc(text, |doc| {
         let edit = Edit::new_in(doc, heap());
-        assert_eq!(edit.finish().unwrap().as_str(), text, "no edits: byte for byte");
+        assert_eq!(ok(edit.finish()).as_str(), text, "no edits: byte for byte");
     });
 }
 
@@ -524,9 +577,9 @@ path = "src/a.rs"
 fn this_workspace_manifest_reads_and_round_trips_untouched() {
     let text = include_str!("../../../Cargo.toml");
     with_doc(text, |doc| {
-        let members = doc.root().get("workspace").and_then(|w| w.get("members")).unwrap();
+        let members = some(doc.root().get("workspace").and_then(|w| w.get("members")));
         assert!(members.is_array() && !members.is_empty());
-        assert_eq!(Edit::new_in(doc, heap()).finish().unwrap().as_str(), text);
+        assert_eq!(ok(Edit::new_in(doc, heap()).finish()).as_str(), text);
     });
 }
 
@@ -537,7 +590,7 @@ fn edited(
     let out = with_doc(text, |doc| {
         let mut e = Edit::new_in(doc, heap());
         edit(doc, &mut e);
-        e.finish().unwrap()
+        ok(e.finish())
     });
     with_doc(&out, |_| ());
     out
@@ -547,9 +600,9 @@ fn edited(
 fn members_are_added_in_every_layout() {
     let text = "[workspace]\nmembers = [\n    \"crates/a\",\n    \"crates/c\",\n]\nresolver = \"2\"\n";
     let out = edited(text, |doc, e| {
-        let members = doc.root().get("workspace").unwrap().get("members").unwrap();
-        e.insert(members, 1, &value!(in heap(); "crates/b")).unwrap();
-        e.push(members, &value!(in heap(); "crates/d")).unwrap();
+        let members = some(some(doc.root().get("workspace")).get("members"));
+        ok(e.insert(members, 1, &Value::text("crates/b", heap())));
+        ok(e.push(members, &Value::text("crates/d", heap())));
     });
     assert_eq!(
         out,
@@ -557,8 +610,8 @@ fn members_are_added_in_every_layout() {
     );
     let push = |text: &str| {
         edited(text, |doc, e| {
-            let members = doc.root().get("members").unwrap();
-            e.push(members, &value!(in heap(); "z")).unwrap();
+            let members = some(doc.root().get("members"));
+            ok(e.push(members, &Value::text("z", heap())));
         })
     };
     assert_eq!(push("members = [\"a\", \"b\"] # kept\n"), "members = [\"a\", \"b\", \"z\"] # kept\n");
@@ -573,14 +626,14 @@ fn set_keeps_every_other_byte() {
     let text = "# top\n[package]\nname = \"x\" # the name\n\n# deps\n[dependencies]\nserde = { version = \"1\" }\nempty = {}";
     let out = edited(text, |doc, e| {
         let root = doc.root();
-        let package = root.get("package").unwrap();
-        e.set(package, "version", &value!(in heap(); "0.1.0")).unwrap();
-        e.set(package, "name", &value!(in heap(); "y")).unwrap();
-        let deps = root.get("dependencies").unwrap();
-        e.set(deps.get("serde").unwrap(), "features", &value!(in heap(); ["derive"])).unwrap();
-        e.set(deps.get("empty").unwrap(), "path", &value!(in heap(); "../e")).unwrap();
-        e.set(deps, "libc", &value!(in heap(); "0.2")).unwrap();
-        e.set(root, "cargo-features", &value!(in heap(); [])).unwrap();
+        let package = some(root.get("package"));
+        ok(e.set(package, "version", &Value::text("0.1.0", heap())));
+        ok(e.set(package, "name", &Value::text("y", heap())));
+        let deps = some(root.get("dependencies"));
+        ok(e.set(some(deps.get("serde")), "features", &Value::from_in(&["derive"], heap())));
+        ok(e.set(some(deps.get("empty")), "path", &Value::text("../e", heap())));
+        ok(e.set(deps, "libc", &Value::text("0.2", heap())));
+        ok(e.set(root, "cargo-features", &Value::empty_array(heap())));
     });
     assert_eq!(
         out,
@@ -588,13 +641,13 @@ fn set_keeps_every_other_byte() {
          serde = { version = \"1\", features = [\"derive\"] }\nempty = { path = \"../e\" }\nlibc = \"0.2\"\n"
     );
     assert_eq!(
-        edited("[a]", |doc, e| e.set(doc.root().get("a").unwrap(), "k", &value!(in heap(); 1)).unwrap()),
+        edited("[a]", |doc, e| ok(e.set(some(doc.root().get("a")), "k", &Value::from_in(&1, heap())))),
         "[a]\nk = 1\n"
     );
     assert_eq!(
         edited("[[bin]]\nname = \"a\"\n[[bin]]\nname = \"b\"\n", |doc, e| {
-            let second = doc.root().get("bin").unwrap().at(1).unwrap();
-            e.set(second, "test", &value!(in heap(); false)).unwrap();
+            let second = some(some(doc.root().get("bin")).at(1));
+            ok(e.set(second, "test", &Value::from_in(&false, heap())));
         }),
         "[[bin]]\nname = \"a\"\n[[bin]]\nname = \"b\"\ntest = false\n"
     );
@@ -606,7 +659,7 @@ fn strings_and_keys_are_spelled_as_cargo_spells_them() {
         let mut out = String::new_in(heap());
         write_string(text, &mut out);
         let line = format_in!(heap(), "k = {}", out.as_str());
-        assert_eq!(lower(&line), value!(in heap(); {"k": text}), "{line:?}");
+        assert_eq!(lower(&line), Value::record(heap()).field("k", text).build(), "{line:?}");
         out
     };
     assert_eq!(spelled("plain"), "\"plain\"");
@@ -623,7 +676,7 @@ fn strings_and_keys_are_spelled_as_cargo_spells_them() {
     let refused = with alloc = heap() { write_string_in_form("a'b", StringForm::Literal, &mut out) };
     assert_eq!(refused, Err(StringForm::Literal));
     assert!(out.is_empty());
-    with alloc = heap() { write_string_in_form("a\nb", StringForm::MultiLineLiteral, &mut out).unwrap(); }
+    with alloc = heap() { ok(write_string_in_form("a\nb", StringForm::MultiLineLiteral, &mut out)); }
     assert_eq!(out.as_str(), "'''\na\nb'''");
 
     let key = |parts: &[&str]| {
@@ -632,9 +685,9 @@ fn strings_and_keys_are_spelled_as_cargo_spells_them() {
         let line = format_in!(heap(), "{} = 1", out.as_str());
         let mut v = lower(&line);
         for part in parts {
-            v = v.as_map().unwrap().get(part).unwrap().clone();
+            v = some(some(v.as_map()).get(part)).clone();
         }
-        assert_eq!(v, value!(in heap(); 1), "{line:?}");
+        assert_eq!(v, Value::from_in(&1, heap()), "{line:?}");
         String::from_str_in(out.as_str(), heap())
     };
     assert_eq!(key(&["a-b_1"]), "a-b_1");
@@ -652,11 +705,11 @@ fn remove_takes_its_own_bytes_and_keeps_every_other() {
             let mut item = doc.root();
             for step in path {
                 item = match step.parse::<usize>() {
-                    Ok(index) => item.at(index).unwrap(),
-                    Err(_) => item.get(step).unwrap(),
+                    Ok(index) => some(item.at(index)),
+                    Err(_) => some(item.get(step)),
                 };
             }
-            e.remove(item).unwrap();
+            ok(e.remove(item));
         })
     };
     let text = "# top\nname = \"x\" # the name\nedition = \"2024\"\n\n# deps\n[dependencies]\nserde = { version = \"1\", features = [\"derive\"] }\nlibc = \"0.2\"\n\n[dependencies.tokio]\nversion = \"1\"\n\n[dev-dependencies]\nx = 1\n";
@@ -686,13 +739,13 @@ fn remove_takes_its_own_bytes_and_keeps_every_other() {
 
     with_doc("x = [1, 2]\ny = { a.b = 1 }\n", |doc| {
         let mut e = Edit::new_in(doc, heap());
-        let what = |r: Result<(), crate::EditError<Alloc<'static>>>| r.unwrap_err().what;
+        let what = |r: Result<(), crate::EditError<Alloc<'static>>>| err(r).what;
         let root = doc.root();
         assert!(matches!(what(e.remove(root)), EditWhat::NotEditable { origin: Origin::Header }));
-        assert!(matches!(what(e.remove(root.get("x").unwrap().at(0).unwrap())), EditWhat::NotEditable { origin: Origin::Value }));
-        let a = root.get("y").unwrap().get("a").unwrap();
+        assert!(matches!(what(e.remove(some(some(root.get("x")).at(0)))), EditWhat::NotEditable { origin: Origin::Value }));
+        let a = some(some(root.get("y")).get("a"));
         assert!(matches!(what(e.remove(a)), EditWhat::NotEditable { origin: Origin::Dotted }));
-        assert!(matches!(what(e.remove(a.get("b").unwrap())), EditWhat::NotEditable { origin: Origin::Dotted }));
+        assert!(matches!(what(e.remove(some(a.get("b")))), EditWhat::NotEditable { origin: Origin::Dotted }));
     });
 }
 
@@ -700,36 +753,43 @@ fn remove_takes_its_own_bytes_and_keeps_every_other() {
 fn edits_with_no_one_place_are_refused() {
     let text = "a.b = 1\n[c.d]\n[[e]]\nf = [1]\n";
     BrandedAlloc::scope(heap(), |alloc| {
-        let doc = LinearGuard::new(Document::parse_in(text, Limits::CARGO, alloc).unwrap(), |d| d.free(alloc));
+        let doc = LinearGuard::new(ok(Document::parse_in(text, Limits::CARGO, alloc)), |d| d.free(alloc));
         let root = doc.root();
         let mut e = Edit::new_in(&*doc, heap());
-        let what = |r: Result<(), crate::EditError<Alloc<'static>>>| r.unwrap_err().what;
-        assert!(matches!(what(e.set(root.get("a").unwrap(), "x", &value!(in heap(); 1))), EditWhat::NotEditable { origin: Origin::Dotted }));
-        assert!(matches!(what(e.set(root.get("c").unwrap(), "x", &value!(in heap(); 1))), EditWhat::NotEditable { origin: Origin::Implicit }));
-        assert!(matches!(what(e.set(root, "a", &value!(in heap(); 1))), EditWhat::IsATable));
-        assert!(matches!(what(e.push(root.get("e").unwrap(), &value!(in heap(); {}))), EditWhat::NotEditable { origin: Origin::Header }));
-        let f = root.get("e").unwrap().at(0).unwrap().get("f").unwrap();
-        assert!(matches!(what(e.insert(f, 2, &value!(in heap(); 2))), EditWhat::Index { index: 2, len: 1 }));
-        assert!(matches!(what(e.set(f, "x", &value!(in heap(); 1))), EditWhat::NotATable { kind: Kind::Array }));
-        assert!(matches!(what(e.push(f, &value!(in heap(); null))), EditWhat::Value(_)));
-        let other = LinearGuard::new(Document::parse_in("x = 1", Limits::CARGO, alloc).unwrap(), |d| d.free(alloc));
-        assert!(matches!(what(e.set(other.root(), "y", &value!(in heap(); 1))), EditWhat::OtherDocument));
-        e.replace(f, &value!(in heap(); [2])).unwrap();
-        e.replace(f, &value!(in heap(); [3])).unwrap();
-        assert!(matches!(e.finish().unwrap_err().what, EditWhat::Overlap { .. }));
+        let what = |r: Result<(), crate::EditError<Alloc<'static>>>| err(r).what;
+        let one = Value::from_in(&1, heap());
+        assert!(matches!(what(e.set(some(root.get("a")), "x", &one)), EditWhat::NotEditable { origin: Origin::Dotted }));
+        assert!(matches!(what(e.set(some(root.get("c")), "x", &one)), EditWhat::NotEditable { origin: Origin::Implicit }));
+        assert!(matches!(what(e.set(root, "a", &one)), EditWhat::IsATable));
+        assert!(matches!(what(e.push(some(root.get("e")), &Value::empty_object(heap()))), EditWhat::NotEditable { origin: Origin::Header }));
+        let f = some(root.get("e").and_then(|e| e.at(0)).and_then(|item| item.get("f")));
+        assert!(matches!(what(e.insert(f, 2, &Value::from_in(&2, heap()))), EditWhat::Index { index: 2, len: 1 }));
+        assert!(matches!(what(e.set(f, "x", &one)), EditWhat::NotATable { kind: Kind::Array }));
+        assert!(matches!(what(e.push(f, &Value::from_in(&(), heap()))), EditWhat::Value(_)));
+        let other = LinearGuard::new(ok(Document::parse_in("x = 1", Limits::CARGO, alloc)), |d| d.free(alloc));
+        assert!(matches!(what(e.set(other.root(), "y", &one)), EditWhat::OtherDocument));
+        ok(e.replace(f, &Value::from_in(&[2], heap())));
+        ok(e.replace(f, &Value::from_in(&[3], heap())));
+        assert!(matches!(err(e.finish()).what, EditWhat::Overlap { .. }));
     });
 }
 
 #[test]
 fn the_writer_writes_cargo_layout() {
-    let v = value!(in heap(); {
-        "package": {"name": "x", "version": "0.1.0"},
-        "dependencies": {"serde": {"version": "1", "features": ["derive"]}, "a b": "2"},
-        "workspace": {"metadata": {"blaze": {"strict": true}}},
-        "bin": [{"name": "a"}, {"name": "b"}]
-    });
+    let package = Value::record(heap()).field("name", "x").field("version", "0.1.0").build();
+    let serde = Value::record(heap()).field("version", "1").field("features", &["derive"]).build();
+    let dependencies = Value::record(heap()).entry("serde", serde).field("a b", "2").build();
+    let blaze = Value::record(heap()).field("strict", &true).build();
+    let metadata = Value::record(heap()).entry("blaze", blaze).build();
+    let bins = ["a", "b"].map(|name| Value::record(heap()).field("name", name).build());
+    let v = Value::record(heap())
+        .entry("package", package)
+        .entry("dependencies", dependencies)
+        .entry("workspace", Value::record(heap()).entry("metadata", metadata).build())
+        .entry("bin", Value::array_from(bins, heap()))
+        .build_map();
     let mut out = String::new_in(heap());
-    write_document(v.as_map().unwrap(), &mut out, DocumentOptions::CARGO).unwrap();
+    ok(write_document(&v, &mut out, DocumentOptions::CARGO));
     assert_eq!(
         out.as_str(),
         "[package]\nname = \"x\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = { version = \"1\", features = [\"derive\"] }\n\
@@ -737,28 +797,37 @@ fn the_writer_writes_cargo_layout() {
     );
     let deep = DocumentOptions { inline_from_depth: usize::MAX };
     let mut out = String::new_in(heap());
-    write_document(value!(in heap(); {"a": {"b": {"c": 1}}, "t": "\u{1}\"\\\u{7f}"}).as_map().unwrap(), &mut out, deep).unwrap();
+    let b = Value::record(heap()).field("c", &1).build();
+    let map = Value::record(heap())
+        .entry("a", Value::record(heap()).entry("b", b).build())
+        .field("t", "\u{1}\"\\\u{7f}")
+        .build_map();
+    ok(write_document(&map, &mut out, deep));
     assert_eq!(out.as_str(), "t = \"\\u0001\\\"\\\\\\u007F\"\n\n[a.b]\nc = 1\n");
     let mut out = LinearGuard::new(cap::String::new(), |s| s.drop_with(heap()));
-    (with alloc = heap() { write_inline(&value!(in heap(); [1.0, -0.0, 1e300, f64::NAN, f64::NEG_INFINITY]), &mut out) }).unwrap();
+    let floats = Value::from_in(&[1.0f64, -0.0, 1e300, f64::NAN, f64::NEG_INFINITY], heap());
+    ok(with alloc = heap() { write_inline(&floats, &mut out) });
     assert_eq!(out.as_str(), "[1.0, -0.0, 1e300, nan, -inf]");
 }
 
 #[test]
 fn the_writer_refuses_by_path() {
     let mut out = String::new_in(heap());
-    let error = write_document(value!(in heap(); {"a": {"b": [1, null]}}).as_map().unwrap(), &mut out, DocumentOptions::CARGO).unwrap_err();
+    let b = Value::array(heap()).item(&1).value(Value::Null).build();
+    let a = Value::record(heap()).entry("b", b).build();
+    let map = Value::record(heap()).entry("a", a).build_map();
+    let error = err(write_document(&map, &mut out, DocumentOptions::CARGO));
     assert_eq!((error.path(), error.what), ("a.b[1]", Unwritable::Null));
     assert_eq!(format_in!(heap(), "{error}"), "a.b[1]: null has no TOML form");
     let mut out = LinearGuard::new(cap::String::new(), |s| s.drop_with(heap()));
-    let error = (with alloc = heap() { write_inline(&value!(in heap(); u64::MAX), &mut out) }).unwrap_err();
+    let error = err(with alloc = heap() { write_inline(&Value::from_in(&u64::MAX, heap()), &mut out) });
     assert_eq!((error.path(), error.what), ("", Unwritable::Integer(u64::MAX)));
     let mut bytes = blaze_own::Vec::new_in(heap());
     bytes.push(1u8);
     let mut map = Map::new_in(heap());
     map.insert(String::from_str_in("x", heap()), Value::Bytes(bytes));
     let mut out = String::new_in(heap());
-    assert_eq!(write_document(&map, &mut out, DocumentOptions::CARGO).unwrap_err().what, Unwritable::Bytes);
+    assert_eq!(err(write_document(&map, &mut out, DocumentOptions::CARGO)).what, Unwritable::Bytes);
 }
 
 /// A value TOML can say, `depth` levels at most.
@@ -873,9 +942,9 @@ fn round_trip(tape: &Tape, plant: impl Planted<TomlPlant>) -> Result<(), Broken<
         }
         // Removing a root key takes its bytes alone and reads back as the map without it.
         if !map.is_empty() {
-            let (gone, _) = map.entry_at(tape.int_in(0usize..=map.len() - 1, "removed")).unwrap();
+            let (gone, _) = some(map.entry_at(tape.int_in(0usize..=map.len() - 1, "removed")));
             let mut edit = Edit::new_in(doc, heap());
-            edit.remove(doc.root().get(gone).unwrap()).map_err(harness)?;
+            edit.remove(some(doc.root().get(gone))).map_err(harness)?;
             let out = edit.finish().map_err(harness)?;
             let out = out.as_str();
             let mut expected = map.clone();
@@ -1313,9 +1382,9 @@ fn root_counts_against_node_limit() {
 #[test]
 fn dotted_definition_claims_an_implicit_table_once() {
     with_doc("[a.b.c]\n[a]\nb.d=1\nb.e=2", |doc| {
-        let b = doc.root().get("a").unwrap().get("b").unwrap();
+        let b = some(some(doc.root().get("a")).get("b"));
         assert_eq!(b.origin(), Origin::Dotted);
-        assert_eq!(b.get("d").unwrap().as_integer(), Some(1));
+        assert_eq!(some(b.get("d")).as_integer(), Some(1));
     });
     assert_eq!(refused("[a.b.c]\n[a]\nb.d=1\n[a.b]").what, What::Redefined { first: 3 });
     assert_eq!(refused("[a.b.c]\n[a]\nb.c.d=1").what, What::Redefined { first: 5 });
@@ -1333,11 +1402,11 @@ fn indexed_keys_compare_decoded_text_within_each_parent() {
     text.truncate(at);
     text.push_str("[[a]]\n'é'=2\n[[a]]\n'é'=3\n");
     with_doc(&text, |doc| {
-        assert_eq!(doc.root().children().next().unwrap().as_integer(), Some(0));
+        assert_eq!(some(doc.root().children().next()).as_integer(), Some(0));
         assert_eq!(doc.root().len(), 1026);
-        let array = doc.root().get("a").unwrap();
+        let array = some(doc.root().get("a"));
         assert_eq!(array.len(), 2);
-        assert_eq!(array.at(1).unwrap().get("é").unwrap().as_integer(), Some(3));
+        assert_eq!(some(some(array.at(1)).get("é")).as_integer(), Some(3));
         assert!(array.at(usize::MAX).is_none());
     });
 }
@@ -1345,9 +1414,9 @@ fn indexed_keys_compare_decoded_text_within_each_parent() {
 #[test]
 fn numeric_boundaries_and_signed_nan_bits() {
     with_doc("x=+nan\ny=-nan\nz=-9223372036854775808", |doc| {
-        assert_eq!(doc.root().get("x").unwrap().as_float().unwrap().to_bits(), 0x7ff8_0000_0000_0000);
-        assert_eq!(doc.root().get("y").unwrap().as_float().unwrap().to_bits(), 0xfff8_0000_0000_0000);
-        assert_eq!(doc.root().get("z").unwrap().as_integer(), Some(i64::MIN));
+        assert_eq!(some(some(doc.root().get("x")).as_float()).to_bits(), 0x7ff8_0000_0000_0000);
+        assert_eq!(some(some(doc.root().get("y")).as_float()).to_bits(), 0xfff8_0000_0000_0000);
+        assert_eq!(some(doc.root().get("z")).as_integer(), Some(i64::MIN));
     });
     assert_eq!(refused("x=-9223372036854775809").what, What::IntegerOutOfRange);
     assert_eq!(refused("x=1e+é").what, What::Unexpected { found: 'é', expected: Expected::Digit });

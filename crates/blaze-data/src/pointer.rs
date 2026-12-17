@@ -1417,6 +1417,7 @@ mod tests {
     use blaze_own::{String as OwnString, Vec as OwnVec, text::format};
     use blaze_sim::{Broke, Config, Tape};
 
+    use crate::test_support::{ok, some};
     use crate::{Int, Map, Value};
 
     use super::{
@@ -1460,10 +1461,10 @@ mod tests {
         let doc = Value::Map(root_map);
 
         assert_eq!(get(&doc, ""), Ok(Some(&doc)));
-        let resolved_list = get(&doc, "/foo").expect("valid pointer").expect("foo exists");
-        assert_eq!(resolved_list.as_list().expect("foo is a list").len(), 2);
-        assert_eq!(get(&doc, "/foo/0").ok().flatten().and_then(Value::as_str), Some("bar"));
-        assert_eq!(get(&doc, "/foo/1").ok().flatten().and_then(Value::as_str), Some("baz"));
+        let resolved_list = some(ok(get(&doc, "/foo")));
+        assert_eq!(some(resolved_list.as_list()).len(), 2);
+        assert_eq!(ok(get(&doc, "/foo/0")).and_then(Value::as_str), Some("bar"));
+        assert_eq!(ok(get(&doc, "/foo/1")).and_then(Value::as_str), Some("baz"));
         assert_eq!(get(&doc, "/"), Ok(Some(&int(0))));
         assert_eq!(get(&doc, "/a~1b"), Ok(Some(&int(1))));
         assert_eq!(get(&doc, "/c%d"), Ok(Some(&int(2))));

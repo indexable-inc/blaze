@@ -96,6 +96,14 @@
         "crates/blaze-toml/src/lib.rs",
         "crates/blaze-toml/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H504",
+      "summary": "Use blaze_data builders for TOML parser, editor and writer fixtures.",
+      "mechanism": "Construct nested tables, arrays and scalar values directly. Replace unwrap and expect calls with explicit test assertions for successful edits and expected errors.",
+      "files": [
+        "crates/blaze-toml/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -118,7 +126,8 @@
     "H410 preserved write_document(&Map<A>, &mut String<B>, DocumentOptions) -> Result<(), WriteError<B>> for crates/blaze-audit/src/advisory.rs:447, crates/blaze-sh/src/builtins.rs:1131 and crates/blaze-fmt/src/config/mod.rs:375. crates/blaze-fmt/src/config/mod.rs:221 stores WriteError without reading its path field. crates/blaze-new/src/lib.rs:241 stores EditError<Global> from Edit::finish at line 1358. No external call sites found for write_inline, write_dotted_key or write_string_in_form, or exhaustive matches on EditWhat.",
     "H410 retained final Value::List(Vec<Value<A>, A>), Value::Text(String<A>) and Map::insert(String<A>, Value<A>) payloads required by crates/blaze-data/src/value.rs:155,157 and map.rs:217. Document::to_value_in returns Value<A> to crates/blaze-audit/src/tests.rs:36 and crates/blaze-sh/src/builtins.rs:1093. Document::to_map_in returns Map<A> to crates/blaze-script/src/toml.rs:27. Item::to_value_in returns Value<A> to crates/blaze-manifest/src/native.rs:141,498.",
     "H447 static review of #4279 across crates, apps, scripts and tools found no caller mismatches for write_inline, write_dotted_key, write_string_in_form, WriteError::path() or EditWhat::Alloc. Local capability buffers use the supplied allocator for cleanup. No remaining source blockers found. No build or tests run.",
-    "H480 Enforced the node budget before decoding values and counted signed inf and nan against the float length limit. Added tests for exhausted nodes, nested dotted paths, conflicts in arrays of tables, scalar extremes and invalid Unicode. No builds or tests run."
+    "H480 Enforced the node budget before decoding values and counted signed inf and nan against the float length limit. Added tests for exhausted nodes, nested dotted paths, conflicts in arrays of tables, scalar extremes and invalid Unicode. No builds or tests run.",
+    "H504 TOML fixtures retain signed zero, nonfinite floats and integer limits. Static review only. No builds or tests run."
   ],
   "edition_2026_11_ready": true
 }

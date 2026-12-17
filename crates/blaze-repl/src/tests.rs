@@ -23,6 +23,30 @@ use crate::{
     needs_continuation, render_session_main_rs, split_repl_output, split_snippet_units,
 };
 
+#[track_caller]
+fn some<T>(value: Option<T>, context: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{context}: expected Some"),
+    }
+}
+
+#[track_caller]
+fn ok<T, E: core::fmt::Debug>(result: Result<T, E>, context: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{context}: {error:?}"),
+    }
+}
+
+#[track_caller]
+fn require_err<E>(result: Result<(), E>, context: &str) -> E {
+    match result {
+        Err(error) => error,
+        Ok(()) => panic!("{context}: expected an error"),
+    }
+}
+
 fn unexpected(#[blaze::consumes] message: CompactString, context: &str) -> ! using alloc: Alloc<'_> {
     let message = LinearGuard::new(message, |s| s.drop_with(alloc));
     panic!("{context}: {}", message.as_str());
@@ -78,7 +102,7 @@ fn multi_turn_variable_survival_and_zero_reexecution() {
             matches!(st1.snippet, Snippet::Item { ref key, .. } if key.kind == ItemKind::Struct)
         );
         let defs_after_t1 = LinearGuard::new(
-            CompactString::from_str(st1.rendered.as_ref().unwrap().defs_rs.as_str()),
+            CompactString::from_str(some(st1.rendered.as_ref(), "rendered cell").defs_rs.as_str()),
             |s| s.drop_with(alloc),
         );
         let out1 = session.commit(st1);
@@ -88,7 +112,7 @@ fn multi_turn_variable_survival_and_zero_reexecution() {
 
         // Turn 2: bind a live `CodeDb` handle in RAM (simulated runtime ptr/drop_fn).
         let st2 = stage_ok(&session, "let mut db: CodeDb = CodeDb { epochs: 1 };");
-        let cell2 = st2.rendered.as_ref().unwrap();
+        let cell2 = some(st2.rendered.as_ref(), "rendered cell");
         assert_eq!(cell2.defs_rs.as_str(), defs_after_t1.as_str());
         assert!(cell2.cell_rs.as_str().contains("state.store(\"db\""));
         assert!(cell2.cargo_toml.as_str().contains("edition = \"blaze-2026.11\""));
@@ -107,9 +131,7 @@ fn multi_turn_variable_survival_and_zero_reexecution() {
         assert_eq!(st3.var_uses[0].name.as_str(), "db");
         assert_eq!(st3.var_uses[0].access, VarAccess::Borrow);
         assert!(
-            st3.rendered
-                .as_ref()
-                .unwrap()
+            some(st3.rendered.as_ref(), "rendered borrow cell")
                 .cell_rs
                 .as_str()
                 .contains("let db: &CodeDb = state.borrow::<CodeDb>(\"db\"")
@@ -123,7 +145,7 @@ fn multi_turn_variable_survival_and_zero_reexecution() {
         let st4 = stage_ok(&session, "db.epochs += 1;");
         assert_eq!(st4.var_uses.len(), 1);
         assert_eq!(st4.var_uses[0].access, VarAccess::BorrowMut);
-        let cell4 = st4.rendered.as_ref().unwrap();
+        let cell4 = some(st4.rendered.as_ref(), "rendered cell");
         assert!(
             cell4
                 .cell_rs
@@ -138,7 +160,7 @@ fn multi_turn_variable_survival_and_zero_reexecution() {
         assert_eq!(out4.turn, 4);
         out4.drop_with(alloc);
 
-        let slot = session.state_table().get("db").expect("db still live");
+        let slot = some(session.state_table().get("db"), "db still live");
         assert_eq!(slot.ptr, SlotAddr(0x1000));
         assert_eq!(slot.drop_fn, DropFnAddr(0xD001));
     }
@@ -212,10 +234,7 @@ fn infer_borrow_borrow_mut_and_move_precisely() {
         assert_eq!(st_move.var_uses[0].name.as_str(), "buf");
         assert_eq!(st_move.var_uses[0].access, VarAccess::Move);
         assert!(
-            st_move
-                .rendered
-                .as_ref()
-                .unwrap()
+            some(st_move.rendered.as_ref(), "rendered move cell")
                 .cell_rs
                 .as_str()
                 .contains("let buf: GpuBuf = state.take::<GpuBuf>(\"buf\"")
@@ -257,9 +276,9 @@ fn mixed_slot_access_takes_moves_before_splitting_borrows() {
         assert_eq!(staged.var_uses[0].access, VarAccess::BorrowMut);
         assert_eq!(staged.var_uses[1].access, VarAccess::Borrow);
         assert_eq!(staged.var_uses[2].access, VarAccess::Move);
-        let cell = staged.rendered.as_ref().unwrap().cell_rs.as_str();
-        let take = cell.find("state.take::<").expect("move c");
-        let split = cell.find("state.split_mut(").expect("split a and b");
+        let cell = some(staged.rendered.as_ref(), "rendered cell").cell_rs.as_str();
+        let take = some(cell.find("state.take::<"), "move c");
+        let split = some(cell.find("state.split_mut("), "split a and b");
         assert!(take < split);
         assert!(cell.contains(".into_mut::<"));
         assert!(cell.contains(".into_ref::<"));
@@ -293,8 +312,8 @@ fn struct_redefinition_evicts_direct_and_transitive_stale_vars() {
         let st = stage_ok(&session, "let t: Tag = Tag(7);");
         session.commit_with_slot(st, SlotAddr(0xA003), DropFnAddr(0xF003), None).drop_with(alloc);
 
-        let old_point_hash = session.var("p").unwrap().layout_hash;
-        let old_tag_hash = session.var("t").unwrap().layout_hash;
+        let old_point_hash = some(session.var("p"), "p").layout_hash;
+        let old_tag_hash = some(session.var("t"), "t").layout_hash;
 
         // Redefine `Point` with a different layout!
         let redef = stage_ok(&session, "struct Point { x: f64, y: f64, z: f64 }");
@@ -363,7 +382,7 @@ fn compile_error_and_panic_rollback_leaves_session_untouched() {
         let turn_before = session.turn();
         let items_before = session.items().len();
         let vars_before = session.vars().len();
-        let hash_before = session.var("x").unwrap().layout_hash;
+        let hash_before = some(session.var("x"), "x").layout_hash;
 
         // 1. Broken type redefinition → rollback.
         let bad_redef = stage_ok(&session, "struct S { a: NonExistentType }");
@@ -382,8 +401,8 @@ fn compile_error_and_panic_rollback_leaves_session_untouched() {
         assert_eq!(session.turn(), turn_before);
         assert_eq!(session.items().len(), items_before);
         assert_eq!(session.vars().len(), vars_before);
-        assert_eq!(session.var("x").unwrap().layout_hash, hash_before);
-        let slot = session.state_table().get("x").expect("x survived rollback");
+        assert_eq!(some(session.var("x"), "x after rollback").layout_hash, hash_before);
+        let slot = some(session.state_table().get("x"), "x survived rollback");
         assert_eq!(slot.ptr, SlotAddr(0x5555));
         assert_eq!(slot.drop_fn, DropFnAddr(0x6666));
     }
@@ -451,7 +470,8 @@ fn meta_commands_and_unknown_refusal() {
         assert_eq!(session.edition(), ReplEdition::Rust2024);
 
         let bind = stage_ok(&session, "let a: i64 = 1;");
-        assert!(bind.rendered.as_ref().expect("cell").cargo_toml.as_str().contains("edition = \"2024\""));
+        let cell = some(bind.rendered.as_ref(), "binding cell");
+        assert!(cell.cargo_toml.as_str().contains("edition = \"2024\""));
         session.commit_with_slot(bind, SlotAddr(0x11), DropFnAddr(0x22), None).drop_with(alloc);
         let reset = stage_ok(&session, ":reset");
         let out = session.commit(reset);
@@ -535,9 +555,11 @@ fn eval_response_json_round_trip_and_strict_refusal() {
         let mut bad = CompactString::from_str(json.as_str());
         bad.truncate(bad.len() - 1);
         bad.push_str(r#","extra":1}"#);
-        decode_eval_response_json(bad.as_str())
-            .map(|response| response.drop_with(alloc))
-            .expect_err("unknown response field must be refused");
+        require_err(
+            decode_eval_response_json(bad.as_str())
+                .map(|response| response.drop_with(alloc)),
+            "unknown response field must be refused",
+        );
         bad.free();
 
         let mut frame = CompactString::from_str(r#"{"kind":"eval","response":"#);
@@ -548,10 +570,11 @@ fn eval_response_json_round_trip_and_strict_refusal() {
             .free();
         frame.truncate(frame.len() - 1);
         frame.push_str(r#","extra":1}"#);
-        crate::decode_session_reply(frame.as_bytes())
-            .map(|reply| reply.free())
-            .expect_err("unknown outer field must tear down the nested reply")
-            .free();
+        require_err(
+            crate::decode_session_reply(frame.as_bytes())
+                .map(|reply| reply.free()),
+            "unknown outer field must tear down the nested reply",
+        ).free();
         frame.free();
     }
     counting.assert_empty();
@@ -574,8 +597,8 @@ impl Rng64 {
     }
 
     fn range(&mut self, upper: usize) -> usize {
-        let bound = u64::try_from(upper).unwrap();
-        usize::try_from(self.next() % bound).unwrap()
+        let bound = ok(u64::try_from(upper), "bound fits u64");
+        ok(usize::try_from(self.next() % bound), "index fits usize")
     }
 }
 
@@ -674,10 +697,10 @@ fn property_multi_turn_session_invariants_across_500_random_ops() {
                 "step {step}: vars/state_table length drift"
             );
             for var in session.vars() {
-                let slot = session
-                    .state_table()
-                    .get(var.name.as_str())
-                    .expect("every var must have a matching state slot");
+                let slot = some(
+                    session.state_table().get(var.name.as_str()),
+                    "every var must have a matching state slot",
+                );
                 assert_eq!(slot.layout_hash, var.layout_hash, "step {step}: slot/var hash drift");
                 assert_eq!(slot.ty_text.as_str(), var.ty_text.as_str());
                 let expected_hash =
@@ -716,7 +739,7 @@ fn comptime_functions_wait_for_bodies_and_invalidate_dependent_slots_on_commit()
             "pub comptime fn Id(T: type) -> type { T }\nx |> f.match { _ => 0 }",
         );
         assert_eq!(units.len(), 2);
-        let item = stage_ok(&session, units.first().expect("definition").as_str());
+        let item = stage_ok(&session, some(units.first(), "definition").as_str());
         assert!(matches!(&item.snippet, Snippet::Item { key, .. }
             if key.kind == ItemKind::Fn && key.name.as_str() == "Id"));
         session.commit(item).free();
@@ -803,13 +826,13 @@ fn split_snippet_units_and_session_main_helpers() {
             units.drop_with_alloc_elems(alloc);
             let staged = stage_ok(&session, raw);
             assert!(matches!(&staged.snippet, Snippet::Expr { src } if src.as_str() == raw));
-            let cell = staged.rendered.as_ref().expect("expression cell");
+            let cell = some(staged.rendered.as_ref(), "expression cell");
             assert!(cell.cargo_toml.as_str().contains("edition = \"blaze-2026.11\""));
             assert!(cell.cargo_toml.as_str().contains("default = [\"blaze_entry\"]"));
             assert!(cell.main_rs.as_str().contains("fn main(cx: &Cx, out: Out, host: Host)"));
             assert!(cell.main_rs.as_str().contains("extern crate alloc;"));
             assert!(cell.state_rt_rs.as_str().contains("::alloc::boxed::Box::new(value)"));
-            let body = cell.cell_rs.as_str().split_once("let __val = { ").expect("value").1;
+            let body = some(cell.cell_rs.as_str().split_once("let __val = { "), "value").1;
             assert!(body.strip_prefix(raw).is_some_and(|s| s.starts_with("\n    };")));
             assert!(body.contains("Option::Some(::alloc::fmt::format(::core::format_args!(\"{:?}\", &__val)))"));
             session.rollback(staged);
@@ -822,7 +845,7 @@ fn split_snippet_units_and_session_main_helpers() {
             let staged = stage_ok(&session, raw);
             assert!(matches!(&staged.snippet, Snippet::Binding { name, rhs, .. }
                 if name.as_str() == "y" && rhs.as_str() == expected));
-            let cell = staged.rendered.as_ref().expect("binding cell");
+            let cell = some(staged.rendered.as_ref(), "binding cell");
             assert!(cell.cell_rs.as_str().contains("state.store(\"y\""));
             session.rollback(staged);
         }
@@ -867,8 +890,8 @@ fn split_snippet_units_and_session_main_helpers() {
         assert!(main_rs.as_str().contains("cell_1::cell_1(&mut state)"));
         assert!(main_rs.as_str().contains("emit(\"<<TURN>>\")?"));
         // Keep the driver splice point for draining state and appending its final marker.
-        let (_, tail) = main_rs.as_str().strip_suffix("}\n").expect("run body")
-            .rsplit_once("    match res {\n").expect("driver splice");
+        let body = some(main_rs.as_str().strip_suffix("}\n"), "run body");
+        let (_, tail) = some(body.rsplit_once("    match res {\n"), "driver splice");
         assert!(tail.contains("emit(\"<<VAL>>\")?;\n            emit(&val)?;"));
         assert!(tail.ends_with("    use ::core::concat as print;\n    return ..\n"));
         assert!(tail.contains("Bound::Excluded(text) => emit(text)?"));
@@ -896,12 +919,12 @@ fn user_prelude_names_do_not_shadow_generated_cell_results() {
         let mut session = ReplSession::new(ReplEdition::Rust2024);
         for src in ["struct Option;", "struct String;", "struct Some;", "struct None;"] {
             let item = stage_ok(&session, src);
-            let rendered = item.rendered.as_ref().unwrap();
+            let rendered = some(item.rendered.as_ref(), "rendered cell");
             assert!(rendered.cell_rs.as_str().contains("    ::core::option::Option::None\n"));
             session.commit(item).drop_with(alloc);
         }
         let expr = stage_ok(&session, "42");
-        let rendered = expr.rendered.as_ref().unwrap();
+        let rendered = some(expr.rendered.as_ref(), "rendered cell");
         assert!(rendered.defs_rs.as_str().contains("struct Option;"));
         assert!(rendered.defs_rs.as_str().contains("struct String;"));
         assert!(rendered.cargo_toml.as_str().contains("edition = \"2024\""));
@@ -928,7 +951,7 @@ fn staged_definitions_reserve_cell_module_names_for_both_harnesses() {
         let first = stage_ok(&session, "struct cell;");
         session.commit(first).drop_with(alloc);
         let second = stage_ok(&session, "struct cell_1;");
-        let rendered = second.rendered.as_ref().unwrap();
+        let rendered = some(second.rendered.as_ref(), "rendered cell");
         let defs = rendered.defs_rs.as_str();
         assert!(defs.contains("struct cell;"));
         assert!(defs.contains("struct cell_1;"));
@@ -954,7 +977,7 @@ fn private_definitions_are_ancestors_of_isolated_replayed_and_active_cells() {
         let definition = stage_ok(&session, "struct Point { x: u32 }");
         session.commit(definition).drop_with(alloc);
         let binding = stage_ok(&session, "let p: Point = Point { x: 1 };");
-        let rendered = binding.rendered.as_ref().unwrap();
+        let rendered = some(binding.rendered.as_ref(), "rendered cell");
         assert!(rendered.defs_rs.as_str().contains("struct Point { x: u32 }"));
         assert!(rendered.cell_rs.as_str().contains("use crate::defs::*;"));
         let mount = "#[path = \"\"]\nmod defs {\n    ::core::include!(\"defs.rs\");\n    const _: () = {";
@@ -962,7 +985,7 @@ fn private_definitions_are_ancestors_of_isolated_replayed_and_active_cells() {
         assert!(rendered.main_rs.as_str().contains("#[path = \"cell.rs\"] mod cell;"));
         session.commit(binding).drop_with(alloc);
         let read = stage_ok(&session, "p.x");
-        assert!(read.rendered.as_ref().unwrap().cell_rs.as_str().contains("p.x"));
+        assert!(some(read.rendered.as_ref(), "read cell").cell_rs.as_str().contains("p.x"));
         let main = render_session_main_rs(&[2], &[3], "TURN", "VALUE");
         assert!(main.as_str().contains(mount));
         assert!(main.as_str().contains("#[path = \"cell_2.rs\"] mod cell_2;"));
@@ -1258,8 +1281,8 @@ fn pipeline_rdeps_where_build_test_dispatches_single_parallel_batch() {
         assert!(build_names.contains(&"blaze-app"));
         assert!(build_names.contains(&"blaze-cli"));
         assert!(!build_names.contains(&"blaze-macros"));
-        let pos_lir = build_names.iter().position(|&n| n == "blaze-lir").unwrap();
-        let pos_cli = build_names.iter().position(|&n| n == "blaze-cli").unwrap();
+        let pos_lir = some(build_names.iter().position(|&n| n == "blaze-lir"), "blaze-lir");
+        let pos_cli = some(build_names.iter().position(|&n| n == "blaze-cli"), "blaze-cli");
         assert!(pos_lir < pos_cli, "topological order must place blaze-lir before blaze-cli");
 
         // TestSpec carried the exact same selected packages + filter "dst".
@@ -1272,9 +1295,11 @@ fn pipeline_rdeps_where_build_test_dispatches_single_parallel_batch() {
         assert!(!rendered.contains('\x1b'), "non-TTY blaze-tab output must contain zero ANSI codes");
         assert!(rendered.contains("precompiled"), "{rendered}");
         assert!(rendered.contains("dst"), "{rendered}");
-        let report = blaze_tab::read(rendered.as_bytes(), blaze_tab::Limits::SHIPPED, alloc)
-            .expect("batch report must be Tab");
-        for row in report.as_list().expect("report rows") {
+        let report = ok(
+            blaze_tab::read(rendered.as_bytes(), blaze_tab::Limits::SHIPPED, alloc),
+            "batch report must be Tab",
+        );
+        for row in some(report.as_list(), "report rows") {
             assert_eq!(row.get("exit_code").and_then(|v| v.as_i64()), Some(0));
         }
 
@@ -1293,10 +1318,12 @@ fn pipeline_rdeps_where_build_test_dispatches_single_parallel_batch() {
         assert_eq!(host.build_calls, 1, "empty CrateSet must NOT trigger a build");
         assert_eq!(empty_out.actions_dispatched, 0);
         assert!(empty_out.rendered.as_str().contains("skipped"), "{}", empty_out.rendered.as_str());
-        let skipped = blaze_tab::read(
-            empty_out.rendered.as_str().as_bytes(), blaze_tab::Limits::SHIPPED, alloc,
-        ).expect("skipped report must be Tab");
-        assert!(skipped.at(0).unwrap().get("exit_code").unwrap().is_null());
+        let skipped = ok(
+            blaze_tab::read(empty_out.rendered.as_str().as_bytes(), blaze_tab::Limits::SHIPPED, alloc),
+            "skipped report must be Tab",
+        );
+        let skipped_row = some(skipped.at(0), "skipped row");
+        assert!(some(skipped_row.get("exit_code"), "skipped exit code").is_null());
         empty_out.free();
 
         // Fail-fast chaining: if build fails, chained .test(...) must not run.
@@ -1310,10 +1337,12 @@ fn pipeline_rdeps_where_build_test_dispatches_single_parallel_batch() {
         )
         .unwrap_or_else(|err| unexpected(err.message, "fail-fast pipeline"));
         assert!(!fail_out.ok);
-        let failed = blaze_tab::read(
-            fail_out.rendered.as_str().as_bytes(), blaze_tab::Limits::SHIPPED, alloc,
-        ).expect("failure report must be Tab");
-        assert_eq!(failed.at(0).unwrap().get("exit_code").unwrap().as_i64(), Some(73));
+        let failed = ok(
+            blaze_tab::read(fail_out.rendered.as_str().as_bytes(), blaze_tab::Limits::SHIPPED, alloc),
+            "failure report must be Tab",
+        );
+        let failed_row = some(failed.at(0), "failure row");
+        assert_eq!(some(failed_row.get("exit_code"), "failure exit code").as_i64(), Some(73));
         assert_eq!(host.build_calls, 2);
         assert_eq!(host.test_calls, 1, "test must be skipped when chained build failed");
         assert_eq!(
@@ -1383,27 +1412,31 @@ fn pipeline_rdeps_where_build_test_dispatches_single_parallel_batch() {
         qualified_lto.free();
 
         // Invalid lto string and invalid qualified LtoMode variant must be refused strictly.
-        let bad_lto = crate::eval_pipeline(
-            r#"crates.package("blaze-anchor").build(.{ emit: .Standalone(.{ lto: "turbo" }) })"#,
-            &catalog,
-            &mut env,
-            &mut host,
-            crate::OutputFormat::Tab,
-        )
-        .map(|value| value.drop_with(alloc))
-        .expect_err("invalid lto string must be refused");
+        let bad_lto = require_err(
+            crate::eval_pipeline(
+                r#"crates.package("blaze-anchor").build(.{ emit: .Standalone(.{ lto: "turbo" }) })"#,
+                &catalog,
+                &mut env,
+                &mut host,
+                crate::OutputFormat::Tab,
+            )
+            .map(|value| value.drop_with(alloc)),
+            "invalid lto string must be refused",
+        );
         assert!(bad_lto.message.as_str().contains("invalid `lto` mode"), "{}", bad_lto.message.as_str());
         bad_lto.free();
 
-        let bad_qual = crate::eval_pipeline(
-            r#"crates.package("blaze-anchor").build(.{ emit: Standalone { lto: LtoMode::Incremental } })"#,
-            &catalog,
-            &mut env,
-            &mut host,
-            crate::OutputFormat::Tab,
-        )
-        .map(|value| value.drop_with(alloc))
-        .expect_err("LtoMode::Incremental must be refused");
+        let bad_qual = require_err(
+            crate::eval_pipeline(
+                r#"crates.package("blaze-anchor").build(.{ emit: Standalone { lto: LtoMode::Incremental } })"#,
+                &catalog,
+                &mut env,
+                &mut host,
+                crate::OutputFormat::Tab,
+            )
+            .map(|value| value.drop_with(alloc)),
+            "LtoMode::Incremental must be refused",
+        );
         assert!(
             bad_qual.message.as_str().contains("LtoMode::Incremental"),
             "{}",
@@ -1510,15 +1543,17 @@ fn datalog_fixpoint_reachable_from_sccs_and_dual_tab_vs_tty_rendering() {
         cycles.free();
 
         // Strict error refusal on unknown BuildSpec field.
-        let bad = crate::eval_pipeline(
-            r#"crates.package("blaze-anchor").build(.{ emit: Precompiled, bogus: true })"#,
-            &catalog,
-            &mut env,
-            &mut host,
-            crate::OutputFormat::Tab,
-        )
-        .map(|value| value.drop_with(alloc))
-        .expect_err("unknown BuildSpec field must be refused");
+        let bad = require_err(
+            crate::eval_pipeline(
+                r#"crates.package("blaze-anchor").build(.{ emit: Precompiled, bogus: true })"#,
+                &catalog,
+                &mut env,
+                &mut host,
+                crate::OutputFormat::Tab,
+            )
+            .map(|value| value.drop_with(alloc)),
+            "unknown BuildSpec field must be refused",
+        );
         assert!(bad.message.as_str().contains("bogus"), "{}", bad.message.as_str());
         bad.free();
 
@@ -1632,7 +1667,7 @@ fn blzrepl_orthogonal_persistence_round_trip_reloads_bindings_closures_and_skips
         let Some(crate::PipelineValue::Closure(cl)) = restored.env.get("compiled_fn") else {
             panic!("expected restored compiled closure");
         };
-        let comp = cl.compiled.as_ref().expect("compiled closure ref preserved");
+        let comp = some(cl.compiled.as_ref(), "compiled closure ref preserved");
         assert_eq!(comp.code_id, [0xAB; 32]);
         assert_eq!(comp.env_bytes.as_slice(), &[0x10, 0x20, 0x30, 0x40]);
         assert_eq!(comp.base_offset, 0x80);
@@ -1677,19 +1712,23 @@ fn session_wire_validates_names_paths_and_round_trips_frames() {
         assert!(crate::validate_session_name("has space").is_err());
 
         let ws = crate::workspace_hash_hex("/Volumes/Projects/blaze");
-        let snap_rel = crate::session_snapshot_rel(&ws, "dev").expect("valid snapshot rel");
-        let sock_rel = crate::session_socket_rel(&ws, "dev").expect("valid socket rel");
+        let snap_rel = ok(crate::session_snapshot_rel(&ws, "dev"), "valid snapshot rel");
+        let sock_rel = ok(crate::session_socket_rel(&ws, "dev"), "valid socket rel");
         assert!(snap_rel.as_str().starts_with("repl/"));
         assert!(snap_rel.as_str().ends_with("-dev.blzrepl"));
         assert!(sock_rel.as_str().ends_with("-dev.sock"));
         snap_rel.free();
         sock_rel.free();
-        crate::session_snapshot_rel(&ws, "../bad")
-            .map(|path| path.free())
-            .expect_err("invalid session path must be refused");
-        crate::session_socket_rel(b"NOTHEX123456", "dev")
-            .map(|path| path.free())
-            .expect_err("invalid session path must be refused");
+        require_err(
+            crate::session_snapshot_rel(&ws, "../bad")
+                .map(|path| path.free()),
+            "invalid session path must be refused",
+        );
+        require_err(
+            crate::session_socket_rel(b"NOTHEX123456", "dev")
+                .map(|path| path.free()),
+            "invalid session path must be refused",
+        );
 
         let req = crate::SessionRequest::Eval {
             code: CompactString::from_str("crates.count()"),
@@ -1719,11 +1758,13 @@ fn session_wire_validates_names_paths_and_round_trips_frames() {
         }
 
         // Unknown trailing field must reject cleanly with zero memory leaks!
-        let bad_req = crate::decode_session_request(
-            br#"{"op":"eval","code":"crates.count()","bogus":1}"#,
-        )
-        .map(|value| value.drop_with(alloc))
-        .expect_err("unknown field in session request must be refused");
+        let bad_req = require_err(
+            crate::decode_session_request(
+                br#"{"op":"eval","code":"crates.count()","bogus":1}"#,
+            )
+            .map(|value| value.drop_with(alloc)),
+            "unknown field in session request must be refused",
+        );
         bad_req.free();
 
         let pong = crate::SessionReply::Pong { turn: 3, bindings: 2, items: 1, idle_secs: 42 };
@@ -1813,8 +1854,8 @@ fn pipeline_store_usage_options_filter_sort_and_dual_rendering() {
         assert_eq!(filtered.bound_name.as_ref().map(|s| s.as_str()), Some("u"));
         let fs = filtered.rendered.as_str();
         assert!(!fs.contains("repl"), "zero-byte row should be filtered out: {fs}");
-        let pos_code = fs.find("CodeRecord").expect("CodeRecord present");
-        let pos_air = fs.find("AIR").expect("AIR present");
+        let pos_code = some(fs.find("CodeRecord"), "CodeRecord present");
+        let pos_air = some(fs.find("AIR"), "AIR present");
         assert!(pos_code < pos_air, "expected bytes descending order: {fs}");
         filtered.free();
 
@@ -1832,27 +1873,31 @@ fn pipeline_store_usage_options_filter_sort_and_dual_rendering() {
         bound_tty.free();
 
         // 4. Strict option validation refuses unknown keys and invalid `by` modes.
-        let bad_key = crate::eval_pipeline(
-            "store.usage(.{ bogus: 1 })",
-            &catalog,
-            &mut env,
-            &mut host,
-            crate::OutputFormat::Tab,
-        )
-        .map(|value| value.drop_with(alloc))
-        .expect_err("unknown option key must fail");
+        let bad_key = require_err(
+            crate::eval_pipeline(
+                "store.usage(.{ bogus: 1 })",
+                &catalog,
+                &mut env,
+                &mut host,
+                crate::OutputFormat::Tab,
+            )
+            .map(|value| value.drop_with(alloc)),
+            "unknown option key must fail",
+        );
         assert!(bad_key.message.as_str().contains("bogus"));
         bad_key.free();
 
-        let bad_by = crate::eval_pipeline(
-            "store.usage(.{ by: .Invalid })",
-            &catalog,
-            &mut env,
-            &mut host,
-            crate::OutputFormat::Tab,
-        )
-        .map(|value| value.drop_with(alloc))
-        .expect_err("invalid by mode must fail");
+        let bad_by = require_err(
+            crate::eval_pipeline(
+                "store.usage(.{ by: .Invalid })",
+                &catalog,
+                &mut env,
+                &mut host,
+                crate::OutputFormat::Tab,
+            )
+            .map(|value| value.drop_with(alloc)),
+            "invalid by mode must fail",
+        );
         assert!(bad_by.message.as_str().contains("by"));
         bad_by.free();
 
@@ -1931,27 +1976,31 @@ fn pipeline_check_certify_and_cfg_matrix_options_default_zero_overhead() {
         both_out.free();
 
         // 5. Invalid `matrix` variant and non-boolean `certify` are strictly refused.
-        let bad_matrix = crate::eval_pipeline(
-            "crates.check(.{ matrix: .Bogus })",
-            &catalog,
-            &mut env,
-            &mut host,
-            crate::OutputFormat::Tab,
-        )
-        .map(|value| value.drop_with(alloc))
-        .expect_err("invalid matrix variant must fail");
+        let bad_matrix = require_err(
+            crate::eval_pipeline(
+                "crates.check(.{ matrix: .Bogus })",
+                &catalog,
+                &mut env,
+                &mut host,
+                crate::OutputFormat::Tab,
+            )
+            .map(|value| value.drop_with(alloc)),
+            "invalid matrix variant must fail",
+        );
         assert!(bad_matrix.message.as_str().contains("matrix"));
         bad_matrix.free();
 
-        let bad_certify = crate::eval_pipeline(
-            "crates.check(.{ certify: \"yes\" })",
-            &catalog,
-            &mut env,
-            &mut host,
-            crate::OutputFormat::Tab,
-        )
-        .map(|value| value.drop_with(alloc))
-        .expect_err("non-bool certify must fail");
+        let bad_certify = require_err(
+            crate::eval_pipeline(
+                "crates.check(.{ certify: \"yes\" })",
+                &catalog,
+                &mut env,
+                &mut host,
+                crate::OutputFormat::Tab,
+            )
+            .map(|value| value.drop_with(alloc)),
+            "non-bool certify must fail",
+        );
         assert!(bad_certify.message.as_str().contains("certify"));
         bad_certify.free();
 
@@ -2014,9 +2063,9 @@ fn pipeline_runs_last_bottlenecks_filter_sort_and_explain() {
             assert!(s.contains(col), "missing bottleneck column `{col}` in: {s}");
         }
         // Lever #1 (`lto`, wall=600ms) must appear before `front` (120ms) and `link` (80ms).
-        let pos_lto = s.find("lto").expect("lto present");
-        let pos_front = s.find("front").expect("front present");
-        let pos_link = s.find("link").expect("link present");
+        let pos_lto = some(s.find("lto"), "lto present");
+        let pos_front = some(s.find("front"), "front present");
+        let pos_link = some(s.find("link"), "link present");
         assert!(pos_lto < pos_front && pos_lto < pos_link, "expected lto as Lever #1: {s}");
         assert!(s.contains("true"), "expected cold_fast_leak=true when hot_opt=0 & cold_fast=240: {s}");
         bn.free();
@@ -2159,15 +2208,17 @@ fn pipeline_runs_kpis_bocpd_changepoints_and_ab_bayes_factor() {
         ab.free();
 
         // 3. Unknown option key on `runs.ab(...)` is strictly refused.
-        let bad_ab = crate::eval_pipeline(
-            "runs.ab(.{ a: \"main\", b: \"HEAD\", cmd: \"true\", bogus: 1 })",
-            &catalog,
-            &mut env,
-            &mut host,
-            crate::OutputFormat::Tab,
-        )
-        .map(|value| value.drop_with(alloc))
-        .expect_err("unknown ab option must fail");
+        let bad_ab = require_err(
+            crate::eval_pipeline(
+                "runs.ab(.{ a: \"main\", b: \"HEAD\", cmd: \"true\", bogus: 1 })",
+                &catalog,
+                &mut env,
+                &mut host,
+                crate::OutputFormat::Tab,
+            )
+            .map(|value| value.drop_with(alloc)),
+            "unknown ab option must fail",
+        );
         assert!(bad_ab.message.as_str().contains("bogus"));
         bad_ab.free();
 
@@ -2192,11 +2243,13 @@ fn pipeline_rejects_reinterpreted_cli_arguments_before_dispatch() {
             (r#"crates.check(.{ targets: ["x,y"] })"#, "target triple"),
             (r#"crates.build(.{ targets: [""] })"#, "target triple"),
         ] {
-            let err = crate::eval_pipeline(
-                source, &catalog, &mut env, &mut host, crate::OutputFormat::Tab,
-            )
-            .map(|out| out.free())
-            .expect_err("invalid arguments reached the host");
+            let err = require_err(
+                crate::eval_pipeline(
+                    source, &catalog, &mut env, &mut host, crate::OutputFormat::Tab,
+                )
+                .map(|out| out.free()),
+                "invalid arguments reached the host",
+            );
             assert!(err.message.as_str().contains(reason), "{err}");
             err.free();
         }
@@ -2227,9 +2280,12 @@ fn pipeline_tab_preserves_scalar_types_and_empty_table_keys() {
         });
         let record = crate::PipelineValue::Record { type_tag: None, fields };
         let text = crate::render_pipeline_value(&record, &catalog, crate::OutputFormat::Tab);
-        let parsed = blaze_tab::read(text.as_str().as_bytes(), blaze_tab::Limits::SHIPPED, alloc)
-            .expect("record must be valid Tab");
-        let list = parsed.get("true").unwrap().as_list().unwrap();
+        let parsed = ok(
+            blaze_tab::read(text.as_str().as_bytes(), blaze_tab::Limits::SHIPPED, alloc),
+            "record must be valid Tab",
+        );
+        let field = some(parsed.get("true"), "true field");
+        let list = some(field.as_list(), "list");
         assert_eq!(list.len(), 5);
         assert_eq!(list[0].as_str(), Some("null"));
         assert_eq!(list[1].as_str(), Some("two words"));
@@ -2247,9 +2303,11 @@ fn pipeline_tab_preserves_scalar_types_and_empty_table_keys() {
             }
             let table = crate::TableValue::new(columns, CompactVec::new());
             let text = table.render_tab_in();
-            let rows = blaze_tab::read(text.as_str().as_bytes(), blaze_tab::Limits::SHIPPED, alloc)
-                .expect("empty table must be valid Tab");
-            assert!(rows.as_list().unwrap().is_empty());
+            let rows = ok(
+                blaze_tab::read(text.as_str().as_bytes(), blaze_tab::Limits::SHIPPED, alloc),
+                "empty table must be valid Tab",
+            );
+            assert!(some(rows.as_list(), "empty table rows").is_empty());
             assert_eq!(text.as_str().starts_with("[["), !keys.is_empty());
             text.free();
             table.free();
@@ -2322,9 +2380,11 @@ fn snapshot_reports_duplicate_json_key_at_its_byte_offset() {
     let alloc = erased.handle();
     with alloc = alloc {
         let catalog = crate::WorkspaceCatalog::empty();
-        let err = crate::decode_session_snapshot_json(r#"{"λ":1,"λ":2}"#, &catalog)
-            .map(|snapshot| snapshot.free())
-            .expect_err("duplicate key");
+        let err = require_err(
+            crate::decode_session_snapshot_json(r#"{"λ":1,"λ":2}"#, &catalog)
+                .map(|snapshot| snapshot.free()),
+            "duplicate key",
+        );
         assert_eq!(
             err.message.as_str(),
             "corrupt `.blzrepl` snapshot: a key the object already has at byte 8",
@@ -2356,9 +2416,11 @@ fn snapshot_refuses_ambiguous_tables_and_partial_crate_sets() {
             );
             json.push_str(value);
             json.push_str("}]}");
-            let err = crate::decode_session_snapshot_json(json.as_str(), &catalog)
-                .map(|snapshot| snapshot.free())
-                .expect_err("ambiguous snapshot");
+            let err = require_err(
+                crate::decode_session_snapshot_json(json.as_str(), &catalog)
+                    .map(|snapshot| snapshot.free()),
+                "ambiguous snapshot",
+            );
             assert!(err.message.as_str().contains(cause), "{}", err.message.as_str());
             err.free();
             json.free();
@@ -2379,32 +2441,36 @@ fn session_json_entry_points_refuse_oversized_valid_input() {
         let (mut json, _) =
             crate::encode_session_snapshot_json(&env, &catalog, ReplEdition::Rust2024, 1);
         let padding = [b' '; 1024];
-        let spaces = core::str::from_utf8(&padding).unwrap();
+        let spaces = ok(core::str::from_utf8(&padding), "UTF-8 padding");
         while json.len() <= crate::MAX_SESSION_FRAME_BYTES {
             json.push_str(spaces);
         }
-        crate::decode_session_snapshot_json(json.as_str(), &catalog)
-            .map(|snapshot| snapshot.free())
-            .expect_err("oversized snapshot")
-            .free();
+        require_err(
+            crate::decode_session_snapshot_json(json.as_str(), &catalog)
+                .map(|snapshot| snapshot.free()),
+            "oversized snapshot",
+        ).free();
         json.truncate(0);
         json.push_str(r#"{"ok":true,"turn":1,"stdout":"","stderr":"","wall_ms":0}"#);
         while json.len() <= crate::MAX_SESSION_FRAME_BYTES {
             json.push_str(spaces);
         }
-        decode_eval_response_json(json.as_str())
-            .map(|response| response.drop_with(alloc))
-            .expect_err("oversized response");
+        require_err(
+            decode_eval_response_json(json.as_str())
+                .map(|response| response.drop_with(alloc)),
+            "oversized response",
+        );
         let req = crate::SessionRequest::Eval {
             code: json,
             reset: false,
             edition: None,
             format: crate::OutputFormat::Tab,
         };
-        crate::encode_session_request(&req)
-            .map(|s| s.free())
-            .expect_err("oversized code")
-            .free();
+        require_err(
+            crate::encode_session_request(&req)
+                .map(|s| s.free()),
+            "oversized code",
+        ).free();
         req.free();
         env.free();
         catalog.free();
@@ -2447,10 +2513,11 @@ fn stale_crate_set_never_dispatches_an_empty_package_list() {
         let mut host = RecordingHost::new();
         env.set("old", crate::PipelineValue::CrateSet(crate::CrateSet::all(&catalog)));
         for src in ["old.check()", "old.build()", "old.test()"] {
-            crate::eval_pipeline(src, &empty, &mut env, &mut host, crate::OutputFormat::Tab)
-                .map(|out| out.free())
-                .expect_err("missing package must stop dispatch")
-                .free();
+            require_err(
+                crate::eval_pipeline(src, &empty, &mut env, &mut host, crate::OutputFormat::Tab)
+                    .map(|out| out.free()),
+                "missing package must stop dispatch",
+            ).free();
         }
         assert_eq!((host.check_calls, host.build_calls, host.test_calls), (0, 0, 0));
         env.set("keep", crate::PipelineValue::Int(7));
@@ -2498,16 +2565,17 @@ fn runs_ab_skips_dead_branches_and_refuses_invalid_observations() {
                 a_wall_ms: if pair_index == 0 { f64::NAN } else { 1.0 },
                 b_wall_ms: 2.0,
             });
-            crate::eval_pipeline(
-                r#"runs.ab(.{ a: "a", b: "b", cmd: "true", pairs: 1 })"#,
-                &catalog,
-                &mut env,
-                &mut host,
-                crate::OutputFormat::Tab,
-            )
-            .map(|out| out.free())
-            .expect_err("invalid observation")
-            .free();
+            require_err(
+                crate::eval_pipeline(
+                    r#"runs.ab(.{ a: "a", b: "b", cmd: "true", pairs: 1 })"#,
+                    &catalog,
+                    &mut env,
+                    &mut host,
+                    crate::OutputFormat::Tab,
+                )
+                .map(|out| out.free()),
+                "invalid observation",
+            ).free();
             let _ = host.ab_obs.pop();
         }
         assert_eq!(host.ab_calls, 2);
@@ -2531,10 +2599,11 @@ fn invalid_metrics_never_become_zero_or_rounded_samples() {
             "[[crate cold_ms]; [app 9007199254740993]]",
         ] {
             let ledger = crate::KpiLedger { repo_tab: Some(CompactString::from_str(text)), local_tab: None };
-            crate::parse_kpis_table(&ledger, None)
-                .map(|table| table.free())
-                .expect_err("invalid KPI ledger")
-                .free();
+            require_err(
+                crate::parse_kpis_table(&ledger, None)
+                    .map(|table| table.free()),
+                "invalid KPI ledger",
+            ).free();
             ledger.free();
         }
         let ledger = crate::KpiLedger {
@@ -2551,7 +2620,7 @@ fn invalid_metrics_never_become_zero_or_rounded_samples() {
             ("inc_ms", 0.03125),
             ("rss_mb", 1.75),
         ] {
-            let col = samples.col_index(name).unwrap();
+            let col = some(samples.col_index(name), name);
             assert!(matches!(&samples.rows[0][col], crate::CellValue::Float(n) if *n == expected));
         }
         samples.free();
@@ -2565,14 +2634,16 @@ fn invalid_metrics_never_become_zero_or_rounded_samples() {
         let mut rows = CompactVec::new();
         rows.push(row);
         let table = crate::TableValue::new(columns, rows);
-        crate::rank_bottlenecks_table(&table)
-            .map(|out| out.free())
-            .expect_err("lossy bottleneck metric")
-            .free();
-        crate::detect_changepoints_table(&table, Some("wall_ms"))
-            .map(|out| out.free())
-            .expect_err("lossy change point metric")
-            .free();
+        require_err(
+            crate::rank_bottlenecks_table(&table)
+                .map(|out| out.free()),
+            "lossy bottleneck metric",
+        ).free();
+        require_err(
+            crate::detect_changepoints_table(&table, Some("wall_ms"))
+                .map(|out| out.free()),
+            "lossy change point metric",
+        ).free();
         table.free();
     }
     counting.assert_empty();
@@ -2587,14 +2658,14 @@ fn rejected_stage_preserves_bindings_and_reset_drops_newest_first() {
         let mut session = ReplSession::new(ReplEdition::Rust2024);
         for src in ["let a = 1;", "let b = 2;", "let a = 3;"] {
             let staged = stage_ok(&session, src);
-            let runtime = staged.rendered.as_ref().unwrap().state_rt_rs.as_str();
+            let runtime = some(staged.rendered.as_ref(), "rendered cell").state_rt_rs.as_str();
             assert!(runtime.contains("if ty != ::core::any::TypeId::of::<T>() || slot.layout_hash != layout_hash"));
             assert_eq!(runtime.matches("check_slot::<T>(").count(), 3);
             session.commit(staged).free();
         }
         let mut oversized = CompactString::new();
         let block = [b' '; 1024];
-        let text = core::str::from_utf8(&block).unwrap();
+        let text = ok(core::str::from_utf8(&block), "UTF-8 padding");
         for _ in 0..64 {
             oversized.push_str(text);
         }
@@ -2639,10 +2710,11 @@ fn malformed_pipeline_input_cannot_dispatch_or_replace_a_binding() {
             "let x = 0 /* nested /* */", "crates.check() /*", "crates.check() \"",
             "crates.check() '", "let x = |a, a| a",
         ] {
-            crate::eval_pipeline(src, &catalog, &mut env, &mut host, crate::OutputFormat::Tab)
-                .map(|out| out.free())
-                .expect_err("malformed input")
-                .free();
+            require_err(
+                crate::eval_pipeline(src, &catalog, &mut env, &mut host, crate::OutputFormat::Tab)
+                    .map(|out| out.free()),
+                "malformed input",
+            ).free();
             assert!(matches!(env.get("x"), Some(crate::PipelineValue::Int(7))));
         }
         assert_eq!(host.check_calls, 0);
@@ -2674,10 +2746,11 @@ fn pipeline_limits_refuse_nested_expressions_and_rebinding_growth() {
         for _ in 0..256 {
             src.push(')');
         }
-        crate::eval_pipeline(src.as_str(), &catalog, &mut env, &mut host, crate::OutputFormat::Tab)
-            .map(|out| out.free())
-            .expect_err("expression depth")
-            .free();
+        require_err(
+            crate::eval_pipeline(src.as_str(), &catalog, &mut env, &mut host, crate::OutputFormat::Tab)
+                .map(|out| out.free()),
+            "expression depth",
+        ).free();
         src.free();
         env.set("x", crate::PipelineValue::Int(1));
         let mut refused = false;
@@ -2698,13 +2771,14 @@ fn pipeline_limits_refuse_nested_expressions_and_rebinding_growth() {
         let block = [0u8; 1024];
         let mut text = CompactString::new();
         for _ in 0..1024 {
-            text.push_str(core::str::from_utf8(&block).unwrap());
+            text.push_str(ok(core::str::from_utf8(&block), "UTF-8 padding"));
         }
         env.set("source", crate::PipelineValue::Text(text));
-        crate::eval_pipeline("let copy = source", &catalog, &mut env, &mut host, crate::OutputFormat::Tab)
-            .map(|out| out.free())
-            .expect_err("oversized persistent JSON")
-            .free();
+        require_err(
+            crate::eval_pipeline("let copy = source", &catalog, &mut env, &mut host, crate::OutputFormat::Tab)
+                .map(|out| out.free()),
+            "oversized persistent JSON",
+        ).free();
         assert!(env.get("copy").is_none());
         env.clear();
         env.set("min_integer", crate::PipelineValue::Int(i64::MIN));
@@ -2714,10 +2788,11 @@ fn pipeline_limits_refuse_nested_expressions_and_rebinding_growth() {
         }
         huge.push_str(".0");
         for input in ["-min_integer", huge.as_str()] {
-            crate::eval_pipeline(input, &catalog, &mut env, &mut host, crate::OutputFormat::Tab)
-                .map(|out| out.free())
-                .expect_err("numeric overflow")
-                .free();
+            require_err(
+                crate::eval_pipeline(input, &catalog, &mut env, &mut host, crate::OutputFormat::Tab)
+                    .map(|out| out.free()),
+                "numeric overflow",
+            ).free();
         }
         huge.free();
         let mut unary = CompactString::new();
@@ -2732,9 +2807,11 @@ fn pipeline_limits_refuse_nested_expressions_and_rebinding_growth() {
         for _ in 0..8192 {
             unary.push_str("!!!!!!!!");
         }
-        let err = crate::eval_pipeline(unary.as_str(), &catalog, &mut env, &mut host, crate::OutputFormat::Tab)
-            .map(|out| out.free())
-            .expect_err("token budget");
+        let err = require_err(
+            crate::eval_pipeline(unary.as_str(), &catalog, &mut env, &mut host, crate::OutputFormat::Tab)
+                .map(|out| out.free()),
+            "token budget",
+        );
         assert!(err.message.as_str().contains("token limit"));
         err.free();
         unary.free();
@@ -2755,10 +2832,11 @@ fn session_frames_reject_prefixes_and_excess_diagnostics() {
         let mut line = CompactVec::from_elem(b' ', crate::MAX_SESSION_FRAME_BYTES - ping.len());
         line.extend_from_slice(ping);
         line.push(b'\r');
-        crate::decode_session_request(line.as_slice())
-            .map(|req| req.free())
-            .expect_err("a lone CR cannot extend the frame budget")
-            .free();
+        require_err(
+            crate::decode_session_request(line.as_slice())
+                .map(|req| req.free()),
+            "a lone CR cannot extend the frame budget",
+        ).free();
         line.push(b'\n');
         crate::decode_session_request(line.as_slice())
             .unwrap_or_else(|err| unexpected(err, "exact cap plus CRLF"))
@@ -2772,10 +2850,11 @@ fn session_frames_reject_prefixes_and_excess_diagnostics() {
             b"{\"op\":\n\"reset\"}",
             b"{\"op\":\"close\"}\n\n",
         ] {
-            crate::decode_session_request(bad)
-                .map(|req| req.free())
-                .expect_err("malformed request must not reach dispatch")
-                .free();
+            require_err(
+                crate::decode_session_request(bad)
+                    .map(|req| req.free()),
+                "malformed request must not reach dispatch",
+            ).free();
         }
         crate::decode_session_request(br#"{"op":"eval","code":"x\r\n\ty"}"#)
             .unwrap_or_else(|err| unexpected(err, "escaped source whitespace"))
@@ -2785,10 +2864,11 @@ fn session_frames_reject_prefixes_and_excess_diagnostics() {
             .unwrap_or_else(|err| unexpected(err, "complete frame"))
             .free();
         for end in 0..frame.len() {
-            crate::decode_session_request(&frame[..end])
-                .map(|req| req.free())
-                .expect_err("incomplete frame")
-                .free();
+            require_err(
+                crate::decode_session_request(&frame[..end])
+                    .map(|req| req.free()),
+                "incomplete frame",
+            ).free();
         }
         let mut reply = CompactString::from_str(r#"{"kind":"eval","response":"#);
         let start = reply.len();
@@ -2800,15 +2880,19 @@ fn session_frames_reject_prefixes_and_excess_diagnostics() {
             reply.push_str(r#"{"severity":"error","message":"x"}"#);
         }
         reply.push_str("]}");
-        let bare_err = decode_eval_response_json(&reply.as_str()[start..])
-            .map(|response| response.drop_with(alloc))
-            .expect_err("too many bare diagnostics");
+        let bare_err = require_err(
+            decode_eval_response_json(&reply.as_str()[start..])
+                .map(|response| response.drop_with(alloc)),
+            "too many bare diagnostics",
+        );
         let reason = blaze_own::format_in!(alloc, "{bare_err}");
         assert!(reason.as_str().contains("too many session diagnostics"));
         reply.push('}');
-        let err = crate::decode_session_reply(reply.as_bytes())
-            .map(|r| r.free())
-            .expect_err("too many diagnostics");
+        let err = require_err(
+            crate::decode_session_reply(reply.as_bytes())
+                .map(|r| r.free()),
+            "too many diagnostics",
+        );
         assert!(err.as_str().contains("too many session diagnostics"));
         err.free();
         reply.free();
@@ -2826,7 +2910,7 @@ fn join_refuses_products_that_amplify_duplicated_text() {
         columns.push(CompactString::from_str("id"));
         columns.push(CompactString::from_str("text"));
         let block = [b'a'; 1024];
-        let text = core::str::from_utf8(&block).unwrap();
+        let text = ok(core::str::from_utf8(&block), "UTF-8 padding");
         let mut rows = CompactVec::new();
         for _ in 0..256 {
             let mut row = CompactVec::new();
