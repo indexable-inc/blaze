@@ -2,7 +2,7 @@
   "crate": "blaze-lock",
   "status": "clean",
   "wave": 6,
-  "last_pr": 4094,
+  "last_pr": 4126,
   "fixed": [
     {
       "pr": 3950,
@@ -49,7 +49,7 @@
       ]
     },
     {
-      "pr": null,
+      "pr": 4126,
       "lane": "H262",
       "severity": "P1",
       "summary": "Preserve rounded deadlines and pointer alignment on Stage-0",
@@ -73,6 +73,7 @@
     "H181 (#4043) added #![forbid(unsafe_code)] to graph.rs and stall.rs, completed a Miri-grade unsafe audit of lib.rs/pool.rs/raw.rs (provenance, zero-offset union, unwind-safe mapping, atomic orderings), replaced the reader-capacity panic with waiting/wakeup, and eliminated #[allow] and waiter wraparound.",
     "H212 (#4064) enforced pre-retry deadline expiration checks in raw.rs/lib.rs, fixed an unwind token leak in graph.rs, cleared cancelled holder attribution and aligned waiter timestamps in lib.rs, and clarified ambiguous convoy-head display in stall.rs.",
     "H232 (#4094) verified ARM64 weak-memory ordering, cross-crate signature parity, and Stage-0 split_at_checked compatibility with no findings or code changes.",
-    "H262 reviewed source only. Stall analysis uses thread lookups and sorts convoy and cycle results by unique keys. Shared map aliases introduce no enumeration here. The crate deny and nested forbid unsafe_code gates remain intact. No compilation or tests ran."
+    "H262 reviewed source only. Stall analysis uses thread lookups and sorts convoy and cycle results by unique keys. Shared map aliases introduce no enumeration here. The crate deny and nested forbid unsafe_code gates remain intact. No compilation or tests ran.",
+    "H292 reviewed source through #4144, including tests in src. #4135 left LockHolder and lock_waited unchanged. Found no API mismatch or remaining requested Stage-0 calls. The unsafe_code gates remain intact. No source edits. No compilation or tests ran."
   ]
 }

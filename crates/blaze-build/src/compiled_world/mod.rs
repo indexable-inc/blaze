@@ -44,6 +44,35 @@ use blaze_ids::extent::{
 };
 use blaze_typeck::ItemKey;
 
+/// Maximal consecutive runs of rows with the same key.
+struct KeyRuns<'a, T, F> {
+    rows: &'a [T],
+    key: F,
+}
+
+impl<'a, T, K: PartialEq, F: FnMut(&T) -> K> Iterator for KeyRuns<'a, T, F> {
+    type Item = &'a [T];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let rows = self.rows;
+        let first = (self.key)(rows.first()?);
+        let mut end = 1;
+        while end < rows.len() && (self.key)(&rows[end]) == first {
+            end += 1;
+        }
+        let (run, rest) = rows.split_at(end);
+        self.rows = rest;
+        Some(run)
+    }
+}
+
+fn key_runs<'a, T, K: PartialEq, F: FnMut(&T) -> K>(
+    rows: &'a [T],
+    key: F,
+) -> KeyRuns<'a, T, F> {
+    KeyRuns { rows, key }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct WorldItemId(pub u32);
 

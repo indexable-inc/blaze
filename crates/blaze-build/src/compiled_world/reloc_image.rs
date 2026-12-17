@@ -472,7 +472,7 @@ impl RelocWorldWriter<'_> {
         }
         let mut groups = 0;
         let mut first = 0usize;
-        for group in ids.chunk_by(|&a, &b| self.impl_key(a) == self.impl_key(b)) {
+        for group in super::key_runs(ids, |&id| self.impl_key(id)) {
             let (tr, head) = self.impl_key(group[0]);
             let at = grow(out, 16)?;
             put(out, at, tr);
@@ -522,7 +522,7 @@ impl RelocWorldWriter<'_> {
         let mut ids = Vec::with_capacity_in(self.impls.len(), *out.allocator());
         ids.extend(0..count);
         ids.sort_unstable_by_key(|&id| (self.impl_key(id), id));
-        let groups = ids.chunk_by(|&a, &b| self.impl_key(a) == self.impl_key(b)).count();
+        let groups = super::key_runs(&ids, |&id| self.impl_key(id)).count();
         let len = self.encoded_len(narrow(groups)?)?;
         out.try_reserve_exact(len).map_err(|_| TooLarge)?;
         out.resize(HEADER_SIZE, 0);

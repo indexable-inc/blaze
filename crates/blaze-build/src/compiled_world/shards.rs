@@ -556,7 +556,7 @@ impl<A: Allocator + Copy> ShardSet<A> {
 
         let mut staged = Vec::new_in(alloc);
         staged.try_reserve_exact(plan.dirty_shards.len()).map_err(|_| ShardError::Overflow)?;
-        for group in edits.chunk_by(|a, b| a.0 == b.0) {
+        for group in super::key_runs(&edits, |edit| edit.0) {
             let id = group[0].0;
             if plan.dirty_shards.get(staged.len()) != Some(&id) {
                 return Err(ShardError::InvalidDelta);

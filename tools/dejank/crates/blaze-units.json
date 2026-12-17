@@ -2,7 +2,7 @@
   "crate": "blaze-units",
   "status": "clean",
   "wave": 6,
-  "last_pr": 4094,
+  "last_pr": 4126,
   "fixed": [
     {
       "pr": 3950,
@@ -50,7 +50,7 @@
       ]
     },
     {
-      "pr": null,
+      "pr": 4126,
       "lane": "H262",
       "severity": "P1",
       "summary": "Preserve exact grid rounding on Stage-0",
@@ -72,6 +72,7 @@
     "H181 (#4043) verified #![forbid(unsafe_code)], eliminated .expect() in exact.rs, and confirmed zero Stage-0 traps, finite-enum wildcards, or unchecked casts.",
     "H212 (#4064) eliminated double rounding above 2^53 in Length/Angle exact integer-quotient accessors with regression coverage.",
     "H232 (#4094) extended single rounding to ratios with either operand above 2^53. The soundness audit verified cross-crate signature parity and found no Stage-0 split_at_checked traps.",
-    "H262 reviewed source only. This crate implements physical quantities. No unordered collection or worker merge feeds conversion results. The unsafe_code forbid remains intact. No compilation or tests ran."
+    "H262 reviewed source only. This crate implements physical quantities. No unordered collection or worker merge feeds conversion results. The unsafe_code forbid remains intact. No compilation or tests ran.",
+    "H292 reviewed source through #4144, including tests in src. The blaze_text Show interface matches. Only documentation mentions blaze_int. Found no API mismatch or remaining requested Stage-0 calls. The unsafe_code gates remain intact. No source edits. No compilation or tests ran."
   ]
 }

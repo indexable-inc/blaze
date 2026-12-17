@@ -2,7 +2,7 @@
   "crate": "blaze-roots",
   "status": "clean",
   "wave": 6,
-  "last_pr": 4094,
+  "last_pr": 4126,
   "fixed": [
     {
       "pr": 3950,
@@ -43,7 +43,7 @@
       ]
     },
     {
-      "pr": null,
+      "pr": 4126,
       "lane": "H262",
       "severity": "P1",
       "summary": "Keep list bounds and mount selection compatible with Stage-0",
@@ -66,6 +66,7 @@
     "H181 (#4043) verified #![forbid(unsafe_code)], made root/observation matches exhaustive, and removed unchecked prefix/byte/index accesses across glob.rs, list.rs, mounts.rs, and path.rs.",
     "H212 (#4064) re-verified RelPath/Mounts path-traversal & NUL/escape guards, Seatbelt one_spelling validation, bounded capacities, #![forbid(unsafe_code)], and zero Stage-0 traps.",
     "H232 (#4094) aligned glob range parsing with blaze-glob for POSIX classes. The soundness audit verified cross-crate signature parity and found no Stage-0 split_at_checked traps.",
-    "H262 reviewed source only. Root listings sort by root, path and sight before hashing. Directory validation rejects unordered names and duplicates. The unsafe_code forbid remains intact. No compilation or tests ran."
+    "H262 reviewed source only. Root listings sort by root, path and sight before hashing. Directory validation rejects unordered names and duplicates. The unsafe_code forbid remains intact. No compilation or tests ran.",
+    "H292 reviewed source through #4144, including tests in src. The blaze_glob calls match their signatures. Found no API mismatch or remaining requested Stage-0 calls. The unsafe_code gates remain intact. No source edits. No compilation or tests ran."
   ]
 }
