@@ -1,8 +1,8 @@
 //! Sparse multiplication over packed Boolean relations and distributive gen/kill transfers.
 #![blaze::sans_io]
 
-use blaze_own::Vec;
-use core::alloc::Allocator;
+use blaze_own::{Alloc, AllocFailure, LinearGuard, cap::Vec};
+use crate::{Bound, guarded};
 
 /// A read-only row-major Boolean matrix. Unused bits in each row's last word are zero.
 #[derive(Clone, Copy)]
@@ -15,27 +15,33 @@ pub struct BitMatrixView<'a> {
 
 impl<'a> BitMatrixView<'a> {
     /// Checks the storage length and that unused bits in every row are zero.
-    pub fn new(rows: usize, cols: usize, data: &'a [u64]) -> Self {
-        assert_eq!(data.len(), bit_matrix_words(rows, cols));
+    pub fn new(rows: usize, cols: usize, data: &'a [u64]) -> Result<Self, Bound> {
+        if data.len() != bit_matrix_words(rows, cols) {
+            return Err(Bound::InvalidFlow { table: "matrix storage length" });
+        }
         let row_words = crate::bits::words_for(cols);
         if cols % 64 != 0 {
             let unused = u64::MAX << (cols % 64);
             for row in data.chunks_exact(row_words) {
-                assert_eq!(row[row_words - 1] & unused, 0);
+                if row[row_words - 1] & unused != 0 {
+                    return Err(Bound::InvalidFlow { table: "matrix padding bits" });
+                }
             }
         }
-        Self { rows, cols, row_words, data }
+        Ok(Self { rows, cols, row_words, data })
     }
 
-    pub fn row(&self, row: usize) -> &'a [u64] {
-        assert!(row < self.rows);
+    pub fn row(&self, row: usize) -> Result<&'a [u64], Bound> {
+        if row >= self.rows {
+            return Err(Bound::InvalidFlow { table: "matrix row" });
+        }
+        Ok(self.valid_row(row))
+    }
+
+    // Internal loops iterate over the dimensions of this validated matrix.
+    fn valid_row(&self, row: usize) -> &'a [u64] {
         let start = row * self.row_words;
         &self.data[start..start + self.row_words]
-    }
-
-    pub fn contains(&self, row: usize, col: usize) -> bool {
-        assert!(col < self.cols);
-        self.row(row)[col / 64] & (1u64 << (col % 64)) != 0
     }
 }
 
@@ -49,9 +55,9 @@ pub struct BitMatrixMut<'a> {
 
 impl<'a> BitMatrixMut<'a> {
     /// Checks the storage length and that unused bits in every row are zero.
-    pub fn new(rows: usize, cols: usize, data: &'a mut [u64]) -> Self {
-        let row_words = BitMatrixView::new(rows, cols, data).row_words;
-        Self { rows, cols, row_words, data }
+    pub fn new(rows: usize, cols: usize, data: &'a mut [u64]) -> Result<Self, Bound> {
+        let row_words = BitMatrixView::new(rows, cols, data)?.row_words;
+        Ok(Self { rows, cols, row_words, data })
     }
 
     pub fn as_view(&self) -> BitMatrixView<'_> {
@@ -63,15 +69,16 @@ impl<'a> BitMatrixMut<'a> {
         }
     }
 
-    fn row_mut(&mut self, row: usize) -> &mut [u64] {
-        assert!(row < self.rows);
-        let start = row * self.row_words;
-        &mut self.data[start..start + self.row_words]
+    pub fn set(&mut self, row: usize, col: usize) -> Result<(), Bound> {
+        if row >= self.rows || col >= self.cols {
+            return Err(Bound::InvalidFlow { table: "matrix bit coordinates" });
+        }
+        self.set_valid(row, col);
+        Ok(())
     }
 
-    pub fn set(&mut self, row: usize, col: usize) {
-        assert!(col < self.cols);
-        self.row_mut(row)[col / 64] |= 1u64 << (col % 64);
+    fn set_valid(&mut self, row: usize, col: usize) {
+        self.data[row * self.row_words + col / 64] |= 1u64 << (col % 64);
     }
 }
 
@@ -82,21 +89,20 @@ pub fn bit_matrix_words(rows: usize, cols: usize) -> usize {
 }
 
 /// Allocates zeroed backing storage without storing an allocator in a matrix view.
-pub fn alloc_bit_matrix<A: Allocator>(rows: usize, cols: usize, alloc: A) -> Vec<u64, A> {
-    zero_words(bit_matrix_words(rows, cols), alloc)
+pub fn alloc_bit_matrix(rows: usize, cols: usize) -> Result<Vec<u64>, Bound> using alloc: Alloc<'_> {
+    scratch_words(bit_matrix_words(rows, cols))
 }
 
-fn checked_words(count: usize) -> usize {
-    assert!(core::alloc::Layout::array::<u64>(count).is_ok(), "matrix exceeds addressable storage");
-    count
+pub(crate) fn scratch_words(count: usize) -> Result<Vec<u64>, Bound> using alloc: Alloc<'_> {
+    Vec::try_from_elem(0, count).map_err(allocation_bound)
 }
 
-pub(crate) fn scratch_words<A: Allocator>(count: usize, alloc: A) -> crate::ScratchVec<u64, A> {
-    crate::ScratchVec::from_elem_in(0, checked_words(count), alloc)
-}
-
-fn zero_words<A: Allocator>(count: usize, alloc: A) -> Vec<u64, A> {
-    Vec::from_elem_in(0, checked_words(count), alloc)
+fn allocation_bound(cause: AllocFailure) -> Bound {
+    let table = match cause {
+        AllocFailure::CapacityOverflow { .. } => "matrix allocation size",
+        AllocFailure::Refused { .. } => "matrix allocation refused",
+    };
+    Bound::InvalidFlow { table }
 }
 
 fn set_columns(row: &[u64], mut visit: impl FnMut(usize)) {
@@ -119,7 +125,7 @@ fn multiply_rows(
     for i in 0..a.rows {
         let out = &mut result[i * row_words..(i + 1) * row_words];
         out.fill(0);
-        set_columns(a.row(i), |k| {
+        set_columns(a.valid_row(i), |k| {
             let source = &rows[k * row_words..(k + 1) * row_words];
             for (dst, src) in out.iter_mut().zip(source) {
                 *dst |= *src;
@@ -129,15 +135,16 @@ fn multiply_rows(
 }
 
 /// Computes Boolean matrix multiplication by visiting only set bits in each left row.
-pub fn spgemm<A: Allocator>(
+pub fn spgemm(
     a: BitMatrixView<'_>,
     b: BitMatrixView<'_>,
-    alloc: A,
-) -> Vec<u64, A> {
-    assert_eq!(a.cols, b.rows);
-    let mut result = alloc_bit_matrix(a.rows, b.cols, alloc);
+) -> Result<Vec<u64>, Bound> using alloc: Alloc<'_> {
+    if a.cols != b.rows {
+        return Err(Bound::InvalidFlow { table: "matrix product dimensions" });
+    }
+    let mut result = alloc_bit_matrix(a.rows, b.cols)?;
     multiply_rows(a, b.data, b.row_words, &mut result);
-    result
+    Ok(result)
 }
 
 #[must_use]
@@ -153,76 +160,80 @@ fn squaring_limit(n: usize) -> usize {
 
 /// Squares the reflexive adjacency relation until stable. Once the exponent reaches
 /// the number of vertices, every reachable pair already has a simple path within it.
-pub fn reflexive_transitive_closure<A: Allocator + Copy>(
+pub fn reflexive_transitive_closure(
     adj: BitMatrixView<'_>,
-    alloc: A,
-) -> (Vec<u64, A>, SquaringStats) {
+) -> Result<(Vec<u64>, SquaringStats), Bound> using alloc: Alloc<'_> {
     let n = adj.rows;
-    assert_eq!(n, adj.cols);
-    let mut matrix = alloc_bit_matrix(n, n, alloc);
+    if n != adj.cols {
+        return Err(Bound::InvalidFlow { table: "square adjacency matrix" });
+    }
+    let mut matrix = guarded(alloc_bit_matrix(n, n)?);
     matrix.copy_from_slice(adj.data);
     {
-        let mut view = BitMatrixMut::new(n, n, &mut matrix);
+        let mut view = BitMatrixMut::new(n, n, &mut matrix)?;
         for row in 0..n {
-            view.set(row, row);
+            view.set_valid(row, row);
         }
     }
 
     let mut squaring_steps = 0;
     for _ in 0..squaring_limit(n) {
-        let view = BitMatrixView::new(n, n, &matrix);
-        let next = spgemm(view, view, alloc);
+        let view = BitMatrixView::new(n, n, &matrix)?;
+        let next = guarded(spgemm(view, view)?);
         squaring_steps += 1;
         if matrix.as_slice() == next.as_slice() {
             break;
         }
         matrix = next;
     }
-    (matrix, SquaringStats { squaring_steps })
+    Ok((LinearGuard::dismiss(matrix), SquaringStats { squaring_steps }))
 }
 
 /// Applies a relation to a flat array of equally sized fact rows, OR-ing reachable rows.
-pub fn apply_closure_to_rows<A: Allocator>(
+pub fn apply_closure_to_rows(
     closure: BitMatrixView<'_>,
     rows: &[u64],
     row_words: usize,
-    alloc: A,
-) -> Vec<u64, A> {
-    assert_eq!(closure.cols.checked_mul(row_words), Some(rows.len()));
-    let mut result = zero_words(closure.rows.saturating_mul(row_words), alloc);
+) -> Result<Vec<u64>, Bound> using alloc: Alloc<'_> {
+    if closure.cols.checked_mul(row_words) != Some(rows.len()) {
+        return Err(Bound::InvalidFlow { table: "closure fact dimensions" });
+    }
+    let mut result = scratch_words(closure.rows.saturating_mul(row_words))?;
     multiply_rows(closure, rows, row_words, &mut result);
-    result
+    Ok(result)
 }
 
 /// Solves `x[b] = gen[b] | (trans[b] & OR(x[s]))` for dependencies `(b, s)`.
 /// Matrices are reused across packed words, bounding scratch to two words per vertex pair.
-pub fn solve_gen_kill_squaring<A: Allocator + Copy>(
+pub fn solve_gen_kill_squaring(
     n: usize,
     edges: &[(usize, usize)],
     gen_words: &[u64],
     trans_words: &[u64],
     fact_words: usize,
-    alloc: A,
-) -> (Vec<u64, A>, SquaringStats) {
-    assert_eq!(n.checked_mul(fact_words), Some(gen_words.len()));
-    assert_eq!(trans_words.len(), gen_words.len());
-    let mut facts = Vec::with_capacity_in(gen_words.len(), alloc);
-    facts.extend_from_slice(gen_words);
+) -> Result<(Vec<u64>, SquaringStats), Bound> using alloc: Alloc<'_> {
+    if n.checked_mul(fact_words) != Some(gen_words.len()) || trans_words.len() != gen_words.len() {
+        return Err(Bound::InvalidFlow { table: "gen/kill matrix dimensions" });
+    }
+    if edges.iter().any(|&(b, s)| b >= n || s >= n) {
+        return Err(Bound::InvalidFlow { table: "gen/kill edge endpoint" });
+    }
+    let mut facts = guarded(Vec::try_from_slice(gen_words).map_err(allocation_bound)?);
     let limit = squaring_limit(n);
     let mut squaring_steps = 0;
     if limit == 0 || !gen_words.iter().any(|&word| word != 0) {
-        return (facts, SquaringStats { squaring_steps });
+        return Ok((LinearGuard::dismiss(facts), SquaringStats { squaring_steps }));
     }
 
     let pairs = n.saturating_mul(n);
-    let mut transfers = scratch_words(pairs, alloc);
-    let mut next_transfers = scratch_words(pairs, alloc);
-    let mut active_data = scratch_words(bit_matrix_words(n, n), alloc);
-    let mut next_active_data = scratch_words(bit_matrix_words(n, n), alloc);
-    let mut active = BitMatrixMut::new(n, n, &mut active_data);
-    let mut next_active = BitMatrixMut::new(n, n, &mut next_active_data);
-    let mut generated = scratch_words(n, alloc);
-    let mut next_generated = scratch_words(n, alloc);
+    let mut transfers = guarded(scratch_words(pairs)?);
+    let mut next_transfers = guarded(scratch_words(pairs)?);
+    let mut active_data = guarded(scratch_words(bit_matrix_words(n, n))?);
+    let mut next_active_data = guarded(scratch_words(bit_matrix_words(n, n))?);
+    let mut active = BitMatrixMut::new(n, n, &mut active_data)?;
+    let mut next_active = BitMatrixMut::new(n, n, &mut next_active_data)?;
+    let mut generated = guarded(scratch_words(n)?);
+    let mut next_generated = guarded(scratch_words(n)?);
     for word in 0..fact_words {
         for b in 0..n {
             generated[b] = gen_words[b * fact_words + word];
@@ -234,14 +245,13 @@ pub fn solve_gen_kill_squaring<A: Allocator + Copy>(
         active.data.fill(0);
         for b in 0..n {
             transfers[b * n + b] = u64::MAX;
-            active.set(b, b);
+            active.set_valid(b, b);
         }
         for &(b, s) in edges {
-            assert!(b < n && s < n);
             let mask = trans_words[b * fact_words + word];
             if mask != 0 {
                 transfers[b * n + s] |= mask;
-                active.set(b, s);
+                active.set_valid(b, s);
             }
         }
 
@@ -252,7 +262,7 @@ pub fn solve_gen_kill_squaring<A: Allocator + Copy>(
         for step in 1..=limit {
             for b in 0..n {
                 let mut bits = 0;
-                set_columns(active.as_view().row(b), |s| {
+                set_columns(active.as_view().valid_row(b), |s| {
                     bits |= transfers[b * n + s] & generated[s];
                 });
                 next_generated[b] = bits;
@@ -269,13 +279,13 @@ pub fn solve_gen_kill_squaring<A: Allocator + Copy>(
             next_active.data.fill(0);
             for b in 0..n {
                 let dest = &mut next_transfers[b * n..(b + 1) * n];
-                set_columns(active.as_view().row(b), |k| {
+                set_columns(active.as_view().valid_row(b), |k| {
                     let left = transfers[b * n + k];
-                    set_columns(active.as_view().row(k), |s| {
+                    set_columns(active.as_view().valid_row(k), |s| {
                         let contribution = left & transfers[k * n + s];
                         if contribution != 0 {
                             dest[s] |= contribution;
-                            next_active.set(b, s);
+                            next_active.set_valid(b, s);
                         }
                     });
                 });
@@ -287,7 +297,7 @@ pub fn solve_gen_kill_squaring<A: Allocator + Copy>(
             facts[b * fact_words + word] = generated[b];
         }
     }
-    (facts, SquaringStats { squaring_steps })
+    Ok((LinearGuard::dismiss(facts), SquaringStats { squaring_steps }))
 }
 
 #[cfg(test)]
@@ -346,14 +356,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn invalid_matrices_are_refused_before_solving() {
+        assert!(BitMatrixView::new(1, 1, &[]).is_err());
+        assert!(BitMatrixView::new(1, 1, &[2]).is_err());
+        let mut data = [0];
+        let mut matrix = BitMatrixMut::new(1, 1, &mut data).expect("one bit");
+        assert!(matrix.set(0, 1).is_err());
+        assert!(matrix.as_view().row(1).is_err());
+        with alloc = test_alloc() {
+            assert!(alloc_bit_matrix(usize::MAX, 64).map(|words| guarded(words)).is_err());
+            assert!(solve_gen_kill_squaring(1, &[(0, 1)], &[0], &[0], 1)
+                .map(|(words, _)| guarded(words)).is_err());
+        }
+    }
+
     fn check_reachability(n: usize, edges: &[(usize, usize)]) {
         let alloc = test_alloc();
-        let mut adj_data = alloc_bit_matrix(n, n, alloc);
-        let mut adj = BitMatrixMut::new(n, n, &mut adj_data);
+        let mut adj_data = with alloc = alloc { guarded(alloc_bit_matrix(n, n).expect("bounded test graph")) };
+        let mut adj = BitMatrixMut::new(n, n, &mut adj_data).expect("zeroed adjacency");
         for &(b, s) in edges {
-            adj.set(b, s);
+            adj.set(b, s).expect("valid graph edge");
         }
-        let (closure, stats) = reflexive_transitive_closure(adj.as_view(), alloc);
+        let (closure, stats) = with alloc = alloc { reflexive_transitive_closure(adj.as_view()) }.expect("valid test graph");
+        let closure = with alloc = alloc { guarded(closure) };
         assert!(stats.squaring_steps <= squaring_limit(n));
 
         let words = crate::bits::words_for(n);
@@ -362,9 +388,11 @@ mod tests {
             seeds[b * words + b / 64] = 1u64 << (b % 64);
         }
         let (expected, _) = worklist(n, edges, &seeds, &vec![u64::MAX; seeds.len()], words);
-        let actual = apply_closure_to_rows(
-            BitMatrixView::new(n, n, &closure), &seeds, words, alloc,
-        );
+        let actual = with alloc = alloc {
+            guarded(apply_closure_to_rows(
+                BitMatrixView::new(n, n, &closure).expect("square closure"), &seeds, words,
+            ).expect("one seed row per vertex"))
+        };
         assert_eq!(actual.as_slice(), expected.as_slice());
     }
 
@@ -374,7 +402,9 @@ mod tests {
         seeds[n - 1] = 1;
         let trans = vec![u64::MAX; n];
         let (expected, rounds) = worklist(n, edges, &seeds, &trans, 1);
-        let (actual, stats) = solve_gen_kill_squaring(n, edges, &seeds, &trans, 1, test_alloc());
+        let alloc = test_alloc();
+        let (actual, stats) = with alloc = alloc { solve_gen_kill_squaring(n, edges, &seeds, &trans, 1) }.expect("valid test graph");
+        let actual = with alloc = alloc { guarded(actual) };
         let steps = stats.squaring_steps;
         assert_eq!(actual.as_slice(), expected.as_slice());
         assert_eq!((rounds, steps), (n, expected_steps), "{n} nodes: worklist {rounds}, squaring {steps}");
@@ -398,7 +428,9 @@ mod tests {
     fn check_transfer(n: usize, edges: &[(usize, usize)], seeds: &[u64], trans: &[u64]) {
         let words = seeds.len() / n;
         let (expected, _) = worklist(n, edges, seeds, trans, words);
-        let (result, stats) = solve_gen_kill_squaring(n, edges, seeds, trans, words, test_alloc());
+        let alloc = test_alloc();
+        let (result, stats) = with alloc = alloc { solve_gen_kill_squaring(n, edges, seeds, trans, words) }.expect("valid test graph");
+        let result = with alloc = alloc { guarded(result) };
         assert_eq!(result.as_slice(), expected.as_slice());
         assert!(stats.squaring_steps <= squaring_limit(n));
     }

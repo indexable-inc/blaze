@@ -153,6 +153,10 @@ blaze_format::record! {
     }
 }
 
+type LangRootOffsets = crate::RecordOffsets<
+    LangRoot, { blaze_format::declared::Reflected::<LangRoot>::COUNT },
+>;
+
 /// The schema of a `LangItems` buffer.
 pub const LANG_SCHEMA: SchemaHash =
     schema_of(&[Part::Str("LangItems"), Part::U64(2), Part::Schema(LangRoot::SCHEMA)]);
@@ -206,9 +210,9 @@ fn build_lang_items_record<'a, 't>(
     let at = out.next::<LangRoot>();
     let root = LangRoot {
         krate: krate.0,
-        entries: Slice::between_as(field_at(at, record_offset!(LangRoot, entries)), entries_at, rows.len())
+        entries: Slice::between_as(field_at(at, const { LangRootOffsets::field("entries") }), entries_at, rows.len())
             .map_err(|_| LangItemsError::TooLarge { bytes: total })?,
-        names: Slice::between_as(field_at(at, record_offset!(LangRoot, names)), names_at, names.len())
+        names: Slice::between_as(field_at(at, const { LangRootOffsets::field("names") }), names_at, names.len())
             .map_err(|_| LangItemsError::TooLarge { bytes: total })?,
     };
     let written = out.push(&root);

@@ -52,23 +52,16 @@
 #[cfg(not(test))]
 extern crate std;
 
-// Compute each record offset at compile time, including on Stage-0. Project
-// the actual field so layout changes cannot leave a numeric offset behind.
-macro_rules! record_offset {
-    ($record:ty, $field:ident) => {{
-        const OFFSET: usize = {
-            let slot = core::mem::MaybeUninit::<$record>::uninit();
-            let base = slot.as_ptr();
-            // SAFETY: the raw projection neither reads nor borrows the uninitialized
-            // field. Both byte pointers are in the same slot and the field is at
-            // or after its base, so the distance is nonnegative and fits isize.
-            let bytes = unsafe {
-                core::ptr::addr_of!((*base).$field).cast::<u8>().offset_from(base.cast::<u8>())
-            };
-            usize::from_ne_bytes(bytes.to_ne_bytes())
-        };
-        OFFSET
-    }};
+// Use the same layout metadata as blaze_format::record! and field!. Call
+// inside an inline const so a missing field is a compile-time error.
+struct RecordOffsets<R, const N: usize>(core::marker::PhantomData<R>);
+
+impl<R: 'static, const N: usize> RecordOffsets<R, N> {
+    const fn field(name: &str) -> usize {
+        let offset = blaze_format::declared::Reflected::<R>::offset::<N>(name);
+        assert!(offset != usize::MAX, "missing record field");
+        offset
+    }
 }
 
 mod column;

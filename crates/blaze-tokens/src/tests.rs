@@ -238,10 +238,15 @@ fn every_column_round_trips() {
     assert_eq!(t.node(ctxs[1]).unwrap().mark.site, site(false));
     assert_eq!(t.nodes().count(), 2);
     assert_eq!(t.groups().collect::<List<_>>(), GROUPS);
-    assert_eq!(t.words(t.all()).len(), 75);
+    assert_eq!(t.words(t.all()).unwrap().len(), 75);
     assert!(t.parser_tokens().is_some());
 
-    let view = t.slice(TokenRange::new(2, 70));
+    let view = t.slice(TokenRange::new(2, 70)).unwrap();
+    for bad in [TokenRange { start: 2, end: 1 }, TokenRange::new(0, 69)] {
+        assert_eq!(view.slice(bad).unwrap_err(), bad);
+        assert_eq!(view.words(bad), Err(bad));
+    }
+    assert!(view.slice(TokenRange::new(68, 68)).unwrap().is_empty());
     assert_eq!(view.offset(), 2);
     assert_eq!(view.len(), 68);
     let mut debug = Text::new();
@@ -261,7 +266,7 @@ fn every_column_round_trips() {
         "the groups inside the view, as its own ranges"
     );
     assert!(view.parser_tokens().is_none(), "a view ending before its record has no pad");
-    assert!(t.slice(TokenRange::new(70, 75)).parser_tokens().is_some());
+    assert!(t.slice(TokenRange::new(70, 75)).unwrap().parser_tokens().is_some());
     assert_eq!(t.digest(TokenRange::new(2, 70)), view.digest(view.all()));
 }
 
@@ -338,7 +343,7 @@ fn all_extension_masks_survive_both_parser_views() {
         source.push_ident(SyntaxKind::IDENT, ED);
         source.mark_extensions(usize::from(bits), parser::Extensions::from_bits(bits).unwrap());
     }
-    let words = source.into_words();
+    let words = source.words();
     let mut builder = TokensBuilder::new();
     for &word in &words[..128] {
         builder.push(arena, NewToken {
@@ -346,13 +351,13 @@ fn all_extension_masks_survive_both_parser_views() {
         }).unwrap();
     }
     let tokens = Tokens::open(builder.finish(arena).unwrap()).unwrap();
-    assert_eq!(tokens.words(tokens.all()), &words[..128]);
+    assert_eq!(tokens.words(tokens.all()).unwrap(), &words[..128]);
     assert_eq!(tokens.parser_tokens().unwrap().marked(), parser::Extensions::ALL_BLAZE);
     let mut copied = parser::Input::with_capacity(1);
     for bits in 0..=127u8 {
         let i = u32::from(bits);
         copied.clear();
-        tokens.slice(TokenRange::new(i, i + 1)).copy_words_into(&mut copied);
+        tokens.slice(TokenRange::new(i, i + 1)).unwrap().copy_words_into(&mut copied).unwrap();
         assert_eq!(copied.tokens().marked().bits(), bits);
     }
 }
@@ -536,7 +541,7 @@ fn pipe_spacing_survives_token_storage() {
                 .unwrap();
         }
         let tokens = Tokens::open(builder.finish(arena).unwrap()).unwrap();
-        assert_eq!(tokens.words(tokens.all()), &[pipe, gt]);
+        assert_eq!(tokens.words(tokens.all()).unwrap(), &[pipe, gt]);
         let mut text = Text::new();
         tokens.shown(tokens.all(), &mut text).unwrap();
         assert_eq!(text, expected);
@@ -574,7 +579,7 @@ fn an_integer_and_a_dot_stay_two_tokens() {
         let bytes = b.finish(arena).unwrap();
         let t = Tokens::open(&bytes).unwrap();
         let kinds: List<SyntaxKind> =
-            t.words(t.all()).iter().map(|&word| parser::word_kind(word)).collect();
+            t.words(t.all()).unwrap().iter().map(|&word| parser::word_kind(word)).collect();
         assert_eq!(
             kinds,
             [

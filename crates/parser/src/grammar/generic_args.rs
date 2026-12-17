@@ -66,7 +66,10 @@ fn generic_arg_here<S: Sink>(p: &mut Parser<'_, S>) -> bool {
         type_arg(p);
     } else if matches!(kind, T!['{'] | T![true] | T![false] | T![-]) || kind.is_literal() {
         const_arg(p);
-    } else if kind == IDENT && !p.current_edition().at_least_2018() && types::is_dyn_weak(p) {
+    } else if kind == IDENT
+        && (types::fn_ptr_modifier(p).is_some()
+            || (!p.current_edition().at_least_2018() && types::is_dyn_weak(p)))
+    {
         // test edition_2015_dyn_prefix_inside_generic_arg 2015
         // type A = Foo<dyn T>;
         p.with_generic_closer(true, type_arg);

@@ -83,30 +83,30 @@ const _: () = assert!(
     "the syntax extensions fit in a word's 7 bits"
 );
 
-/// The extensions a word is marked with. Panics on a bit that is no extension's: a word is
-/// made here, from an [`Extensions`].
+/// The extensions a word is marked with, if all its bits are known.
 #[inline]
-fn extensions_of(word: u32) -> Extensions {
+fn extensions_of(word: u32) -> Option<Extensions> {
     let bits = ((word >> EXTENSIONS_SHIFT) & EXTENSIONS_MASK).to_le_bytes()[0];
-    match Extensions::from_bits(bits) {
-        Some(extensions) => extensions,
-        None => panic!("a parser word is marked with syntax extensions {bits:#b} that are none"),
-    }
+    Extensions::from_bits(bits)
 }
 
 /// Validate the fields of every word while collecting extension marks in one pass.
 #[inline]
 #[blaze::max_complexity(O(N))]
-fn validate_and_or(words: &[u32]) -> u32 {
+fn validate_words(words: &[u32]) -> Result<Extensions, WordRefused> {
     let (kinds, editions, all) = words.iter().fold(
         (true, true, 0u32),
         |(kinds, editions, all), &word| {
             (kinds & has_valid_kinds(word), editions & has_valid_edition(word), all | word)
         },
     );
-    assert!(kinds, "a parser word holds a kind that is no SyntaxKind");
-    assert!(editions, "a parser word holds an invalid edition");
-    all
+    if !kinds {
+        return Err(WordRefused::Kind);
+    }
+    if !editions {
+        return Err(WordRefused::Edition);
+    }
+    extensions_of(all).ok_or(WordRefused::Extensions)
 }
 
 /// The word of a token of `kind` and `contextual_kind` in `edition`, neither joint nor a
@@ -132,9 +132,15 @@ pub enum WordRefused {
     Kind,
     /// Its edition field holds no `Edition`.
     Edition,
-    /// It is marked with syntax extensions ([`Input::mark_extensions`]): a reader that parses
-    /// Rust's grammar alone does not take it.
+    /// The extension bits are unknown or the reader accepts only unmarked words.
     Extensions,
+}
+
+/// A token mark would land outside the input, including in its EOF padding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissingToken {
+    Previous,
+    At { index: usize, len: usize },
 }
 
 /// What `word` says of its token alone: the word [`word`] makes of its kind, contextual kind
@@ -191,12 +197,10 @@ impl Input {
         Self { words, marked: Extensions::NONE }
     }
 
-    /// The input's words, as [`Tokens::new`] reads them, copied out: the buffer goes back to
-    /// the thread's shelf.
+    /// Borrow the input's words including the padding required by [`Tokens::new`].
     #[inline]
-    pub fn into_words(self) -> Vec<u32> {
-        // alloc: the words a token tree keeps (`tree_words`), exactly as long as they are.
-        self.words.to_vec()
+    pub fn words(&self) -> &[u32] {
+        &self.words
     }
 
     /// Empties the input, keeping its buffer for the next one.
@@ -213,65 +217,55 @@ impl Input {
         self.words.reserve(additional);
     }
 
-    /// Appends tokens by their words, as a [`Tokens`] holds them: a token tree's view that ends
-    /// before its tree does, so is not followed by the pad. Panics when a word has a kind field
-    /// that is no `SyntaxKind` or an invalid edition, as [`Tokens::new`] does.
+    /// Appends unpadded words from a token tree view. An invalid word leaves the input intact.
     #[inline]
-    pub fn extend_from_words(&mut self, words: &[u32]) {
-        let all = validate_and_or(words);
-        self.marked = self.marked.with(extensions_of(all));
+    pub fn extend_from_words(&mut self, words: &[u32]) -> Result<(), WordRefused> {
+        self.marked = self.marked.with(validate_words(words)?);
         let len = self.len();
         self.words.truncate(len);
         self.words.extend_from_slice(words);
         self.words.extend([EOF_WORD; PAD]);
+        Ok(())
     }
 
-    /// Appends a token's word: it takes the place of the first pad word, and a pad word goes
-    /// on the end.
+    /// Replace the first pad word and restore the padding. With no gap, mark the
+    /// preceding token (if any) as joint to this one.
     #[inline]
-    pub(crate) fn push_word(&mut self, word: u32) {
+    pub(crate) fn push_word(&mut self, word: u32, joins_previous: bool) {
         let at = self.len();
+        if joins_previous {
+            if let Some(previous) = self.words[..at].last_mut() {
+                *previous |= JOINT;
+            }
+        }
         self.words[at] = word;
         self.words.push(EOF_WORD);
     }
 
     #[inline]
     pub fn push(&mut self, kind: SyntaxKind, edition: Edition) {
-        self.push_word(word(kind, SyntaxKind::EOF, edition));
+        self.push_word(word(kind, SyntaxKind::EOF, edition), false);
     }
     #[inline]
     pub fn push_ident(&mut self, contextual_kind: SyntaxKind, edition: Edition) {
-        self.push_word(word(SyntaxKind::IDENT, contextual_kind, edition));
+        self.push_word(word(SyntaxKind::IDENT, contextual_kind, edition), false);
     }
-    /// Sets jointness for the last token we've pushed.
-    ///
-    /// This is a separate API rather than an argument to the `push` to make it
-    /// convenient both for textual and mbe tokens. With text, you know whether
-    /// the *previous* token was joint, with mbe, you know whether the *current*
-    /// one is joint. This API allows for styles of usage:
-    ///
-    /// ```ignore
-    /// // In text:
-    /// tokens.was_joint(prev_joint);
-    /// tokens.push(curr);
-    ///
-    /// // In MBE:
-    /// token.push(curr);
-    /// tokens.push(curr_joint)
-    /// ```
+    /// Mark the last pushed token as joint. The lexer learns this from the next token,
+    /// while a macro expansion can set it as soon as the token is pushed.
     #[inline]
-    pub fn was_joint(&mut self) {
-        let last = self.len().checked_sub(1).expect("`was_joint` after a token");
-        self.words[last] |= JOINT;
+    pub fn was_joint(&mut self) -> Result<(), MissingToken> {
+        let len = self.len();
+        *self.words[..len].last_mut().ok_or(MissingToken::Previous)? |= JOINT;
+        Ok(())
     }
     /// Marks token `n` as the first of a fragment that a macro transcribed (an `$e:expr`): as
     /// to rustc, the fragment is one operand, which nothing before it takes as its operator,
     /// call or index.
     #[inline]
-    pub fn mark_fragment_start(&mut self, n: usize) {
+    pub fn mark_fragment_start(&mut self, n: usize) -> Result<(), MissingToken> {
         let len = self.len();
-        assert!(n < len, "fragment start {n} of {len} tokens");
-        self.words[n] |= FRAGMENT;
+        *self.words[..len].get_mut(n).ok_or(MissingToken::At { index: n, len })? |= FRAGMENT;
+        Ok(())
     }
     /// Marks every token from `from` on as parsed under `extensions` too: the tokens just
     /// pushed for a token of a crate that turned them on (`#![blaze::uniq]`,
@@ -372,8 +366,13 @@ impl<'t> Tokens<'t> {
             "the parser's words end in 4 EOF words"
         );
         // The 4 pad words above are already verified equal to `EOF_WORD` (valid kinds, 0 extensions).
-        let all = validate_and_or(&words[..tokens]);
-        let (extensions, marked) = (Extensions::NONE, extensions_of(all));
+        let extensions = Extensions::NONE;
+        let marked = match validate_words(&words[..tokens]) {
+            Ok(marked) => marked,
+            Err(WordRefused::Kind) => panic!("a parser word holds a kind that is no SyntaxKind"),
+            Err(WordRefused::Edition) => panic!("a parser word holds an invalid edition"),
+            Err(WordRefused::Extensions) => panic!("a parser word holds unknown syntax extensions"),
+        };
         let verification = VerificationEnabled::Disabled;
         Tokens { words, fragments, first_fragment: true, extensions, marked, verification }
     }
@@ -409,7 +408,10 @@ impl<'t> Tokens<'t> {
     pub(crate) fn extensions_at(self, idx: usize) -> Extensions {
         match self.marked.is_none() {
             true => self.extensions,
-            false => self.extensions.with(extensions_of(self.words[idx])),
+            false => match extensions_of(self.words[idx]) {
+                Some(marked) => self.extensions.with(marked),
+                None => panic!("a validated token has unknown syntax extensions"),
+            },
         }
     }
 
@@ -514,6 +516,15 @@ impl Input {
 mod tests {
     use super::*;
 
+    #[test]
+    fn marks_cannot_modify_the_pad() {
+        let mut input = Input::with_capacity(1);
+        assert_eq!(input.was_joint(), Err(MissingToken::Previous));
+        input.push(SyntaxKind::IDENT, Edition::CURRENT);
+        assert_eq!(input.mark_fragment_start(1), Err(MissingToken::At { index: 1, len: 1 }));
+        assert_eq!(&input.words()[1..], &[EOF_WORD; PAD]);
+    }
+
     /// Every field reads back what was written, for every kind, edition and flag, and no
     /// field disturbs another.
     #[test]
@@ -533,11 +544,11 @@ mod tests {
                 }
                 let joint = raw % 2 == 0;
                 if joint {
-                    input.was_joint();
+                    assert_eq!(input.was_joint(), Ok(()));
                 }
                 let fragment = raw % 5 == 0;
                 if fragment {
-                    input.mark_fragment_start(i);
+                    assert_eq!(input.mark_fragment_start(i), Ok(()));
                 }
                 expected.push(match ident {
                     true => (SyntaxKind::IDENT, contextual, edition, joint, fragment),
@@ -576,7 +587,7 @@ mod tests {
         input.push(SyntaxKind::AMP, Edition::Edition2021);
         let from = input.len();
         input.push_ident(SyntaxKind::UNIQ_KW, Edition::Edition2021);
-        input.was_joint();
+        assert_eq!(input.was_joint(), Ok(()));
         input.mark_extensions(from, Extensions::UNIQ);
         input.mark_extensions(input.len(), Extensions::ERROR_UNIONS);
         input.push(SyntaxKind::PIPE, Edition::Edition2015);
@@ -596,7 +607,7 @@ mod tests {
         let borrowed = Tokens::new(&words, true);
         assert_eq!((borrowed.marked(), at(borrowed)), (tokens.marked(), at(tokens)));
         let mut copy = Input::with_capacity(0);
-        copy.extend_from_words(&words[1..2]);
+        assert_eq!(copy.extend_from_words(&words[1..2]), Ok(()));
         assert_eq!(copy.tokens().extensions_at(0), Extensions::UNIQ);
         copy.clear();
         assert_eq!(copy.tokens().marked(), Extensions::NONE);
@@ -647,11 +658,11 @@ mod tests {
                         word(SyntaxKind::from(raw), SyntaxKind::EOF, edition)
                     };
                     if (i + round) % 3 == 0 {
-                        input.was_joint();
+                        assert_eq!(input.was_joint(), Ok(()));
                         w |= JOINT;
                     }
                     if (i + len) % 7 == 0 {
-                        input.mark_fragment_start(i);
+                        assert_eq!(input.mark_fragment_start(i), Ok(()));
                         w |= FRAGMENT;
                     }
                     unpadded.push(w);
@@ -706,12 +717,11 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "a parser word holds an invalid edition")]
     fn copied_words_refuse_invalid_editions() {
         let invalid = word(SyntaxKind::IDENT, SyntaxKind::IDENT, Edition::CURRENT)
             | (EDITION_MASK << EDITION_SHIFT);
         assert_eq!(token_word(invalid), Err(WordRefused::Edition));
-        Input::with_capacity(0).extend_from_words(&[invalid]);
+        assert_eq!(Input::with_capacity(0).extend_from_words(&[invalid]), Err(WordRefused::Edition));
     }
 
     #[test]
@@ -758,17 +768,17 @@ mod tests {
             let raw = (i % (SyntaxKind::__LAST as usize + 1)) as u16;
             source.push(SyntaxKind::from(raw), Edition::CURRENT);
             if i % 3 == 0 {
-                source.was_joint();
+                assert_eq!(source.was_joint(), Ok(()));
             }
             if i % 5 == 0 {
-                source.mark_fragment_start(i);
+                assert_eq!(source.mark_fragment_start(i), Ok(()));
             }
         }
         let words = source.tokens().words;
         let mut copy = Input::with_capacity(0);
         for (start, end) in [(0, 0), (0, 50), (7, 19), (20, 21), (49, 50)] {
             copy.clear();
-            copy.extend_from_words(&words[start..end]);
+            assert_eq!(copy.extend_from_words(&words[start..end]), Ok(()));
             assert_eq!(copy.len(), end - start);
             for i in 0..end - start {
                 assert_eq!(copy.token(i), source.token(start + i), "token {i} of {start}..{end}");
@@ -780,14 +790,17 @@ mod tests {
         }
         blaze_alloc_count::assert_at_most(0, "copying a view's words into a reused input", || {
             copy.clear();
-            copy.extend_from_words(&words[..50]);
+            assert_eq!(copy.extend_from_words(&words[..50]), Ok(()));
         });
     }
 
     #[test]
-    #[should_panic(expected = "a parser word holds a kind that is no SyntaxKind")]
     fn copied_words_of_no_kind_are_refused() {
-        Input::with_capacity(0).extend_from_words(&[KIND_MASK]);
+        let mut input = Input::with_capacity(1);
+        input.push(SyntaxKind::IDENT, Edition::CURRENT);
+        let before = input.words().to_vec();
+        assert_eq!(input.extend_from_words(&[before[0], KIND_MASK]), Err(WordRefused::Kind));
+        assert_eq!(input.words(), before.as_slice());
     }
 
     /// `without_first_fragment` drops a fragment start on token 0 and on no other.
@@ -796,7 +809,7 @@ mod tests {
         let mut input = Input::with_capacity(0);
         for i in 0..3 {
             input.push(SyntaxKind::IDENT, Edition::CURRENT);
-            input.mark_fragment_start(i);
+            assert_eq!(input.mark_fragment_start(i), Ok(()));
         }
         let tokens = input.tokens();
         let without = tokens.without_first_fragment();

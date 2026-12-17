@@ -14,7 +14,7 @@ use bstd::{
 };
 use test_utils::expect_file;
 use parser::Edition;
-use crate::util::format_to_acc;
+use core::fmt::Write as _;
 use test_utils::{bench, bench_fixture, project_root};
 
 mod uniq;
@@ -260,7 +260,8 @@ fn self_hosting_parsing() {
 
     if !errors.is_empty() {
         let errors = errors.into_iter().fold(String::new(), |mut acc, (path, err)| {
-            format_to_acc!(acc, "{}: {:?}\n", path.display(), err[0])
+            writeln!(acc, "{}: {:?}", path.display(), err[0]).expect("writing to a String");
+            acc
         });
         panic!("Parsing errors:\n{errors}\n");
     }
@@ -643,7 +644,7 @@ fn direct_flat_tree_sink_matches_output_builder_bit_for_bit() {
             true => parser::TopEntryPoint::SourceFile.parse_outline(&input),
             false => parser::TopEntryPoint::SourceFile.parse(&input),
         };
-        let range = TextRange::up_to(TextSize::of(&**text));
+        let range = TextRange::up_to(TextSize::of(&**text).unwrap());
         let mut builder = SyntaxTreeBuilder::sourced_range(text.clone(), range);
         lexed.intersperse_trivia_outline(&output, &mut |step| match step {
             OutlineStrStep::Step(StrStep::Token { kind, text }) => builder.token(kind, text),
@@ -652,7 +653,7 @@ fn direct_flat_tree_sink_matches_output_builder_bit_for_bit() {
             OutlineStrStep::Step(StrStep::Error { msg, pos }) => {
                 builder.error(msg.to_owned(), TextSize::try_from(pos).unwrap())
             }
-            OutlineStrStep::Lazy { kind, text } => builder.lazy(kind, TextSize::of(text)),
+            OutlineStrStep::Lazy { kind, text } => builder.lazy(kind, TextSize::of(text).unwrap()),
         });
         let (tree, mut errors) = builder.finish_raw(
             edition,
@@ -836,7 +837,7 @@ fn verification_survives_incremental_body_edits() {
     use crate::{Extensions, VerificationEnabled};
 
     let before = "proof fn f() { let x = 1; ghost { x } }";
-    let at = TextSize::of("proof fn f() { let x = 1; ");
+    let at = TextSize::of("proof fn f() { let x = 1; ").unwrap();
     let insert = "proof { ghost let y = x; } ";
     let after = "proof fn f() { let x = 1; proof { ghost let y = x; } ghost { x } }";
     let edition = Edition::CURRENT;
@@ -855,16 +856,16 @@ fn verification_survives_incremental_body_edits() {
         };
         let old = parse(before);
         let edited = old
-            .incremental_reparse(TextRange::empty(at), insert, edition)
+            .incremental_reparse(TextRange::empty(at), insert, &Text::from(after), edition)
             .expect("the enclosing function body can be reparsed alone");
         assert_eq!(edited.verification(), enabled);
         assert_eq!(edited, parse(after));
         assert!(edited.errors_with_bodies().is_empty());
-        let inner = TextSize::of("proof fn f() { let x = 1; proof { ghost let y = x; ");
-        let nested = edited
-            .incremental_reparse(TextRange::empty(inner), "ghost { y } ", edition)
-            .expect("editing inside a proof block can reparse the enclosing body");
+        let inner = TextSize::of("proof fn f() { let x = 1; proof { ghost let y = x; ").unwrap();
         let expected = "proof fn f() { let x = 1; proof { ghost let y = x; ghost { y } } ghost { x } }";
+        let nested = edited
+            .incremental_reparse(TextRange::empty(inner), "ghost { y } ", &Text::from(expected), edition)
+            .expect("editing inside a proof block can reparse the enclosing body");
         assert_eq!(nested, parse(expected));
         assert!(nested.errors_with_bodies().is_empty());
         assert_eq!(

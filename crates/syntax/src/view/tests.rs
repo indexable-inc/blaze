@@ -348,7 +348,7 @@ fn a_type_params_span_is_its_name_to_the_end_of_its_default() {
     let params = f.nodes::<ast::TypeParam, view::TypeParam<'_>>();
     assert_eq!(params.len(), 3);
     let at = |s: &str| TextSize::try_from(text.find(s).unwrap()).unwrap();
-    let range = |from: &str, to: &str| TextRange::new(at(from), at(to) + TextSize::of(to));
+    let range = |from: &str, to: &str| TextRange::new(at(from), at(to) + TextSize::of(to).unwrap());
     assert_eq!(view::type_param_span(params[0].1), Some(range("T: Copy", "u8")));
     assert_eq!(view::type_param_span(params[1].1), Some(range("U,", "U")));
     assert_eq!(view::type_param_span(params[2].1), Some(range("V =", "Vec<T>")));
@@ -477,7 +477,7 @@ fn items() {
         assert_eq!(hn(&h.top_use_tree()), vn(&v.top_use_tree()));
     }
     for (h, v) in some(f.nodes::<ast::UseTreeList, view::UseTreeList<'_>>()) {
-        assert_eq!(hn(&h.parent_use_tree()), vn(&v.parent_use_tree()));
+        assert_eq!(hn(&h.parent_use_tree().unwrap()), vn(&v.parent_use_tree().unwrap()));
         assert_eq!(h.has_inner_comment(), v.has_inner_comment());
         assert_eq!(hts(h.comma()), vts(v.comma()));
     }
@@ -589,7 +589,7 @@ fn metas_and_attrs() {
     assert!(flattened >= 3, "{flattened}");
     for (h, v) in some(f.nodes::<ast::DocComment, view::DocComment<'_>>()) {
         assert_eq!(h.kind(), v.kind());
-        assert_eq!(htk(&h.token()), vtk(&v.token()));
+        assert_eq!(htk(&h.token().unwrap()), vtk(&v.token().unwrap()));
         assert_eq!(h.shape(), v.shape());
         assert_eq!(h.text_with_markers(), v.text_with_markers());
         assert_eq!(h.text(), v.text());
@@ -628,7 +628,7 @@ fn paths() {
         assert_eq!(hn(&h.top_path()), vn(&v.top_path()));
     }
     for (h, v) in some(f.nodes::<ast::PathSegment, view::PathSegment<'_>>()) {
-        assert_eq!(hn(&h.parent_path()), vn(&v.parent_path()));
+        assert_eq!(hn(&h.parent_path().unwrap()), vn(&v.parent_path().unwrap()));
         assert_eq!(hto(h.crate_token()), vto(v.crate_token()));
         assert_eq!(hto(h.self_token()), vto(v.self_token()));
         assert_eq!(hto(h.self_type_token()), vto(v.self_type_token()));
@@ -709,15 +709,15 @@ fn structs_and_fields() {
     }
     for (h, v) in some(f.nodes::<ast::Variant, view::Variant<'_>>()) {
         assert_eq!(h_kind(h.kind()), v_kind(v.kind()));
-        assert_eq!(hn(&h.parent_enum()), vn(&v.parent_enum()));
+        assert_eq!(hn(&h.parent_enum().unwrap()), vn(&v.parent_enum().unwrap()));
     }
     for (h, v) in some(f.nodes::<ast::RecordExprField, view::RecordExprField<'_>>()) {
         assert_eq!(ho(h.field_name()), vo(v.field_name()));
-        assert_eq!(hn(&h.parent_record_lit()), vn(&v.parent_record_lit()));
+        assert_eq!(hn(&h.parent_record_lit().unwrap()), vn(&v.parent_record_lit().unwrap()));
     }
     for (h, v) in some(f.nodes::<ast::RecordPatField, view::RecordPatField<'_>>()) {
         assert_eq!(ho(h.field_name()), vo(v.field_name()));
-        assert_eq!(hn(&h.parent_record_pat()), vn(&v.parent_record_pat()));
+        assert_eq!(hn(&h.parent_record_pat().unwrap()), vn(&v.parent_record_pat().unwrap()));
     }
     for (h, v) in some(f.nodes::<ast::FieldExpr, view::FieldExpr<'_>>()) {
         assert_eq!(hto(h.index_token()), vto(v.index_token()));
@@ -802,7 +802,7 @@ fn patterns() {
         assert_eq!(ho(h.condition()), vo(v.condition()));
     }
     for (h, v) in some(f.nodes::<ast::MatchArm, view::MatchArm<'_>>()) {
-        assert_eq!(hn(&h.parent_match()), vn(&v.parent_match()));
+        assert_eq!(hn(&h.parent_match().unwrap()), vn(&v.parent_match().unwrap()));
     }
 }
 
@@ -861,11 +861,44 @@ fn loops_and_args() {
 // region: expr_ext
 
 #[test]
+fn comptime_type_names_are_visible_on_handles_and_views() {
+    let f = Fixture::new(
+        "comptime fn Pair(comptime T: type, U: type) -> type { T } \
+         type Factory = comptime fn(type) -> type;",
+    );
+    assert!(f.parse.errors().is_empty());
+    let [(h, v)] = &f.nodes::<ast::Fn, view::Fn<'_>>()[..] else { panic!("expected one fn") };
+    assert!(h.comptime_token().is_some() && v.comptime_token().is_some());
+    let pointers = f.nodes::<ast::FnPtrType, view::FnPtrType<'_>>();
+    assert_eq!(pointers.len(), 1);
+    for (h, v) in pointers {
+        assert!(h.comptime_token().is_some() && v.comptime_token().is_some());
+    }
+    let params = f.nodes::<ast::Param, view::Param<'_>>();
+    assert_eq!(params.len(), 3);
+    for ((h, v), qualified) in params.into_iter().zip([true, false, false]) {
+        assert_eq!(h.comptime_token().is_some(), qualified);
+        assert_eq!(v.comptime_token().is_some(), qualified);
+    }
+    let types = f.nodes::<ast::PathType, view::PathType<'_>>();
+    assert_eq!(types.len(), 5);
+    for (h, v) in types {
+        let owned = h.path().unwrap().as_single_name_ref().unwrap();
+        let borrowed = v.path().unwrap().as_single_name_ref().unwrap();
+        assert_eq!(owned.text(), "type");
+        assert_eq!(borrowed.text(), owned.text());
+        assert_eq!(owned.token_kind(), SyntaxKind::IDENT);
+        assert_eq!(borrowed.token_kind(), owned.token_kind());
+    }
+}
+
+#[test]
 fn match_and_pipe_views() {
     use ast::prec::ExprPrecedence::{Pipe, Postfix, Unambiguous};
 
     let f = Fixture::new(
-        "fn f() { match x {} x.match {}; x |> match {}; x |> f(a, _); x |> obj.f(g(_)); }",
+        "fn f() { match x {} x.await?.match { _ => 0 }; \
+         x |> f(1) |> g(2, _) |> match { _ => 1 }; x |> obj.f(g(_)); }",
     );
     assert!(f.parse.errors().is_empty());
     let forms = f.nodes::<ast::MatchExpr, view::MatchExpr<'_>>();
@@ -883,8 +916,9 @@ fn match_and_pipe_views() {
         assert_eq!(v.precedence(), prec);
     }
     let pipes = f.nodes::<ast::BinExpr, view::BinExpr<'_>>();
-    assert_eq!(pipes.len(), 2);
-    for ((h, v), expected) in pipes.into_iter().zip([true, false]) {
+    // Descendants visit the outer pipe before its left-hand pipe.
+    assert_eq!(pipes.len(), 3);
+    for ((h, v), expected) in pipes.into_iter().zip([true, false, false]) {
         assert_eq!(h.has_placeholder(), expected);
         assert_eq!(v.has_placeholder(), expected);
     }
@@ -978,8 +1012,8 @@ fn literals() {
         .into_iter()
         .flat_map(|fixture| fixture.nodes::<ast::Literal, view::Literal<'_>>());
     for (h, v) in literals {
-        assert_eq!(ht(&h.token()), vt(&v.token()));
-        let hk = match h.kind() {
+        assert_eq!(ht(&h.token().unwrap()), vt(&v.token()));
+        let hk = match h.kind().unwrap() {
             ast::LiteralKind::String(t) => (0, Some(htk(&t))),
             ast::LiteralKind::ByteString(t) => (1, Some(htk(&t))),
             ast::LiteralKind::CString(t) => (2, Some(htk(&t))),
@@ -991,7 +1025,7 @@ fn literals() {
             ast::LiteralKind::FString(t) => (9, Some(ht(&t))),
             ast::LiteralKind::RegexString(t) => (10, Some(ht(&t))),
         };
-        let vk = match v.kind() {
+        let vk = match v.kind().unwrap() {
             view::LiteralKind::String(t) => (0, Some(vtk(&t))),
             view::LiteralKind::ByteString(t) => (1, Some(vtk(&t))),
             view::LiteralKind::CString(t) => (2, Some(vtk(&t))),

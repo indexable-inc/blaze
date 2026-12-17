@@ -23,13 +23,7 @@ enum Pending {
 /// use [`crate::TopEntryPoint::parse_chunked`] on the full token stream.
 ///
 /// A source too large for the lexer's u32 offsets stays in one range.
-pub fn split_top_level_chunks(source: &str, target_chunk_bytes: usize) -> Vec<Range<usize>> {
-    let mut ranges = Vec::new();
-    scan(source, target_chunk_bytes, |range| ranges.push(range));
-    ranges
-}
-
-fn scan(source: &str, target: usize, mut emit: impl FnMut(Range<usize>)) {
+pub fn split_top_level_chunks(source: &str, target: usize, mut emit: impl FnMut(Range<usize>)) {
     use TokenKind::*;
 
     if source.is_empty() {
@@ -142,14 +136,20 @@ fn item_keyword(name: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn ranges(source: &str, target: usize) -> Vec<Range<usize>> {
+        let mut chunks = Vec::new();
+        split_top_level_chunks(source, target, |range| chunks.push(range));
+        chunks
+    }
+
     fn check(items: &[&str]) {
         let source = items.concat();
-        let chunks = split_top_level_chunks(&source, 1);
+        let chunks = ranges(&source, 1);
         let actual: Vec<_> = chunks.into_iter().map(|range| &source[range]).collect();
         assert_eq!(actual, items);
         blaze_alloc_count::assert_at_most(0, "scanning borrowed item ranges", || {
             let mut count = 0;
-            scan(&source, 1, |_| count += 1);
+            split_top_level_chunks(&source, 1, |_| count += 1);
             assert_eq!(count, items.len());
         });
     }
@@ -230,12 +230,12 @@ mod tests {
             "fn g() { /* never closed }; fn fake() {}",
         ]);
         let text = "mod a;mod b;mod c;";
-        assert_eq!(split_top_level_chunks(text, 7), [0..12, 12..18]);
-        let whole = split_top_level_chunks(text, text.len());
+        assert_eq!(ranges(text, 7), [0..12, 12..18]);
+        let whole = ranges(text, text.len());
         assert_eq!(whole.len(), 1);
         assert_eq!(whole[0], 0..text.len());
         let repeated = "fn a(){}".repeat(16);
-        assert_eq!(split_top_level_chunks(&repeated, 64), [0..64, 64..128]);
-        assert!(split_top_level_chunks("", 0).is_empty());
+        assert_eq!(ranges(&repeated, 64), [0..64, 64..128]);
+        assert!(ranges("", 0).is_empty());
     }
 }

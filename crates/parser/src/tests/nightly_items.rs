@@ -2,14 +2,8 @@
 //! trait (core/src/clone.rs, core/src/io/size_hint.rs), a const closure in statement position
 //! (core/src/iter/traits/iterator.rs), and `const impl` / `impl const` headers.
 
-use super::{has_run, parse_lines};
+use super::{clean, has_run, parse_lines};
 use crate::Edition;
-
-fn clean(text: &str) -> Vec<String> {
-    let (tree, errors) = parse_lines(text, Edition::CURRENT);
-    assert_eq!(errors, Vec::<String>::new(), "{text}: {tree:#?}");
-    tree
-}
 
 #[test]
 fn a_final_method_is_a_fn() {

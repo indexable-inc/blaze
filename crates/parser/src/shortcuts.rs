@@ -146,10 +146,7 @@ impl LexedStr<'_> {
     /// read: the other tokens cost their word alone.
     fn push_input(&self, res: &mut crate::Input, joiner: &mut Joiner, edition: Edition) {
         self.each_input_token(edition, joiner, |word, _, joins| {
-            if joins {
-                res.was_joint();
-            }
-            res.push_word(word);
+            res.push_word(word, joins);
         });
     }
 

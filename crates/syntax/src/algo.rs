@@ -1,7 +1,5 @@
 //! Collection of assorted algorithms for syntax trees.
 
-use crate::util::IterExt;
-
 use crate::{
     AstNode, Direction, NodeOrToken, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken, TextRange,
     TextSize,
@@ -16,14 +14,39 @@ pub fn ancestors_at_offset(
     node: &SyntaxNode,
     offset: TextSize,
 ) -> impl Iterator<Item = SyntaxNode> {
-    let tokens = if node.text_range().contains_inclusive(offset) {
+    let mut tokens = if node.text_range().contains_inclusive(offset) {
         node.token_at_offset(offset)
     } else {
         crate::TokenAtOffset::None
     };
-    tokens
-        .map(|token| token.parent_ancestors())
-        .kmerge_by(|node1, node2| node1.text_range().len() < node2.text_range().len())
+    // An offset touches at most two leaves. Merge their parent chains, left first on ties.
+    let mut left = tokens.next().and_then(|token| token.parent());
+    let mut right = tokens.next().and_then(|token| token.parent());
+    core::iter::from_fn(move || {
+        let head = match (&left, &right) {
+            (None, None) => return None,
+            (None, Some(_)) => &mut right,
+            (Some(_), None) => &mut left,
+            (Some(l), Some(r)) => {
+                if r.text_range().len() < l.text_range().len() { &mut right } else { &mut left }
+            }
+        };
+        let next = head.take()?;
+        *head = next.parent();
+        Some(next)
+    })
+}
+
+#[test]
+fn adjacent_items_give_two_ordered_ancestor_chains() {
+    let parse = crate::SourceFile::parse("struct A;struct B;", crate::Edition::CURRENT);
+    let root = parse.syntax_node();
+    let mut ancestors = ancestors_at_offset(&root, TextSize::new(9));
+    assert_eq!(ancestors.next().unwrap().text().to_string(), "struct A;");
+    assert_eq!(ancestors.next().unwrap().text().to_string(), "struct B;");
+    assert_eq!(ancestors.next().as_ref(), Some(&root));
+    assert_eq!(ancestors.next().as_ref(), Some(&root));
+    assert!(ancestors.next().is_none());
 }
 
 /// Finds a node of specific Ast type at offset. Note that this is slightly

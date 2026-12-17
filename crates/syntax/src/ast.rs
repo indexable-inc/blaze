@@ -167,9 +167,13 @@ mod support {
 
 #[cfg(test)]
 fn doc_comment_text(owner: &impl HasAttrs) -> Option<std::string::String> {
-    use crate::util::IterExt;
-
-    let docs = owner.doc_comments().map(|comment| comment.text().to_owned()).join("\n");
+    let mut docs = std::string::String::new();
+    for (index, comment) in owner.doc_comments().enumerate() {
+        if index != 0 {
+            docs.push('\n');
+        }
+        docs.push_str(comment.text());
+    }
     if docs.is_empty() { None } else { Some(docs) }
 }
 

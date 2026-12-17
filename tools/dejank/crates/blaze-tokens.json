@@ -98,6 +98,9 @@
     "H286 static review only. CompactVec columns use bump teardown. No nested vector or box teardown found.",
     "H337 static audit only. Existing parser words preserve |> spacing and the dot and keyword for postfix .match without a record change. Reviewed conversions, delimiter bounds, error paths, indexing and dead code. No lossy integer as casts or unsafe blocks found. Infallible context, origin and range accessors still require valid positions. No compilation or test execution.",
     "H351 Use matches! guards for optional group predicates and derive field positions in declaration order from the common slice descriptor size in TokensRoot. Static review found no production casts targeted by blaze_edition_as_cast. Compact token columns retain their bump teardown. Direct offset_of! calls were removed, but external blaze-format-core record! and field! expansions still depend on offset_of!. No compilation or tests.",
-    "H351 P2 files under crates/blaze-tokens/src include build.rs, form.rs, view.rs."
+    "H351 P2 files under crates/blaze-tokens/src include build.rs, form.rs, view.rs.",
+    "H391 Tokens::slice and words return the rejected TokenRange on failure. Digest uses one validated subview. Forward parser::WordRefused from copy_words_into, borrow Input words in tests and reuse the original lexeme index on intern hits. Added inverted, past-end and empty subview cases. External digest, context and origin callers still require valid positions.",
+    "H391 No local macro_rules definitions. Keep cap::CompactVec and the two private FrameMap tables. Growth can use a different live arena and must never deallocate the previous slab, whereas blaze_hash::cap::Map deallocates on growth. bstd is a test dependency. Static review only, no compilation or tests.",
+    "H391 P2 files under crates/blaze-tokens/src include build.rs, tests.rs, view.rs."
   ]
 }

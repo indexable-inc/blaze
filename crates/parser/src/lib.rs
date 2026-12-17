@@ -45,7 +45,7 @@ pub use edition::{
 };
 
 pub use crate::{
-    input::{FRAGMENT, Input, JOINT, Tokens, WordRefused, token_word, word, word_kind},
+    input::{FRAGMENT, Input, JOINT, MissingToken, Tokens, WordRefused, token_word, word, word_kind},
     lexed_str::LexedStr,
     outline::lazy_block_len,
     output::{OutlineStep, Output, Step},

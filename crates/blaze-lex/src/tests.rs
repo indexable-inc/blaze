@@ -34,8 +34,8 @@ fn widest() -> Cpu {
     Cpu::BASELINE
 }
 
-fn cpus() -> Vec<Cpu> {
-    widest().and_narrower().collect()
+fn cpus() -> impl Iterator<Item = Cpu> {
+    widest().and_narrower()
 }
 
 #[test]
@@ -235,30 +235,35 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
+fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
         let path = entry.path();
-        let Ok(kind) = entry.file_type() else { continue };
+        let kind = entry.file_type().map_err(|e| format!("{}: {e}", path.display()))?;
         if kind.is_dir() {
             if path.file_name().is_some_and(|name| name == "target" || name == ".git") {
                 continue;
             }
-            rust_files(&path, out);
+            rust_files(&path, out)?;
         } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
             out.push(path);
         }
     }
+    Ok(())
 }
 
 /// Every `.rs` file under `library/` and `crates/`, sorted, with its bytes.
-fn tree_sources() -> Vec<(PathBuf, Vec<u8>)> {
+fn tree_sources() -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
     let mut paths = Vec::new();
     for dir in ["library", "crates"] {
-        rust_files(&root().join(dir), &mut paths);
+        rust_files(&root().join(dir), &mut paths)?;
     }
     paths.sort();
-    paths.into_iter().filter_map(|path| std::fs::read(&path).ok().map(|bytes| (path, bytes))).collect()
+    paths.into_iter().map(|path| {
+        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok((path, bytes))
+    }).collect()
 }
 
 /// `check` on every file, on all cores; the first failure, if any.
@@ -325,11 +330,11 @@ fn body_fixtures_ignore_raw_names_declarations_and_quoted_braces() {
 
 /// The refinement: every lexer, skipper, UTF-8 validator, and byte classifier SIMD/scalar path agrees with `rustc_lexer::tokenize`, `core::str::from_utf8`, and the scalar predicates across all boundaries.
 #[test]
-fn every_file_of_the_trees_lexes_validates_and_skips_as_the_references_do() {
-    let files = tree_sources();
+fn every_file_of_the_trees_lexes_validates_and_skips_as_the_references_do() -> Result<(), String> {
+    let files = tree_sources()?;
     assert!(files.len() > 1000, "the trees under {} hold only {} .rs files", root().display(), files.len());
     let cpu = widest();
-    let checked = over_files(&files, |path, bytes| {
+    over_files(&files, |path, bytes| {
         let what = format!("{}", path.display());
         same_utf8(&what, bytes, cpu).map_err(broke)?;
         let Ok(text) = core::str::from_utf8(bytes) else { return Ok(()) };
@@ -338,17 +343,14 @@ fn every_file_of_the_trees_lexes_validates_and_skips_as_the_references_do() {
             same_skip(&format!("{what}, the fn body at byte {body}"), &text[body..], cpu, Plant::Clean).map_err(broke)?;
         }
         Ok(())
-    });
-    if let Err(why) = checked {
-        panic!("{why}");
-    }
+    })
 }
 
 #[test]
-fn every_path_is_the_same_on_a_sample_of_the_trees() {
-    let files = tree_sources();
+fn every_path_is_the_same_on_a_sample_of_the_trees() -> Result<(), String> {
+    let files = tree_sources()?;
     let sample: Vec<_> = files.into_iter().step_by(23).collect();
-    let checked = over_files(&sample, |path, bytes| {
+    over_files(&sample, |path, bytes| {
         let what = format!("{}", path.display());
         for cpu in cpus() {
             same_utf8(&what, bytes, cpu).map_err(broke)?;
@@ -364,10 +366,7 @@ fn every_path_is_the_same_on_a_sample_of_the_trees() {
             }
         }
         Ok(())
-    });
-    if let Err(why) = checked {
-        panic!("{why}");
-    }
+    })
 }
 
 // ---- The corpus: every string and comment form, around every block boundary.
@@ -431,7 +430,7 @@ fn shared_byte_scanner_preserves_tokens_and_newline_offsets() {
 
 #[test]
 fn token_spans_match_at_every_word_offset() {
-    let paths = cpus();
+    let fastest = widest();
     for len in 0..=72 {
         let run = "a".repeat(len);
         let spaces = " ".repeat(len);
@@ -446,7 +445,7 @@ fn token_spans_match_at_every_word_offset() {
                  0b{separators}; 0o{separators}7; 1e+{separators}; 1e-{separators}9f32"
             );
             let want = reference(&text, FrontmatterAllowed::No);
-            for &cpu in &paths {
+            for cpu in fastest.and_narrower() {
                 let mut tokens = tokenize(&text, FrontmatterAllowed::No, cpu);
                 let mut start = 0usize;
                 for &token in &want {
@@ -461,7 +460,7 @@ fn token_spans_match_at_every_word_offset() {
         }
         for ending in ["\n", "\r\n", "\r\n ", "\u{200e}"] {
             let text = format!("{spaces}{ending}---toml\nx\n---\nfn f() {{}}");
-            for &cpu in &paths {
+            for cpu in fastest.and_narrower() {
                 same_tokens("leading whitespace", &text, FrontmatterAllowed::Yes, cpu, Plant::Clean)
                     .expect("frontmatter matches rustc_lexer");
             }
@@ -617,13 +616,13 @@ const SEQUENCES: &[&[u8]] = &[
 
 #[test]
 fn utf8_after_ascii_runs_at_unaligned_offsets() {
-    let paths = cpus();
+    let fastest = widest();
     let mut bytes = [b'x'; 7 + 72 + 4 + 8];
     for offset in 0..8 {
         for len in 0..=72 {
             let at = offset + len;
             bytes[at..at + 4].copy_from_slice("🦀".as_bytes());
-            for &cpu in &paths {
+            for cpu in fastest.and_narrower() {
                 for end in at..=at + 4 {
                     same_utf8("ASCII and a possibly truncated scalar", &bytes[offset..end], cpu)
                         .expect("validity and first error offset match core");
@@ -632,7 +631,7 @@ fn utf8_after_ascii_runs_at_unaligned_offsets() {
                     .expect("mixed word matches core");
             }
             bytes[at] = 0xff;
-            for &cpu in &paths {
+            for cpu in fastest.and_narrower() {
                 same_utf8("invalid lead between ASCII runs", &bytes[offset..at + 12], cpu)
                     .expect("first error offset matches core");
             }

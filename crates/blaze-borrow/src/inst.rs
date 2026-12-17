@@ -442,9 +442,9 @@ impl<T: Copy, const N: usize, A: Allocator + Copy> SmallBuf<T, N, A> {
         let add = new_len - cur;
         self.reserve(add);
         match self {
-            Self::Inline { buf, .. } => {
+            Self::Inline { .. } => {
                 for _ in 0..add {
-                    let _ = buf.push(value);
+                    self.push(value);
                 }
             }
             Self::Heap(v) => v.resize(new_len, value),

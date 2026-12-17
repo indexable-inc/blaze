@@ -135,17 +135,21 @@ macro_rules! per_thread_buffer {
 
             #[inline]
             fn unshelve() -> Option<Self> {
-                let buffer = $shelf.try_with(::core::cell::Cell::take).ok()?;
+                let Ok(buffer) = $shelf.try_with(::core::cell::Cell::take) else {
+                    return None; // TLS teardown has already freed the cached buffer.
+                };
                 (buffer.capacity() != 0).then_some($name(buffer))
             }
 
             #[inline]
             fn shelve(self) {
-                // A thread that is ending: the buffer is freed.
-                let _ = $shelf.try_with(|shelf| {
+                let Ok(()) = $shelf.try_with(|shelf| {
                     let kept = shelf.take();
                     shelf.set(if kept.capacity() >= self.0.capacity() { kept } else { self.0 });
-                });
+                }) else {
+                    // TLS teardown: dropping the uncalled closure frees the buffer.
+                    return;
+                };
             }
         }
     };

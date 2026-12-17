@@ -310,6 +310,10 @@ blaze_format::record! {
     }
 }
 
+type GraphRootOffsets = crate::RecordOffsets<
+    GraphRoot, { blaze_format::declared::Reflected::<GraphRoot>::COUNT },
+>;
+
 /// The schema a crate graph buffer's header names.
 pub const GRAPH_SCHEMA: SchemaHash =
     schema_of(&[Part::Str("CrateGraph"), Part::U64(1), Part::Schema(GraphRoot::SCHEMA)]);
@@ -525,12 +529,12 @@ fn build_graph<'a>(crates: &[CrateInput<'_>]) -> Result<RecordBytes<'a>, GraphEr
     let dependents_at = out.push_slice(&dependents);
     let at = out.next::<GraphRoot>();
     let root = GraphRoot {
-        crates: slice_field(at, record_offset!(GraphRoot, crates), crates_at, crate_rows.len()),
-        edges: slice_field(at, record_offset!(GraphRoot, edges), edges_at, edge_rows.len()),
-        names: slice_field(at, record_offset!(GraphRoot, names), names_at, names.len()),
-        prefixes: slice_field(at, record_offset!(GraphRoot, prefixes), prefixes_at, prefix_rows.len()),
-        closure: slice_field(at, record_offset!(GraphRoot, closure), closure_at, closure.len()),
-        dependents: slice_field(at, record_offset!(GraphRoot, dependents), dependents_at, dependents.len()),
+        crates: slice_field(at, const { GraphRootOffsets::field("crates") }, crates_at, crate_rows.len()),
+        edges: slice_field(at, const { GraphRootOffsets::field("edges") }, edges_at, edge_rows.len()),
+        names: slice_field(at, const { GraphRootOffsets::field("names") }, names_at, names.len()),
+        prefixes: slice_field(at, const { GraphRootOffsets::field("prefixes") }, prefixes_at, prefix_rows.len()),
+        closure: slice_field(at, const { GraphRootOffsets::field("closure") }, closure_at, closure.len()),
+        dependents: slice_field(at, const { GraphRootOffsets::field("dependents") }, dependents_at, dependents.len()),
         words: words.truncate_to::<u32>(),
     };
     let written = out.push(&root);

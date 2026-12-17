@@ -123,8 +123,7 @@ pub trait Sources<'w> {
     /// binding found is not held by another glob still undecided: the stall rule, bottom.md
     /// section 6). When false (the default), such a source stops the lookup. A source whose
     /// record is not given yet is never open: its value is a fact still to arrive.
-    fn open(stop: &Self::Stop) -> bool {
-        let _ = stop;
+    fn open(_: &Self::Stop) -> bool {
         false
     }
 

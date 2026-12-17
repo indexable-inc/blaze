@@ -26,6 +26,7 @@ use crate::flow::{
 };
 use crate::moves::{Inits, OutTargets, for_each_init_effect, for_each_operand};
 use crate::record::Plant;
+use crate::guarded;
 use crate::semiring::{
     BitMatrixMut, BitMatrixView, bit_matrix_words, scratch_words, reflexive_transitive_closure,
     solve_gen_kill_squaring,
@@ -1136,7 +1137,10 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                         block_live_in.copy_row_into(blk, &mut generated[b * words..(b + 1) * words]);
                         block_trans.copy_row_into(blk, &mut trans[b * words..(b + 1) * words]);
                     }
-                    let (solved, stats) = solve_gen_kill_squaring(nb, &cfg_edges, &generated, &trans, words, alloc);
+                    let (solved, stats) = with alloc = cap {
+                        solve_gen_kill_squaring(nb, &cfg_edges, &generated, &trans, words)
+                    }?;
+                    let solved = with alloc = cap { guarded(solved) };
                     liveness_squaring_steps = stats.squaring_steps;
                     for &(b, s) in &cfg_edges {
                         block_live_out.union_row_from(
@@ -1718,7 +1722,10 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                 dependencies.extend(cfg_edges.iter().filter_map(|&(b, s)| {
                     reached[b].then_some((s, b))
                 }));
-                let (solved, stats) = solve_gen_kill_squaring(nb, &dependencies, &generated, &trans, words, alloc);
+                let (solved, stats) = with alloc = cap {
+                    solve_gen_kill_squaring(nb, &dependencies, &generated, &trans, words)
+                }?;
+                let solved = with alloc = cap { guarded(solved) };
                 activation_squaring_steps = stats.squaring_steps;
                 for &(s, b) in &dependencies {
                     block_active.union_row_from(
@@ -2248,9 +2255,9 @@ fn close_csr<A: Allocator + Copy>(
     if origins == 0 || cols == 0 || outgoing.entries.is_empty() {
         return Ok(());
     }
-    let mut queue = Vec::with_capacity_in(origins, alloc);
+    let mut queue = ScratchVec::with_capacity_in(origins, alloc);
     queue.resize(origins, Origin(0));
-    let mut queued = Vec::with_capacity_in(origins, alloc);
+    let mut queued = ScratchVec::with_capacity_in(origins, alloc);
     queued.resize(origins, false);
     let (mut head, mut tail, mut len) = (0usize, 0usize, 0usize);
     for x in 0..origins {
@@ -2582,20 +2589,21 @@ pub(crate) fn tier_one_with_squaring_steps<A: Allocator + Copy>(
                 let closure_data = if plant == Plant::None && (2..=256).contains(&o)
                     && subset_is_cyclic(&out, o)
                 {
-                    let mut adjacency_data = scratch_words(bit_matrix_words(o, o), alloc);
-                    let mut adjacency = BitMatrixMut::new(o, o, &mut adjacency_data);
+                    let data = with alloc = cap { scratch_words(bit_matrix_words(o, o)) }?;
+                    let mut adjacency_data = with alloc = cap { guarded(data) };
+                    let mut adjacency = BitMatrixMut::new(o, o, &mut adjacency_data)?;
                     for from in 0..o {
                         for &to in out.row(from) {
-                            adjacency.set(from, to.index());
+                            adjacency.set(from, to.index())?;
                         }
                     }
-                    let (closed, stats) = reflexive_transitive_closure(adjacency.as_view(), alloc);
+                    let (closed, stats) = with alloc = cap { reflexive_transitive_closure(adjacency.as_view()) }?;
                     *squaring_steps = stats.squaring_steps;
-                    Some(closed)
+                    Some(with alloc = cap { guarded(closed) })
                 } else {
                     None
                 };
-                let closure = closure_data.as_ref().map(|data| BitMatrixView::new(o, o, data));
+                let closure = closure_data.as_ref().map(|data| BitMatrixView::new(o, o, data)).transpose()?;
                 let mut placeholders = [0u64; 4];
                 if closure.is_some() {
                     for (origin, &placeholder) in flow.placeholder.iter().enumerate() {
@@ -2607,10 +2615,10 @@ pub(crate) fn tier_one_with_squaring_steps<A: Allocator + Copy>(
                     let su = crate::low32(s);
                     let stmt = Stmt(su);
                     let p = Point::start(stmt);
-                    let mut refused = false;
+                    let mut refused = Ok(false);
                     let mut live_origins = None;
                     for_each_access(flow, stmt, |a| {
-                        if refused {
+                        if !matches!(refused, Ok(false)) {
                             return;
                         }
                         let local = flow.place(a.place).local.index();
@@ -2621,9 +2629,15 @@ pub(crate) fn tier_one_with_squaring_steps<A: Allocator + Copy>(
                             let orig = flow.loan(loan).origin;
                             let oi = orig.index();
                             if let Some(matrix) = &closure {
-                                let row = matrix.row(oi);
+                                let row = match matrix.row(oi) {
+                                    Ok(row) => row,
+                                    Err(cause) => {
+                                        refused = Err(cause);
+                                        return false;
+                                    }
+                                };
                                 if row.iter().zip(placeholders.iter()).any(|(&a, &b)| a & b != 0) {
-                                    refused = true;
+                                    refused = Ok(true);
                                     return false;
                                 }
                                 let live = live_origins.get_or_insert_with(|| {
@@ -2636,13 +2650,13 @@ pub(crate) fn tier_one_with_squaring_steps<A: Allocator + Copy>(
                                     live
                                 });
                                 if row.iter().zip(live.iter()).any(|(&a, &b)| a & b != 0) {
-                                    refused = true;
+                                    refused = Ok(true);
                                     return false;
                                 }
                                 return true;
                             }
                             if reaches_placeholder[oi] != 0 || facts.is_live(flow, p, orig) {
-                                refused = true;
+                                refused = Ok(true);
                                 return false;
                             }
                             // Memoize the dead result so each origin is visited at most once
@@ -2676,7 +2690,7 @@ pub(crate) fn tier_one_with_squaring_steps<A: Allocator + Copy>(
                                 }
                             }
                             if hit {
-                                refused = true;
+                                refused = Ok(true);
                                 return false;
                             }
                             for &v in &visited_buf {
@@ -2685,7 +2699,7 @@ pub(crate) fn tier_one_with_squaring_steps<A: Allocator + Copy>(
                             true
                         });
                     });
-                    if refused {
+                    if refused? {
                         return Ok(TierOne::Refused);
                     }
                 }

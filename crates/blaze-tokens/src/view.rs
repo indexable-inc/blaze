@@ -360,11 +360,11 @@ impl<'a> Tokens<'a> {
     }
 
     /// The tokens of `range`, a range of this view, as a view of their own sharing the
-    /// record's tables: a nested call's input in its parent's tokens (D122 rule 4). Panics on
-    /// a range past the view.
-    pub fn slice(self, range: TokenRange) -> Tokens<'a> {
-        let (start, end) = self.bounds(range);
-        Tokens {
+    /// record's tables: a nested call's input in its parent's tokens (D122 rule 4).
+    /// Returns the rejected range if inverted or outside this view.
+    pub fn slice(self, range: TokenRange) -> Result<Tokens<'a>, TokenRange> {
+        let (start, end) = self.bounds(range)?;
+        Ok(Tokens {
             padded: &self.padded[start..],
             len: end - start,
             lexeme_of: &self.lexeme_of[start..end],
@@ -373,14 +373,15 @@ impl<'a> Tokens<'a> {
             origin_tags: &self.origin_tags[start..end],
             offset: self.offset + start,
             ..self
-        }
+        })
     }
 
     /// The parser's words of `range`, one per token, with no pad: what
     /// `parser::Input::extend_from_words` appends, or compares.
-    pub fn words(self, range: TokenRange) -> &'a [u32] {
-        let (start, end) = self.bounds(range);
-        &self.padded[start..end]
+    /// Returns the rejected range if inverted or outside this view.
+    pub fn words(self, range: TokenRange) -> Result<&'a [u32], TokenRange> {
+        let (start, end) = self.bounds(range)?;
+        Ok(&self.padded[start..end])
     }
 
     /// The whole view as the parser's input, with no copy: `Some` when the view ends where its
@@ -398,8 +399,8 @@ impl<'a> Tokens<'a> {
     /// Appends the view's words to `input`: one copy of 4 bytes a token, nothing converted or
     /// lexed. The parser reads a window that ends before its record only from its own buffer,
     /// which must end in the pad.
-    pub fn copy_words_into(self, input: &mut parser::Input) {
-        input.extend_from_words(&self.padded[..self.len]);
+    pub fn copy_words_into(self, input: &mut parser::Input) -> Result<(), parser::WordRefused> {
+        input.extend_from_words(&self.padded[..self.len])
     }
 
     /// The parser's word of token `i`, or EOF past the view, even for an interior slice.
@@ -522,15 +523,17 @@ impl<'a> Tokens<'a> {
     /// then per invisible group wholly inside the range, outer first, 1 and its start and end
     /// relative to the range as little-endian u32s, ended by 0. Not hashed: lexeme or context
     /// numbers, the range's offset, origins (where a token came from is not what it is).
+    ///
+    /// Panics if `range` is inverted or outside this view.
     pub fn digest(self, range: TokenRange) -> ContentId {
-        let (start, end) = self.bounds(range);
+        let inside = self.slice(range).expect("digest requires a range inside the view");
         let mut h = Hasher::new(DIGEST_DOMAIN);
-        h.update(&wide(end - start).to_le_bytes());
-        for i in start..end {
-            h.update(&self.word(i).to_le_bytes());
-            h.part(self.text(i).as_bytes());
-            h.update(&[u8::from(i + 1 < end && self.is_joined(i))]);
-            let mut ctx = self.ctx(i);
+        h.update(&wide(inside.len).to_le_bytes());
+        for i in 0..inside.len {
+            h.update(&inside.word(i).to_le_bytes());
+            h.part(inside.text(i).as_bytes());
+            h.update(&[u8::from(i + 1 < inside.len && inside.is_joined(i))]);
+            let mut ctx = inside.ctx(i);
             while let Some(node) = self.node(ctx) {
                 h.update(&[1]);
                 hash_mark(&mut h, node.mark);
@@ -539,7 +542,6 @@ impl<'a> Tokens<'a> {
             let root = ctx.root_edition().expect("a chain of contexts ends in a root (checked at open)");
             h.update(&[0, root.byte()]);
         }
-        let inside = self.slice(range);
         for group in inside.groups() {
             h.update(&[1]);
             h.update(&group.start.to_le_bytes());
@@ -573,16 +575,11 @@ impl<'a> Tokens<'a> {
         Ok(())
     }
 
-    /// `range` as indexes of this view. Panics on a range past the view or ending before it
-    /// starts.
-    fn bounds(self, range: TokenRange) -> (usize, usize) {
-        let (start, end) = (at(range.start), at(range.end));
-        assert!(
-            start <= end && end <= self.len,
-            "tokens {start}..{end} of a view of {} tokens",
-            self.len
-        );
-        (start, end)
+    fn bounds(self, range: TokenRange) -> Result<(usize, usize), TokenRange> {
+        if !self.all().contains(range) {
+            return Err(range);
+        }
+        Ok((at(range.start), at(range.end)))
     }
 }
 

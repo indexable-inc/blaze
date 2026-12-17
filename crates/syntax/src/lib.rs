@@ -55,11 +55,12 @@ pub mod image;
 pub mod utils;
 pub mod view;
 
+#[cfg(test)]
+use core::fmt::Write as _;
 use core::{cell::RefCell, marker::PhantomData};
 
 use blaze_mem::scratch::Scratch;
 
-use crate::util::format_to;
 use std::sync::Arc;
 
 pub use crate::util::Either;
@@ -67,6 +68,7 @@ pub use crate::util::Either;
 pub use crate::{
     ast::{AstNode, AstToken},
     ptr::{AstPtr, SyntaxNodePtr},
+    raw::EditError,
     syntax_error::SyntaxError,
     syntax_node::{
         PreorderWithTokens, RustLanguage, SyntaxElement, SyntaxElementChildren, SyntaxNode,
@@ -370,11 +372,12 @@ impl Parse<SyntaxNode> {
     }
 }
 
+#[cfg(test)]
 impl<T> Parse<T> {
-    pub fn debug_dump(&self) -> String {
+    fn debug_dump(&self) -> String {
         let mut buf = format!("{:#?}", self.syntax_node());
         for err in self.errors() {
-            format_to!(buf, "error {:?}: {}\n", err.range(), err);
+            writeln!(buf, "error {:?}: {}", err.range(), err).expect("writing to a String");
         }
         buf
     }
@@ -393,20 +396,31 @@ impl Parse<SourceFile> {
     /// the whole text when none can be (`parsing::reparsing` says when). An outline stays an
     /// outline. The range must be on UTF-8 boundaries in this file and the result
     /// must fit in a `TextSize`. Use [`Self::reparse_onto`] for an untrusted edit hint.
-    pub fn reparse(&self, delete: TextRange, insert: &str, edition: Edition) -> Parse<SourceFile> {
+    pub fn reparse(
+        &self,
+        delete: TextRange,
+        insert: &str,
+        edition: Edition,
+    ) -> Result<Parse<SourceFile>, EditError> {
+        let source = self.tree.as_ref().unwrap().flat().text();
         if delete.is_empty() && insert.is_empty() && self.edition == edition {
-            let source = self.tree.as_ref().unwrap().flat().text();
-            assert!(source.is_char_boundary(usize::from(delete.start())), "invalid edit {delete:?}");
-            return self.clone();
+            if !source.is_char_boundary(usize::from(delete.start())) {
+                return Err(EditError::InvalidRange(delete));
+            }
+            return Ok(self.clone());
         }
-        self.incremental_reparse(delete, insert, edition)
-            .unwrap_or_else(|| self.full_reparse(delete, insert, edition))
+        let text = raw::spliced(source, &[(delete, insert)])?;
+        if let Some(parse) = self.incremental_reparse(delete, insert, &text, edition) {
+            return Ok(parse);
+        }
+        Ok(self.parse_again(text, edition))
     }
 
     fn incremental_reparse(
         &self,
         delete: TextRange,
         insert: &str,
+        text: &Text,
         edition: Edition,
     ) -> Option<Parse<SourceFile>> {
         if self.edition != edition {
@@ -416,6 +430,7 @@ impl Parse<SourceFile> {
             self.tree.as_ref().unwrap().flat(),
             delete,
             insert,
+            text,
             self.errors.as_deref().unwrap_or_default().iter().cloned(),
             edition,
             self.extensions,
@@ -426,32 +441,6 @@ impl Parse<SourceFile> {
         Some(Parse::with_outline(
             tree, errors, edition, self.outline, self.extensions, self.verification,
         ))
-    }
-
-    fn full_reparse(&self, delete: TextRange, insert: &str, edition: Edition) -> Parse<SourceFile> {
-        self.parse_again(self.edited_text(&[(delete, insert)]), edition)
-    }
-
-    /// Unlike an edit hint, a direct edit has no independent new source to parse.
-    /// Validate the entire request before allocating or splicing any bytes.
-    fn edited_text(&self, edits: &[(TextRange, &str)]) -> Text {
-        let source = self.tree.as_ref().unwrap().flat().text();
-        let mut end = 0;
-        let mut len = 0usize;
-        for &(range, insert) in edits {
-            let start = usize::from(range.start());
-            let next = usize::from(range.end());
-            assert!(
-                end <= start && source.get(start..next).is_some(),
-                "edit {range:?} overlaps a previous edit or is outside source UTF-8 boundaries",
-            );
-            len = len.checked_add(start - end).and_then(|n| n.checked_add(insert.len()))
-                .expect("edited source length overflow");
-            end = next;
-        }
-        let len = len.checked_add(source.len() - end).expect("edited source length overflow");
-        assert!(TextSize::try_from(len).is_ok(), "edited source exceeds TextSize");
-        raw::spliced(source, edits)
     }
 
     /// A whole parse of `text` of this parse's kind (an outline or not) and extensions.
@@ -524,12 +513,16 @@ impl Parse<SourceFile> {
     /// checks read each other's text are parsed again as one. When one has no such element,
     /// the whole new text is parsed once, as [`Parse::reparse`] does for one edit. The same
     /// parse as [`Parse::reparse`] makes of them one by one.
-    pub fn reparse_all(&self, edits: &[(TextRange, &str)], edition: Edition) -> Parse<SourceFile> {
+    pub fn reparse_all(
+        &self,
+        edits: &[(TextRange, &str)],
+        edition: Edition,
+    ) -> Result<Parse<SourceFile>, EditError> {
         if edits.is_empty() && self.edition == edition {
-            return self.clone();
+            return Ok(self.clone());
         }
         let tree = self.tree.as_ref().unwrap().flat();
-        let text = self.edited_text(edits);
+        let text = raw::spliced(tree.text(), edits)?;
         let errors = self.errors.as_deref().unwrap_or_default().iter().cloned();
         let reparsed = match edits.is_empty() || self.edition != edition {
             true => None,
@@ -544,7 +537,7 @@ impl Parse<SourceFile> {
                 self.outline.then_some(self.edition),
             ),
         };
-        match reparsed {
+        Ok(match reparsed {
             Some((tree, errors)) => {
                 let tree = Tree::new(std::sync::Arc::new(tree));
                 Parse::with_outline(
@@ -552,7 +545,7 @@ impl Parse<SourceFile> {
                 )
             }
             None => self.parse_again(text, edition),
-        }
+        })
     }
 
     /// Whether this is an outline ([`SourceFile::parse_outline`]).
@@ -842,7 +835,8 @@ fn api_walkthrough() {
                     NodeOrToken::Node(it) => it.text().to_string(),
                     NodeOrToken::Token(it) => it.text().to_owned(),
                 };
-                format_to!(buf, "{:indent$}{:?} {:?}\n", " ", text, node.kind(), indent = indent);
+                writeln!(buf, "{:indent$}{:?} {:?}", " ", text, node.kind(), indent = indent)
+                    .expect("writing to a String");
                 indent += 2;
             }
             WalkEvent::Leave(_) => indent -= 2,

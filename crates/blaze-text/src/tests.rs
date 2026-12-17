@@ -120,45 +120,53 @@ fn one_int<I: Integer + Show + Display + LowerHex + UpperHex + Binary + Octal>(
     Ok(())
 }
 
-/// `T` from the low bytes of `bits`.
-macro_rules! from_bits {
-    ($t:ident, $bits:expr) => {{
-        let bytes = $bits.to_le_bytes();
-        let mut low = [0u8; core::mem::size_of::<$t>()];
-        low.copy_from_slice(&bytes[..core::mem::size_of::<$t>()]);
-        $t::from_le_bytes(low)
-    }};
-}
-
-macro_rules! ints {
-    ($tape:ident, $plant:ident; $($t:ident)*) => {$(
-        // The boundaries: MIN, MAX, 0, 1, -1 (MAX for an unsigned type), and each power of ten
-        // and its neighbours.
-        let one = $t::try_from(1u8).unwrap_or($t::MAX);
-        for x in [$t::MIN, $t::MAX, $t::MIN.wrapping_add(1), $t::MAX.wrapping_sub(1), $t::MIN.wrapping_sub($t::MIN), one, one.wrapping_neg()] {
-            one_int(x, $plant)?;
+/// Exercise the low N bytes of each pattern at the destination width.
+fn ints<I: Integer + Show + Display + LowerHex + UpperHex + Binary + Octal, const N: usize>(
+    tape: &Tape,
+    plant: impl Planted<TextPlant>,
+    decode: impl Fn([u8; N]) -> I,
+    signed: bool,
+) -> Result<(), Broken<TextBroken>> {
+    let check = |bits: u128| {
+        let mut low = [0; N];
+        low.copy_from_slice(&bits.to_le_bytes()[..N]);
+        one_int(decode(low), plant)
+    };
+    let max = u128::MAX >> (128 - N * 8 + usize::from(signed));
+    let min = if signed { max + 1 } else { 0 };
+    for bits in [min, max, min + 1, max - 1, 0, 1, u128::MAX] {
+        check(bits)?;
+    }
+    let mut power = 10u128;
+    while power <= max {
+        for bits in [power - 1, power, power + 1] {
+            check(bits)?;
+            check(bits.wrapping_neg())?;
         }
-        let ten = $t::try_from(10u8).unwrap_or($t::MAX);
-        let mut power = Some(ten);
-        while let Some(p) = power {
-            for x in [p.wrapping_sub(1), p, p.wrapping_add(1)] {
-                one_int(x, $plant)?;
-                one_int(x.wrapping_neg(), $plant)?;
-            }
-            power = p.checked_mul(ten);
-        }
-        // Random values of every length.
-        for _ in 0..8 {
-            let bits = $tape.u128("bits") >> $tape.below(128, "shift");
-            one_int(from_bits!($t, bits), $plant)?;
-        }
-    )*};
+        let Some(next) = power.checked_mul(10) else { break };
+        power = next;
+    }
+    for _ in 0..8 {
+        check(tape.u128("bits") >> tape.below(128, "shift"))?;
+    }
+    Ok(())
 }
 
 /// Every integer writer against `core::fmt`; the decimal path takes `plant` ([`NoPlant`] for
 /// the clean run).
 fn int_oracle<P: Planted<TextPlant>>(tape: &Tape, plant: P) -> Result<(), Broken<TextBroken>> {
-    ints!(tape, plant; u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize);
+    ints(tape, plant, u8::from_le_bytes, false)?;
+    ints(tape, plant, u16::from_le_bytes, false)?;
+    ints(tape, plant, u32::from_le_bytes, false)?;
+    ints(tape, plant, u64::from_le_bytes, false)?;
+    ints(tape, plant, u128::from_le_bytes, false)?;
+    ints(tape, plant, usize::from_le_bytes, false)?;
+    ints(tape, plant, i8::from_le_bytes, true)?;
+    ints(tape, plant, i16::from_le_bytes, true)?;
+    ints(tape, plant, i32::from_le_bytes, true)?;
+    ints(tape, plant, i64::from_le_bytes, true)?;
+    ints(tape, plant, i128::from_le_bytes, true)?;
+    ints(tape, plant, isize::from_le_bytes, true)?;
     Ok(())
 }
 
@@ -539,13 +547,15 @@ fn quoted_strings_borrow_unless_escaped() {
             Ok((Unquoted::Borrowed(_), _)) => panic!("expected owned"),
             Err(_) => panic!("not unescaped"),
         }
-        match parse_quoted("\"a\\q\"") {
-            Err(ParseIn::Invalid(error)) => assert_eq!(error.at, 2),
-            Ok((u, _)) => {
-                u.free();
-                panic!("a bad escape read");
+        for (input, at) in [("\"a\\q\"", 2), ("\"a\\u{z}\"", 5), ("\"a\\u{12z}\"", 7)] {
+            match parse_quoted(input) {
+                Err(ParseIn::Invalid(error)) => assert_eq!(error.at, at),
+                Ok((u, _)) => {
+                    u.free();
+                    panic!("a bad escape read");
+                }
+                Err(_) => panic!("wrong error"),
             }
-            Err(_) => panic!("wrong error"),
         }
         // What `escaped` writes reads back.
         let original = "tab\t \"quote\" \\ nul\0 esc\u{1b} é";
@@ -568,15 +578,20 @@ fn quoted_strings_borrow_unless_escaped() {
 
 #[test]
 fn combinators_compose() {
-    let mut out: Vec<u32, Heap> = Vec::new_in(heap());
-    let rest = sep_by("1, 2, 3]", ", ", &mut out, u32::parse);
-    assert!(matches!(rest, Ok("]")));
-    assert_eq!(out.as_slice(), &[1, 2, 3]);
-    let mut out: Vec<u32, Heap> = Vec::new_in(heap());
-    match sep_by("1, x", ", ", &mut out, u32::parse) {
-        Err(ParseIn::Invalid(error)) => assert_eq!(error, ParseError { at: 3, expected: "a digit" }),
-        Ok(_) => panic!("accepted"),
-        Err(ParseIn::Refused(_)) => panic!("allocation refused"),
+    use blaze_own::{DropWith, LinearGuard, cap};
+
+    let cx = heap();
+    with alloc = cx {
+        let mut out = LinearGuard::new(cap::Vec::new(), |v: cap::Vec<u32>| v.drop_with(cx));
+        let rest = sep_by("1, 2, 3]", ", ", &mut out, u32::parse);
+        assert!(matches!(rest, Ok("]")));
+        assert_eq!(out.as_slice(), &[1, 2, 3]);
+        match sep_by("1, x", ", ", &mut out, u32::parse) {
+            Err(ParseIn::Invalid(error)) => assert_eq!(error, ParseError { at: 3, expected: "a digit" }),
+            Ok(_) => panic!("accepted"),
+            Err(ParseIn::Refused(_)) => panic!("allocation refused"),
+        }
+        assert_eq!(out.as_slice(), &[1, 2, 3, 1]);
     }
     assert_eq!(tag("let x", "let "), Ok("x"));
     assert_eq!(tag("var x", "let "), Err(ParseError { at: 0, expected: "let " }));
@@ -654,14 +669,16 @@ fn show_and_columns() {
     assert_eq!(format!("{}", Shown(ParseError { at: 3, expected: "a digit" })), "expected a digit at byte 3");
     assert_eq!(format!("[{:^7}]", Shown("ab")), "[  ab   ]");
     // `Shown` pads and cuts as `Formatter::pad` does a `str`: every spec against `format!`.
-    macro_rules! pads {
-        ($($spec:literal),* $(,)?) => {$(
-            for s in ["", "a", "abcdef", "héllo wörld", "tab\t\u{301}e"] {
-                assert_eq!(format!($spec, Shown(s)), format!($spec, s), "{} of {s:?}", $spec);
-            }
-        )*};
+    fn pads(s: impl Display) -> StdString {
+        format!(
+            "{0}|{0:.0}|{0:.1}|{0:.3}|{0:.30}|{0:8}|{0:<8}|{0:>8}|{0:^8}|{0:^9}|\
+             {0:>8.3}|{0:^9.2}|{0:*<6.1}|{0:é^7}|{0:2.5}|{0:08.2}|{0:+.2}",
+            s,
+        )
     }
-    pads!("{}", "{:.0}", "{:.1}", "{:.3}", "{:.30}", "{:8}", "{:<8}", "{:>8}", "{:^8}", "{:^9}", "{:>8.3}", "{:^9.2}", "{:*<6.1}", "{:é^7}", "{:2.5}", "{:08.2}", "{:+.2}");
+    for s in ["", "a", "abcdef", "héllo wörld", "tab\t\u{301}e"] {
+        assert_eq!(pads(Shown(s)), pads(s), "{s:?}");
+    }
     let (w, p) = (11usize, 4usize);
     assert_eq!(format!("{:>w$.p$}", Shown("héllo wörld")), format!("{:>w$.p$}", "héllo wörld"));
     assert_eq!(text(|o| _ = o.repeat('-', 20).repeat('é', 2)), "--------------------éé");

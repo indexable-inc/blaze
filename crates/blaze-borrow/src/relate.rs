@@ -2720,6 +2720,27 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         Ok(false)
     }
 
+    fn bind_opaque_lifetimes(
+        &mut self, env: EnvId, count: u32, node: PTy, env_mark: usize,
+    ) -> Result<(), Refused> {
+        for i in 0..count {
+            let binding = self.envs.reg(env, Region::Param(i));
+            let result = match binding {
+                Ok(RegAt::Known(_)) => continue,
+                Ok(RegAt::Unbound { env, param }) => {
+                    let origin = self.out.fresh(Kind::Existential);
+                    self.envs.bind_reg(env, param, Reg::Origin(origin))
+                }
+                Err(cause) => Err(cause),
+            };
+            if let Err(cause) = result {
+                self.truncate_envs(env_mark);
+                return Err(self.malformed(node, cause));
+            }
+        }
+        Ok(())
+    }
+
     /// Whether `cur` (`PNode::Opaque(op_key, ..)`) is already proven to outlive `region` by its
     /// own opaque item bounds (`+ 'static`, `+ 'r`) or any supertrait of its opaque trait bounds
     /// (e.g. `impl ExecutableTxIterator<Self>` where `ExecutableTxTuple: Send + 'static`).
@@ -2748,12 +2769,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 self.truncate_envs(env_mark);
                 continue;
             }
-            for i in 0..op_lts {
-                if let Ok(RegAt::Unbound { param, .. }) = self.envs.reg(oenv, Region::Param(i)) {
-                    let o = self.out.fresh(Kind::Existential);
-                    let _ = self.envs.bind_reg(oenv, param, Reg::Origin(o));
-                }
-            }
+            self.bind_opaque_lifetimes(oenv, op_lts, c.ty, env_mark)?;
             let Ok(RegAt::Known(rhs_reg)) = self.envs.reg(oenv, rhs) else {
                 self.truncate_envs(env_mark);
                 continue;
@@ -5425,12 +5441,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             self.truncate_envs(env_mark);
             return Ok(None);
         }
-        for i in 0..op_lts {
-            if let Ok(RegAt::Unbound { param, .. }) = self.envs.reg(c_env, Region::Param(i)) {
-                let o = self.out.fresh(Kind::Existential);
-                let _ = self.envs.bind_reg(c_env, param, Reg::Origin(o));
-            }
-        }
+        self.bind_opaque_lifetimes(c_env, op_lts, c.ty, env_mark)?;
         Ok(Some(c))
     }
 

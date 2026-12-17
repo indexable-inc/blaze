@@ -238,6 +238,13 @@ fn parse_lines(text: &str, edition: Edition) -> (Vec<String>, Vec<String>) {
     (tree, errors)
 }
 
+#[track_caller]
+fn clean(text: &str) -> Vec<String> {
+    let (tree, errors) = parse_lines(text, Edition::CURRENT);
+    assert!(errors.is_empty(), "{text}: {errors:#?}\n{tree:#?}");
+    tree
+}
+
 fn has_run(lines: &[String], run: &[&str]) -> bool {
     lines.windows(run.len()).any(|window| window.iter().zip(run).all(|(a, b)| a == b))
 }
@@ -531,10 +538,10 @@ mod termination {
                 input.push(kind, edition);
             }
             if joint {
-                input.was_joint();
+                assert_eq!(input.was_joint(), Ok(()));
             }
             if fragment {
-                input.mark_fragment_start(i);
+                assert_eq!(input.mark_fragment_start(i), Ok(()));
             }
         }
     }

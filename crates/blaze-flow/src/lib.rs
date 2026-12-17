@@ -35,7 +35,7 @@ pub(crate) fn test_alloc() -> blaze_own::Alloc<'static> {
 use blaze_own::blaze_int::Cast;
 #[cfg(not(target_pointer_width = "16"))]
 use blaze_own::blaze_int::idx as wide;
-use blaze_own::{Erased, cap};
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, cap};
 use core::alloc::Allocator;
 use core::mem::ManuallyDrop;
 
@@ -56,6 +56,14 @@ fn low32(index: usize) -> u32 {
 #[inline]
 fn count64(count: usize) -> u64 {
     Cast::<usize, u64>::widen(count)
+}
+
+// Register cleanup immediately so errors release every completed column.
+fn guarded<'a, T: DropWith<Alloc<'a>>>(
+    #[blaze::consumes] value: T,
+) -> LinearGuard<T, impl FnOnce(T) + 'a>
+using alloc: Alloc<'a> {
+    LinearGuard::new(value, move |value| value.drop_with(alloc))
 }
 
 /// Keep the original allocator for growth and teardown. Expose only the slice

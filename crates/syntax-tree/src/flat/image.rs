@@ -96,7 +96,7 @@ const PART: usize = 6;
 /// A [`Column::Errors`] row's `u32`s.
 const ERROR: usize = 4;
 
-/// Why stored bytes are not a tree: what was wrong, at which byte of the bytes read.
+/// Why a tree record could not be written or read, and the byte where it starts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageError {
     pub at: usize,
@@ -115,30 +115,43 @@ impl FlatTree {
     /// Appends the tree, with the lazy parts parsed so far and their errors, to `out` as a
     /// record read in place by [`FlatTree::from_image`]: from the next multiple of 8 of
     /// `out`'s length, which is where in `out` it is.
-    pub fn write_image(&self, out: &mut Vec<u8>) -> Range<usize> {
-        assert!(cfg!(target_endian = "little"), "a tree's record is little-endian, as its block");
+    /// On error, leaves the original bytes intact, including any unaligned suffix.
+    pub fn write_image(&self, out: &mut Vec<u8>) -> Result<Range<usize>, ImageError> {
+        let before = out.len();
+        let result = self.write_record(out);
+        if result.is_err() {
+            out.truncate(before);
+        }
+        result
+    }
+
+    fn write_record(&self, out: &mut Vec<u8>) -> Result<Range<usize>, ImageError> {
+        if cfg!(target_endian = "big") {
+            return Err(ImageError { at: out.len(), what: "a tree record requires little-endian storage" });
+        }
         pad(out);
         let start = out.len();
+        let word = |n| record_word(start, n);
         out.extend_from_slice(&[0; HEAD * 4]);
         let header_end = out.len();
         let mut head = [0u32; HEAD];
         let mut w = Writer { out: &mut *out, start, head: &mut head };
         let Kept { elements, bits, ranks: kept_ranks, hashes } = &self.kept;
         let nodes = &self.nodes;
-        w.column(Column::Nodes, nodes.len(), |out| out.extend_from_slice(bytes_of(nodes)));
-        w.column(Column::KeptBits, bits.len(), |out| out.extend_from_slice(bytes_of(bits)));
+        w.column(Column::Nodes, nodes.len(), |out| out.extend_from_slice(bytes_of(nodes)))?;
+        w.column(Column::KeptBits, bits.len(), |out| out.extend_from_slice(bytes_of(bits)))?;
         w.column(Column::KeptHashes, hashes.len(), |out| {
             for slot in hashes.iter() {
                 let hash = slot.value();
                 out.extend_from_slice(&hash.to_le_bytes());
             }
-        });
+        })?;
         for (column, values) in [
             (Column::Words, &self.words),
             (Column::Ranks, &self.ranks),
             (Column::NodeParents, &self.node_parents),
         ] {
-            w.column(column, values.len(), |out| out.extend_from_slice(bytes_of(values)));
+            w.column(column, values.len(), |out| out.extend_from_slice(bytes_of(values)))?;
         }
         for (column, pairs) in [(Column::Far, &self.far), (Column::Big, &self.big)] {
             w.column(column, pairs.len(), |out| {
@@ -146,7 +159,7 @@ impl FlatTree {
                     out.extend_from_slice(&a.to_le_bytes());
                     out.extend_from_slice(&b.to_le_bytes());
                 }
-            });
+            })?;
         }
         w.column(Column::Kinds, self.kinds.len(), |out| {
             for &(at, kind) in self.kinds.iter() {
@@ -154,50 +167,52 @@ impl FlatTree {
                 out.extend_from_slice(&kind.to_le_bytes());
                 out.extend_from_slice(&[0, 0]);
             }
-        });
+        })?;
         for (column, values) in [
             (Column::Marks, &self.marks),
             (Column::KeptRanks, kept_ranks),
             (Column::KeptElements, elements),
         ] {
-            w.column(column, values.len(), |out| out.extend_from_slice(bytes_of(values)));
+            w.column(column, values.len(), |out| out.extend_from_slice(bytes_of(values)))?;
         }
         if let Some(lazy) = &self.lazy {
             w.head[3] = 1;
             w.head[4] = lazy.data;
             w.column(Column::LazyNodes, lazy.nodes.len(), |out| {
                 out.extend_from_slice(bytes_of(&lazy.nodes))
-            });
+            })?;
             // alloc: the rows of the parsed parts and their errors, once per tree stored
             let (mut parts, mut errors, mut messages) = (Vec::new(), Vec::new(), Vec::new());
             for (index, part) in lazy.parts.iter().enumerate() {
                 let Some(part) = part.get() else { continue };
-                assert!(part.tree.lazy.is_none(), "a part has no lazy nodes");
-                let tree = part.tree.write_image(w.out);
+                if part.tree.lazy.is_some() {
+                    return Err(ImageError { at: start, what: "a part has lazy nodes" });
+                }
+                let tree = part.tree.write_record(w.out)?;
                 let first = errors.len() / ERROR;
                 for (range, message) in part.errors.iter() {
                     errors.extend([u32::from(range.start()), u32::from(range.end())]);
-                    errors.extend([to_u32(messages.len()), to_u32(message.len())]);
+                    errors.extend([word(messages.len())?, word(message.len())?]);
                     messages.extend_from_slice(message.as_bytes());
                 }
-                let (at, len) = (to_u32(tree.start - start), to_u32(tree.len()));
-                parts.extend([to_u32(index), at, len, to_u32(first), to_u32(part.errors.len()), 0]);
+                let (at, len) = (word(tree.start - start)?, word(tree.len())?);
+                parts.extend([word(index)?, at, len, word(first)?, word(part.errors.len())?, 0]);
             }
-            w.head[5] = to_u32(parts.len() / PART);
-            w.head[6] = to_u32(errors.len() / ERROR);
+            w.head[5] = word(parts.len() / PART)?;
+            w.head[6] = word(errors.len() / ERROR)?;
             let tables = [(Column::Parts, &parts, PART), (Column::Errors, &errors, ERROR)];
             for (column, rows, width) in tables {
-                w.column(column, rows.len() / width, |out| out.extend_from_slice(bytes_of(rows)));
+                w.column(column, rows.len() / width, |out| out.extend_from_slice(bytes_of(rows)))?;
             }
-            w.column(Column::Messages, messages.len(), |out| out.extend_from_slice(&messages));
+            w.column(Column::Messages, messages.len(), |out| out.extend_from_slice(&messages))?;
         }
         pad(w.out);
         let end = w.out.len();
         head[0] = MAGIC;
-        head[1] = to_u32(end - start);
+        head[1] = word(end - start)?;
         head[2] = self.len();
         out[start..header_end].copy_from_slice(bytes_of(&head));
-        start..end
+        Ok(start..end)
     }
 
     /// The tree of the record at byte `at` of `bytes` ([`FlatTree::write_image`]), over
@@ -338,12 +353,19 @@ struct Writer<'a> {
 
 impl Writer<'_> {
     /// Writes `column`, `count` values, from the next multiple of 8.
-    fn column(&mut self, column: Column, count: usize, write: impl FnOnce(&mut Vec<u8>)) {
+    fn column(
+        &mut self,
+        column: Column,
+        count: usize,
+        write: impl FnOnce(&mut Vec<u8>),
+    ) -> Result<(), ImageError> {
+        let count = record_word(self.start, count)?;
         pad(self.out);
-        let at = to_u32(self.out.len() - self.start);
+        let at = record_word(self.start, self.out.len() - self.start)?;
         write(self.out);
         self.head[FIXED + 2 * column.index()] = at;
-        self.head[FIXED + 2 * column.index() + 1] = to_u32(count);
+        self.head[FIXED + 2 * column.index() + 1] = count;
+        Ok(())
     }
 }
 
@@ -354,9 +376,10 @@ fn pad(out: &mut Vec<u8>) {
     }
 }
 
-fn to_u32(n: usize) -> u32 {
-    u32::try_from(n).expect("a tree record of under 4 GiB")
+fn record_word(at: usize, n: usize) -> Result<u32, ImageError> {
+    u32::try_from(n).map_err(|_| ImageError { at, what: "tree record exceeds the u32 limit" })
 }
+
 /// A record whose head was read: where it is in the bytes, and its head.
 struct Record<'a> {
     at: usize,
@@ -690,6 +713,17 @@ mod tests {
 
     type Columns = (Vec<Vec<u32>>, Vec<Vec<u64>>, Vec<Vec<(u32, u32)>>, Vec<(u32, u16)>, Vec<u128>);
 
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn oversized_column_is_refused_before_writing() {
+        let mut out = vec![1, 2, 3];
+        let mut head = [0; HEAD];
+        let mut writer = super::Writer { out: &mut out, start: 0, head: &mut head };
+        let result = writer.column(super::Column::Nodes, 1usize << 32, |out| out.push(4));
+        assert_eq!(result, Err(ImageError { at: 0, what: "tree record exceeds the u32 limit" }));
+        assert_eq!(out, [1, 2, 3]);
+    }
+
     /// Every column of `tree`, copied out, with the kept hashes.
     fn columns(tree: &FlatTree) -> Columns {
         let kept = &tree.kept;
@@ -706,7 +740,7 @@ mod tests {
     /// `tree` written at byte `skew` (0 or 8) of fresh bytes.
     fn stored(tree: &FlatTree, skew: usize) -> (Bytes, usize) {
         let mut out = vec![0u8; skew];
-        let at = tree.write_image(&mut out).start;
+        let at = tree.write_image(&mut out).unwrap().start;
         (Bytes::from(Arc::<[u8]>::from(out)), at)
     }
 
@@ -806,7 +840,7 @@ mod tests {
     fn bytes_that_are_not_a_tree_are_refused() {
         let tree = flat::build_flat(&flat::random_shape(7), true);
         let mut out = Vec::new();
-        let record = tree.write_image(&mut out);
+        let record = tree.write_image(&mut out).unwrap();
         let refused = |bytes: Vec<u8>, at: usize| {
             let bytes = Bytes::from(Arc::<[u8]>::from(bytes));
             read(&tree, &bytes, at).expect_err("refused").what

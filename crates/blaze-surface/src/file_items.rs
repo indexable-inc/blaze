@@ -574,6 +574,10 @@ blaze_format::record! {
     }
 }
 
+type FileItemsRootOffsets = crate::RecordOffsets<
+    FileItemsRoot, { blaze_format::declared::Reflected::<FileItemsRoot>::COUNT },
+>;
+
 fn row_of(item: &Item, name_text: Text) -> ItemRow {
     let (kind, payload) = item.detail.split();
     let (vis, vis_path) = item.visibility.split();
@@ -912,11 +916,11 @@ impl FileItems<'_> {
         let own_flags = self.file_flags;
         finish_with(out, "FileItems column offset", |at| Ok(FileItemsRoot {
             file,
-            items: items.try_slice(at, record_offset!(FileItemsRoot, items))?,
-            attrs: attrs.try_slice(at, record_offset!(FileItemsRoot, attrs))?,
-            errors: errors.try_slice(at, record_offset!(FileItemsRoot, errors))?,
-            names: names.try_slice(at, record_offset!(FileItemsRoot, names))?,
-            messages: messages.try_slice(at, record_offset!(FileItemsRoot, messages))?,
+            items: items.try_slice(at, const { FileItemsRootOffsets::field("items") })?,
+            attrs: attrs.try_slice(at, const { FileItemsRootOffsets::field("attrs") })?,
+            errors: errors.try_slice(at, const { FileItemsRootOffsets::field("errors") })?,
+            names: names.try_slice(at, const { FileItemsRootOffsets::field("names") })?,
+            messages: messages.try_slice(at, const { FileItemsRootOffsets::field("messages") })?,
             file_attrs,
             own_flags,
             flags,

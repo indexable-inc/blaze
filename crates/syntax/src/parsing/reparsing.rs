@@ -1,7 +1,7 @@
 //! Implementation of incremental re-parsing.
 //!
 //! The smallest element holding the edit that can be parsed again alone is, and its new tree
-//! is spliced into the old one ([`FlatTree::replace_subtree`]), the first of:
+//! is spliced into the old one ([`FlatTree::try_splice_all`]), the first of:
 //!   - the token, when the edit keeps it one token of its kind (an identifier's letter);
 //!   - in an outline, an existing lazy `fn` body that can remain lazy;
 //!   - the nearest `{ ... }` block or list [`Reparser::for_node`] parses;
@@ -13,7 +13,7 @@
 //! is, [`incremental_reparse`] is `None` and the caller parses the whole text.
 //!
 //! Several edits made at once ([`reparse_all`]) are each parsed again so, and spliced in one
-//! copy of the tree ([`FlatTree::splice_all`]); edits whose checks read each other's text are
+//! copy of the tree ([`FlatTree::try_splice_all`]); edits whose checks read each other's text are
 //! parsed again as one.
 
 use core::cell::Cell;
@@ -26,7 +26,6 @@ use crate::{
     SyntaxKind::{self, *},
     SyntaxTreeBuilder, T, TextRange, TextSize, ast,
     parsing::{build_node, lexer_errors, reparse_node},
-    raw::joined,
     syntax_node::RustLanguage,
 };
 
@@ -37,37 +36,6 @@ const LOOKAHEAD: usize = 4;
 /// How many tokens after a top-level item its parse is given, to stop where it stops in the
 /// file.
 const AFTER_ITEM: usize = 16;
-
-/// The tree of `tree`'s text with `delete` replaced by `insert`, its errors (`errors`, those
-/// of `tree`, merged with those of what was parsed again) and the range of the old text parsed
-/// again. `outline` is the edition of an outline; `extensions` are the syntax extensions the
-/// tree was parsed under, which the parse again is too.
-pub(crate) fn incremental_reparse(
-    tree: &FlatTree,
-    delete: TextRange,
-    insert: &str,
-    errors: impl IntoIterator<Item = SyntaxError>,
-    edition: Edition,
-    extensions: Extensions,
-    verification: VerificationEnabled,
-    outline: Option<Edition>,
-) -> Option<(FlatTree, Vec<SyntaxError>, TextRange)> {
-    // An outline's lazy nodes are parsed in its edition: another one is a new parse.
-    if outline.map_or(false, |it| it != edition) {
-        return None;
-    }
-    let source = tree.source();
-    let before = source.get(..usize::from(delete.start()))?;
-    let after = source.get(usize::from(delete.end())..)?;
-    let len = before.len().checked_add(after.len())?.checked_add(insert.len())?;
-    if TextSize::try_from(len).is_err() {
-        return None;
-    }
-    let new_source = joined(&[before, insert, after]);
-    reparse_onto(
-        tree, delete, insert, &new_source, errors, edition, extensions, verification, outline,
-    )
-}
 
 /// [`incremental_reparse`] of the edit that makes `tree`'s text `new_source`, whose tree shares
 /// `new_source`: `delete` of the old text replaced by what is at `delete.start()` in the new.
@@ -94,7 +62,7 @@ pub(crate) fn incremental_reparse_onto(
     if !new_source.starts_with(before) || !new_source.ends_with(after) {
         return None;
     }
-    reparse_onto(
+    incremental_reparse(
         tree, delete, insert, new_source, errors, edition, extensions, verification, outline,
     )
 }
@@ -124,7 +92,8 @@ fn reparse_bytes(text: &str) -> Option<u64> {
     Some(bytes)
 }
 
-fn reparse_onto(
+/// Reparse a validated edit. The caller has already built and checked the new text.
+pub(crate) fn incremental_reparse(
     tree: &FlatTree,
     delete: TextRange,
     insert: &str,
@@ -140,8 +109,10 @@ fn reparse_onto(
     if !local_lexing(tree.text(), new_source) {
         return None;
     }
+    let Ok(end) = TextSize::of(&**tree.source()) else { return None };
     let edit = Edit::new(
         tree, delete, insert, new_source, 0, edition, extensions, verification, outline.is_some(),
+        TextRange::up_to(end),
     );
     let mut remaining = 4 * (reparse_bytes(tree.source())? + reparse_bytes(new_source)?);
     let mut unit = edit.unit(&mut remaining)?;
@@ -177,8 +148,10 @@ pub(crate) fn reparse_all(
     {
         return None;
     }
+    let Ok(end) = TextSize::of(&**tree.source()) else { return None };
     let grown = |&(delete, insert): &(TextRange, &str)| {
-        i64::from(u32::from(TextSize::of(insert))) - i64::from(u32::from(delete.len()))
+        let Ok(added) = TextSize::of(insert) else { return None };
+        Some(i64::from(u32::from(added)) - i64::from(u32::from(delete.len())))
     };
     // alloc: one of each an edit, once a call
     let (mut units, mut groups): (Vec<Unit>, Vec<Group>) = (Vec::new(), Vec::new());
@@ -187,18 +160,18 @@ pub(crate) fn reparse_all(
     // Switch to one full parse before repeated scans become quadratic.
     let mut remaining = 4 * (reparse_bytes(tree.source())? + reparse_bytes(new_source)?);
     while let Some(first) = edits.get(next) {
-        let mut group = Group { delete: first.0, shift, grown: grown(first) };
+        let mut group = Group { delete: first.0, shift, grown: grown(first)? };
         next += 1;
         let unit = loop {
             // Touching edits necessarily read one another. In particular, many
             // insertions at one offset must not re-lex every prefix in turn.
             while let Some(edit) = edits.get(next).filter(|it| it.0.start() == group.delete.end()) {
-                group = group.joined(Group { delete: edit.0, shift: 0, grown: grown(edit) });
+                group = group.joined(Group { delete: edit.0, shift: 0, grown: grown(edit)? });
                 next += 1;
             }
             let after = groups.last().map_or(TextSize::new(0), |it: &Group| it.delete.end());
-            let before = edits.get(next).map_or(TextSize::of(&**tree.source()), |it| it.0.start());
-            let bounds = TextRange::new(after, before);
+            let before = edits.get(next).map_or(end, |it| it.0.start());
+            let bounds = TextRange::checked_new(after, before)?;
             let attempt = group.edit(
                 tree, new_source, bounds, edition, extensions, verification, outline.is_some(),
             )?;
@@ -214,7 +187,7 @@ pub(crate) fn reparse_all(
             }
             let previous = next;
             while let Some(edit) = edits.get(next).filter(|it| it.0.start() <= reach.end()) {
-                group = group.joined(Group { delete: edit.0, shift: 0, grown: grown(edit) });
+                group = group.joined(Group { delete: edit.0, shift: 0, grown: grown(edit)? });
                 next += 1;
             }
             if previous != next {
@@ -267,7 +240,7 @@ impl Group {
             return None;
         };
         let insert = new_source.get(start..end)?;
-        let edit = Edit::new(
+        Some(Edit::new(
             tree,
             self.delete,
             insert,
@@ -277,8 +250,8 @@ impl Group {
             extensions,
             verification,
             outline,
-        );
-        Some(Edit { bounds, ..edit })
+            bounds,
+        ))
     }
 }
 
@@ -384,9 +357,9 @@ impl<'a> Edit<'a> {
         extensions: Extensions,
         verification: VerificationEnabled,
         outline: bool,
+        bounds: TextRange,
     ) -> Edit<'a> {
         let reach = Cell::new(delete);
-        let bounds = TextRange::up_to(TextSize::of(&**tree.source()));
         Edit {
             tree,
             delete,
@@ -569,7 +542,7 @@ impl Edit<'_> {
         }
         // clone: a count of the new text, which the node's tree shares
         let mut builder = SyntaxTreeBuilder::sourced_range(self.new_source.clone(), range);
-        builder.lazy(BLOCK_EXPR, TextSize::of(text));
+        builder.lazy(BLOCK_EXPR, range.len());
         let (with, _no_errors) =
             builder.finish_raw(self.edition, self.extensions, self.verification);
         self.parsed(at, Some(with), lexer_errors(&lexed, TextSize::new(0)).collect())
@@ -745,14 +718,15 @@ impl Edit<'_> {
         let before = (0..at).rev().filter(|&it| self.is_leaf(it)).find(bound).map_or(
             TextSize::new(0),
             |it| match tree.is_lazy(it) {
-                true => tree.range(it).end() - TextSize::of('}'),
+                true => tree.range(it).end() - TextSize::new(1),
                 false => tree.range(it).start(),
             },
         );
+        let Ok(end) = TextSize::of(&**source) else { return false };
         let after = (tree.end(at)..tree.len()).filter(|&it| self.is_leaf(it)).find(bound).map_or(
-            TextSize::of(&**source),
+            end,
             |it| match tree.is_lazy(it) {
-                true => tree.range(it).start() + TextSize::of('{'),
+                true => tree.range(it).start() + TextSize::new(1),
                 false => tree.range(it).end(),
             },
         );
@@ -961,6 +935,7 @@ mod tests {
                 before.tree.as_ref().unwrap().flat(),
                 range,
                 replace_with,
+                &Text::from(after.as_str()),
                 before.errors.as_deref().unwrap_or_default().iter().cloned(),
                 Edition::CURRENT,
                 Extensions::NONE,
@@ -980,7 +955,7 @@ mod tests {
 
         let outline = SourceFile::parse_outline(Text::from(before), Edition::CURRENT);
         check_same(
-            &outline.reparse(range, replace_with, Edition::CURRENT),
+            &outline.reparse(range, replace_with, Edition::CURRENT).unwrap(),
             &SourceFile::parse_outline(Text::from(after), Edition::CURRENT),
         );
     }
@@ -1274,13 +1249,13 @@ enum Foo {
             ("fn f() { if x |> match {} { Some(value)", " } {} }"),
         ] {
             let parse = |tail: &str| SourceFile::parse(&format!("{prefix}{tail}{suffix}"), edition);
-            let range = TextRange::at(TextSize::of(prefix), TextSize::of(" => 1"));
+            let range = TextRange::checked_at(TextSize::of(prefix).unwrap(), TextSize::of(" => 1").unwrap()).unwrap();
             let before = parse(" => 1");
             let after = parse("");
             assert!(before.errors().is_empty());
             assert!(after.errors().is_empty());
-            check_same(&before.reparse(range, "", edition), &after);
-            check_same(&after.reparse(TextRange::empty(range.start()), " => 1", edition), &before);
+            check_same(&before.reparse(range, "", edition).unwrap(), &after);
+            check_same(&after.reparse(TextRange::empty(range.start()), " => 1", edition).unwrap(), &before);
         }
     }
 
@@ -1292,8 +1267,8 @@ enum Foo {
         );
         let prefix = "fn f() requires ({ fn g() { let y = ";
         let before = parse("fn f() requires ({ fn g() { let y = 1; } true }) {}");
-        let range = TextRange::at(TextSize::of(prefix), TextSize::of("1"));
-        let edited = before.reparse(range, ".Some(2)", edition);
+        let range = TextRange::checked_at(TextSize::of(prefix).unwrap(), TextSize::of("1").unwrap()).unwrap();
+        let edited = before.reparse(range, ".Some(2)", edition).unwrap();
         let fresh = parse("fn f() requires ({ fn g() { let y = .Some(2); } true }) {}");
         assert_eq!(fresh.tree.as_ref().unwrap().flat().lazy_nodes().len(), 1);
         assert_eq!(edited.extensions(), Extensions::ALL_BLAZE);
@@ -1306,12 +1281,13 @@ enum Foo {
         let before = "fn f() {\n    let x = 1;\n}\nfn g() {}\n";
         let after = "fn f() {\n    let x = 2 + 3;\n}\nfn g() {}\n";
         let outline = SourceFile::parse_outline(Text::from(before), Edition::CURRENT);
-        let at = TextRange::at(TextSize::new(21), TextSize::new(1));
+        let at = TextRange::checked_at(TextSize::new(21), TextSize::new(1)).unwrap();
         assert_eq!(&before[at], "1");
         let (tree, errors, range) = incremental_reparse(
             outline.tree.as_ref().unwrap().flat(),
             at,
             "2 + 3",
+            &Text::from(after),
             [],
             Edition::CURRENT,
             Extensions::NONE,
@@ -1403,14 +1379,14 @@ enum Foo {
                 let mut after = text.clone();
                 after.replace_range(Range::<usize>::from(delete), &insert);
                 let check = || {
-                    let reparsed = full.reparse(delete, &insert, Edition::CURRENT);
+                    let reparsed = full.reparse(delete, &insert, Edition::CURRENT).unwrap();
                     let parsed = SourceFile::parse(&after, Edition::CURRENT);
                     assert_eq_text!(
                         &format!("{:#?}", parsed.tree().syntax()),
                         &format!("{:#?}", reparsed.tree().syntax()),
                     );
                     same_hashes(&reparsed, &parsed);
-                    let reparsed = outline.reparse(delete, &insert, Edition::CURRENT);
+                    let reparsed = outline.reparse(delete, &insert, Edition::CURRENT).unwrap();
                     let parsed =
                         SourceFile::parse_outline(Text::from(after.as_str()), Edition::CURRENT);
                     check_same(&reparsed, &parsed);
@@ -1501,10 +1477,10 @@ enum Foo {
                 }
                 let check = || {
                     for parse in [&full, &outline] {
-                        let at_once = parse.reparse_all(&edits, Edition::CURRENT);
+                        let at_once = parse.reparse_all(&edits, Edition::CURRENT).unwrap();
                         let mut one_by_one = parse.clone();
                         for &(delete, insert) in edits.iter().rev() {
-                            one_by_one = one_by_one.reparse(delete, insert, Edition::CURRENT);
+                            one_by_one = one_by_one.reparse(delete, insert, Edition::CURRENT).unwrap();
                         }
                         let after = Text::from(after.as_str());
                         let parsed = match parse.is_outline() {
@@ -1572,10 +1548,10 @@ enum Foo {
             }
         }
         assert_eq!(edit_between(&format!("{long}a{long}"), &format!("{long}bb{long}")).0, {
-            TextRange::at(TextSize::new(200), TextSize::new(1))
+            TextRange::checked_at(TextSize::new(200), TextSize::new(1)).unwrap()
         });
         assert_eq!(edit_between(&format!("{huge}a{huge}"), &format!("{huge}bb{huge}")).0, {
-            TextRange::at(TextSize::new(9000), TextSize::new(1))
+            TextRange::checked_at(TextSize::new(9000), TextSize::new(1)).unwrap()
         });
     }
 

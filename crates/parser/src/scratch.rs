@@ -145,12 +145,17 @@ macro_rules! shelves {
                 }
 
                 fn unshelve() -> Option<Self> {
-                    $shelf.try_with(|shelf| shelf.borrow_mut().take()).ok().flatten()
+                    match $shelf.try_with(|shelf| shelf.borrow_mut().take()) {
+                        Ok(buffer) => buffer,
+                        Err(_thread_ending) => None,
+                    }
                 }
 
                 fn shelve(self) {
-                    // A thread that is ending: the buffer is freed.
-                    let _ = $shelf.try_with(|shelf| shelf.borrow_mut().give(self));
+                    let Ok(()) = $shelf.try_with(|shelf| shelf.borrow_mut().give(self)) else {
+                        // TLS teardown: dropping the uncalled closure frees the buffer.
+                        return;
+                    };
                 }
             }
 

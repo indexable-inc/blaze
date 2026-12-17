@@ -118,7 +118,7 @@ mod tests {
     fn a_nested_lazy_body_does_not_take_its_parents_close() {
         let mut input = Input::with_capacity(4);
         input.push(T!['{'], Edition::CURRENT);
-        input.push_word(crate::word(T!['{'], SyntaxKind::LAZY_BODY, Edition::CURRENT));
+        input.push_word(crate::word(T!['{'], SyntaxKind::LAZY_BODY, Edition::CURRENT), false);
         input.push(T!['}'], Edition::CURRENT);
         input.push(T!['}'], Edition::CURRENT);
         assert_eq!(lazy_block_len(&input, 1), Some(1));

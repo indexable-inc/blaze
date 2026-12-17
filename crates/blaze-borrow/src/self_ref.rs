@@ -31,7 +31,7 @@
 
 use core::fmt;
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use blaze_typeck::{FieldSet, FieldView};
 
 /// 0-based struct field index within a `'self`-referential struct (`0..256`).
@@ -119,8 +119,10 @@ pub struct SelfRefStructSpec<'s> {
 }
 
 /// Error emitted when a `'self`-referential struct or field access violates soundness.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SelfRefError {
+    /// Allocation of the bounded drop schedule failed.
+    DropOrderAllocation { count: usize, cause: blaze_own::AllocFailure },
     /// Struct has more fields than [`FieldSet::MAX_FIELDS`] (256).
     TooManyFields { count: usize, max: u16 },
     /// Field index in [`SelfRefStructSpec::fields`] is duplicated or out of range `0..len`.
@@ -148,6 +150,9 @@ pub enum SelfRefError {
 impl fmt::Display for SelfRefError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            SelfRefError::DropOrderAllocation { count, cause } => {
+                write!(f, "could not allocate drop order for {count} fields: {cause}")
+            }
             SelfRefError::TooManyFields { count, max } => {
                 write!(f, "self-referential struct has {count} fields, exceeding max {max}")
             }
@@ -190,7 +195,7 @@ impl fmt::Display for SelfRefError {
 
 /// Verified movability, field-role sets, and canonical drop plan for a `'self` struct.
 #[derive(Debug, PartialEq, Eq)]
-pub struct VerifiedSelfRefPlan<'a> {
+pub struct VerifiedSelfRefPlan {
     /// Struct definition identifier.
     pub struct_id: u32,
     /// `true` iff the whole struct may be moved freely by value without `Pin`.
@@ -204,10 +209,10 @@ pub struct VerifiedSelfRefPlan<'a> {
     /// Fields that are neither `'self` owners nor dependents (freely `&mut`-accessible).
     pub unrelated_fields: FieldSet,
     /// Canonical drop schedule: EVERY dependent field appears strictly before its owner(s).
-    pub drop_order: Vec<FieldIdx, Alloc<'a>>,
+    pub drop_order: Vec<FieldIdx>,
 }
 
-impl VerifiedSelfRefPlan<'_> {
+impl VerifiedSelfRefPlan {
     /// Returns the maximal view-type permission (`FieldView`) safely derivable from `&mut Self`:
     /// all fields are readable, while only unrelated fields (neither `'self` owners nor `'self`
     /// dependents) are writable so neither owner mutation nor `mem::swap`/`mem::take` detachment
@@ -247,10 +252,13 @@ pub enum SelfFieldAccess {
 ///    every backing owner it borrows.
 /// 3. Computes [`VerifiedSelfRefPlan::owner_fields`], [`VerifiedSelfRefPlan::dependent_fields`],
 ///    and [`VerifiedSelfRefPlan::unrelated_fields`] for zero-cost view-type access checking.
+///
+/// Shared access keeps the drop schedule paired with its original allocator. Callers
+/// cannot dismiss the guard or swap schedules between plans from different allocators.
 pub fn verify_self_ref_struct<'a>(
     spec: &SelfRefStructSpec<'_>,
     alloc: Alloc<'a>,
-) -> Result<VerifiedSelfRefPlan<'a>, SelfRefError> {
+) -> Result<impl core::ops::Deref<Target = VerifiedSelfRefPlan> + 'a, SelfRefError> {
     const MAX_FIELDS_USIZE: usize = 256;
     let n = spec.fields.len();
     if n > MAX_FIELDS_USIZE {
@@ -316,13 +324,15 @@ pub fn verify_self_ref_struct<'a>(
     // A field with `in_degree == 0` has no remaining live dependents and is safe to drop next.
     let mut remaining = seen;
     let mut ready = seen.difference(owner_fields);
-    let mut drop_order: Vec<FieldIdx, Alloc<'a>> = Vec::with_capacity_in(n, alloc);
+    let order = with alloc = alloc { Vec::<FieldIdx>::try_with_capacity(n) }
+        .map_err(|cause| SelfRefError::DropOrderAllocation { count: n, cause })?;
+    let mut drop_order = LinearGuard::new(order, move |order: Vec<FieldIdx>| order.drop_with(alloc));
 
     while let Some(field) = ready.first_set() {
         let bit = FieldSet::singleton(field);
         ready = ready.difference(bit);
         remaining = remaining.difference(bit);
-        drop_order.push(FieldIdx(field));
+        with alloc = alloc { drop_order.push(FieldIdx(field)); }
 
         // Release prerequisites on every owner borrowed by `field`.
         let mut rem_owners = dep_to_owners[usize::from(field)];
@@ -341,15 +351,16 @@ pub fn verify_self_ref_struct<'a>(
 
     let unrelated_fields = seen.difference(owner_fields.union(dependent_fields));
 
-    Ok(VerifiedSelfRefPlan {
+    let plan = VerifiedSelfRefPlan {
         struct_id: spec.struct_id,
         is_movable: true,
         all_fields: seen,
         owner_fields,
         dependent_fields,
         unrelated_fields,
-        drop_order,
-    })
+        drop_order: LinearGuard::dismiss(drop_order),
+    };
+    Ok(LinearGuard::new(plan, move |plan: VerifiedSelfRefPlan| plan.drop_order.drop_with(alloc)))
 }
 
 /// Checks whether `access` on a verified `'self`-referential struct preserves owner immutability
@@ -365,7 +376,7 @@ pub fn verify_self_ref_struct<'a>(
 ///   (`SelfRefError::DependentMovedOut`), and rejects out-of-range field indices
 ///   (`SelfRefError::UnknownField`).
 pub fn check_self_field_access(
-    plan: &VerifiedSelfRefPlan<'_>,
+    plan: &VerifiedSelfRefPlan,
     access: SelfFieldAccess,
 ) -> Result<(), SelfRefError> {
     match access {
@@ -494,8 +505,8 @@ mod tests {
         let bad_spec =
             SelfRefStructSpec { struct_id: 1, fields: &inline_fields, edges: &raw_edges };
         assert_eq!(
-            verify_self_ref_struct(&bad_spec, h.alloc()),
-            Err(SelfRefError::UnstableInlineBacking {
+            verify_self_ref_struct(&bad_spec, h.alloc()).err(),
+            Some(SelfRefError::UnstableInlineBacking {
                 dependent: FieldIdx::new(1),
                 owner: FieldIdx::new(0),
                 backing: BackingKind::InlineMovable,
@@ -531,8 +542,8 @@ mod tests {
         let raw_on_slab =
             SelfRefStructSpec { struct_id: 3, fields: &slab_fields, edges: &raw_edges };
         assert_eq!(
-            verify_self_ref_struct(&raw_on_slab, h.alloc()),
-            Err(SelfRefError::UnstableInlineBacking {
+            verify_self_ref_struct(&raw_on_slab, h.alloc()).err(),
+            Some(SelfRefError::UnstableInlineBacking {
                 dependent: FieldIdx::new(1),
                 owner: FieldIdx::new(0),
                 backing: BackingKind::RelPtrSlab,
@@ -686,8 +697,8 @@ mod tests {
         let cyclic_spec =
             SelfRefStructSpec { struct_id: 77, fields: &fields, edges: &cyclic_edges };
         assert_eq!(
-            verify_self_ref_struct(&cyclic_spec, h.alloc()),
-            Err(SelfRefError::CyclicSelfDependency { cycle_field: FieldIdx::new(0) })
+            verify_self_ref_struct(&cyclic_spec, h.alloc()).err(),
+            Some(SelfRefError::CyclicSelfDependency { cycle_field: FieldIdx::new(0) })
         );
 
         // Acyclic 3-level chain: cursor(2) -> index(1) -> bytes(0) => drop [2, 1, 0].

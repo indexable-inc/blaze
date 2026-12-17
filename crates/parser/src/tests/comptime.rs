@@ -2,7 +2,7 @@
 //! `x.[f]`, bounded `for<F: ..>` binders in where clauses and `const static { .. }` blocks. The parser takes them in every
 //! crate; hir-def lowering refuses them without the feature.
 
-use super::{has_run, parse_lines};
+use super::{clean, has_run, parse_lines};
 use crate::{BlazeEdition, Edition, Extensions, LexedStr, StrStep, Tokens, TopEntryPoint};
 
 fn parse_with_extensions(text: &str, edition: Edition, extensions: Extensions) -> (Vec<String>, Vec<String>) {
@@ -19,12 +19,6 @@ fn parse_with_extensions(text: &str, edition: Edition, extensions: Extensions) -
         StrStep::Exit => {}
     });
     (tree, errors)
-}
-
-fn clean(text: &str) -> Vec<String> {
-    let (tree, errors) = parse_lines(text, Edition::CURRENT);
-    assert_eq!(errors, Vec::<String>::new(), "{text}: {tree:#?}");
-    tree
 }
 
 /// The tree of `text` without the tokens of `drop`, which are each one token and one space.
