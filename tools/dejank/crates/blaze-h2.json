@@ -1,7 +1,7 @@
 {
   "crate": "blaze-h2",
   "status": "clean",
-  "lane": "H365",
+  "lane": "H397",
   "wave": 4,
   "last_pr": 4173,
   "zero_as_cast": true,
@@ -124,6 +124,17 @@
       "files": [
         "crates/blaze-h2/src/head.rs"
       ]
+    },
+    {
+      "lane": "H397",
+      "severity": "P1",
+      "summary": "Move Connection::{cancelled, acks_pending, resets_pending, events} in conn.rs and Table::entries in hpack/table.rs from ADeque to cap::VecDeque.",
+      "mechanism": "Grow with the owning allocator and release rings via replace_linear and DropWith. Paired teardown guards unread event cleanup. Reserve ACK and reset slots before writing frames and commit event accounting only after insertion. Add HPACK coverage for growth after wraparound and eviction after shrink.",
+      "files": [
+        "crates/blaze-h2/src/conn.rs",
+        "crates/blaze-h2/src/hpack/table.rs",
+        "crates/blaze-h2/src/tests/hpack_rfc.rs"
+      ]
     }
   ],
   "open": [],
@@ -141,6 +152,9 @@
     "H314 static sign-off. All six production rules pass review. Unsafe code is forbidden and no listed Stage-0 traps appear in production or test sources. No compilation or tests ran.",
     "H332 static audit only. Production code is ready for blaze::blaze_edition_as_cast = Deny. No direct indexing, explicit panic sites, unsafe code, allow attributes or known Stage-0 traps found. No local builds or tests ran.",
     "H339 static audit. The remaining wildcard arms match numeric codes or byte slices. Buffer cleanup uses function-pointer coercion. No allow attributes or discarded Results via let _ found in src. No production as casts, unwrap, expect or finite-enum wildcard arms found. No builds or tests ran.",
-    "H365 static audit. Internal vectors already use cap::Vec with LinearGuard and DropWith. All remaining production map_err sites preserve causes. No macro_rules!, production as casts or allow attributes found. Public signatures are unchanged. No builds or tests ran."
+    "H365 static audit. Internal vectors already use cap::Vec with LinearGuard and DropWith. All remaining production map_err sites preserve causes. No macro_rules!, production as casts or allow attributes found. Public signatures are unchanged. No builds or tests ran.",
+    "H397 migrated private queues only. No legacy public container signature, panicking public API or external caller blocking a change was found.",
+    "H397 Pack 3–4. No blaze-std production or dev dependency. blaze-std re-exports blaze-h2. CheckedLeb128 merges truncation and overflow and permits ten bytes. HPACK requires a prefix, a five-byte continuation bound and distinct errors. No duplicated URL, secret wiping or EINTR retry logic. LinearGuard and DropWith already cover allocator cleanup.",
+    "H397 static audit/refactor only; no local builds or tests ran."
   ]
 }

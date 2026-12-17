@@ -17,7 +17,7 @@ use crate::{
         Decoder, Encoder, HpackFault, Strings, get_int, huffman,
         huffman::{CANON, EOS, LENS},
         put_int,
-        table::{STATIC, Table},
+        table::{STATIC, Side, Table},
     },
 };
 
@@ -29,6 +29,21 @@ fn pairs(list: &[(&str, &str)]) -> Pairs {
 
 fn table_pairs(table: &Table<'_>) -> Pairs {
     table.iter().map(|(n, v)| (n.to_vec(), v.to_vec())).collect()
+}
+
+#[test]
+fn growing_a_wrapped_table_preserves_dynamic_indices() -> Result<(), blaze_own::AllocFailure> {
+    // Four entries at 32 bytes of overhead and two bytes of field data each.
+    let mut table = Table::new(Side::Decoder, 4 * 34, alloc());
+    for value in b"abcdef" {
+        table.insert(b"x", &[*value])?;
+    }
+    table.set_max(5 * 34);
+    table.insert(b"x", b"g")?;
+    assert_eq!(table_pairs(&table), pairs(&[("x", "g"), ("x", "f"), ("x", "e"), ("x", "d"), ("x", "c")]));
+    table.set_max(34);
+    assert_eq!(table_pairs(&table), pairs(&[("x", "g")]));
+    Ok(())
 }
 
 /// One block of an Appendix C sequence.

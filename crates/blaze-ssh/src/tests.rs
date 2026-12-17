@@ -1,5 +1,5 @@
-use blaze_own::testing::{Counting, heap};
-use blaze_own::{Alloc, Erased};
+use blaze_own::testing::{Counting, FailAt, heap};
+use blaze_own::{Alloc, AllocFailure, Erased};
 use blaze_sim::{Config, check};
 use bstd::test::{List as TestList, Text as TestText};
 
@@ -7,6 +7,14 @@ use crate::{
     ConfigLimits, ConfigLoader, FrameCodec, FrameError, FrameLimits, List, LoadStep, Message,
     RemoteCompletion, RemoteGitSummary, Text, glob_match, parse_config, parse_known_hosts,
 };
+
+#[track_caller]
+fn allocated<T>(result: Result<T, AllocFailure>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("SSH fixture allocation failed: {error}"),
+    }
+}
 
 #[test]
 fn parse_openssh_config_first_match_wins_wildcards_and_includes() {
@@ -47,7 +55,7 @@ Host bastion
         }
     };
 
-    let prod = with alloc = alloc { cfg.resolve("prod-api") };
+    let prod = with alloc = alloc { allocated(cfg.resolve("prod-api")) };
     assert_eq!(prod.user.as_ref().map(|s| s.as_str()), Some("deploy"));
     assert_eq!(prod.port, Some(2222));
     assert_eq!(
@@ -57,7 +65,7 @@ Host bastion
     assert_eq!(prod.proxy_jump.as_ref().map(|s| s.as_str()), Some("bastion"));
     assert_eq!(prod.forward_agent, Some(true));
 
-    let bastion = with alloc = alloc { cfg.resolve("bastion") };
+    let bastion = with alloc = alloc { allocated(cfg.resolve("bastion")) };
     assert_eq!(bastion.hostname.as_ref().map(|s| s.as_str()), Some("10.0.0.1"));
     assert_eq!(bastion.port, Some(2200));
     assert_eq!(bastion.forward_agent, None); // negated by `!bastion`
@@ -82,10 +90,10 @@ fn host_globs_and_match_boundaries() {
         ConfigLimits::SHIPPED,
         alloc,
     );
-    let api = with alloc = alloc { cfg.resolve("api") };
+    let api = with alloc = alloc { allocated(cfg.resolve("api")) };
     assert_eq!(api.port, None);
     assert!(api.user.is_none());
-    let db = with alloc = alloc { cfg.resolve("db") };
+    let db = with alloc = alloc { allocated(cfg.resolve("db")) };
     assert_eq!(db.user.as_ref().map(|s| s.as_str()), Some("deploy"));
 }
 
@@ -98,10 +106,10 @@ fn proxy_jump_and_command_share_first_match_precedence() {
         ConfigLimits::SHIPPED,
         alloc,
     );
-    let jump = with alloc = alloc { cfg.resolve("jump") };
+    let jump = with alloc = alloc { allocated(cfg.resolve("jump")) };
     assert_eq!(jump.proxy_jump.as_ref().map(|s| s.as_str()), Some("relay"));
     assert!(jump.proxy_command.is_none());
-    let command = with alloc = alloc { cfg.resolve("command") };
+    let command = with alloc = alloc { allocated(cfg.resolve("command")) };
     assert_eq!(command.proxy_command.as_ref().map(|s| s.as_str()), Some("nc %h %p"));
     assert!(command.proxy_jump.is_none());
 }
@@ -157,7 +165,7 @@ fn user_and_hostname_require_one_word() {
         ConfigLimits::SHIPPED,
         alloc,
     );
-    let api = with alloc = alloc { cfg.resolve("api") };
+    let api = with alloc = alloc { allocated(cfg.resolve("api")) };
     assert!(api.user.is_none());
     assert!(api.hostname.is_none());
     assert_eq!(api.port, Some(2222));
@@ -263,15 +271,36 @@ fn bsh1_requires_version_one_canonical_flags_and_utf8_cursor_boundaries() {
 }
 
 #[test]
+fn refused_ssh_allocations_release_owned_text() {
+    let failing = FailAt::at(Counting::new(heap().alloc()), 0);
+    let erased = Erased::new(&failing);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        assert!(matches!(Text::try_from_str("client"), Err(AllocFailure::Refused { .. })));
+        let text = allocated(Text::try_from_str("host"));
+        let mut entries = List::new();
+        failing.fail_at(failing.seen());
+        assert!(matches!(entries.try_push(text), Err(AllocFailure::Refused { .. })));
+        assert!(entries.is_empty());
+        let cfg = parse_config("Host api\n User deploy", ConfigLimits::SHIPPED, alloc);
+        failing.fail_at(failing.seen());
+        assert!(matches!(cfg.resolve("api"), Err(AllocFailure::Refused { .. })));
+    };
+    failing.inner().assert_empty();
+}
+
+#[test]
 fn bsh1_invalid_outbound_messages_leave_existing_bytes_unchanged() {
     with alloc = heap().alloc() {
         let mut wire = List::new();
         wire.data_mut().extend_from_slice(b"prefix");
-        let hello = Message::Hello { version: 2, client_id: Text::from_str("client") };
+        let client_id = allocated(Text::try_from_str("client"));
+        let hello = Message::Hello { version: 2, client_id };
         assert_eq!(FrameCodec::encode(&hello, wire.data_mut()), Err(FrameError::BadMagic));
         assert_eq!(&wire[..], b"prefix");
 
-        let request = Message::CompleteReq { req_id: 1, line: Text::from_str("é"), cursor: 1 };
+        let line = allocated(Text::try_from_str("é"));
+        let request = Message::CompleteReq { req_id: 1, line, cursor: 1 };
         assert_eq!(FrameCodec::encode(&request, wire.data_mut()), Err(FrameError::InvalidCursor(1)));
         assert_eq!(&wire[..], b"prefix");
     };
@@ -346,19 +375,22 @@ fn bsh1_protocol_round_trips_chunked_stream() {
 fn round_trip() -> Result<(), FrameError> using alloc: Alloc<'_> {
     let mut wire = List::new();
 
-    let m1 = Message::Hello { version: 1, client_id: Text::from_str("blaze-shell") };
+    let m1 = Message::Hello {
+        version: 1,
+        client_id: Text::try_from_str("blaze-shell").map_err(FrameError::Allocation)?,
+    };
     let mut items = List::new();
-    items.push(RemoteCompletion {
-        label: Text::from_str("crates/"),
-        detail: Text::from_str("dir"),
+    items.try_push(RemoteCompletion {
+        label: Text::try_from_str("crates/").map_err(FrameError::Allocation)?,
+        detail: Text::try_from_str("dir").map_err(FrameError::Allocation)?,
         is_dir: true,
-    });
+    }).map_err(FrameError::Allocation)?;
     let m2 = Message::CompleteResp { req_id: 7, items };
     let m3 = Message::PromptResp {
         req_id: 9,
         summary: RemoteGitSummary {
-            cwd: Text::from_str("/srv/app"),
-            branch: Text::from_str("main"),
+            cwd: Text::try_from_str("/srv/app").map_err(FrameError::Allocation)?,
+            branch: Text::try_from_str("main").map_err(FrameError::Allocation)?,
             dirty_count: 3,
             stashed: 1,
         },
@@ -374,7 +406,7 @@ fn round_trip() -> Result<(), FrameError> using alloc: Alloc<'_> {
     for chunk in wire.chunks(3) {
         codec.push_bytes(chunk);
         while let Some(msg) = codec.next_message()? {
-            decoded.push(msg);
+            decoded.try_push(msg).map_err(FrameError::Allocation)?;
         }
     }
     assert_eq!(decoded.len(), 3);

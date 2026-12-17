@@ -89,29 +89,26 @@ mod scratch {
     /// HTTP buffers may outlive a driver turn or cross a mailbox. Keep the
     /// shared grant with the owner and use the same local view for growth
     /// and teardown. The vector itself never escapes this module.
-    pub(super) struct Scratch<'a, T> {
+    pub struct Scratch<'a, T> {
         values: cap::Vec<T>,
         grant: SharedAlloc<'a>,
     }
 
     impl<'a, T> Scratch<'a, T> {
-        pub(super) fn new(grant: SharedAlloc<'a>) -> Self {
+        /// Creates an empty buffer without allocating.
+        pub fn new(grant: SharedAlloc<'a>) -> Self {
             Self { values: cap::Vec::new(), grant }
         }
 
-        #[cfg(feature = "h3")]
-        pub(super) fn with_capacity_in(size: usize, grant: SharedAlloc<'a>) -> Self {
-            let values = with alloc = grant.local() { cap::Vec::with_capacity(size) };
-            Self { values, grant }
-        }
-
+        #[cfg(all(test, feature = "h3"))]
         pub(super) fn from_iter_in(iter: impl IntoIterator<Item = T>, grant: SharedAlloc<'a>) -> Self {
             let mut result = Self::new(grant);
             with alloc = grant.local() { result.values.extend_from_iter(iter) };
             result
         }
 
-        pub(super) fn as_slice(&self) -> &[T] {
+        /// Borrows the buffered values in insertion order.
+        pub fn as_slice(&self) -> &[T] {
             self.values.as_slice()
         }
 
@@ -119,11 +116,21 @@ mod scratch {
             with alloc = self.grant.local() { self.values.push(value) }
         }
 
-        pub(super) fn pop(&mut self) -> Option<T> {
+        pub(crate) fn try_push(&mut self, value: T) -> Result<(), AllocFailure> {
+            with alloc = self.grant.local() { self.values.try_push(value).map_err(|refused| refused.why) }
+        }
+
+        pub(super) fn try_extend_from_iter(&mut self, iter: impl IntoIterator<Item = T>) -> Result<(), AllocFailure> {
+            with alloc = self.grant.local() { self.values.try_extend_from_iter(iter) }
+        }
+
+        /// Removes the last value, retaining the allocation.
+        pub fn pop(&mut self) -> Option<T> {
             self.values.pop()
         }
 
-        pub(super) fn clear(&mut self) {
+        /// Drops all values, retaining the allocation for reuse.
+        pub fn clear(&mut self) {
             self.values.clear();
         }
 
@@ -137,6 +144,13 @@ mod scratch {
     }
 
     impl<'a, T: Clone> Scratch<'a, T> {
+        /// Clones the slice into a buffer backed by `grant`, reporting any reservation failure.
+        pub fn try_from_slice_in(slice: &[T], grant: SharedAlloc<'a>) -> Result<Self, AllocFailure> {
+            let mut result = Self::new(grant);
+            result.try_extend_from_slice(slice)?;
+            Ok(result)
+        }
+
         pub(super) fn from_slice_in(slice: &[T], grant: SharedAlloc<'a>) -> Self {
             let mut result = Self::new(grant);
             result.extend_from_slice(slice);
@@ -207,7 +221,7 @@ mod scratch {
     impl<T: Eq> Eq for Scratch<'_, T> {}
 }
 
-use scratch::Scratch;
+pub use scratch::Scratch;
 
 /// Completions used by the HTTP drivers. Keep the original completion for
 /// diagnostics when neither driver handles it.

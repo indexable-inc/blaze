@@ -7,9 +7,9 @@
 
 #![blaze::sans_io]
 
-use core::{alloc::Allocator, fmt};
+use core::fmt;
 
-use blaze_own::{AllocFailure, Box, SharedAlloc, Vec};
+use blaze_own::{AllocFailure, DropWith, LinearGuard, SharedAlloc, cap};
 use blaze_tls::{ClientEntropy, RECORD_HEADER_LEN, ServerName, TlsClientConfig, TlsClientConnection};
 
 use crate::{Scratch, roots::RootCertStore};
@@ -69,6 +69,8 @@ impl From<blaze_tls::TlsError> for TlsError {
 }
 
 pub(crate) struct TlsSession<'a> {
+    // The send queue can be replaced by a caller's buffer. Keep the box's own grant.
+    grant: SharedAlloc<'a>,
     conn: TlsClientConnection,
     tls: Tls,
     incoming: RecordProgress,
@@ -113,30 +115,34 @@ impl RecordProgress {
 
 pub(crate) enum Session<'a> {
     Plain,
-    Tls(Box<TlsSession<'a>, SharedAlloc<'a>>),
+    Tls(LinearGuard<cap::Box<TlsSession<'a>>, fn(cap::Box<TlsSession<'a>>)>),
 }
 
 impl<'a> Session<'a> {
     /// Start a native TLS 1.3 session with `host` (DNS name or IP literal without brackets).
     pub(crate) fn tls(tls: &Tls, host: &str, alloc: SharedAlloc<'a>) -> Result<Session<'a>, TlsError> {
+        fn release(#[blaze::consumes] session: cap::Box<TlsSession<'_>>) {
+            let local = session.grant.local();
+            session.drop_with(local);
+        }
+
         tls.0.alpn.map_err(blaze_tls::TlsError::Handshake)?;
         let name = ServerName::try_from_str(host)?;
         let seed = crate::roots::os_random::<64>().map_err(TlsError::RandomFailed)?;
         let now = crate::roots::wall_clock_unix_secs()
             .map_err(|why| TlsError::ClockBeforeEpoch(why.duration()))?;
         let conn = TlsClientConnection::new(&tls.0.client, name, ClientEntropy::from_seed(seed), now)?;
-        let session = Box::try_new_in(
-            TlsSession {
-                conn,
-                tls: tls.clone(),
-                incoming: RecordProgress::default(),
-                pending_send: Scratch::new(alloc),
-                pending_offset: 0,
-            },
-            alloc,
-        )
-        .map_err(|refused| TlsError::OutOfMemory(refused.why))?;
-        Ok(Session::Tls(session))
+        let session = TlsSession {
+            grant: alloc,
+            conn,
+            tls: tls.clone(),
+            incoming: RecordProgress::default(),
+            pending_send: Scratch::new(alloc),
+            pending_offset: 0,
+        };
+        let session = with alloc = alloc.local() { cap::Box::try_new(session) }
+            .map_err(|refused| TlsError::OutOfMemory(refused.why))?;
+        Ok(Session::Tls(LinearGuard::new(session, release)))
     }
 
     pub(crate) fn reusable(&self) -> bool {
@@ -163,24 +169,25 @@ impl<'a> Session<'a> {
 
     /// Queue `plain` to send: for TLS, sealed once the handshake allows, as
     /// [`Session::outgoing`] hands it out.
-    pub(crate) fn send<A: Allocator>(&mut self, plain: &[u8], out: &mut Vec<u8, A>) -> Result<(), TlsError> {
-        let queued = match self {
-            Session::Plain => out.len(),
-            Session::Tls(s) => s.pending_send.len(),
+    pub(crate) fn send(&mut self, plain: Scratch<'a, u8>, out: &mut Scratch<'a, u8>) -> Result<(), TlsError> {
+        let queue = match self {
+            Session::Plain => out,
+            Session::Tls(s) => &mut s.pending_send,
         };
-        if queued.saturating_add(plain.len()) > MOST_REQUEST_BYTES {
+        if queue.len().saturating_add(plain.len()) > MOST_REQUEST_BYTES {
             return Err(blaze_tls::TlsError::BufferFull.into());
         }
-        match self {
-            Session::Plain => out.try_extend_from_slice(plain),
-            Session::Tls(s) => s.pending_send.try_extend_from_slice(plain),
-        }.map_err(TlsError::OutOfMemory)
+        if queue.is_empty() {
+            *queue = plain;
+            return Ok(());
+        }
+        queue.try_extend_from_slice(&plain).map_err(TlsError::OutOfMemory)
     }
 
     /// Drain queued TLS wire records (handshake flight and/or sealed application plaintext) into `out`.
-    pub(crate) fn outgoing<A: Allocator>(&mut self, out: &mut Vec<u8, A>) -> Result<(), TlsError> {
+    pub(crate) fn outgoing(&mut self, out: &mut Scratch<'_, u8>) -> Result<(), TlsError> {
         let Session::Tls(s) = self else { return Ok(()) };
-        let TlsSession { conn, pending_send, pending_offset, .. } = &mut **s;
+        let TlsSession { conn, pending_send, pending_offset, .. } = &mut ***s;
 
         let full = blaze_tls::TlsError::BufferFull;
         loop {
@@ -229,7 +236,7 @@ impl<'a> Session<'a> {
             }
             Session::Tls(s) => s,
         };
-        let TlsSession { conn, tls, incoming, .. } = &mut **s;
+        let TlsSession { conn, tls, incoming, .. } = &mut ***s;
         let mut input = bytes;
         let mut closed = false;
         while !input.is_empty() {

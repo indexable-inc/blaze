@@ -11,7 +11,8 @@ use core::{net::SocketAddr, time::Duration};
 use std::time::Instant;
 
 use blaze_core::sim::Rng;
-use blaze_own::{BTreeMap, String, Vec, format_in};
+use blaze_own::{BTreeMap, FixedVec, String, format_in};
+use crate::Scratch;
 
 use super::{
     super::{
@@ -70,7 +71,7 @@ struct Net {
     duplicate_one_in: u64,
     most_delay_ms: u64,
     /// (lands at, sent order, to, from, bytes).
-    flight: Vec<(Duration, u64, SocketAddr, SocketAddr, Vec<u8, Shared>), Shared>,
+    flight: Scratch<'static, (Duration, u64, SocketAddr, SocketAddr, Scratch<'static, u8>)>,
     sent: u64,
 }
 
@@ -81,7 +82,7 @@ impl Net {
             lose_one_in: if lossy { LOSE_ONE_IN } else { 0 },
             duplicate_one_in: if lossy { DUPLICATE_ONE_IN } else { 0 },
             most_delay_ms: if lossy { MOST_DELAY_MS } else { 0 },
-            flight: Vec::new_in(alloc()),
+            flight: Scratch::new(alloc()),
             sent: 0,
         }
     }
@@ -93,7 +94,7 @@ impl Net {
         let twice = self.duplicate_one_in > 0 && self.rng.one_in(self.duplicate_one_in);
         for _ in 0..if twice { 2 } else { 1 } {
             let delay = Duration::from_millis(self.rng.below(self.most_delay_ms + 1));
-            let bytes = Vec::from_slice_in(bytes, alloc());
+            let bytes = Scratch::from_slice_in(bytes, alloc());
             self.flight.push((now + delay, self.sent, to, from, bytes));
             self.sent += 1;
         }
@@ -107,13 +108,16 @@ impl Net {
     fn landed(
         &mut self,
         now: Duration,
-    ) -> Vec<(SocketAddr, SocketAddr, Vec<u8, Shared>), Shared> {
-        // Unstable is exact here: no two datagrams share a sent order.
-        self.flight.sort_unstable_by_key(|it| (it.0, it.1));
-        let split = self.flight.partition_point(|it| it.0 <= now);
-        let mut out = Vec::with_capacity_in(split, alloc());
-        out.extend(self.flight.drain(..split).map(|(_, _, to, from, bytes)| (to, from, bytes)));
-        out
+    ) -> impl Iterator<Item = (SocketAddr, SocketAddr, Scratch<'static, u8>)> + '_ {
+        // Pop in landing order, breaking ties by the unique sent order.
+        self.flight.sort_unstable_by_key(|it| core::cmp::Reverse((it.0, it.1)));
+        core::iter::from_fn(move || {
+            if self.flight.last()?.0 > now {
+                return None;
+            }
+            let (_, _, to, from, bytes) = self.flight.pop()?;
+            Some((to, from, bytes))
+        })
     }
 }
 
@@ -149,14 +153,14 @@ struct Asked {
 /// What the client heard of one request.
 struct Heard {
     status: Option<u16>,
-    body: Vec<u8, Shared>,
-    ends: Vec<(Duration, RequestEnd<'static>), Shared>,
+    body: Scratch<'static, u8>,
+    ends: Scratch<'static, (Duration, RequestEnd<'static>)>,
 }
 
 impl Heard {
     /// Nothing heard yet.
     fn new() -> Heard {
-        Heard { status: None, body: Vec::new_in(alloc()), ends: Vec::new_in(alloc()) }
+        Heard { status: None, body: Scratch::new(alloc()), ends: Scratch::new(alloc()) }
     }
 }
 
@@ -170,7 +174,7 @@ struct World {
     server: Endpoint<'static>,
     net: Net,
     rng: Rng,
-    objects: BTreeMap<String<Shared>, Vec<u8, Shared>, Shared>,
+    objects: BTreeMap<String<Shared>, Scratch<'static, u8>, Shared>,
     serving: Serving,
     held: Option<RequestId>,
     /// The current client process: 0 for the first, one more for each [`World::new_client`].
@@ -178,15 +182,15 @@ struct World {
     asked: BTreeMap<Key, Asked, Shared>,
     heard: BTreeMap<Key, Heard, Shared>,
     /// Cancels to make, of the current client's requests: when, and of which.
-    cancels: Vec<(Duration, RequestId), Shared>,
+    cancels: FixedVec<(Duration, RequestId), REQUESTS>,
     /// Each request the server was handed: its method and whether it came early.
-    served: Vec<(String<Shared>, bool), Shared>,
+    served: Scratch<'static, (String<Shared>, bool)>,
     refused: Option<Error<'static>>,
-    answer_errors: Vec<(RequestId, Error<'static>), Shared>,
-    tickets: Vec<Ticket<'static>, Shared>,
+    answer_errors: Scratch<'static, (RequestId, Error<'static>)>,
+    tickets: Scratch<'static, Ticket<'static>>,
     /// Every datagram the current client sent, and whether a server datagram had reached it
     /// by then.
-    client_sent: Vec<(Vec<u8, Shared>, bool), Shared>,
+    client_sent: Scratch<'static, (Scratch<'static, u8>, bool)>,
     heard_server: bool,
 }
 
@@ -213,7 +217,10 @@ impl World {
         let mut objects = BTreeMap::new_in(alloc());
         for i in 0..OBJECTS {
             let len = 1 + rng.below(MOST_OBJECT);
-            let bytes = Vec::from_iter_in((0..len).map(|_| rng.next_u64() as u8), alloc());
+            let bytes = Scratch::from_iter_in((0..len).map(|_| {
+                let [byte, ..] = rng.next_u64().to_le_bytes();
+                byte
+            }), alloc());
             objects.insert(format_in!(alloc(), "/o/{i}"), bytes);
         }
         World {
@@ -231,12 +238,12 @@ impl World {
             process: 0,
             asked: BTreeMap::new_in(alloc()),
             heard: BTreeMap::new_in(alloc()),
-            cancels: Vec::new_in(alloc()),
-            served: Vec::new_in(alloc()),
+            cancels: FixedVec::new(),
+            served: Scratch::new(alloc()),
             refused: None,
-            answer_errors: Vec::new_in(alloc()),
-            tickets: Vec::new_in(alloc()),
-            client_sent: Vec::new_in(alloc()),
+            answer_errors: Scratch::new(alloc()),
+            tickets: Scratch::new(alloc()),
+            client_sent: Scratch::new(alloc()),
             heard_server: false,
         }
     }
@@ -263,7 +270,7 @@ impl World {
     fn exchange(&mut self) {
         while let Some(transmit) = self.client.next_transmit() {
             assert_eq!(transmit.to, SERVER, "the client sends only to its server");
-            let sent = Vec::from_slice_in(&transmit.bytes, alloc());
+            let sent = Scratch::from_slice_in(&transmit.bytes, alloc());
             self.client_sent.push((sent, self.heard_server));
             self.net.send(self.now, CLIENT, SERVER, &transmit.bytes);
         }
@@ -347,7 +354,7 @@ impl World {
             None => (200, object.as_slice()),
         };
         if self.serving == Serving::OneByteMore {
-            let mut body = Vec::from_slice_in(bytes, alloc());
+            let mut body = Scratch::from_slice_in(bytes, alloc());
             body.push(0xa5);
             return self.server.respond(request, status, &[("etag", etag.as_str())], &body);
         }
@@ -369,15 +376,16 @@ impl World {
             }
         }
         let now = self.now;
-        let mut due = Vec::new_in(alloc());
-        due.extend(self.cancels.iter().filter(|it| it.0 <= now).map(|it| it.1));
-        self.cancels.retain(|it| it.0 > now);
-        for request in due {
+        self.cancels.retain(|&mut (at, request)| {
+            if at > now {
+                return true;
+            }
             // One already ended stays as it ended; its connection may be gone.
             if let Err(error) = self.client.cancel(request) {
                 assert!(self.client.peer(request.conn).is_none(), "cancel {request:?}: {error}");
             }
-        }
+            false
+        });
         self.exchange();
         let next = [
             self.net.next_landing(),
@@ -434,7 +442,9 @@ impl World {
         } else {
             format_in!(alloc(), "/o/{}", self.rng.index(OBJECTS))
         };
-        let size = self.objects.get(object.as_str()).map_or(MOST_OBJECT, |it| it.len() as u64);
+        let size = self.objects.get(object.as_str()).map_or(MOST_OBJECT, |it| {
+            u64::try_from(it.len()).expect("object length fits u64")
+        });
         let head = self.rng.one_in(HEAD_ONE_IN);
         let range = (!head && !self.rng.one_in(WHOLE_ONE_IN)).then(|| {
             let at = self.rng.below(size);
@@ -454,7 +464,7 @@ impl World {
         };
         if self.rng.one_in(CANCEL_ONE_IN) {
             let at = self.now + Duration::from_millis(self.rng.below(MOST_CANCEL_AFTER_MS));
-            self.cancels.push((at, id));
+            self.cancels.push((at, id)).expect("at most one cancellation per request");
         }
         self.note(id, object, range, head);
         id
@@ -506,7 +516,7 @@ impl World {
             let status = heard.status;
             let fine = match bytes {
                 None => status == Some(404) && heard.body.is_empty(),
-                Some(_) => status.is_some_and(|it| (200..=299).contains(&it)) && heard.body == expected,
+                Some(_) => status.is_some_and(|it| (200..=299).contains(&it)) && heard.body.as_slice() == expected,
             };
             if !fine {
                 return Err(why(format_args!(
@@ -584,12 +594,13 @@ fn invalid_request_fields_are_refused_before_queueing() {
 }
 
 #[test]
-fn duplicate_response_fields_fail_before_the_client_sees_a_head() {
+fn malformed_response_fields_fail_before_the_client_sees_a_head() {
     for field in [
         ("content-length", "0"),
         ("content-range", "bytes 0-0/1"),
         ("etag", "\"v1\""),
         ("location", "/next"),
+        ("X-Uppercase", "value"),
     ] {
         let mut world = World::new(7, false);
         world.serving = Serving::Hold;
@@ -611,24 +622,25 @@ fn duplicate_response_fields_fail_before_the_client_sees_a_head() {
 }
 
 #[test]
-fn duplicate_or_conflicting_request_fields_are_refused_before_dispatch() {
+fn malformed_request_fields_are_refused_before_dispatch() {
     let cases: &[&[(&str, &str)]] = &[
         &[("content-length", "0"), ("content-length", "0")],
         &[("host", AUTHORITY), ("host", AUTHORITY)],
         &[("range", "bytes=0-0"), ("range", "bytes=0-0")],
         &[("host", "other.test")],
+        &[("X-Uppercase", "value")],
     ];
     for &fields in cases {
         let mut world = World::new(8, false);
         let conn = world.client.connect_requests(SERVER, NAME).unwrap();
         world.run(DEADLINE, |it| it.client.peer_settings(conn).is_some());
-        let mut request = Vec::from_slice_in(&[
+        let mut request = Scratch::from_slice_in(&[
             (":method", "GET"), (":scheme", "https"), (":authority", AUTHORITY), (":path", "/"),
         ], alloc());
         request.extend_from_slice(fields);
-        let mut head = Vec::new_in(alloc());
+        let mut head = Scratch::new(alloc());
         qpack::encode(&request, &mut head);
-        let mut bytes = Vec::new_in(alloc());
+        let mut bytes = Scratch::new(alloc());
         frame::put(&mut bytes, frame::HEADERS, &head);
         // QUIC cannot send STOP_SENDING once it has delivered the request FIN.
         let stream = world.client.raw_request_with_fin(conn, &bytes, false);
@@ -734,8 +746,8 @@ fn the_oracle_catches_a_non_idempotent_request_sent_early() {
 /// The QUIC v1 long-header packet types in a datagram, coalesced packets included: 0 Initial,
 /// 1 0-RTT, 2 Handshake, 3 Retry (RFC 9000, 17.2). A short header ends the datagram, as it
 /// takes the rest of it.
-fn long_types(mut datagram: &[u8]) -> Vec<u8, Shared> {
-    let mut out = Vec::new_in(alloc());
+fn long_types(mut datagram: &[u8]) -> Scratch<'static, u8> {
+    let mut out = Scratch::new(alloc());
     while let Some(&first) = datagram.first() {
         if first & 0x80 == 0 {
             break;
@@ -786,7 +798,7 @@ fn persisted_tickets_do_not_bypass_new_pins_or_a_new_name() {
     tickets.add(&renamed, alloc()).unwrap();
     assert!(tickets.take("other.test").is_none());
     let mut legacy = ticket.clone();
-    legacy.bytes = Vec::from_slice_in(&ticket.bytes[36..], alloc());
+    drop(legacy.bytes.drain(..36));
     tickets.add(&legacy, alloc()).unwrap();
     assert!(tickets.take(NAME).is_none());
     tickets.add(ticket, alloc()).unwrap();
@@ -815,8 +827,9 @@ fn a_resumed_connection_sends_its_first_get_as_0rtt_before_hearing_the_server() 
     world.run(world.now + DEADLINE + AFTER, World::all_ended);
     assert_eq!(world.check(), Ok(()));
     assert_eq!(world.heard[&world.key(id)].ends[0].1, RequestEnd::Done);
-    let served = Vec::from_iter_in(world.served.iter().map(|(m, early)| (m.as_str(), *early)), alloc());
-    assert_eq!(served.as_slice(), &[("GET", true)], "the server took it as early data");
+    let mut served = world.served.iter().map(|(m, early)| (m.as_str(), *early));
+    assert_eq!(served.next(), Some(("GET", true)), "the server took it as early data");
+    assert_eq!(served.next(), None, "the early request was served once");
 }
 
 #[test]
@@ -828,10 +841,10 @@ fn refused_early_data_sends_each_early_request_again_exactly_once() {
     world.server = server(world.epoch, world.identity.clone());
     world.new_client();
     let conn = world.client.connect_requests(SERVER, NAME).unwrap();
-    let mut ids = Vec::new_in(alloc());
+    let mut ids = Scratch::new(alloc());
     for i in 0..3 {
         let object = format_in!(alloc(), "/o/{i}");
-        let length = Length::Exactly(world.objects[&object].len() as u64);
+        let length = Length::Exactly(u64::try_from(world.objects[&object].len()).expect("object length fits u64"));
         let deadline = world.now + DEADLINE;
         let get = Early::get(text(AUTHORITY), object.clone(), None, length, deadline);
         let id = world.client.request_early(conn, get).unwrap();

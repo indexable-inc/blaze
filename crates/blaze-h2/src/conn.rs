@@ -36,7 +36,7 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{ADeque, Alloc, AllocFailure, VecDeque};
+use blaze_own::{Alloc, AllocFailure, DropWith, cap::VecDeque, replace_linear};
 
 use crate::{
     Buffer,
@@ -197,7 +197,7 @@ pub struct Connection<'a> {
     /// Closed records can still own unread bytes but consume no concurrency slot.
     active: usize,
     /// Locally cancelled requests may still have trailers in flight (section 5.1).
-    cancelled: ADeque<'a, StreamId>,
+    cancelled: VecDeque<StreamId>,
     /// Our next stream's identifier.
     next_id: u32,
     /// The highest stream identifier the peer opened.
@@ -212,15 +212,26 @@ pub struct Connection<'a> {
     out_at: usize,
     /// End offsets in out. A partial transmission can retire control frames while
     /// leaving DATA queued indefinitely.
-    acks_pending: ADeque<'a, usize>,
-    resets_pending: ADeque<'a, usize>,
+    acks_pending: VecDeque<usize>,
+    resets_pending: VecDeque<usize>,
     pings_out: u16,
     resets: FrameBudget,
     controls: FrameBudget,
 
-    events: ADeque<'a, Event<'a>>,
+    events: VecDeque<Event<'a>>,
     settings_told: bool,
     queued_headers: u64,
+}
+
+impl Drop for Connection<'_> {
+    fn drop(&mut self) {
+        // Pair teardown guards the remaining queues while dropping unread events.
+        let events = replace_linear(&mut self.events, VecDeque::new());
+        let cancelled = replace_linear(&mut self.cancelled, VecDeque::new());
+        let acks = replace_linear(&mut self.acks_pending, VecDeque::new());
+        let resets = replace_linear(&mut self.resets_pending, VecDeque::new());
+        ((events, cancelled), (acks, resets)).drop_with(self.alloc);
+    }
 }
 
 fn conn_fault(code: ErrorCode, frame: Option<FrameKind>, stream: StreamId, rule: Rule) -> H2Error {
@@ -312,7 +323,7 @@ impl<'a> Connection<'a> {
             conn_unacked: 0,
             streams: Buffer::new_in(alloc),
             active: 0,
-            cancelled: VecDeque::new_in(alloc),
+            cancelled: VecDeque::new(),
             next_id: if role == Role::Client { 1 } else { 2 },
             highest_peer: 0,
             goaway_sent: None,
@@ -321,12 +332,12 @@ impl<'a> Connection<'a> {
             fault: None,
             out: Buffer::new_in(alloc),
             out_at: 0,
-            acks_pending: VecDeque::new_in(alloc),
-            resets_pending: VecDeque::new_in(alloc),
+            acks_pending: VecDeque::new(),
+            resets_pending: VecDeque::new(),
             pings_out: 0,
             resets: FrameBudget::new(now, limits.peer_resets, window_nanos(&limits)),
             controls: FrameBudget::new(now, CONTROL_BURST, SECOND_NS),
-            events: VecDeque::new_in(alloc),
+            events: VecDeque::new(),
             settings_told: false,
             queued_headers: 0,
         };
@@ -850,15 +861,21 @@ impl<'a> Connection<'a> {
             let rule = Rule::StreamsOverCap { most: u32::try_from(count).unwrap_or(u32::MAX) };
             return Err(conn_fault(ErrorCode::ENHANCE_YOUR_CALM, None, StreamId::ZERO, rule));
         }
-        if let Event::Headers { stream, fields, .. } = &event {
+        let queued_headers = if let Event::Headers { stream, fields, .. } = &event {
             let bytes = self.queued_headers.saturating_add(fields.list_size());
             if bytes > u64::from(most) {
                 let rule = Rule::HeaderListOverCap { most };
                 return Err(conn_fault(ErrorCode::ENHANCE_YOUR_CALM, Some(FrameKind::Headers), *stream, rule));
             }
-            self.queued_headers = bytes;
+            bytes
+        } else {
+            self.queued_headers
+        };
+        with alloc = self.alloc {
+            self.events.try_push_back(event).map_err(|refused| H2Error::Alloc(refused.why))?;
         }
-        self.events.try_push_back(event).map_err(|refused| H2Error::Alloc(refused.why))
+        self.queued_headers = queued_headers;
+        Ok(())
     }
 
     /// Bound the list before moving the encoder or growing scratch, even if the peer
@@ -934,8 +951,11 @@ impl<'a> Connection<'a> {
                 Rule::ResetsOverCap { most: self.limits.pending_resets },
             ));
         }
-        with alloc = self.alloc { frame::write_rst(&mut self.out, id, code) }?;
-        self.resets_pending.try_push_back(self.out.len()).map_err(|refused| H2Error::Alloc(refused.why))
+        with alloc = self.alloc {
+            self.resets_pending.try_reserve(1)?;
+            frame::write_rst(&mut self.out, id, code)?;
+            self.resets_pending.try_push_back(self.out.len()).map_err(|refused| H2Error::Alloc(refused.why))
+        }
     }
 
     /// A stream error (section 5.4.2): RST_STREAM with `code`, the stream closed and its
@@ -956,7 +976,9 @@ impl<'a> Connection<'a> {
             if self.cancelled.len() >= usize::from(self.limits.pending_resets) {
                 let _ = self.cancelled.pop_front();
             }
-            self.cancelled.try_push_back(id).map_err(|refused| H2Error::Alloc(refused.why))?;
+            with alloc = self.alloc {
+                self.cancelled.try_push_back(id).map_err(|refused| H2Error::Alloc(refused.why))?;
+            }
         }
         Ok(())
     }
@@ -1546,12 +1568,15 @@ impl<'a> Connection<'a> {
         self.encoder.peer_allows(new.header_table_size);
         self.peer = new;
         self.got_settings = true;
-        with alloc = self.alloc { frame::write_settings_ack(&mut self.out) }?;
-        self.acks_pending.try_push_back(self.out.len()).map_err(|refused| H2Error::Alloc(refused.why))?;
+        with alloc = self.alloc {
+            self.acks_pending.try_reserve(1)?;
+            frame::write_settings_ack(&mut self.out)?;
+            self.acks_pending.try_push_back(self.out.len()).map_err(|refused| H2Error::Alloc(refused.why))?;
+        }
         // The queued event returns the latest settings at poll time.
         if !self.settings_told {
-            self.settings_told = true;
             self.push_event(Event::Settings(new))?;
+            self.settings_told = true;
         }
         if delta > 0 && self.conn_send > 0 {
             self.wake_all()?;
@@ -1579,8 +1604,11 @@ impl<'a> Connection<'a> {
         if self.acks_pending.len() >= usize::from(self.limits.pending_acks) {
             return Err(fault(ErrorCode::ENHANCE_YOUR_CALM, Rule::AcksOverCap { most: self.limits.pending_acks }));
         }
-        with alloc = self.alloc { frame::write_ping(&mut self.out, data, true) }?;
-        self.acks_pending.try_push_back(self.out.len()).map_err(|refused| H2Error::Alloc(refused.why))
+        with alloc = self.alloc {
+            self.acks_pending.try_reserve(1)?;
+            frame::write_ping(&mut self.out, data, true)?;
+            self.acks_pending.try_push_back(self.out.len()).map_err(|refused| H2Error::Alloc(refused.why))
+        }
     }
 
     fn on_goaway(&mut self, h: Header, payload: &[u8]) -> Result<(), H2Error> {

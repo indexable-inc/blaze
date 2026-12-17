@@ -23,7 +23,7 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{ADeque, Alloc, AllocFailure, VecDeque};
+use blaze_own::{Alloc, AllocFailure, DropWith, cap::VecDeque, replace_linear};
 
 use crate::Buffer;
 
@@ -141,11 +141,17 @@ pub struct Table<'a> {
     /// The logical offset one past the newest entry's bytes.
     end: usize,
     /// Oldest first.
-    entries: ADeque<'a, Entry>,
+    entries: VecDeque<Entry>,
     /// The sum of the entries' sizes (section 4.1).
     size: u64,
     /// The maximum size (section 4.2).
     max: u32,
+}
+
+impl Drop for Table<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.entries, VecDeque::new()).drop_with(self.bytes.alloc());
+    }
 }
 
 impl<'a> Table<'a> {
@@ -156,7 +162,7 @@ impl<'a> Table<'a> {
             bytes: Buffer::new_in(alloc),
             origin: 0,
             end: 0,
-            entries: VecDeque::new_in(alloc),
+            entries: VecDeque::new(),
             size: 0,
             max,
         }
@@ -260,11 +266,11 @@ impl<'a> Table<'a> {
                 self.bytes.truncate(keep);
                 return Err(failure);
             }
-        }
-        if let Err(refused) = self.entries.try_push_back(Entry { at, name: name.len(), value: value.len() }) {
-            // Keep the surviving entries and discard the uncommitted bytes.
-            self.bytes.truncate(keep);
-            return Err(refused.why);
+            if let Err(refused) = self.entries.try_push_back(Entry { at, name: name.len(), value: value.len() }) {
+                // Keep the surviving entries and discard the uncommitted bytes.
+                self.bytes.truncate(keep);
+                return Err(refused.why);
+            }
         }
         // Offsets are modular. The distance to origin is bounded by the byte buffer.
         self.end = self.end.wrapping_add(additional);

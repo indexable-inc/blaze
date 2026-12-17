@@ -1,7 +1,7 @@
 {
   "crate": "blaze-h1",
   "status": "clean",
-  "lane": "H365",
+  "lane": "H397",
   "wave": 4,
   "last_pr": 4173,
   "zero_as_cast": true,
@@ -109,6 +109,10 @@
     "H314 static review. Field validation admits only space and horizontal tab among ASCII whitespace, so OWS trimming preserves header values and Connection token handling. No compilation or tests ran.",
     "H332 static audit only. Production code is ready for blaze::blaze_edition_as_cast = Deny. No direct indexing, explicit panic sites, unsafe code, allow attributes or known Stage-0 traps found. No local builds or tests ran.",
     "H339 static audit. Response::new_in remains in use by blaze-http. Redirect errors retain Utf8Error and size conversions retain TryFromIntError. No allow attributes or discarded Results via let _ found in src. No production as casts, unwrap, expect or finite-enum wildcard arms found. No builds or tests ran.",
-    "H365 static audit. All 14 production map_err calls preserve their causes. No macro_rules!, production as casts or allow attributes found. Public signatures remain unchanged for blaze-http, blaze-std and tests. No builds or tests ran."
+    "H365 static audit. All 14 production map_err calls preserve their causes. No macro_rules!, production as casts or allow attributes found. Public signatures remain unchanged for blaze-http, blaze-std and tests. No builds or tests ran.",
+    "H397 found no panicking public API or internal legacy buffer to migrate. Response in crates/blaze-h1/src/response.rs already uses cap::Vec and paired DropWith.",
+    "H397 retained Out for blaze_own::Vec<u8, B> in crates/blaze-h1/src/out.rs. A whole-port requires blaze-std callers in crates/blaze-std/src/requests.rs (send calls write_request) and crates/blaze-std/src/requests/machine.rs (encode_request_in calls write_request and HttpExchangeMachine::handle_recv calls Response::feed).",
+    "H397 Pack 3–4. No blaze-std production or dev dependency. blaze-std depends on blaze-h1 for requests. SafeUrl rejects scheme-relative links accepted by redirect.rs and does not check redirect origins or downgrades. No duplicated secret wiping, LEB128, EINTR retry or scope guard logic to replace.",
+    "H397 static audit/refactor only; no local builds or tests ran."
   ]
 }

@@ -85,7 +85,7 @@ use blaze_core::{
     dgram::{Batch, DgramError, Ecn, Options as DgramOptions, Slots},
     sockopt::{Ask as SockAsk, UdpOptions},
 };
-use blaze_own::{Arc, BTreeMap, BTreeSet, CollectIn, SharedAlloc, String, Vec, VecDeque, format_in, format_into};
+use blaze_own::{Arc, BTreeMap, BTreeSet, DropWith, SharedAlloc, String, Vec, cap, format_in, format_into, replace_linear};
 
 use crate::{
     Client, Completion, ConnId, Error, Event, Io, Kind, NetDone, Request, RequestId, Scratch,
@@ -146,7 +146,7 @@ enum Op<'a> {
     Resolve { conn: ConnId, connect: bool },
     /// `conn`'s connect to `at`, then to each of `rest` while they fail; `tried` says how each
     /// tried before failed.
-    Connect { conn: ConnId, at: SocketAddr, rest: VecDeque<SocketAddr, SharedAlloc<'a>>, tried: String<SharedAlloc<'a>> },
+    Connect { conn: ConnId, at: SocketAddr, rest: std::vec::IntoIter<SocketAddr>, tried: String<SharedAlloc<'a>> },
     Send { conn: ConnId },
     Recv { conn: ConnId },
     /// The socket of a connection let go of.
@@ -196,13 +196,13 @@ pub struct Loop<'a> {
     conns: BTreeMap<ConnId, Slot, SharedAlloc<'a>>,
     /// What [`Loop::step`] moves to its caller: a `std` vector, as [`Driver::submit`] takes one.
     effects: std::vec::Vec<Effect>,
-    told: VecDeque<Told<'a>, SharedAlloc<'a>>,
+    told: cap::VecDeque<Told<'a>>,
     /// At most this many requests in the client at once.
     most: usize,
     /// The requests in the client, each with its asker's deadline, if it gave one.
     running: BTreeMap<RequestId, Option<Duration>, SharedAlloc<'a>>,
     /// The requests past `most`, in the order asked.
-    queued: VecDeque<(RequestId, Request<'a>, Option<Duration>), SharedAlloc<'a>>,
+    queued: cap::VecDeque<(RequestId, Request<'a>, Option<Duration>)>,
     queued_ids: BTreeSet<RequestId, SharedAlloc<'a>>,
     /// The deadline of the timer in flight, if one is.
     armed: Option<Duration>,
@@ -211,6 +211,14 @@ pub struct Loop<'a> {
     plant: Plant,
     #[cfg(test)]
     reads: u64,
+}
+
+impl Drop for Loop<'_> {
+    fn drop(&mut self) {
+        let told = replace_linear(&mut self.told, cap::VecDeque::new());
+        let queued = replace_linear(&mut self.queued, cap::VecDeque::new());
+        (told, queued).drop_with(self.alloc.local());
+    }
 }
 
 impl<'a> Loop<'a> {
@@ -228,10 +236,10 @@ impl<'a> Loop<'a> {
             flying: BTreeMap::new_in(alloc),
             conns: BTreeMap::new_in(alloc),
             effects: std::vec::Vec::new(),
-            told: VecDeque::new_in(alloc),
+            told: cap::VecDeque::new(),
             most: most.max(1),
             running: BTreeMap::new_in(alloc),
-            queued: VecDeque::new_in(alloc),
+            queued: cap::VecDeque::new(),
             queued_ids: BTreeSet::new_in(alloc),
             armed: None,
             now: Duration::ZERO,
@@ -279,6 +287,13 @@ impl<'a> Loop<'a> {
         }
     }
 
+    fn report(&mut self, result: Told<'a>) {
+        let pushed = with alloc = self.alloc.local() { self.told.try_push_back(result) };
+        if let Err(refused) = pushed {
+            self.failure = Some(IoError(std::format!("HTTP driver result queue: {}", refused.why)));
+        }
+    }
+
     fn tag(&mut self, op: Op<'a>) -> Option<Tag> {
         if self.failure.is_some() {
             return None;
@@ -288,8 +303,11 @@ impl<'a> Loop<'a> {
             return None;
         }
         let tag = self.base.wrapping_add(self.next);
+        if let Err(refused) = self.flying.try_insert(tag, op) {
+            self.failure = Some(IoError(std::format!("HTTP driver tracking operation: {}", refused.why)));
+            return None;
+        }
         self.next = self.next.saturating_add(1);
-        self.flying.insert(tag, op);
         Some(Tag(tag))
     }
 
@@ -314,12 +332,12 @@ impl<'a> Loop<'a> {
         }
         if self.running.contains_key(&id) || self.queued_ids.contains(&id) {
             let error = Error { url: self.text("(unparsed URL omitted)"), kind: Kind::InUse };
-            self.told.push_back(Told::Event(Event::Failed { request: id, error }));
+            self.report(Told::Event(Event::Failed { request: id, error }));
             return;
         }
         if self.requests() >= REQUEST_LIMIT {
             let error = self.driver_error(self.text("(unparsed URL omitted)"), "HTTP driver request queue full");
-            self.told.push_back(Told::Event(Event::Failed { request: id, error }));
+            self.report(Told::Event(Event::Failed { request: id, error }));
             return;
         }
         #[cfg(test)]
@@ -327,8 +345,16 @@ impl<'a> Loop<'a> {
             self.start_request(id, request, until);
             return;
         }
-        self.queued_ids.insert(id);
-        self.queued.push_back((id, request, until));
+        let pushed = with alloc = self.alloc.local() { self.queued.try_push_back((id, request, until)) };
+        if let Err(refused) = pushed {
+            self.failure = Some(IoError(std::format!("HTTP driver request queue: {}", refused.why)));
+            return;
+        }
+        if let Err(refused) = self.queued_ids.try_insert(id) {
+            // The request and its cancellation index must be published together.
+            drop(self.queued.pop_back());
+            self.failure = Some(IoError(std::format!("HTTP driver indexing request: {}", refused.why)));
+        }
     }
 
     /// The asker of `id` took `bytes` of its body.
@@ -339,11 +365,37 @@ impl<'a> Loop<'a> {
     /// The asker of `id` went away: it tells nothing more. A queued request that takes its
     /// place starts at the next [`Loop::step`] ([`Loop::ask`]).
     pub fn cancel(&mut self, id: RequestId) {
-        if self.queued_ids.remove(&id) {
-            self.queued.retain(|(it, ..)| *it != id);
+        if self.queued_ids.contains(&id) {
+            self.remove_queued(Some(id));
         }
         if self.running.remove(&id).is_some() {
             self.client.cancel(id);
+        }
+    }
+
+    /// Remove the cancelled request, or all expired requests on a clock advance.
+    /// One turn keeps survivors in FIFO order. Each pop frees the slot for its push.
+    fn remove_queued(&mut self, cancelled: Option<RequestId>) {
+        for _ in 0..self.queued.len() {
+            let Some(entry @ (id, _, until)) = self.queued.pop_front() else {
+                self.fail("HTTP request queue shortened during removal");
+                return;
+            };
+            if cancelled == Some(id) {
+                self.queued_ids.remove(&id);
+            } else if cancelled.is_none() && until.is_some_and(|at| at <= self.now) {
+                self.queued_ids.remove(&id);
+                self.report(Told::TimedOut(id));
+                if self.failure.is_some() {
+                    return;
+                }
+            } else {
+                let pushed = with alloc = self.alloc.local() { self.queued.try_push_back(entry) };
+                if let Err(refused) = pushed {
+                    self.failure = Some(IoError(std::format!("HTTP driver restoring request: {}", refused.why)));
+                    return;
+                }
+            }
         }
     }
 
@@ -356,9 +408,12 @@ impl<'a> Loop<'a> {
     fn start_request(&mut self, id: RequestId, request: Request<'a>, until: Option<Duration>) {
         match self.client.request(id, request) {
             Ok(()) => {
-                self.running.insert(id, until);
+                if let Err(refused) = self.running.try_insert(id, until) {
+                    self.client.cancel(id);
+                    self.failure = Some(IoError(std::format!("HTTP driver tracking request: {}", refused.why)));
+                }
             }
-            Err(error) => self.told.push_back(Told::Event(Event::Failed { request: id, error })),
+            Err(error) => self.report(Told::Event(Event::Failed { request: id, error })),
         }
     }
 
@@ -366,7 +421,7 @@ impl<'a> Loop<'a> {
     /// Called only from [`Loop::step`], after the client's clock is moved to now.
     fn fill(&mut self) -> bool {
         let mut any = false;
-        while self.running.len() < self.most && self.told.len() < EFFECT_LIMIT {
+        while self.failure.is_none() && self.running.len() < self.most && self.told.len() < EFFECT_LIMIT {
             let Some((id, request, until)) = self.queued.pop_front() else { break };
             self.queued_ids.remove(&id);
             any = true;
@@ -388,23 +443,23 @@ impl<'a> Loop<'a> {
         self.now = self.now.max(now);
         self.client.advance_clock(self.now);
         let now = self.now;
-        let (client, told) = (&mut self.client, &mut self.told);
+        let (client, told, failure) = (&mut self.client, &mut self.told, &mut self.failure);
+        let grant = self.alloc.local();
         self.running.retain(|id, until| {
-            let over = until.is_some_and(|at| at <= now);
+            let over = failure.is_none() && until.is_some_and(|at| at <= now);
             if over {
+                let pushed = with alloc = grant { told.try_push_back(Told::TimedOut(*id)) };
+                if let Err(refused) = pushed {
+                    *failure = Some(IoError(std::format!("HTTP driver reporting timeout: {}", refused.why)));
+                    return true;
+                }
                 client.cancel(*id);
-                told.push_back(Told::TimedOut(*id));
             }
             !over
         });
-        self.queued.retain(|(id, _, until)| {
-            let over = until.is_some_and(|at| at <= now);
-            if over {
-                self.queued_ids.remove(id);
-                self.told.push_back(Told::TimedOut(*id));
-            }
-            !over
-        });
+        if self.failure.is_none() && self.queued.iter().any(|(_, _, until)| until.is_some_and(|at| at <= now)) {
+            self.remove_queued(None);
+        }
     }
 
     /// The time is `now` on the driver's clock: what was due happens ([`Loop::advance`]),
@@ -437,7 +492,10 @@ impl<'a> Loop<'a> {
                 if event.ends() {
                     self.running.remove(&event.request());
                 }
-                self.told.push_back(Told::Event(event));
+                self.report(Told::Event(event));
+                if self.failure.is_some() {
+                    return;
+                }
             }
             // A collector acknowledging a body can reopen its receive window.
             // Drain those asks before arming the timer and going to sleep.
@@ -448,8 +506,13 @@ impl<'a> Loop<'a> {
                 break;
             }
         }
+        if self.failure.is_some() {
+            return;
+        }
         self.arm();
-        out.append(&mut self.effects);
+        if self.failure.is_none() {
+            out.append(&mut self.effects);
+        }
     }
 
     /// The first of the client's deadline and the askers' own.
@@ -547,19 +610,10 @@ impl<'a> Loop<'a> {
         }
     }
 
-    /// Connects `conn` to the first of `rest`, the rest after it while it fails; with none
-    /// left, the connect failed, saying how each tried.
-    fn connect(&mut self, conn: ConnId, mut rest: VecDeque<SocketAddr, SharedAlloc<'a>>, tried: String<SharedAlloc<'a>>) {
-        match rest.pop_front() {
-            Some(at) => {
-                let Some(tag) = self.tag(Op::Connect { conn, at, rest, tried }) else { return };
-                self.effects.push(Effect::Connect { at: Address::Tcp(at), options: blaze_core::sockopt::Tcp::DEFAULT, tag });
-            }
-            None => {
-                self.conns.remove(&conn);
-                self.client.complete(Completion::ConnectFailed { conn, why: tried });
-            }
-        }
+    /// The resolver's completion owns the remaining addresses. A literal has none.
+    fn connect(&mut self, conn: ConnId, at: SocketAddr, rest: std::vec::IntoIter<SocketAddr>, tried: String<SharedAlloc<'a>>) {
+        let Some(tag) = self.tag(Op::Connect { conn, at, rest, tried }) else { return };
+        self.effects.push(Effect::Connect { at: Address::Tcp(at), options: blaze_core::sockopt::Tcp::DEFAULT, tag });
     }
 
     /// Why `what` on `conn` was not asked of the system.
@@ -585,12 +639,13 @@ impl<'a> Loop<'a> {
     fn io(&mut self, io: Io<'a>) {
         match io {
             Io::Connect { conn, host, port } => {
-                self.conns.insert(conn, Slot::Opening);
+                if let Err(refused) = self.conns.try_insert(conn, Slot::Opening) {
+                    self.failure = Some(IoError(std::format!("HTTP driver tracking connection: {}", refused.why)));
+                    return;
+                }
                 match host.parse::<IpAddr>() {
                     Ok(ip) => {
-                        let mut at = VecDeque::new_in(self.alloc);
-                        at.push_back(SocketAddr::new(ip, port));
-                        self.connect(conn, at, String::new_in(self.alloc));
+                        self.connect(conn, SocketAddr::new(ip, port), std::vec::Vec::new().into_iter(), String::new_in(self.alloc));
                     }
                     Err(_) => {
                         let Some(tag) = self.tag(Op::Resolve { conn, connect: true }) else { return };
@@ -601,7 +656,12 @@ impl<'a> Loop<'a> {
                 }
             }
             Io::Resolve { conn, host } => {
-                self.conns.entry(conn).or_insert(Slot::Opening);
+                if !self.conns.contains_key(&conn)
+                    && let Err(refused) = self.conns.try_insert(conn, Slot::Opening)
+                {
+                    self.failure = Some(IoError(std::format!("HTTP driver tracking resolution: {}", refused.why)));
+                    return;
+                }
                 let Some(tag) = self.tag(Op::Resolve { conn, connect: false }) else { return };
                 // The copy into `std`, as for a connect's name above.
                 self.effects.push(Effect::Resolve { name: std::string::String::from(host.as_str()), port: 0, tag });
@@ -669,12 +729,13 @@ impl<'a> Loop<'a> {
                 }
                 let why = match done {
                     NetDone::Resolved(at) if at.len() > ADDRESS_LIMIT => self.text("too many resolved addresses"),
-                    NetDone::Resolved(at) if !at.is_empty() => {
-                        let mut rest = VecDeque::with_capacity_in(at.len(), self.alloc);
-                        rest.extend(at);
-                        return self.connect(conn, rest, String::new_in(self.alloc));
+                    NetDone::Resolved(at) => {
+                        let mut rest = at.into_iter();
+                        if let Some(first) = rest.next() {
+                            return self.connect(conn, first, rest, String::new_in(self.alloc));
+                        }
+                        self.text("the name resolved to no address")
                     }
-                    NetDone::Resolved(_) => self.text("the name resolved to no address"),
                     NetDone::Unresolved(unresolved) => format_in!(self.alloc, "{unresolved}"),
                     NetDone::Failed(error) => self.text(&error.0),
                     NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
@@ -695,7 +756,14 @@ impl<'a> Loop<'a> {
                     NetDone::Resolved(at) if at.len() > ADDRESS_LIMIT => {
                         Completion::ResolveFailed { conn, why: self.text("too many resolved addresses") }
                     }
-                    NetDone::Resolved(at) => Completion::Resolved { conn, addresses: at.iter().map(SocketAddr::ip).collect_in(self.alloc) },
+                    NetDone::Resolved(at) => {
+                        let mut addresses = Scratch::new(self.alloc);
+                        if let Err(why) = addresses.try_extend_from_iter(at.iter().map(SocketAddr::ip)) {
+                            self.failure = Some(IoError(std::format!("HTTP proxy resolution: {why}")));
+                            return;
+                        }
+                        Completion::Resolved { conn, addresses }
+                    }
                     NetDone::Unresolved(unresolved) => Completion::ResolveFailed { conn, why: format_in!(self.alloc, "{unresolved}") },
                     NetDone::Failed(error) => Completion::ResolveFailed { conn, why: self.text(&error.0) },
                     NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
@@ -707,7 +775,7 @@ impl<'a> Loop<'a> {
                 };
                 self.client.complete(completion);
             }
-            (Op::Connect { conn, at, rest, mut tried }, done) => match done {
+            (Op::Connect { conn, at, mut rest, mut tried }, done) => match done {
                 NetDone::Connected(socket) => {
                     if self.opening(conn) {
                         let open = Slot::Open { socket, recv: std::vec::Vec::new(), send: std::vec::Vec::new() };
@@ -727,7 +795,12 @@ impl<'a> Loop<'a> {
                     }
                     // Bound diagnostics per address, including driver-supplied error text.
                     format_into!(&mut tried, "{at}: {:.256}", error.0);
-                    self.connect(conn, rest, tried);
+                    if let Some(next) = rest.next() {
+                        self.connect(conn, next, rest, tried);
+                    } else {
+                        self.conns.remove(&conn);
+                        self.client.complete(Completion::ConnectFailed { conn, why: tried });
+                    }
                 }
                 NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
                     | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Fired
@@ -794,7 +867,7 @@ impl<'a> Loop<'a> {
             }
             (Op::Sleep { key }, NetDone::Fired) => {
                 if self.told.len() < EFFECT_LIMIT {
-                    self.told.push_back(Told::Woke(key));
+                    self.report(Told::Woke(key));
                 } else {
                     self.fail("HTTP driver result queue full on wake");
                 }

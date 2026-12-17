@@ -17,14 +17,15 @@
 use core::{fmt, time::Duration};
 use std::sync::{Arc as StdArc, OnceLock};
 
-use blaze_own::{Arc, Box as OwnBox, FixedVec, SharedAlloc, String, Vec};
-use blaze_quic::TransportConfig;
+use blaze_own::{Arc, FixedVec, SharedAlloc, String, Vec};
+use blaze_quic::{SessionTicket, TransportConfig};
 use blaze_tls::{
     CertVerifier, MAX_SERIALIZED_TICKET_LEN, OwnedPublicKey, QuicTicketData, ServerName,
     TlsClientConfig, TlsServerConfig, X509Error, parse_certificate, verify_server_chain,
 };
 
 use super::{Error, Step};
+use crate::Scratch;
 use crate::roots::RootCertStore;
 
 /// The ALPN of HTTP/3.
@@ -125,8 +126,8 @@ impl fmt::Debug for Ticket<'_> {
 
 /// One server's kept tickets.
 struct Kept<'a> {
-    server: String<SharedAlloc<'a>>,
-    values: FixedVec<OwnBox<QuicTicketData, SharedAlloc<'a>>, MOST_TICKETS_PER_SERVER>,
+    server: Scratch<'a, u8>,
+    values: FixedVec<SessionTicket<'a>, MOST_TICKETS_PER_SERVER>,
 }
 
 /// The client's TLS 1.3 tickets, by server name, held directly in the endpoint's allocator.
@@ -182,19 +183,21 @@ impl<'a> Tickets<'a> {
     fn keep(
         &mut self,
         server_name: &str,
-        value: OwnBox<QuicTicketData, SharedAlloc<'a>>,
+        value: SessionTicket<'a>,
         alloc: SharedAlloc<'a>,
-    ) -> Option<()> {
-        let at = self.by_server.iter().position(|it| it.server.as_str() == server_name);
+    ) -> Result<(), Error<'a>> {
+        let at = self.by_server.iter().position(|it| it.server.as_slice() == server_name.as_bytes());
         let kept = match at {
-            Some(at) => self.by_server.as_mut_slice().get_mut(at)?,
-            None => push_evicting(
-                &mut self.by_server,
-                Kept { server: String::from_str_in(server_name, alloc), values: FixedVec::new() },
-            )?,
-        };
-        push_evicting(&mut kept.values, value)?;
-        Some(())
+            Some(at) => self.by_server.as_mut_slice().get_mut(at),
+            None => {
+                let server = Scratch::try_from_slice_in(server_name.as_bytes(), alloc)
+                    .map_err(|why| config_error(alloc, format_args!("cannot keep ticket name: {why:?}")))?;
+                push_evicting(&mut self.by_server, Kept { server, values: FixedVec::new() })
+            }
+        }.ok_or_else(|| config_error(alloc, format_args!("cannot store HTTP/3 ticket server")))?;
+        push_evicting(&mut kept.values, value)
+            .ok_or_else(|| config_error(alloc, format_args!("cannot store HTTP/3 ticket")))?;
+        Ok(())
     }
 
     /// Keep a freshly received `QuicTicketData` from `server_name` and serialize it into a
@@ -202,29 +205,32 @@ impl<'a> Tickets<'a> {
     pub(crate) fn record_fresh(
         &mut self,
         server_name: &str,
-        value: OwnBox<QuicTicketData, SharedAlloc<'a>>,
+        value: SessionTicket<'a>,
         alloc: SharedAlloc<'a>,
-    ) -> Option<Ticket<'a>> {
-        if ServerName::try_from_str(server_name).is_err() {
-            return None;
-        }
+    ) -> Result<Ticket<'a>, Error<'a>> {
+        ServerName::try_from_str(server_name).map_err(|why|
+            config_error(alloc, format_args!("invalid ticket server name: {why}")))?;
         let mut raw = [0u8; MAX_SERIALIZED_TICKET_LEN];
-        let n = value.encode(&mut raw)?;
-        let encoded = raw.get(..n)?;
+        let n = value.encode(&mut raw).ok_or_else(||
+            config_error(alloc, format_args!("cannot encode HTTP/3 ticket")))?;
+        let encoded = raw.get(..n).ok_or_else(||
+            config_error(alloc, format_args!("invalid encoded ticket size {n}")))?;
         let context = self.context(server_name);
-        let size = b"H3T1".len().checked_add(context.len())?.checked_add(encoded.len())?;
-        let mut bytes = Vec::with_capacity_in(size, alloc);
-        bytes.extend_from_slice(b"H3T1");
-        bytes.extend_from_slice(&context);
-        bytes.extend_from_slice(encoded);
+        let size = b"H3T1".len().checked_add(context.len()).and_then(|n| n.checked_add(encoded.len()))
+            .ok_or_else(|| config_error(alloc, format_args!("HTTP/3 ticket size overflow")))?;
+        let allocation = |why| config_error(alloc, format_args!("cannot serialize HTTP/3 ticket: {why:?}"));
+        let mut bytes = Vec::try_with_capacity_in(size, alloc).map_err(allocation)?;
+        bytes.try_extend_from_slice(b"H3T1").map_err(allocation)?;
+        bytes.try_extend_from_slice(&context).map_err(allocation)?;
+        bytes.try_extend_from_slice(encoded).map_err(allocation)?;
         let ticket = Ticket {
-            server_name: String::from_str_in(server_name, alloc),
+            server_name: String::try_from_str_in(server_name, alloc).map_err(allocation)?,
             issued_unix_s: value.issued_unix_s,
             lifetime_s: value.lifetime_s,
             bytes,
         };
         self.keep(server_name, value, alloc)?;
-        Some(ticket)
+        Ok(ticket)
     }
 
     /// Decode a persisted [`Ticket`] and keep it for future connections to its server.
@@ -272,15 +278,16 @@ impl<'a> Tickets<'a> {
         // Legacy tickets have no context. Treat them and tickets for a
         // different server or policy as expired, even for a 0-RTT request.
         if context == self.context(ticket.server_name.as_str()).as_slice() {
-            self.keep(ticket.server_name.as_str(), OwnBox::new_in(value, alloc), alloc)
-                .ok_or_else(|| config_error(alloc, format_args!("HTTP/3 ticket store is full")))?;
+            let boxed = SessionTicket::try_new(value, alloc).map_err(|why|
+                config_error(alloc, format_args!("cannot allocate HTTP/3 ticket: {why:?}")))?;
+            self.keep(ticket.server_name.as_str(), boxed, alloc)?;
         }
         Ok(())
     }
 
     /// Take the newest ticket for `server_name` (single-use per RFC 8446).
-    pub(crate) fn take(&mut self, server_name: &str) -> Option<OwnBox<QuicTicketData, SharedAlloc<'a>>> {
-        let at = self.by_server.iter().position(|it| it.server.as_str() == server_name)?;
+    pub(crate) fn take(&mut self, server_name: &str) -> Option<SessionTicket<'a>> {
+        let at = self.by_server.iter().position(|it| it.server.as_slice() == server_name.as_bytes())?;
         let kept = self.by_server.as_mut_slice().get_mut(at)?;
         let value = kept.values.pop();
         if kept.values.is_empty() {
@@ -302,14 +309,18 @@ pub(super) type PinCheck<'a> = Arc<PinnedVerifier, SharedAlloc<'a>>;
 impl<'a> Client<'a> {
     /// TLS can only return X509Error. Give each pinned connection its own
     /// verifier so concurrent handshakes never share a refusal.
-    pub(super) fn connection(&self) -> (blaze_quic::ClientConfig<'a>, Option<PinCheck<'a>>) {
+    pub(super) fn connection(&self) -> Result<(blaze_quic::ClientConfig<'a>, Option<PinCheck<'a>>), Error<'a>> {
         let mut config = self.quic.clone();
-        let pinned = self.pinned.as_ref().map(|template| {
-            let check = Arc::new_in(PinnedVerifier::new(&template.pins), *Arc::allocator(template));
+        let pinned = if let Some(template) = &self.pinned {
+            let alloc = *Arc::allocator(template);
+            let check = Arc::try_new_in(PinnedVerifier::new(&template.pins), alloc).map_err(|err|
+                config_error(alloc, format_args!("cannot allocate connection verifier: {:?}", err.why)))?;
             config.verifier = check.clone();
-            check
-        });
-        (config, pinned)
+            Some(check)
+        } else {
+            None
+        };
+        Ok((config, pinned))
     }
 }
 
@@ -370,11 +381,16 @@ pub(crate) fn client<'a>(
     let mut pinned = None;
     let verifier: Arc<dyn CertVerifier + Send + Sync, SharedAlloc<'a>> = match &config.trust {
         Trust::Pinned(pins) => {
-            let template = Arc::new_in(PinnedVerifier::new(pins), alloc);
+            let template = Arc::try_new_in(PinnedVerifier::new(pins), alloc).map_err(|err|
+                config_error(alloc, format_args!("cannot allocate pin verifier: {:?}", err.why)))?;
             pinned = Some(template.clone());
             template
         }
-        Trust::Roots(roots) => Arc::new_in(RootsVerifier { roots: StdArc::clone(roots) }, alloc),
+        Trust::Roots(roots) => {
+            let verifier = Arc::try_new_in(RootsVerifier { roots: StdArc::clone(roots) }, alloc)
+                .map_err(|err| config_error(alloc, format_args!("cannot allocate root verifier: {:?}", err.why)))?;
+            verifier
+        }
     };
     let tp = transport(&config.transport, alloc)?;
     let quic = blaze_quic::ClientConfig::new(tls, verifier, tp);

@@ -8,32 +8,36 @@ use core::num::TryFromIntError;
 use core::ops::{Deref, DerefMut};
 use core::time::Duration;
 
-use blaze_own::{AllocFailure, Box, DropWith, Refused, SharedAlloc, Vec, cap, replace_linear};
+use blaze_own::{AllocFailure, DropWith, LinearGuard, Refused, SharedAlloc, cap, replace_linear};
 use blaze_tls::QuicTicketData;
 
 use crate::varint::VarInt;
 
 /// Keep the shared grant with each independently owned QUIC buffer. Borrow its
 /// local capability only for growth and teardown so packets can cross threads.
-pub(crate) struct Buffer<'a, T> {
+pub struct Buffer<'a, T> {
     values: cap::Vec<T>,
     alloc: SharedAlloc<'a>,
 }
 
 impl<'a, T> Buffer<'a, T> {
-    pub(crate) fn new(alloc: SharedAlloc<'a>) -> Self {
+    pub fn new(alloc: SharedAlloc<'a>) -> Self {
         Self { values: cap::Vec::new(), alloc }
     }
 
-    pub(crate) fn as_slice(&self) -> &[T] {
+    pub(crate) fn grant(&self) -> blaze_own::Alloc<'a> {
+        self.alloc.local()
+    }
+
+    pub fn as_slice(&self) -> &[T] {
         self.values.as_slice()
     }
 
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.values.clear();
     }
 
-    pub(crate) fn truncate(&mut self, len: usize) {
+    pub fn truncate(&mut self, len: usize) {
         self.values.truncate(len);
     }
 
@@ -49,22 +53,14 @@ impl<'a, T> Buffer<'a, T> {
         with alloc = self.alloc.local() { self.values.try_push(value) }
     }
 
-    pub(crate) fn try_reserve(&mut self, additional: usize) -> Result<(), AllocFailure> {
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), AllocFailure> {
         with alloc = self.alloc.local() { self.values.try_reserve(additional) }
-    }
-
-    pub(crate) fn push(&mut self, value: T) {
-        with alloc = self.alloc.local() { self.values.push(value) }
     }
 }
 
 impl<T: Clone> Buffer<'_, T> {
-    pub(crate) fn try_extend_from_slice(&mut self, data: &[T]) -> Result<(), AllocFailure> {
+    pub fn try_extend_from_slice(&mut self, data: &[T]) -> Result<(), AllocFailure> {
         with alloc = self.alloc.local() { self.values.try_extend_from_slice(data) }
-    }
-
-    pub(crate) fn extend_from_slice(&mut self, data: &[T]) {
-        with alloc = self.alloc.local() { self.values.extend_from_slice(data) }
     }
 }
 
@@ -297,6 +293,7 @@ pub struct TransportErrorCode(pub u64);
 pub enum TransportFailure {
     Code(TransportErrorCode),
     Allocation(AllocFailure),
+    Seal(blaze_tls::RecordError),
     /// A frame length or offset exceeds the representable range.
     FrameLength(TryFromIntError),
     /// A local integer conversion failed during transport processing.
@@ -310,7 +307,7 @@ impl TransportFailure {
         match self {
             Self::Code(code) => *code,
             Self::FrameLength(_) => TransportErrorCode::FRAME_ENCODING_ERROR,
-            Self::Allocation(_) | Self::Integer(_) => TransportErrorCode::INTERNAL_ERROR,
+            Self::Allocation(_) | Self::Integer(_) | Self::Seal(_) => TransportErrorCode::INTERNAL_ERROR,
         }
     }
 }
@@ -591,6 +588,60 @@ pub enum StreamEvent {
     Available { dir: Dir },
 }
 
+// TLS state can leave its constructor through a failed connection open, or
+// leave the connection entirely as a cached ticket. Keep its grant until drop.
+pub(crate) struct TlsBox<'a, T> {
+    storage: LinearGuard<(cap::Box<T>, SharedAlloc<'a>), for<'b> fn((cap::Box<T>, SharedAlloc<'b>))>,
+}
+
+impl<'a, T> TlsBox<'a, T> {
+    pub(crate) fn try_new(value: T, alloc: SharedAlloc<'a>) -> Result<Self, AllocFailure> {
+        fn release<T>(#[blaze::consumes] (value, alloc): (cap::Box<T>, SharedAlloc<'_>)) {
+            value.drop_with(alloc.local());
+        }
+        let release: for<'b> fn((cap::Box<T>, SharedAlloc<'b>)) = release::<T>;
+        let value = with alloc = alloc.local() { cap::Box::try_new(value) }.map_err(|e| e.why)?;
+        Ok(Self { storage: LinearGuard::new((value, alloc), release) })
+    }
+}
+
+impl<T> Deref for TlsBox<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.storage.0
+    }
+}
+
+impl<T> DerefMut for TlsBox<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.storage.0
+    }
+}
+
+/// A single-use resumption ticket that can outlive its issuing connection.
+pub struct SessionTicket<'a>(TlsBox<'a, QuicTicketData>);
+
+impl<'a> SessionTicket<'a> {
+    pub fn try_new(value: QuicTicketData, alloc: SharedAlloc<'a>) -> Result<Self, AllocFailure> {
+        TlsBox::try_new(value, alloc).map(Self)
+    }
+}
+
+impl Deref for SessionTicket<'_> {
+    type Target = QuicTicketData;
+
+    fn deref(&self) -> &QuicTicketData {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SessionTicket<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionTicket").finish_non_exhaustive()
+    }
+}
+
 /// Connection-level events produced by [`crate::Connection::poll`].
 #[derive(Debug)]
 pub enum Event<'a> {
@@ -600,7 +651,7 @@ pub enum Event<'a> {
     Stream(StreamEvent),
     DatagramReceived,
     DatagramsUnblocked,
-    Ticket(Box<QuicTicketData, SharedAlloc<'a>>),
+    Ticket(SessionTicket<'a>),
 }
 
 /// Event emitted from a connection back to its [`crate::Endpoint`].
@@ -621,7 +672,7 @@ pub enum ConnectionEvent<'a> {
     Datagram {
         now: Duration,
         remote: SocketAddr,
-        bytes: Vec<u8, SharedAlloc<'a>>,
+        bytes: Buffer<'a, u8>,
     },
     /// Response to [`EndpointEvent::CheckTicketNonce`].
     TicketNonceResult {

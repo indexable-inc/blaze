@@ -2,9 +2,10 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{AllocFailure, SharedAlloc, Vec};
+use blaze_own::SharedAlloc;
 use blaze_tls::{AEAD_TAG_LEN, MAX_QUIC_TRANSPORT_PARAMS_LEN, QuicPacketKeys};
 
+use crate::Buffer;
 use crate::config::TransportConfig;
 use crate::types::{ConnectionId, Dir, MAX_CID_LEN, Side, StreamId, TransportErrorCode, TransportFailure};
 use crate::varint::{VARINT_MAX, VarInt};
@@ -273,7 +274,7 @@ pub fn unprotect_and_open(
 /// AEAD encryption, and RFC 9001 §5.4 header protection, appending it to `out`.
 /// An empty payload gets one PADDING frame to satisfy RFC 9000 §12.4.
 /// Invalid packet numbers, Retry, and lengths beyond the UDP limit leave `out` unchanged.
-pub fn write_long_packet<A: core::alloc::Allocator>(
+pub fn write_long_packet(
     ty: LongPacketType,
     dcid: &ConnectionId,
     scid: &ConnectionId,
@@ -281,13 +282,13 @@ pub fn write_long_packet<A: core::alloc::Allocator>(
     payload: &[u8],
     pad_to_min_total: usize,
     keys: &QuicPacketKeys,
-    out: &mut Vec<u8, A>,
-) {
-    write_long_packet_with_token(ty, dcid, scid, &[], pn, payload, pad_to_min_total, keys, out);
+    out: &mut Buffer<'_, u8>,
+) -> Result<(), TransportFailure> {
+    write_long_packet_with_token(ty, dcid, scid, &[], pn, payload, pad_to_min_total, keys, out)
 }
 
 /// Include the Retry token in both the Initial header and the authenticated data.
-pub(crate) fn write_long_packet_with_token<A: core::alloc::Allocator>(
+pub(crate) fn write_long_packet_with_token(
     ty: LongPacketType,
     dcid: &ConnectionId,
     scid: &ConnectionId,
@@ -296,14 +297,15 @@ pub(crate) fn write_long_packet_with_token<A: core::alloc::Allocator>(
     payload: &[u8],
     pad_to_min_total: usize,
     keys: &QuicPacketKeys,
-    out: &mut Vec<u8, A>,
-) {
+    out: &mut Buffer<'_, u8>,
+) -> Result<(), TransportFailure> {
+    let invalid = TransportErrorCode::INTERNAL_ERROR;
     if ty == LongPacketType::Retry || pn > MAX_PACKET_NUMBER || pad_to_min_total > MAX_UDP_PAYLOAD
         || token.len() > MAX_UDP_PAYLOAD || (ty != LongPacketType::Initial && !token.is_empty())
     {
-        return;
+        return Err(invalid.into());
     }
-    let Ok(token_len) = u32::try_from(token.len()) else { return };
+    let token_len = u32::try_from(token.len())?;
     let token_len = VarInt::from_u32(token_len);
     // Saturate oversized totals so they fail the UDP size check before any writes.
     let mut header_so_far = 7usize.saturating_add(dcid.len()).saturating_add(scid.len());
@@ -312,120 +314,124 @@ pub(crate) fn write_long_packet_with_token<A: core::alloc::Allocator>(
     }
     let unpadded = payload.len().saturating_add(4 + AEAD_TAG_LEN);
     if unpadded > MAX_UDP_PAYLOAD {
-        return;
+        return Err(invalid.into());
     }
     let mut field_val = unpadded.saturating_add(usize::from(payload.is_empty()));
     // At a varint width transition reducing padding by the full width delta can undershoot.
     let (length, total) = loop {
-        let Ok(field) = u32::try_from(field_val) else { return };
+        let field = u32::try_from(field_val)?;
         let vi = VarInt::from_u32(field);
         let total = header_so_far.saturating_add(vi.encoded_len()).saturating_add(field_val);
         if total > MAX_UDP_PAYLOAD {
-            return;
+            return Err(invalid.into());
         }
         if total >= pad_to_min_total {
             break (vi, total);
         }
         let target = field_val.saturating_add(pad_to_min_total.saturating_sub(total));
-        let Ok(target_len) = u32::try_from(target) else { return };
+        let target_len = u32::try_from(target)?;
         let wider = VarInt::from_u32(target_len).encoded_len().saturating_sub(vi.encoded_len());
         field_val = target.saturating_sub(wider).max(field_val.saturating_add(1));
     };
-    let Some(pad_len) = field_val.checked_sub(unpadded) else { return };
+    let pad_len = field_val.checked_sub(unpadded).ok_or(invalid)?;
     let first = match ty {
         LongPacketType::Initial => 0xc3,
         LongPacketType::ZeroRtt => 0xd3,
         LongPacketType::Handshake => 0xe3,
-        LongPacketType::Retry => return,
+        LongPacketType::Retry => return Err(invalid.into()),
     };
-    if out.try_reserve(total).is_err() {
-        return;
-    }
+    out.try_reserve(total)?;
     let start = out.len();
-    out.push(first);
-    out.extend_from_slice(&QUIC_VERSION_1.to_be_bytes());
-    out.push(dcid.wire_len());
-    out.extend_from_slice(dcid.as_bytes());
-    out.push(scid.wire_len());
-    out.extend_from_slice(scid.as_bytes());
-    if ty == LongPacketType::Initial {
-        if append_varint(out, token_len).is_none() {
-            out.truncate(start);
-            return;
+    let encoded = (|| {
+        out.try_push(first)?;
+        out.try_extend_from_slice(&QUIC_VERSION_1.to_be_bytes())?;
+        out.try_push(dcid.wire_len())?;
+        out.try_extend_from_slice(dcid.as_bytes())?;
+        out.try_push(scid.wire_len())?;
+        out.try_extend_from_slice(scid.as_bytes())?;
+        if ty == LongPacketType::Initial {
+            append_varint(out, token_len)?;
+            out.try_extend_from_slice(token)?;
         }
-        out.extend_from_slice(token);
-    }
-    if append_varint(out, length).is_none()
-        || seal_packet(out, start, pn, payload, pad_len, keys, 0x0f).is_none()
-    {
+        append_varint(out, length)?;
+        seal_packet(out, start, pn, payload, pad_len, keys, 0x0f)
+    })();
+    if encoded.is_err() {
         out.truncate(start);
     }
+    encoded
 }
 
 /// Seal a Short Header (1-RTT) QUIC packet with 4-byte packet number, AEAD encryption,
 /// and RFC 9001 §5.4 header protection, appending it to `out`.
 /// An empty payload gets one PADDING frame to satisfy RFC 9000 §12.4.
 /// Invalid packet numbers and lengths beyond the UDP limit leave `out` unchanged.
-pub fn write_short_packet<A: core::alloc::Allocator>(
+pub fn write_short_packet(
     dcid: &ConnectionId,
     pn: u64,
     key_phase: bool,
     payload: &[u8],
     keys: &QuicPacketKeys,
-    out: &mut Vec<u8, A>,
-) {
+    out: &mut Buffer<'_, u8>,
+) -> Result<(), TransportFailure> {
     let payload: &[u8] = if payload.is_empty() { &[0] } else { payload };
     let total = payload.len().saturating_add(dcid.len()).saturating_add(1 + 4 + AEAD_TAG_LEN);
-    if pn > MAX_PACKET_NUMBER || total > MAX_UDP_PAYLOAD || out.try_reserve(total).is_err() {
-        return;
+    if pn > MAX_PACKET_NUMBER || total > MAX_UDP_PAYLOAD {
+        return Err(TransportErrorCode::INTERNAL_ERROR.into());
     }
+    out.try_reserve(total)?;
     let start = out.len();
     let first = 0x43 | if key_phase { 0x04 } else { 0x00 };
-    out.push(first);
-    out.extend_from_slice(dcid.as_bytes());
-    if seal_packet(out, start, pn, payload, 0, keys, 0x1f).is_none() {
+    let encoded = (|| {
+        out.try_push(first)?;
+        out.try_extend_from_slice(dcid.as_bytes())?;
+        seal_packet(out, start, pn, payload, 0, keys, 0x1f)
+    })();
+    if encoded.is_err() {
         out.truncate(start);
     }
+    encoded
 }
 
 // The caller reserves a complete bounded packet and rolls back to start on failure.
-fn seal_packet<A: core::alloc::Allocator>(
-    out: &mut Vec<u8, A>,
+fn seal_packet(
+    out: &mut Buffer<'_, u8>,
     start: usize,
     pn: u64,
     payload: &[u8],
     pad_len: usize,
     keys: &QuicPacketKeys,
     first_mask: u8,
-) -> Option<()> {
+) -> Result<(), TransportFailure> {
+    let invalid = TransportErrorCode::INTERNAL_ERROR;
     let pn_start = out.len();
     // QUIC transmits only the low four bytes but authenticates with the entire PN.
-    out.extend_from_slice(pn.to_be_bytes().get(4..)?);
+    out.try_extend_from_slice(pn.to_be_bytes().get(4..).ok_or(invalid)?)?;
     let payload_start = out.len();
-    out.extend_from_slice(payload);
+    out.try_extend_from_slice(payload)?;
     for _ in 0..pad_len {
-        out.push(0);
+        out.try_push(0)?;
     }
     if payload_start > out.len() {
-        return None;
+        return Err(invalid.into());
     }
-    let (prefix, body) = out.as_mut_slice().split_at_mut(payload_start);
-    let Ok(tag) = keys.try_seal_in_place(pn, prefix.get(start..)?, body) else {
-        return None;
-    };
-    out.extend_from_slice(&tag);
+    let (prefix, body) = out.split_at_mut(payload_start);
+    let tag = keys.try_seal_in_place(pn, prefix.get(start..).ok_or(invalid)?, body)
+        .map_err(TransportFailure::Seal)?;
+    out.try_extend_from_slice(&tag)?;
 
-    let Ok(sample) = out.as_slice().get(payload_start..)?.get(..16)?.try_into() else {
-        return None;
+    let sample = out.get(payload_start..).and_then(|bytes| bytes.get(..16)).ok_or(invalid)?;
+    let Ok(sample) = sample.try_into() else {
+        return Err(invalid.into());
     };
     let mask = keys.header_protection_mask(sample);
-    let (&header, pn_mask) = mask.split_first()?;
-    *out.as_mut_slice().get_mut(start)? ^= header & first_mask;
-    let number = out.as_mut_slice().get_mut(pn_start..payload_start)?;
+    let (&header, pn_mask) = mask.split_first().ok_or(invalid)?;
+    *out.get_mut(start).ok_or(invalid)? ^= header & first_mask;
+    let number = out.get_mut(pn_start..payload_start).ok_or(invalid)?;
     for (byte, &mask_byte) in number.iter_mut().zip(pn_mask) {
         *byte ^= mask_byte;
     }
-    Some(())
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -953,7 +959,7 @@ pub const FRAME_DATAGRAM_LEN: u64 = 0x31;
 pub struct AckFrame<'a> {
     pub largest: u64,
     pub delay: u64,
-    pub ranges: Vec<(u64, u64), SharedAlloc<'a>>,
+    pub ranges: Buffer<'a, (u64, u64)>,
 }
 
 /// Decoded QUIC frame (RFC 9000 §19 + RFC 9221).
@@ -1081,9 +1087,9 @@ pub fn decode_frame_detailed<'a, 'alloc>(
             }
             let count = needed / 2;
             let capacity = count.checked_add(1).ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?;
-            let mut ranges = Vec::new_in(alloc);
-            ranges.try_reserve_exact(capacity)?;
-            ranges.push((smallest, largest));
+            let mut ranges = Buffer::new(alloc);
+            ranges.try_reserve(capacity)?;
+            ranges.try_push((smallest, largest))?;
             for _ in 0..range_count {
                 let gap = take_vi(&mut pos)?.into_inner();
                 let ack_len = take_vi(&mut pos)?.into_inner();
@@ -1092,7 +1098,7 @@ pub fn decode_frame_detailed<'a, 'alloc>(
                     smallest.checked_sub(gap_plus).ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?;
                 let range_start =
                     range_end.checked_sub(ack_len).ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?;
-                ranges.push((range_start, range_end));
+                ranges.try_push((range_start, range_end))?;
                 smallest = range_start;
             }
             if ty == FRAME_ACK_ECN {
@@ -1228,227 +1234,134 @@ pub fn decode_frame_detailed<'a, 'alloc>(
 // Frame Encoders
 // ---------------------------------------------------------------------------
 
-/// One frame encoder for public output vectors and connection-owned packet buffers.
-pub(crate) trait FrameSink: core::ops::Deref<Target = [u8]> + Sized {
-    fn try_extend_from_slice(&mut self, data: &[u8]) -> Result<(), AllocFailure>;
-    fn truncate(&mut self, len: usize);
-
-    fn put_ack(&mut self, ranges_asc: &[(u64, u64)], delay: u64) {
+impl Buffer<'_, u8> {
+    /// Append an ACK for sorted, disjoint, nonadjacent ranges. An invalid range
+    /// in the emitted subset leaves the output unchanged.
+    pub fn put_ack(&mut self, ranges_asc: &[(u64, u64)], delay: u64) -> Result<(), TransportFailure> {
         // Emit up to 32 highest ACK ranges in descending order (RFC 9000 §19.3).
         let mut selected = ranges_asc.iter().rev().take(32);
-        let Some(&(first_start, largest)) = selected.next() else { return };
-        let Some(first_range) = largest.checked_sub(first_start) else { return };
-        let Ok(extra) = u64::try_from(selected.len()) else { return };
+        let invalid = TransportErrorCode::FRAME_ENCODING_ERROR;
+        let &(first_start, largest) = selected.next().ok_or(invalid)?;
+        let first_range = largest.checked_sub(first_start).ok_or(invalid)?;
+        let extra = u64::try_from(selected.len())?;
         let start = self.len();
-        append_frame(self, &[FRAME_ACK, largest, delay, extra, first_range], &[]);
-        if self.len() == start {
-            return;
-        }
+        append_frame(self, &[FRAME_ACK, largest, delay, extra, first_range], &[])?;
         let mut prev_smallest = first_start;
         for &(r_start, r_end) in selected {
             let gap = prev_smallest.checked_sub(r_end).and_then(|d| d.checked_sub(2));
             let (Some(gap), Some(len)) = (gap, r_end.checked_sub(r_start)) else {
                 self.truncate(start);
-                return;
+                return Err(invalid.into());
             };
-            let before = self.len();
-            append_frame(self, &[gap, len], &[]);
-            if self.len() == before {
+            if let Err(error) = append_frame(self, &[gap, len], &[]) {
                 self.truncate(start);
-                return;
+                return Err(error);
             }
             prev_smallest = r_start;
         }
+        Ok(())
     }
 
-    fn put_crypto(&mut self, offset: u64, data: &[u8]) {
-        let Ok(len) = frame_data_len(offset, data) else { return };
-        append_frame(self, &[FRAME_CRYPTO, offset, len], data);
+    pub fn put_crypto(&mut self, offset: u64, data: &[u8]) -> Result<(), TransportFailure> {
+        let len = frame_data_len(offset, data)?;
+        append_frame(self, &[FRAME_CRYPTO, offset, len], data)
     }
 
-    fn put_stream(&mut self, id: StreamId, offset: u64, fin: bool, data: &[u8]) {
-        let Ok(len) = frame_data_len(offset, data) else { return };
+    pub fn put_stream(&mut self, id: StreamId, offset: u64, fin: bool, data: &[u8]) -> Result<(), TransportFailure> {
+        let len = frame_data_len(offset, data)?;
         // Always include OFF (when > 0) and LEN bit so multiple frames can share one packet.
         let ty = FRAME_STREAM_BASE | 0x02 | u64::from(fin);
         if offset > 0 {
-            append_frame(self, &[ty | 0x04, u64::from(id), offset, len], data);
+            append_frame(self, &[ty | 0x04, u64::from(id), offset, len], data)
         } else {
-            append_frame(self, &[ty, u64::from(id), len], data);
+            append_frame(self, &[ty, u64::from(id), len], data)
         }
     }
 
-    fn put_reset_stream(&mut self, id: StreamId, error_code: VarInt, final_size: u64) {
-        append_frame(self, &[FRAME_RESET_STREAM, u64::from(id), error_code.into_inner(), final_size], &[]);
+    pub fn put_reset_stream(&mut self, id: StreamId, error_code: VarInt, final_size: u64) -> Result<(), TransportFailure> {
+        append_frame(self, &[FRAME_RESET_STREAM, u64::from(id), error_code.into_inner(), final_size], &[])
     }
 
-    fn put_stop_sending(&mut self, id: StreamId, error_code: VarInt) {
-        append_frame(self, &[FRAME_STOP_SENDING, u64::from(id), error_code.into_inner()], &[]);
+    pub fn put_stop_sending(&mut self, id: StreamId, error_code: VarInt) -> Result<(), TransportFailure> {
+        append_frame(self, &[FRAME_STOP_SENDING, u64::from(id), error_code.into_inner()], &[])
     }
 
-    fn put_max_data(&mut self, limit: u64) {
-        append_frame(self, &[FRAME_MAX_DATA, limit], &[]);
+    pub fn put_max_data(&mut self, limit: u64) -> Result<(), TransportFailure> {
+        append_frame(self, &[FRAME_MAX_DATA, limit], &[])
     }
 
-    fn put_max_stream_data(&mut self, id: StreamId, limit: u64) {
-        append_frame(self, &[FRAME_MAX_STREAM_DATA, u64::from(id), limit], &[]);
+    pub fn put_max_stream_data(&mut self, id: StreamId, limit: u64) -> Result<(), TransportFailure> {
+        append_frame(self, &[FRAME_MAX_STREAM_DATA, u64::from(id), limit], &[])
     }
 
-    fn put_max_streams(&mut self, dir: Dir, limit: u64) {
+    pub fn put_max_streams(&mut self, dir: Dir, limit: u64) -> Result<(), TransportFailure> {
         if limit > MAX_STREAM_COUNT {
-            return;
+            return Err(TransportErrorCode::FRAME_ENCODING_ERROR.into());
         }
         let ty = match dir {
             Dir::Bi => FRAME_MAX_STREAMS_BIDI,
             Dir::Uni => FRAME_MAX_STREAMS_UNI,
         };
-        append_frame(self, &[ty, limit], &[]);
+        append_frame(self, &[ty, limit], &[])
     }
 
-    fn put_connection_close_transport(&mut self, code: TransportErrorCode, reason: &[u8]) {
-        let Ok(len) = u64::try_from(reason.len()) else { return };
-        append_frame(self, &[FRAME_CONNECTION_CLOSE_TRANSPORT, code.into_inner(), 0, len], reason);
+    pub fn put_connection_close_transport(&mut self, code: TransportErrorCode, reason: &[u8]) -> Result<(), TransportFailure> {
+        let len = u64::try_from(reason.len()).map_err(TransportFailure::FrameLength)?;
+        append_frame(self, &[FRAME_CONNECTION_CLOSE_TRANSPORT, code.into_inner(), 0, len], reason)
     }
 
-    fn put_connection_close_app(&mut self, code: VarInt, reason: &[u8]) {
-        let Ok(len) = u64::try_from(reason.len()) else { return };
-        append_frame(self, &[FRAME_CONNECTION_CLOSE_APP, code.into_inner(), len], reason);
+    pub fn put_connection_close_app(&mut self, code: VarInt, reason: &[u8]) -> Result<(), TransportFailure> {
+        let len = u64::try_from(reason.len()).map_err(TransportFailure::FrameLength)?;
+        append_frame(self, &[FRAME_CONNECTION_CLOSE_APP, code.into_inner(), len], reason)
     }
 
-    fn put_datagram(&mut self, data: &[u8]) {
-        let Ok(len) = u64::try_from(data.len()) else { return };
-        append_frame(self, &[FRAME_DATAGRAM_LEN, len], data);
-    }
-}
-
-impl<A: core::alloc::Allocator> FrameSink for Vec<u8, A> {
-    fn try_extend_from_slice(&mut self, data: &[u8]) -> Result<(), AllocFailure> {
-        Vec::try_extend_from_slice(self, data)
-    }
-
-    fn truncate(&mut self, len: usize) {
-        Vec::truncate(self, len);
+    pub fn put_datagram(&mut self, data: &[u8]) -> Result<(), TransportFailure> {
+        let len = u64::try_from(data.len()).map_err(TransportFailure::FrameLength)?;
+        append_frame(self, &[FRAME_DATAGRAM_LEN, len], data)
     }
 }
 
-impl FrameSink for crate::Buffer<'_, u8> {
-    fn try_extend_from_slice(&mut self, data: &[u8]) -> Result<(), AllocFailure> {
-        crate::Buffer::try_extend_from_slice(self, data)
-    }
-
-    fn truncate(&mut self, len: usize) {
-        crate::Buffer::truncate(self, len);
-    }
-}
-
-fn append_varint(out: &mut impl FrameSink, vi: VarInt) -> Option<()> {
+fn append_varint(out: &mut Buffer<'_, u8>, vi: VarInt) -> Result<(), TransportFailure> {
     let mut buf = [0u8; 8];
-    let n = vi.encode(&mut buf)?;
-    if out.try_extend_from_slice(buf.get(..n)?).is_err() {
-        return None;
-    }
-    Some(())
+    let n = vi.encode(&mut buf).ok_or(TransportErrorCode::INTERNAL_ERROR)?;
+    out.try_extend_from_slice(buf.get(..n).ok_or(TransportErrorCode::INTERNAL_ERROR)?)?;
+    Ok(())
 }
 
 /// Append a QUIC integer. Out-of-domain inputs leave the output unchanged.
-pub fn put_varint<A: core::alloc::Allocator>(out: &mut Vec<u8, A>, v: u64) {
-    append_frame(out, &[v], &[]);
+pub fn put_varint(out: &mut Buffer<'_, u8>, v: u64) -> Result<(), TransportFailure> {
+    append_frame(out, &[v], &[])
 }
 
 // Roll back a partial frame if an integer is out of range or storage is unavailable.
-fn append_frame(out: &mut impl FrameSink, fields: &[u64], data: &[u8]) {
-    if data.len() > MAX_UDP_PAYLOAD {
-        return;
+fn append_frame(out: &mut Buffer<'_, u8>, fields: &[u64], data: &[u8]) -> Result<(), TransportFailure> {
+    let invalid = TransportErrorCode::FRAME_ENCODING_ERROR;
+    // Reject invalid fields and oversized frames before allocating any output.
+    let mut total = data.len();
+    for &field in fields {
+        let Ok(vi) = VarInt::from_u64(field) else {
+            return Err(invalid.into());
+        };
+        total = total.saturating_add(vi.encoded_len());
     }
+    if total > MAX_UDP_PAYLOAD {
+        return Err(invalid.into());
+    }
+    out.try_reserve(total)?;
     let start = out.len();
     for &field in fields {
         let Ok(vi) = VarInt::from_u64(field) else {
             out.truncate(start);
-            return;
+            return Err(invalid.into());
         };
-        if append_varint(out, vi).is_none() {
+        if let Err(error) = append_varint(out, vi) {
             out.truncate(start);
-            return;
+            return Err(error);
         }
     }
-    let header_len = out.len().saturating_sub(start);
-    if header_len.saturating_add(data.len()) > MAX_UDP_PAYLOAD || out.try_extend_from_slice(data).is_err() {
+    if let Err(error) = out.try_extend_from_slice(data) {
         out.truncate(start);
+        return Err(error.into());
     }
-}
-
-/// Append an ACK for sorted, disjoint, nonadjacent ranges. An invalid range
-/// in the emitted subset leaves the output unchanged.
-pub fn put_ack<A: core::alloc::Allocator>(
-    out: &mut Vec<u8, A>,
-    ranges_asc: &[(u64, u64)],
-    delay: u64,
-) {
-    out.put_ack(ranges_asc, delay);
-}
-
-pub fn put_crypto<A: core::alloc::Allocator>(out: &mut Vec<u8, A>, offset: u64, data: &[u8]) {
-    out.put_crypto(offset, data);
-}
-
-pub fn put_stream<A: core::alloc::Allocator>(
-    out: &mut Vec<u8, A>,
-    id: StreamId,
-    offset: u64,
-    fin: bool,
-    data: &[u8],
-) {
-    out.put_stream(id, offset, fin, data);
-}
-
-pub fn put_reset_stream<A: core::alloc::Allocator>(
-    out: &mut Vec<u8, A>,
-    id: StreamId,
-    error_code: VarInt,
-    final_size: u64,
-) {
-    out.put_reset_stream(id, error_code, final_size);
-}
-
-pub fn put_stop_sending<A: core::alloc::Allocator>(
-    out: &mut Vec<u8, A>,
-    id: StreamId,
-    error_code: VarInt,
-) {
-    out.put_stop_sending(id, error_code);
-}
-
-pub fn put_max_data<A: core::alloc::Allocator>(out: &mut Vec<u8, A>, limit: u64) {
-    out.put_max_data(limit);
-}
-
-pub fn put_max_stream_data<A: core::alloc::Allocator>(
-    out: &mut Vec<u8, A>,
-    id: StreamId,
-    limit: u64,
-) {
-    out.put_max_stream_data(id, limit);
-}
-
-pub fn put_max_streams<A: core::alloc::Allocator>(out: &mut Vec<u8, A>, dir: Dir, limit: u64) {
-    out.put_max_streams(dir, limit);
-}
-
-pub fn put_connection_close_transport<A: core::alloc::Allocator>(
-    out: &mut Vec<u8, A>,
-    code: TransportErrorCode,
-    reason: &[u8],
-) {
-    out.put_connection_close_transport(code, reason);
-}
-
-pub fn put_connection_close_app<A: core::alloc::Allocator>(
-    out: &mut Vec<u8, A>,
-    code: VarInt,
-    reason: &[u8],
-) {
-    out.put_connection_close_app(code, reason);
-}
-
-pub fn put_datagram<A: core::alloc::Allocator>(out: &mut Vec<u8, A>, data: &[u8]) {
-    out.put_datagram(data);
+    Ok(())
 }

@@ -4,7 +4,7 @@
 //! driver's thread runs a plain blocking loop over its sans-IO machine, and an asker makes one
 //! timed receive. It names no `std`: a latch's shared value is a blaze-own [`Arc`] in the
 //! allocator its maker hands [`latch`] (a `SharedAlloc`: it crosses threads), and
-//! [`Inbox::take`] fills the caller's vector in the caller's allocator. It reads no clock or
+//! [`Inbox::take`] fills the caller's [`Scratch`] buffer. It reads no clock or
 //! environment: every wait takes how long it may last from its caller.
 //!
 //! - [`Inbox`]: the asks a driver's thread drains at the top of each turn, posted from any
@@ -176,30 +176,22 @@ impl<M> Inbox<M> {
         }
     }
 
-    /// Moves everything posted so far into `into`, in `into`'s allocator.
-    pub fn take<A: core::alloc::Allocator>(&self, into: &mut blaze_own::Vec<M, A>) {
-        let posted = self.reserve_posts(|count| into.try_reserve(count));
-        into.extend(self.from.try_iter().take(posted));
+    /// Appends queued messages in FIFO order. A failed reservation leaves both
+    /// the inbox and the destination unchanged.
+    pub fn take(&self, into: &mut Scratch<'_, M>) -> Result<(), AllocFailure> {
+        // Bound the turn even when producers keep posting. Reserve before the first receive.
+        let posted = self.from.len();
+        into.try_reserve(posted)?;
+        into.try_extend_from_iter(self.from.try_iter().take(posted))
     }
 
     /// Take a whole turn before dispatching. A dispatch can itself post to this inbox.
     pub(crate) fn take_batch(&self, batch: &mut Scratch<'_, M>) {
-        let posted = self.reserve_posts(|count| batch.try_reserve(count));
-        for message in self.from.try_iter().take(posted) {
-            batch.push(message);
+        match self.take(batch) {
+            // Drivers pop in FIFO order while retaining the allocation for the next turn.
+            Ok(()) => batch.reverse(),
+            Err(_failure) => self.overloaded.store(true, Ordering::Release),
         }
-        // Drivers pop in FIFO order while retaining the allocation for the next turn.
-        batch.reverse();
-    }
-
-    fn reserve_posts(&self, reserve: impl FnOnce(usize) -> Result<(), AllocFailure>) -> usize {
-        // Concurrent producers must not keep a single driver turn running forever.
-        let posted = self.from.len();
-        if reserve(posted).is_err() {
-            self.overloaded.store(true, Ordering::Release);
-            return 0;
-        }
-        posted
     }
 }
 
@@ -208,7 +200,7 @@ mod tests {
     use core::time::Duration;
 
     use blaze_core::Driver;
-    use blaze_own::testing::heap;
+    use blaze_own::{Erased, testing::{FailAt, heap}};
 
     use super::*;
 
@@ -253,19 +245,39 @@ mod tests {
     /// Everything posted to an inbox is taken in order at the next turn, and each post wakes
     /// the driver: a post after the take is there at the turn after.
     #[test]
-    fn an_inbox_hands_every_post_to_the_next_take_in_order() {
+    fn an_inbox_hands_every_post_to_the_next_take_in_order() -> Result<(), AllocFailure> {
         let mut sim = blaze_core::sim::Sim::new(1, blaze_core::sim::Faults::default());
         sim.give_wakers();
         let Some(waker) = sim.waker() else { panic!("Sim::give_wakers gave no waker") };
         let inbox = Inbox::new(waker);
         inbox.post(1);
         inbox.post(2);
-        let mut taken = blaze_own::Vec::new_in(heap().shared());
-        inbox.take(&mut taken);
-        assert_eq!(taken.as_slice(), &[1, 2]);
+        let mut taken = Scratch::try_from_slice_in(&[0], heap().shared())?;
+        inbox.take(&mut taken)?;
+        assert_eq!(taken.as_slice(), &[0, 1, 2]);
         inbox.post(3);
         taken.clear();
-        inbox.take(&mut taken);
+        inbox.take(&mut taken)?;
         assert_eq!(taken.as_slice(), &[3]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_reservation_preserves_the_turn_for_fifo_dispatch() {
+        let mut sim = blaze_core::sim::Sim::new(1, blaze_core::sim::Faults::default());
+        sim.give_wakers();
+        let Some(waker) = sim.waker() else { panic!("Sim::give_wakers gave no waker") };
+        let inbox = Inbox::new(waker);
+        inbox.post(1);
+        inbox.post(2);
+        let grant = Erased::new(FailAt::at(heap().shared(), 0));
+        let mut batch = Scratch::new(grant.shared());
+        assert!(matches!(inbox.take(&mut batch), Err(AllocFailure::Refused { .. })));
+        assert!(batch.is_empty());
+        inbox.take_batch(&mut batch);
+        assert!(!inbox.overloaded());
+        assert_eq!(batch.pop(), Some(1));
+        assert_eq!(batch.pop(), Some(2));
+        assert!(batch.is_empty());
     }
 }

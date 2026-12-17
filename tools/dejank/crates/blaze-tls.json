@@ -1,7 +1,7 @@
 {
   "crate": "blaze-tls",
   "status": "clean",
-  "lane": "H365",
+  "lane": "H397",
   "wave": 4,
   "last_pr": 4173,
   "zero_as_cast": true,
@@ -143,6 +143,9 @@
     "notes": "Self-contained #![no_std] #![forbid(unsafe_code)] sans-IO TLS 1.3, QUIC key schedule, and X.509 engine over blaze-pqc, blaze-ed25519, and blaze-sha256; clean after H46 (#3912), H78 (#3936), H79 (#3957), H123 (#3982), and H189 (#4057). H365 found no production allocator-owning vectors or macro_rules definitions."
   },
   "conclusions": [
+    "H397 bstd Packs 3–4. No source changes. TLS remains no_std without blaze-std or allocator-backed production vectors. key_schedule::SecretBytes redacts Debug and zeroizes its fixed buffer on Drop. DNS names and IP addresses are not URLs. TLS and DER lengths do not use LEB128. QUIC Retry authenticates packets and does not retry interrupted I/O. Existing drop guards own secret cleanup.",
+    "H397 retained the nonpanicking QuicTicketData::encode and decode Option contracts used in crates/blaze-http/src/h3/config.rs by record_fresh and add.",
+    "H397 static audit/refactor only; no local builds or tests ran.",
     "Handshake, HRR/PQ downgrade, RFC 8446 record-interleaving, X.509 EKU/DER, QUIC PSK binder, and RAII secret-zeroization invariants are hardened by construction (#3912).",
     "Cross-crate crypto seam verified (#3936): key_schedule.rs binds SHA-256 (blaze-sha256) and SHA-384 (blaze-ed25519::sha512) with 48-byte max digest bounds, delegates Finished checks to blaze-pqc::ct_eq_bytes, and delegates Ed25519 verification in handshake.rs/x509.rs to blaze-ed25519.",
     "RFC 9001 §5.8 QUIC v1 Retry Integrity Tag AES-128-GCM compute/verify, RFC 8446 alert preservation, and strict QUIC ALPN/extension validation are wired and tested (#3957).",

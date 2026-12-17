@@ -112,12 +112,10 @@ pub struct SshConfig<'a> {
 
 impl<'a> SshConfig<'a> {
     /// Resolve effective OpenSSH parameters for `alias` (first matching directive wins per OpenSSH).
-    /// Allocation refusal or an overlong alias yields an empty alias and no resolved fields.
-    pub fn resolve(&self, alias: &str) -> ResolvedHost<'a> using alloc: Alloc<'a> {
-        match self.resolve_fields(alias, true) {
-            Ok(host) => host,
-            Err(_) => Self::unresolved(),
-        }
+    /// An overlong alias yields an empty alias and no resolved fields.
+    pub fn resolve(&self, alias: &str) -> Result<ResolvedHost<'a>, AllocFailure>
+    using alloc: Alloc<'a> {
+        self.resolve_fields(alias, true)
     }
 
     fn unresolved() -> ResolvedHost<'a> using alloc: Alloc<'a> {

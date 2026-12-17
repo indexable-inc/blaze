@@ -68,7 +68,7 @@ use blaze_core::{
     chan::{self, Receiver, Sender},
     dgram::{BATCH_MOST, Batch, Ecn, Options, RUN_MOST, SEGMENTS_MOST, Slots},
 };
-use blaze_own::{Arc, BTreeMap, DropWith, SharedAlloc, String, Vec, VecDeque, cap, replace_linear};
+use blaze_own::{AllocFailure, Arc, BTreeMap, DropWith, FixedVec, SharedAlloc, String, cap, replace_linear};
 
 use super::{
     ClientConfig, Closed, Direction, Endpoint, Error, Event, Identity, ServerConfig, SessionId,
@@ -159,7 +159,7 @@ pub struct Loop<'a> {
     /// Driver: blaze-core's `Driver::submit` takes its effects in a std vector.
     effects: std::vec::Vec<Effect>,
     /// Batches back from their effects, cleared, their capacity kept for the next.
-    spare: cap::Vec<Batch>,
+    spare: FixedVec<Batch, MOST_SPARE>,
     receiving: bool,
     armed: Option<Duration>,
     now: Duration,
@@ -174,12 +174,6 @@ pub struct Loop<'a> {
     receives: u32,
 }
 
-impl Drop for Loop<'_> {
-    fn drop(&mut self) {
-        replace_linear(&mut self.spare, cap::Vec::new()).drop_with(self.alloc.local());
-    }
-}
-
 impl<'a> Loop<'a> {
     /// The driver of `endpoint`, its socket bound at `at`, naming its effects from `base`; its
     /// tables and errors are in `alloc`.
@@ -192,7 +186,7 @@ impl<'a> Loop<'a> {
             at,
             sock: None,
             effects: std::vec::Vec::new(),
-            spare: cap::Vec::new(),
+            spare: FixedVec::new(),
             receiving: false,
             armed: None,
             now: Duration::ZERO,
@@ -294,7 +288,7 @@ impl<'a> Loop<'a> {
                 }
             }
             if batch.is_empty() {
-                recycle(&mut self.spare, batch, self.alloc);
+                recycle(&mut self.spare, batch);
                 return;
             }
             let tag = self.tag(Op::Send);
@@ -329,10 +323,11 @@ impl<'a> Loop<'a> {
     }
 }
 
-fn recycle(spare: &mut cap::Vec<Batch>, mut batch: Batch, grant: SharedAlloc<'_>) {
-    if spare.len() < MOST_SPARE {
-        batch.clear();
-        with alloc = grant.local() { spare.push(batch) }
+fn recycle(spare: &mut FixedVec<Batch, MOST_SPARE>, mut batch: Batch) {
+    batch.clear();
+    // The batch has completed. Release excess capacity once the spare pool is full.
+    if let Err(full) = spare.push(batch) {
+        drop(full.value);
     }
 }
 
@@ -418,11 +413,11 @@ impl Loop<'_> {
                         self.endpoint.received(head.peer, bytes);
                     }
                 }
-                recycle(&mut self.spare, batch, self.alloc);
+                recycle(&mut self.spare, batch);
             }
             (Op::Recv, NetDone::DatagramsFailed { batch, error }) => {
                 self.receiving = false;
-                recycle(&mut self.spare, batch, self.alloc);
+                recycle(&mut self.spare, batch);
                 // An ICMP error a peer's datagram caused (macOS reports them on the next read):
                 // that peer's connection times out on its own; the next step receives again.
                 if !refused_by_peer(error.errno) {
@@ -435,11 +430,11 @@ impl Loop<'_> {
                 }
             }
             (Op::Send, NetDone::SentDatagrams(batch)) => {
-                recycle(&mut self.spare, batch, self.alloc);
+                recycle(&mut self.spare, batch);
             }
             (Op::Send, NetDone::DatagramsFailed { batch, .. }) => {
                 self.sends_failed = self.sends_failed.saturating_add(1);
-                recycle(&mut self.spare, batch, self.alloc);
+                recycle(&mut self.spare, batch);
             }
             (Op::Timer { due }, NetDone::Fired) => {
                 if self.armed == Some(due) {
@@ -493,7 +488,7 @@ enum Message {
     },
     Close { session: SessionId, code: u32, reason: String<Shared> },
     SetIdentity { identity: Identity, reply: Sender<Result<(), Error<'static>>> },
-    CloseAll { code: u32, reason: String<Shared>, reply: Sender<()> },
+    CloseAll { code: u32, reason: String<Shared>, reply: Sender<Result<(), AskError<Error<'static>>>> },
     /// The last [`Driver`] is gone.
     Quit,
 }
@@ -532,7 +527,7 @@ fn reply<T>() -> (Sender<T>, Receiver<T>) {
 
 /// What a stream's reader gets from the loop.
 enum Piece {
-    Data(Vec<u8, Shared>),
+    Data(Scratch<'static, u8>),
     Fin,
     Reset(Option<u32>),
 }
@@ -540,6 +535,8 @@ enum Piece {
 /// Why a stream's read or write failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StreamError {
+    /// The caller could not copy the stream bytes into the driver's mailbox.
+    Allocation(AllocFailure),
     /// The peer stopped this side's sending, with its WebTransport code if it was one.
     Stopped(Option<u32>),
     /// The peer reset its sending, with its WebTransport code if it was one.
@@ -555,6 +552,7 @@ pub enum StreamError {
 impl fmt::Display for StreamError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            StreamError::Allocation(why) => write!(f, "copying stream bytes: {why}"),
             StreamError::Stopped(code) => write!(f, "the peer stopped the stream (code {code:?})"),
             StreamError::Reset(code) => write!(f, "the peer reset the stream (code {code:?})"),
             StreamError::Refused(error) => write!(f, "{error}"),
@@ -569,6 +567,8 @@ impl core::error::Error for StreamError {}
 /// How a handle's ask of the loop ended without what it asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AskError<E> {
+    /// The caller or driver could not allocate storage for the ask.
+    Allocation(AllocFailure),
     /// The loop answered, or stopped, with `E`.
     Failed(E),
     /// The wait for the answer passed its bound; the ask may still be answered later, into
@@ -579,6 +579,7 @@ pub enum AskError<E> {
 impl<E: fmt::Display> fmt::Display for AskError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            AskError::Allocation(why) => write!(f, "allocating the HTTP/3 ask: {why}"),
             AskError::Failed(error) => write!(f, "{error}"),
             AskError::Unanswered(unanswered) => write!(f, "{unanswered}"),
         }
@@ -778,15 +779,16 @@ impl Driver {
                 alloc, Some(to), Step::Connect, format_args!("CONNECT fields exceed HTTP/3 limits"),
             ))));
         }
+        let mut owned = Scratch::new(alloc);
+        owned.try_reserve(headers.len()).map_err(AskError::Allocation)?;
+        for &(name, value) in headers {
+            let name = String::try_from_str_in(name, alloc).map_err(AskError::Allocation)?;
+            let value = String::try_from_str_in(value, alloc).map_err(AskError::Allocation)?;
+            owned.try_push((name, value)).map_err(AskError::Allocation)?;
+        }
+        let url = String::try_from_str_in(url, alloc).map_err(AskError::Allocation)?;
         let (reply, answered) = reply();
-        let headers = Scratch::from_iter_in(
-            headers
-                .iter()
-                .map(|(n, v)| (String::from_str_in(n, alloc), String::from_str_in(v, alloc))),
-            alloc,
-        );
-        let url = String::from_str_in(url, alloc);
-        self.post(Message::Connect { to, url, headers, reply });
+        self.post(Message::Connect { to, url, headers: owned, reply });
         answer("an HTTP/3 session to open", &answered, within, || driver_gone(alloc, Some(to)))
     }
 
@@ -807,11 +809,14 @@ impl Driver {
     /// Closes every session with `code` and `reason`, then every connection; returns once each
     /// connection's close is sent (at most [`super::LINGER`] after the sessions' closes, when
     /// a peer does not acknowledge them), or the driver stopped, or `within` passed.
-    pub fn close(&self, code: u32, reason: &str, within: Duration) -> Result<(), Unanswered> {
+    pub fn close(&self, code: u32, reason: &str, within: Duration) -> Result<(), AskError<Error<'static>>> {
+        let reason = String::try_from_str_in(frame::close_reason(reason), self.alloc)
+            .map_err(AskError::Allocation)?;
         let (reply, answered) = reply();
-        let reason = String::from_str_in(frame::close_reason(reason), self.alloc);
         self.post(Message::CloseAll { code, reason, reply });
-        mailbox::answer("the HTTP/3 driver's connections to close", &answered, within).map(|_| ())
+        mailbox::answer("the HTTP/3 driver's connections to close", &answered, within)
+            .map_err(AskError::Unanswered)?
+            .ok_or_else(|| AskError::Failed(driver_stopped(self.alloc, None, Step::Session)))?
     }
 }
 
@@ -894,7 +899,7 @@ struct SessionInner {
     inbox: Arc<Inbox, Shared>,
     bi: Receiver<(SendStream, RecvStream)>,
     uni: Receiver<RecvStream>,
-    datagrams: Receiver<Vec<u8, Shared>>,
+    datagrams: Receiver<Scratch<'static, u8>>,
     closed: Latch<'static, Closed<'static>>,
     alloc: Shared,
 }
@@ -956,7 +961,7 @@ impl Session {
     pub fn receive_datagram(
         &self,
         within: Duration,
-    ) -> Result<Vec<u8, Shared>, AskError<Closed<'static>>> {
+    ) -> Result<Scratch<'static, u8>, AskError<Closed<'static>>> {
         self.next("the peer's next datagram", &self.inner.datagrams, within)
     }
 
@@ -990,8 +995,8 @@ impl Session {
                 alloc, Some(peer), Step::Datagram, format_args!("datagram exceeds UDP run limit"),
             )));
         }
+        let bytes = Scratch::try_from_slice_in(bytes, alloc).map_err(AskError::Allocation)?;
         let (reply, answered) = reply();
-        let bytes = Scratch::from_slice_in(bytes, alloc);
         self.inner.inbox.post(Message::Datagram { session: self.inner.id, bytes, reply });
         answer("the HTTP/3 driver to take a datagram", &answered, within, || {
             driver_stopped(alloc, Some(peer), Step::Datagram)
@@ -999,9 +1004,10 @@ impl Session {
     }
 
     /// Closes the session with `code` and `reason`.
-    pub fn close(&self, code: u32, reason: &str) {
-        let reason = String::from_str_in(frame::close_reason(reason), self.inner.alloc);
+    pub fn close(&self, code: u32, reason: &str) -> Result<(), AllocFailure> {
+        let reason = String::try_from_str_in(frame::close_reason(reason), self.inner.alloc)?;
         self.inner.inbox.post(Message::Close { session: self.inner.id, code, reason });
+        Ok(())
     }
 }
 
@@ -1040,11 +1046,12 @@ impl SendStream {
                 self.alloc, None, Step::Stream, format_args!("stream write exceeds send buffer limit"),
             )));
         }
+        let bytes = Scratch::try_from_slice_in(bytes, self.alloc).map_err(StreamError::Allocation)?;
         let (reply, answered) = reply();
-        let bytes = Scratch::from_slice_in(bytes, self.alloc);
         self.inbox.post(Message::Send { stream: self.stream, bytes, reply });
         match answer("QUIC to take a stream's bytes", &answered, within, || StreamError::Gone) {
             Ok(()) => Ok(()),
+            Err(AskError::Allocation(why)) => Err(StreamError::Allocation(why)),
             Err(AskError::Failed(error)) => Err(error),
             Err(AskError::Unanswered(unanswered)) => Err(StreamError::Unanswered(unanswered)),
         }
@@ -1083,7 +1090,7 @@ pub struct RecvStream {
     stream: StreamRef,
     inbox: Arc<Inbox, Shared>,
     pieces: Receiver<Piece>,
-    piece: Vec<u8, Shared>,
+    piece: Scratch<'static, u8>,
     at: usize,
     ended: bool,
 }
@@ -1167,9 +1174,29 @@ enum Opener {
 struct SessionTx {
     bi: Sender<(SendStream, RecvStream)>,
     uni: Sender<RecvStream>,
-    datagrams: Sender<Vec<u8, Shared>>,
+    datagrams: Sender<Scratch<'static, u8>>,
     closed: Setter<'static, Closed<'static>>,
-    opening: VecDeque<Opening, Shared>,
+    opening: PendingOpens,
+}
+
+/// The session's close setter is consumed independently of queued replies.
+struct PendingOpens {
+    queue: cap::VecDeque<Opening>,
+    grant: Shared,
+}
+
+impl PendingOpens {
+    fn fail(mut self, closed: &Closed<'static>) {
+        while let Some(open) = self.queue.pop_front() {
+            open.fail(closed.clone());
+        }
+    }
+}
+
+impl Drop for PendingOpens {
+    fn drop(&mut self) {
+        replace_linear(&mut self.queue, cap::VecDeque::new()).drop_with(self.grant.local());
+    }
 }
 
 /// The loop's side of a stream.
@@ -1192,7 +1219,7 @@ struct Routes {
     connects: BTreeMap<SessionId, Sender<Result<Session, Closed<'static>>>, Shared>,
     sessions: BTreeMap<SessionId, SessionTx, Shared>,
     streams: BTreeMap<StreamRef, StreamTx, Shared>,
-    closing: cap::Vec<Sender<()>>,
+    closing: cap::Vec<Sender<Result<(), AskError<Error<'static>>>>>,
     alloc: Shared,
 }
 
@@ -1243,7 +1270,7 @@ fn serve(
         }
         if !routes.closing.is_empty() && core.endpoint().all_closed() {
             for closed in routes.closing.iter() {
-                deliver(closed, ());
+                deliver(closed, Ok(()));
             }
             routes.closing.clear();
         }
@@ -1278,14 +1305,16 @@ impl Routes {
 
     /// Ends every session and handle with `error`, as the loop stops.
     fn fail_all(&mut self, error: &Error<'static>) {
+        while let Some(reply) = self.closing.pop() {
+            deliver(&reply, Err(AskError::Failed(error.clone())));
+        }
         while let Some((_, reply)) = self.connects.pop_first() {
             deliver(&reply, Err(Closed::Failed(error.clone())));
         }
         while let Some((_, session)) = self.sessions.pop_first() {
-            session.closed.set(Closed::Failed(error.clone()));
-            for open in session.opening {
-                open.fail(Closed::Failed(error.clone()));
-            }
+            let failure = Closed::Failed(error.clone());
+            session.opening.fail(&failure);
+            session.closed.set(failure);
         }
         self.streams.clear();
     }
@@ -1299,10 +1328,15 @@ impl Routes {
                     ))));
                     return;
                 }
-                let fields = Scratch::from_iter_in(
-                    headers.iter().map(|(n, v)| (n.as_str(), v.as_str())),
-                    self.alloc,
-                );
+                let mut fields = FixedVec::<_, { qpack::MOST_FIELDS }>::new();
+                for (name, value) in headers.iter() {
+                    if let Err(full) = fields.push((name.as_str(), value.as_str())) {
+                        deliver(&reply, Err(Closed::Failed(error_in(
+                            self.alloc, Some(to), Step::Connect, format_args!("CONNECT fields: {full}"),
+                        ))));
+                        return;
+                    }
+                }
                 match endpoint.connect(to, &url, fields.as_slice()) {
                     Ok(session) => {
                         self.connects.insert(session, reply);
@@ -1321,17 +1355,26 @@ impl Routes {
                 }
             }
             Message::Open { session, open } => match self.sessions.get_mut(&session) {
-                Some(tx) if tx.opening.len() >= ACCEPT_BACKLOG => {
+                Some(tx) if tx.opening.queue.len() >= ACCEPT_BACKLOG => {
                     open.fail(Closed::Failed(error_in(
                         self.alloc, endpoint.peer(session.conn), Step::Stream,
                         format_args!("too many pending stream opens"),
                     )));
                 }
-                Some(tx) if tx.opening.is_empty() => {
-                    tx.opening.push_back(open);
-                    self.open(endpoint, session);
+                Some(tx) => {
+                    let first = tx.opening.queue.is_empty();
+                    let queued = with alloc = tx.opening.grant.local() {
+                        tx.opening.queue.try_push_back(open)
+                    };
+                    if let Err(refused) = queued {
+                        refused.value.fail(Closed::Failed(error_in(
+                            self.alloc, endpoint.peer(session.conn), Step::Stream,
+                            format_args!("queueing a stream open: {}", refused.why),
+                        )));
+                    } else if first {
+                        self.open(endpoint, session);
+                    }
                 }
-                Some(tx) => tx.opening.push_back(open),
                 None => open.fail(gone_session(self.alloc, endpoint, session)),
             },
             Message::Send { stream, bytes, reply } => match self.streams.get_mut(&stream) {
@@ -1370,8 +1413,11 @@ impl Routes {
             }
             Message::SetIdentity { identity, reply } => deliver(&reply, endpoint.set_identity(identity)),
             Message::CloseAll { code, reason, reply } => {
-                endpoint.close_all(code, &reason);
-                with alloc = self.alloc.local() { self.closing.push(reply) }
+                let queued = with alloc = self.alloc.local() { self.closing.try_push(reply) };
+                match queued {
+                    Ok(()) => endpoint.close_all(code, &reason),
+                    Err(refused) => deliver(&refused.value, Err(AskError::Allocation(refused.why))),
+                }
             }
             Message::Quit => {}
         }
@@ -1391,7 +1437,7 @@ impl Routes {
         let (uni, uni_rx) = chan::bounded(ACCEPT_BACKLOG);
         let (datagrams, datagrams_rx) = chan::bounded(DATAGRAMS_HELD);
         let (closed, closed_rx) = mailbox::latch(alloc);
-        let opening = VecDeque::new_in(alloc);
+        let opening = PendingOpens { queue: cap::VecDeque::new(), grant: alloc };
         self.sessions.insert(id, SessionTx { bi, uni, datagrams, closed, opening });
         let inner = SessionInner {
             id,
@@ -1411,9 +1457,7 @@ impl Routes {
             deliver(&reply, Err(closed.clone()));
         }
         if let Some(tx) = self.sessions.remove(&session) {
-            for open in tx.opening {
-                open.fail(closed.clone());
-            }
+            tx.opening.fail(&closed);
             tx.closed.set(closed);
         }
     }
@@ -1443,7 +1487,7 @@ impl Routes {
             let (pieces, pieces_rx) = chan::unbounded();
             tx.pieces = Some(pieces);
             let inbox = Arc::clone(&self.inbox);
-            let piece = Vec::new_in(alloc);
+            let piece = Scratch::new(alloc);
             RecvStream { stream, inbox, pieces: pieces_rx, piece, at: 0, ended: false }
         });
         self.streams.insert(stream, tx);
@@ -1455,9 +1499,11 @@ impl Routes {
         // Each pass opens one stream or stops: at most as many passes as asks queued.
         loop {
             let Some(tx) = self.sessions.get_mut(&session) else { return };
-            let Some(open) = tx.opening.pop_front() else { return };
-            match endpoint.open(session, open.direction()) {
-                Ok(Some(stream)) => match (open, self.stream(stream, Opener::Here)) {
+            let Some(next) = tx.opening.queue.front() else { return };
+            let Some(result) = endpoint.open(session, next.direction()).transpose() else { return };
+            let Some(open) = tx.opening.queue.pop_front() else { return };
+            match result {
+                Ok(stream) => match (open, self.stream(stream, Opener::Here)) {
                     (Opening::Bi(reply), (Some(send), Some(recv))) => deliver(&reply, Ok((send, recv))),
                     (Opening::Uni(reply), (Some(send), Some(_) | None)) => deliver(&reply, Ok(send)),
                     (open @ Opening::Bi(_), (Some(_), None))
@@ -1481,12 +1527,6 @@ impl Routes {
                         open.fail(Closed::Failed(failure));
                     }
                 },
-                Ok(None) => {
-                    if let Some(tx) = self.sessions.get_mut(&session) {
-                        tx.opening.push_front(open);
-                    }
-                    return;
-                }
                 Err(error) => open.fail(Closed::Failed(error)),
             }
         }
@@ -1665,7 +1705,7 @@ pub struct Wired<'a, D: effects::Driver> {
     sock: Dgram,
     local: SocketAddr,
     out: Batch,
-    spare: cap::Vec<Batch>,
+    spare: FixedVec<Batch, MOST_SPARE>,
     next: u64,
     flying: BTreeMap<u64, WireOp, SharedAlloc<'a>>,
     receiving: bool,
@@ -1673,12 +1713,6 @@ pub struct Wired<'a, D: effects::Driver> {
     // Driver: blaze-core's completions and effects are in std vectors.
     done: std::vec::Vec<effects::Completion>,
     effects: std::vec::Vec<Effect>,
-}
-
-impl<D: effects::Driver> Drop for Wired<'_, D> {
-    fn drop(&mut self) {
-        replace_linear(&mut self.spare, cap::Vec::new()).drop_with(self.alloc.local());
-    }
 }
 
 impl<'a> Wired<'a, effects::Native> {
@@ -1766,7 +1800,7 @@ impl<'a, D: effects::Driver> Wired<'a, D> {
             sock,
             local,
             out: Batch::new(),
-            spare: cap::Vec::new(),
+            spare: FixedVec::new(),
             next: 2,
             flying,
             receiving: false,
@@ -1889,11 +1923,11 @@ impl<D: effects::Driver> Wire for Wired<'_, D> {
                                 came = true;
                             }
                         }
-                        recycle(&mut self.spare, batch, self.alloc);
+                        recycle(&mut self.spare, batch);
                     }
                     (WireOp::Recv, NetDone::DatagramsFailed { batch, error }) => {
                         self.receiving = false;
-                        recycle(&mut self.spare, batch, self.alloc);
+                        recycle(&mut self.spare, batch);
                         // An ICMP error a peer's datagram caused: that peer's connection times
                         // out on its own, and the next pass receives again. Any other is the
                         // socket's, recorded for Wired::failed.
@@ -1905,7 +1939,7 @@ impl<D: effects::Driver> Wire for Wired<'_, D> {
                         }
                     }
                     // A send that failed is dropped, as the network may drop it: QUIC sends again.
-                    (WireOp::Send, NetDone::SentDatagrams(batch) | NetDone::DatagramsFailed { batch, .. }) => recycle(&mut self.spare, batch, self.alloc),
+                    (WireOp::Send, NetDone::SentDatagrams(batch) | NetDone::DatagramsFailed { batch, .. }) => recycle(&mut self.spare, batch),
                     (WireOp::Timer { due }, NetDone::Fired) => {
                         if self.armed == Some(due) {
                             self.armed = None;

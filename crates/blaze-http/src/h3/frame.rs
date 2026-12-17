@@ -8,8 +8,7 @@
 use core::fmt;
 
 use blaze_own::FixedVec;
-#[cfg(test)]
-use blaze_own::Vec;
+use crate::Scratch;
 
 use super::varint;
 
@@ -60,6 +59,7 @@ pub(crate) const DRAIN_WEBTRANSPORT_SESSION: u64 = 0x78ae;
 /// HTTP/3's error codes (RFC 9114, 8.1; RFC 9204, 6; RFC 9297; the WebTransport draft).
 pub(crate) mod code {
     pub(crate) const H3_NO_ERROR: u64 = 0x100;
+    pub(crate) const H3_INTERNAL_ERROR: u64 = 0x102;
     pub(crate) const H3_STREAM_CREATION_ERROR: u64 = 0x103;
     pub(crate) const H3_CLOSED_CRITICAL_STREAM: u64 = 0x104;
     pub(crate) const H3_FRAME_UNEXPECTED: u64 = 0x105;
@@ -199,7 +199,7 @@ fn read_payload(bytes: &[u8], ty: u64, a: usize) -> Result<Option<Frame<'_>>, Fr
 }
 
 /// Appends a frame of `ty` around `payload`.
-pub(crate) fn put(out: &mut impl super::Bytes, ty: u64, payload: &[u8]) {
+pub(crate) fn put(out: &mut Scratch<'_, u8>, ty: u64, payload: &[u8]) {
     varint::put(out, ty);
     varint::put(out, u64::try_from(payload.len()).unwrap_or(u64::MAX));
     out.extend_from_slice(payload);
@@ -207,7 +207,7 @@ pub(crate) fn put(out: &mut impl super::Bytes, ty: u64, payload: &[u8]) {
 
 /// Appends the SETTINGS frame of [`OURS`], its payload written in place (its length is known
 /// before it is written, so nothing is staged).
-pub(crate) fn put_settings(out: &mut impl super::Bytes) {
+pub(crate) fn put_settings(out: &mut Scratch<'_, u8>) {
     let len = OURS.iter().fold(0usize, |n, &(id, value)| {
         n.saturating_add(varint::len(id)).saturating_add(varint::len(value))
     });
@@ -344,7 +344,7 @@ pub(crate) fn close_reason(reason: &str) -> &str {
 /// Appends the DATA frame of a CLOSE_WEBTRANSPORT_SESSION capsule with `code` and `reason` (at
 /// most 1024 bytes, cut at a character boundary), the capsule written in place (its length is
 /// known before it is written, so nothing is staged).
-pub(crate) fn put_close(out: &mut impl super::Bytes, code: u32, reason: &str) {
+pub(crate) fn put_close(out: &mut Scratch<'_, u8>, code: u32, reason: &str) {
     let reason = close_reason(reason);
     let body = 4u64.saturating_add(u64::try_from(reason.len()).unwrap_or(u64::MAX));
     let capsule = body
@@ -381,7 +381,7 @@ mod tests {
 
     #[test]
     fn our_settings_parse_back_and_reserved_or_repeated_ids_are_refused() {
-        let mut out = Vec::new_in(testing::heap().alloc());
+        let mut out = Scratch::new(testing::heap().shared());
         put_settings(&mut out);
         let frame = next(&out).unwrap().unwrap();
         assert_eq!((frame.ty, frame.len), (SETTINGS, out.len()));
@@ -402,13 +402,14 @@ mod tests {
 
     #[test]
     fn settings_past_the_table_are_excessive_load() {
-        let mut payload = Vec::new_in(testing::heap().alloc());
-        for n in 0..MOST_SETTINGS as u64 {
+        let mut payload = Scratch::new(testing::heap().shared());
+        let most = u64::try_from(MOST_SETTINGS).expect("settings limit fits u64");
+        for n in 0..most {
             varint::put(&mut payload, 0x100 + n);
             varint::put(&mut payload, 0);
         }
         assert_eq!(parse_settings(&payload), Ok(Settings::default()), "a full table still reads");
-        varint::put(&mut payload, 0x100 + MOST_SETTINGS as u64);
+        varint::put(&mut payload, 0x100 + most);
         varint::put(&mut payload, 0);
         assert_eq!(
             parse_settings(&payload),
@@ -418,8 +419,8 @@ mod tests {
 
     #[test]
     fn a_close_capsule_reads_back() {
-        let alloc = testing::heap().alloc();
-        let mut out = Vec::new_in(alloc);
+        let alloc = testing::heap().shared();
+        let mut out = Scratch::new(alloc);
         put_close(&mut out, 1, "bad_token");
         let frame = next(&out).unwrap().unwrap();
         assert_eq!(frame.ty, DATA);
@@ -431,7 +432,7 @@ mod tests {
         for _ in 0..600 {
             reason.push_str("é");
         }
-        let mut long = Vec::new_in(alloc);
+        let mut long = Scratch::new(alloc);
         put_close(&mut long, 0, &reason);
         let frame = next(&long).unwrap().unwrap();
         let (_, payload, _) = next_capsule(frame.payload).unwrap().unwrap();
@@ -445,7 +446,7 @@ mod tests {
     #[test]
     fn flags_are_boolean_and_capsules_have_their_own_type_space() {
         for id in [H3_DATAGRAM, ENABLE_CONNECT_PROTOCOL, ENABLE_WEBTRANSPORT] {
-            let mut payload = Vec::new_in(testing::heap().alloc());
+            let mut payload = Scratch::new(testing::heap().shared());
             varint::put(&mut payload, id);
             varint::put(&mut payload, 2);
             assert_eq!(parse_settings(&payload).unwrap_err().code, code::H3_SETTINGS_ERROR);
@@ -458,7 +459,7 @@ mod tests {
 
     #[test]
     fn an_oversized_frame_is_excessive_load() {
-        let mut out = Vec::new_in(testing::heap().alloc());
+        let mut out = Scratch::new(testing::heap().shared());
         varint::put(&mut out, DATA);
         varint::put(&mut out, MOST_FRAME + 1);
         assert_eq!(next(&out).unwrap_err().code, code::H3_EXCESSIVE_LOAD);

@@ -402,12 +402,20 @@ pub fn sign_slice_response_keyed_blake3(
     Ok(blaze_blake3::keyed_hash(key, &digest))
 }
 
-/// Built-in `#![no_std]`, allocator-free keyed BLAKE3 MAC [`ResponseVerifier`] backed by a
+/// Built-in `#![no_std]` keyed BLAKE3 MAC [`ResponseVerifier`] backed by a
 /// compact sorted [`Vec`] key table.
 #[blaze::linear]
-#[derive(Debug, Eq)]
+#[derive(Eq)]
 pub struct KeyedBlake3Verifier {
     keys: Vec<(WorkerKeyId, Digest)>,
+}
+
+impl fmt::Debug for KeyedBlake3Verifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyedBlake3Verifier")
+            .field("key_count", &self.keys.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl PartialEq for KeyedBlake3Verifier {

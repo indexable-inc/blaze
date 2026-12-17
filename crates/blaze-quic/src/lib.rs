@@ -25,16 +25,14 @@ pub mod wire;
 #[cfg(test)]
 mod tests;
 
-use types::Buffer;
-
 pub use config::{ClientConfig, DEFAULT_MAX_UDP_PAYLOAD, EndpointConfig, ServerConfig, TransportConfig};
 pub use conn::{Chunk, Chunks, Connection, Datagrams, RecvStream, SendStream, Streams};
 pub use endpoint::Endpoint;
 pub use types::{
-    ApplicationClose, CloseReason, ClosedStream, ConnectError, ConnectionClose, ConnectionError,
+    ApplicationClose, Buffer, CloseReason, ClosedStream, ConnectError, ConnectionClose, ConnectionError,
     ConnectionEvent, ConnectionHandle, ConnectionId, ConnectionRefused, DEFAULT_CID_LEN,
     DatagramEvent, Dir, EndpointEvent, Event, FinishError, Incoming, MAX_CID_LEN,
-    MAX_CLOSE_REASON_LEN, ReadError, SendDatagramError, Side, StreamEvent, StreamId, Transmit,
+    MAX_CLOSE_REASON_LEN, ReadError, SendDatagramError, SessionTicket, Side, StreamEvent, StreamId, Transmit,
     TransportError, TransportErrorCode, WriteError,
 };
 pub use varint::{VARINT_MAX, VarInt, VarIntBoundsExceeded};
