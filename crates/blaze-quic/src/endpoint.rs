@@ -383,7 +383,7 @@ impl<'a> Endpoint<'a> {
             &incoming.scid,
             &local_cid,
             0,
-            &payload,
+            payload.as_slice(),
             0,
             &keys.local,
             response_out,

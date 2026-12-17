@@ -1,7 +1,8 @@
 {
   "crate": "blaze-compute-quic",
   "status": "clean",
-  "lane": "H397",
+  "lane": "H433",
+  "edition_2026_11_ready": true,
   "wave": 4,
   "last_pr": 4173,
   "zero_as_cast": true,
@@ -79,6 +80,7 @@
     "notes": "Self-contained #![no_std] #![blaze::sans_io] #![forbid(unsafe_code)] compute RPC framing and LPT work scheduler; hardened in #3913 (H47), verified clean in #3957 (H79), and panic-free/DoS hardened in #4057 (H189). H365 confirmed all vector storage uses cap::Vec."
   },
   "conclusions": [
+    "H433 static audit. #4266 changed only KeyedBlake3Verifier documentation and Debug output. Its Alloc, DropWith and LinearGuard usage still matches blaze-remote and simulation callers. Already on blaze-2026.11 with no edition blockers found. No local builds, checks or tests ran.",
     "H397 bstd Packs 3–4. No blaze-std dependency. The verifier uses ct_eq_32 and still stores raw digest keys without guaranteed erasure. blaze-remote in crates/blaze-remote/src/compute_driver.rs calls KeyedBlake3Verifier::try_insert_key with Digest. Vectors already use cap::Vec and nested teardown uses LinearGuard and DropWith. Fixed-width framing and sans-IO scheduling have no URL, LEB128, EINTR retry or additional scope guard sites.",
     "H397 static audit/refactor only; no local builds or tests ran.",
     "Wire framing enforces checked aggregate lengths, exact trailing-byte consumption, and constant-time tag validation (#3913).",

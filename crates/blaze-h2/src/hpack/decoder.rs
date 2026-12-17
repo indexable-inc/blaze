@@ -63,6 +63,11 @@ impl<'a> Decoder<'a> {
         &self.table
     }
 
+    #[cfg(test)]
+    pub(crate) fn plant(&mut self, plant: crate::plant::Plant) {
+        self.table.plant = plant;
+    }
+
     /// Our SETTINGS_HEADER_TABLE_SIZE took effect (the peer acknowledged it): a size update to
     /// at most `allowed` is owed first when it is below the table's maximum now.
     pub fn set_allowed(&mut self, allowed: u32) {
@@ -121,12 +126,12 @@ impl<'a> Decoder<'a> {
                 let remaining = if decoded.over { 0 } else { u64::from(most_list).saturating_sub(decoded.list_size) };
                 let table_limit = if indexed { u64::from(self.table.max()) } else { 0 };
                 let size = self.literal(block, &mut at, if indexed { 6 } else { 4 }, remaining.max(table_limit))?;
-                emit(out, &self.name, &self.value, never, size, most_list, &mut decoded)?;
+                emit(out, self.name.as_slice(), self.value.as_slice(), never, size, most_list, &mut decoded)?;
                 if indexed {
                     if size > table_limit {
                         self.table.clear();
                     } else {
-                        self.table.insert(&self.name, &self.value)?;
+                        self.table.insert(self.name.as_slice(), self.value.as_slice())?;
                     }
                 }
             }
@@ -144,20 +149,20 @@ impl<'a> Decoder<'a> {
         let index = get_int(block, at, prefix)?;
         let overhead = u64::from(ENTRY_OVERHEAD);
         let budget = limit.saturating_sub(overhead);
-        self.name.clear();
+        self.name.vec_mut().clear();
         with alloc = self.name.alloc() {
             let name_len = if index == 0 {
-                read_string(block, at, &mut self.name, budget)?
+                read_string(block, at, self.name.vec_mut(), budget)?
             } else {
                 let (name, _) = lookup(&self.table, index)?;
                 let len = u64::try_from(name.len()).map_err(HpackFault::Conversion)?;
                 if len <= budget {
-                    self.name.try_extend_from_slice(name)?;
+                    self.name.vec_mut().try_extend_from_slice(name)?;
                 }
                 len
             };
-            self.value.clear();
-            let value_len = read_string(block, at, &mut self.value, budget.saturating_sub(name_len))?;
+            self.value.vec_mut().clear();
+            let value_len = read_string(block, at, self.value.vec_mut(), budget.saturating_sub(name_len))?;
             Ok(overhead.saturating_add(name_len).saturating_add(value_len))
         }
     }

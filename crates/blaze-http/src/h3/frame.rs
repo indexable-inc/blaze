@@ -383,7 +383,8 @@ mod tests {
     fn our_settings_parse_back_and_reserved_or_repeated_ids_are_refused() {
         let mut out = Scratch::new(testing::heap().shared());
         put_settings(&mut out);
-        let frame = next(&out).unwrap().unwrap();
+        let out = out.as_slice();
+        let frame = next(out).unwrap().unwrap();
         assert_eq!((frame.ty, frame.len), (SETTINGS, out.len()));
         let settings = parse_settings(frame.payload).unwrap();
         assert_eq!(settings.serves_webtransport(), Ok(()));
@@ -408,11 +409,11 @@ mod tests {
             varint::put(&mut payload, 0x100 + n);
             varint::put(&mut payload, 0);
         }
-        assert_eq!(parse_settings(&payload), Ok(Settings::default()), "a full table still reads");
+        assert_eq!(parse_settings(payload.as_slice()), Ok(Settings::default()), "a full table still reads");
         varint::put(&mut payload, 0x100 + most);
         varint::put(&mut payload, 0);
         assert_eq!(
-            parse_settings(&payload),
+            parse_settings(payload.as_slice()),
             Err(FrameError { code: code::H3_EXCESSIVE_LOAD, why: FrameWhy::SettingsTooMany })
         );
     }
@@ -422,7 +423,7 @@ mod tests {
         let alloc = testing::heap().shared();
         let mut out = Scratch::new(alloc);
         put_close(&mut out, 1, "bad_token");
-        let frame = next(&out).unwrap().unwrap();
+        let frame = next(out.as_slice()).unwrap().unwrap();
         assert_eq!(frame.ty, DATA);
         let (ty, payload, len) = next_capsule(frame.payload).unwrap().unwrap();
         assert_eq!((ty, len), (CLOSE_WEBTRANSPORT_SESSION, frame.payload.len()));
@@ -434,7 +435,7 @@ mod tests {
         }
         let mut long = Scratch::new(alloc);
         put_close(&mut long, 0, &reason);
-        let frame = next(&long).unwrap().unwrap();
+        let frame = next(long.as_slice()).unwrap().unwrap();
         let (_, payload, _) = next_capsule(frame.payload).unwrap().unwrap();
         assert_eq!(
             payload.len(),
@@ -449,7 +450,7 @@ mod tests {
             let mut payload = Scratch::new(testing::heap().shared());
             varint::put(&mut payload, id);
             varint::put(&mut payload, 2);
-            assert_eq!(parse_settings(&payload).unwrap_err().code, code::H3_SETTINGS_ERROR);
+            assert_eq!(parse_settings(payload.as_slice()).unwrap_err().code, code::H3_SETTINGS_ERROR);
         }
         for ty in [2u8, 6, 8, 9] {
             assert_eq!(next(&[ty, 0]).unwrap_err().code, code::H3_FRAME_UNEXPECTED);
@@ -462,7 +463,7 @@ mod tests {
         let mut out = Scratch::new(testing::heap().shared());
         varint::put(&mut out, DATA);
         varint::put(&mut out, MOST_FRAME + 1);
-        assert_eq!(next(&out).unwrap_err().code, code::H3_EXCESSIVE_LOAD);
-        assert_eq!(next_capsule(&out).unwrap_err().code, code::H3_EXCESSIVE_LOAD);
+        assert_eq!(next(out.as_slice()).unwrap_err().code, code::H3_EXCESSIVE_LOAD);
+        assert_eq!(next_capsule(out.as_slice()).unwrap_err().code, code::H3_EXCESSIVE_LOAD);
     }
 }

@@ -1,11 +1,12 @@
 {
   "crate": "blaze-h2",
   "status": "clean",
-  "lane": "H397",
+  "lane": "H433",
   "wave": 4,
   "last_pr": 4173,
   "zero_as_cast": true,
   "blaze_edition_as_cast_ready": true,
+  "edition_2026_11_ready": true,
   "fixed": [
     {
       "pr": 3913,
@@ -135,6 +136,26 @@
         "crates/blaze-h2/src/hpack/table.rs",
         "crates/blaze-h2/src/tests/hpack_rfc.rs"
       ]
+    },
+    {
+      "lane": "H433",
+      "severity": "P1",
+      "summary": "Remove both private Buffer deref implementations and all test std paths.",
+      "mechanism": "Use explicit slice and mutable vector borrows while retaining the allocator in LinearGuard. Test fixtures use alloc. Planted bugs now belong to individual connections and HPACK tables so parallel controls need no thread-local state. Production uses blaze_own::planted::NoPlant.",
+      "files": [
+        "crates/blaze-h2/src/conn.rs",
+        "crates/blaze-h2/src/head.rs",
+        "crates/blaze-h2/src/hpack/decoder.rs",
+        "crates/blaze-h2/src/hpack/table.rs",
+        "crates/blaze-h2/src/lib.rs",
+        "crates/blaze-h2/src/plant.rs",
+        "crates/blaze-h2/src/tests/attacks.rs",
+        "crates/blaze-h2/src/tests/conn_props.rs",
+        "crates/blaze-h2/src/tests/frames.rs",
+        "crates/blaze-h2/src/tests/hpack_props.rs",
+        "crates/blaze-h2/src/tests/hpack_rfc.rs",
+        "crates/blaze-h2/src/tests/mod.rs"
+      ]
     }
   ],
   "open": [],
@@ -155,6 +176,7 @@
     "H365 static audit. Internal vectors already use cap::Vec with LinearGuard and DropWith. All remaining production map_err sites preserve causes. No macro_rules!, production as casts or allow attributes found. Public signatures are unchanged. No builds or tests ran.",
     "H397 migrated private queues only. No legacy public container signature, panicking public API or external caller blocking a change was found.",
     "H397 Pack 3–4. No blaze-std production or dev dependency. blaze-std re-exports blaze-h2. CheckedLeb128 merges truncation and overflow and permits ten bytes. HPACK requires a prefix, a five-byte continuation bound and distinct errors. No duplicated URL, secret wiping or EINTR retry logic. LinearGuard and DropWith already cover allocator cleanup.",
-    "H397 static audit/refactor only; no local builds or tests ran."
+    "H397 static audit/refactor only; no local builds or tests ran.",
+    "H433 static audit only. No local builds, checks or tests ran. #4266 changed private queues only. Reviewed cap::VecDeque growth, paired DropWith teardown, the wrapped-table test and callers in crates and apps. No mismatch found. Buffer is private. No remaining cast, std, deref or other identified blaze-2026.11 source blocker. The manifest remains unchanged."
   ]
 }

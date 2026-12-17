@@ -1,7 +1,8 @@
 {
   "crate": "blaze-h1",
   "status": "clean",
-  "lane": "H397",
+  "lane": "H433",
+  "edition_2026_11_ready": true,
   "wave": 4,
   "last_pr": 4173,
   "zero_as_cast": true,
@@ -92,6 +93,16 @@
       "files": [
         "crates/blaze-h1/src/response.rs"
       ]
+    },
+    {
+      "lane": "H433",
+      "severity": "P1",
+      "summary": "Remove the test-only std import and dependency on std formatting and vectors.",
+      "mechanism": "Use blaze_own::format_in! and Vec with the test heap. Return the parser output directly and compare slices with the tape's bytes.",
+      "files": [
+        "crates/blaze-h1/src/lib.rs",
+        "crates/blaze-h1/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -113,6 +124,7 @@
     "H397 found no panicking public API or internal legacy buffer to migrate. Response in crates/blaze-h1/src/response.rs already uses cap::Vec and paired DropWith.",
     "H397 retained Out for blaze_own::Vec<u8, B> in crates/blaze-h1/src/out.rs. A whole-port requires blaze-std callers in crates/blaze-std/src/requests.rs (send calls write_request) and crates/blaze-std/src/requests/machine.rs (encode_request_in calls write_request and HttpExchangeMachine::handle_recv calls Response::feed).",
     "H397 Pack 3–4. No blaze-std production or dev dependency. blaze-std depends on blaze-h1 for requests. SafeUrl rejects scheme-relative links accepted by redirect.rs and does not check redirect origins or downgrades. No duplicated secret wiping, LEB128, EINTR retry or scope guard logic to replace.",
-    "H397 static audit/refactor only; no local builds or tests ran."
+    "H397 static audit/refactor only; no local builds or tests ran.",
+    "H433 static audit. #4266 left blaze-h1 source unchanged. The HTTP Scratch adapter and blaze-std vectors still satisfy Out. No edition blockers found in production, tests or dependencies. No local builds, checks or tests ran."
   ]
 }

@@ -676,7 +676,7 @@ impl<'a> Loop<'a> {
                         self.client.complete(Completion::Broken { conn, why });
                         return;
                     }
-                    out.extend_from_slice(&bytes);
+                    out.extend_from_slice(bytes.as_slice());
                     let Some(tag) = self.tag(Op::Send { conn }) else { return };
                     self.effects.push(Effect::Send { conn: socket, bytes: out, tag });
                 }

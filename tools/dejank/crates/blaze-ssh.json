@@ -1,7 +1,8 @@
 {
   "crate": "blaze-ssh",
   "status": "clean",
-  "lane": "H397",
+  "lane": "H433",
+  "edition_2026_11_ready": false,
   "wave": 4,
   "last_pr": 4173,
   "zero_as_cast": true,
@@ -83,6 +84,15 @@
         "crates/blaze-ssh/src/proto.rs",
         "crates/blaze-ssh/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H433",
+      "severity": "P1",
+      "summary": "Remove the direct bstd test import and both allocating fixture collections.",
+      "mechanism": "Compare host names with Iterator::eq and generate the bounded ASCII input in blaze_own::FixedString<160>.",
+      "files": [
+        "crates/blaze-ssh/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -92,6 +102,7 @@
     "notes": "Self-contained #![no_std] #![blaze::sans_io] #![forbid(unsafe_code)] SSH config, known_hosts, and BSH1 wire protocol crate; hardened in #3913 (H47), verified clean in #3957 (H79), and panic-free/DoS hardened in #4057 (H189). H365 confirmed that List already guards cap::Vec and uses the same allocator for growth and cleanup."
   },
   "conclusions": [
+    "H433 static audit only, with no local builds or tests. No #4266 mismatches found in resolve, try_from_str, try_push, completion decoding or guarded teardown. The sole edition blocker is Guarded<T>'s Deref implementation in src/lib.rs. External callers in blaze-shell/src/editor.rs (collect_ssh_hosts) and blaze-shell/src/agent_hub.rs (refresh) use it for List.iter() and Text.as_str(). No direct blaze-ssh caller found in bgit.",
     "H397 retained shell-facing behavior. blaze-shell in crates/blaze-shell/src/editor.rs (collect_ssh_hosts) calls ConfigLoader::new, poll, feed_files, SshConfig::list_hosts and parse_known_hosts. crates/blaze-shell/src/agent_hub.rs (refresh) calls parse_config and SshConfig::list_hosts. Those signatures cannot propagate allocation failures without changing the shell.",
     "H397 bstd Packs 3–4. blaze-std is test-only. The production Guarded wrapper pairs cap::Vec and cap::String with their original Alloc via LinearGuard and DropWith. SSH aliases and Include paths are not URLs. Public host keys need no secret wrapper. BSH1 uses fixed-width lengths and the sans-IO parser has no EINTR retries or unguarded cleanup.",
     "H397 static audit/refactor only; no local builds or tests ran.",

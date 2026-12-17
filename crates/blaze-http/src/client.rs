@@ -940,7 +940,7 @@ impl<'a> Client<'a> {
                 if let Err(why) = reserved {
                     return self.conn_failed(conn, Step::Proxy, IoWhy::Alloc(why));
                 }
-                if let Err(why) = tunnel.resolved(&addresses) {
+                if let Err(why) = tunnel.resolved(addresses.as_slice()) {
                     let via = it.via.take().unwrap_or_else(|| String::new_in(alloc));
                     return self.conn_failed(conn, Step::Proxy, IoWhy::Tunnel { via, why });
                 }
@@ -1062,12 +1062,12 @@ impl<'a> Client<'a> {
             target,
             host: &host,
             range: exchange.request.range,
-            headers: &headers,
+            headers: headers.as_slice(),
             body_len: (body > 0 || method.carries_body()).then_some(body),
             close: false,
         };
         // One per exchange, its head and body as written.
-        let fields = headers.iter().fold(target.len().saturating_add(host.len()), |n, (name, value)| {
+        let fields = headers.as_slice().iter().fold(target.len().saturating_add(host.len()), |n, (name, value)| {
             n.saturating_add(name.len()).saturating_add(value.len()).saturating_add(4)
         });
         let over = blaze_h1::Error { at: 0, why: blaze_h1::Why::HeadOver { most: ANSWER.most_head } };
@@ -1285,7 +1285,7 @@ impl<'a> Client<'a> {
                 }
             }
         }
-        let bytes = after.as_deref().unwrap_or(bytes);
+        let bytes = after.as_ref().map_or(bytes, Scratch::as_slice);
         let handshaking = conn.session.handshaking();
         if bytes.is_empty() {
             if handshaking {
@@ -1336,7 +1336,7 @@ impl<'a> Client<'a> {
                 }
                 Work::Draining { answer, left, .. } => {
                     let mut dropped = Dropped(0);
-                    let Ok(fed) = answer.feed(&conn.plain, &mut dropped) else {
+                    let Ok(fed) = answer.feed(conn.plain.as_slice(), &mut dropped) else {
                         return self.close(id);
                     };
                     if fed.consumed > conn.plain.len() {
@@ -1357,7 +1357,7 @@ impl<'a> Client<'a> {
                     let request = *request;
                     // The head alone: its body is read as the asker takes it. Interim heads
                     // (100 Continue, 103 Early Hints) are read past; a 101 is refused.
-                    let fed = match answer.feed_head(&conn.plain) {
+                    let fed = match answer.feed_head(conn.plain.as_slice()) {
                         Ok(fed) => fed,
                         Err(e) => return self.conn_failed(id, Step::Head, IoWhy::Answer(e)),
                     };
@@ -1399,7 +1399,7 @@ impl<'a> Client<'a> {
                     }
                     // One per piece of the body, handed to the asker.
                     let mut data: Vec<u8, SharedAlloc<'a>> = Vec::new_in(alloc);
-                    let fed = match answer.feed(&conn.plain, &mut data) {
+                    let fed = match answer.feed(conn.plain.as_slice(), &mut data) {
                         Ok(fed) => fed,
                         Err(e) => return self.conn_failed(id, Step::Body, IoWhy::Answer(e)),
                     };

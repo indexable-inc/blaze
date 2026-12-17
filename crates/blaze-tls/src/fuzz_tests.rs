@@ -67,7 +67,8 @@ impl SplitMix64 {
     }
 
     fn next_u8(&mut self) -> u8 {
-        (self.next_u64() & 0xFF) as u8
+        let [low, ..] = self.next_u64().to_le_bytes();
+        low
     }
 
     fn range(&mut self, bound: usize) -> usize {

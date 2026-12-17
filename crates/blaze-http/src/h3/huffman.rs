@@ -647,7 +647,7 @@ mod tests {
         let alloc = testing::heap().shared();
         let all: [u8; 256] = core::array::from_fn(|it| u8::try_from(it).expect("byte index"));
         let mut out = Scratch::new(alloc);
-        decode(&encode(&all, alloc), &mut out).unwrap();
+        decode(encode(&all, alloc).as_slice(), &mut out).unwrap();
         assert_eq!(out.as_slice(), all);
         for (a, &(code_a, len_a)) in CODES.iter().enumerate() {
             for &(code_b, len_b) in &CODES[a + 1..] {

@@ -101,7 +101,7 @@ impl Net {
     }
 
     fn next_landing(&self) -> Option<Duration> {
-        self.flight.iter().map(|it| it.0).min()
+        self.flight.as_slice().iter().map(|it| it.0).min()
     }
 
     /// The datagrams landed by `now`, in landing order: (to, from, bytes).
@@ -110,9 +110,9 @@ impl Net {
         now: Duration,
     ) -> impl Iterator<Item = (SocketAddr, SocketAddr, Scratch<'static, u8>)> + '_ {
         // Pop in landing order, breaking ties by the unique sent order.
-        self.flight.sort_unstable_by_key(|it| core::cmp::Reverse((it.0, it.1)));
+        self.flight.as_mut_slice().sort_unstable_by_key(|it| core::cmp::Reverse((it.0, it.1)));
         core::iter::from_fn(move || {
-            if self.flight.last()?.0 > now {
+            if self.flight.as_slice().last()?.0 > now {
                 return None;
             }
             let (_, _, to, from, bytes) = self.flight.pop()?;
@@ -255,7 +255,7 @@ impl World {
         self.client = client(self.epoch, self.pin);
         self.process += 1;
         self.cancels.clear();
-        for ticket in self.tickets.iter() {
+        for ticket in self.tickets.as_slice() {
             self.client.add_ticket(ticket).unwrap();
         }
         self.heard_server = false;
@@ -349,14 +349,14 @@ impl World {
             Some(range) => {
                 let at = usize::try_from(range.at).expect("range starts inside the test object");
                 let last = usize::try_from(range.last().expect("closed range")).expect("range ends inside the test object");
-                (206, &object[at..=last])
+                (206, &object.as_slice()[at..=last])
             }
             None => (200, object.as_slice()),
         };
         if self.serving == Serving::OneByteMore {
             let mut body = Scratch::from_slice_in(bytes, alloc());
             body.push(0xa5);
-            return self.server.respond(request, status, &[("etag", etag.as_str())], &body);
+            return self.server.respond(request, status, &[("etag", etag.as_str())], body.as_slice());
         }
         let length = format_in!(alloc(), "{}", bytes.len());
         let headers = [("content-length", length.as_str()), ("etag", etag.as_str())];
@@ -369,10 +369,10 @@ impl World {
     fn turn(&mut self, until: Duration) -> bool {
         for (to, from, bytes) in self.net.landed(self.now) {
             if to == SERVER {
-                self.server.received(from, &bytes);
+                self.server.received(from, bytes.as_slice());
             } else {
                 self.heard_server = true;
-                self.client.received(from, &bytes);
+                self.client.received(from, bytes.as_slice());
             }
         }
         let now = self.now;
@@ -473,7 +473,7 @@ impl World {
     /// The invariant, checked over everything the run heard; the first breach found.
     fn check(&self) -> Result<(), Why> {
         if let Some((method, _)) =
-            self.served.iter().find(|(method, early)| *early && method != "GET" && method != "HEAD")
+            self.served.as_slice().iter().find(|(method, early)| *early && method != "GET" && method != "HEAD")
         {
             return Err(why(format_args!("a {method} came to the server in early data")));
         }
@@ -485,7 +485,7 @@ impl World {
                 return Err(why(format_args!("request {id:?} of {object} ended {ends} times")));
             }
             let heard = heard.unwrap();
-            let (at, end) = &heard.ends[0];
+            let (at, end) = &heard.ends.as_slice()[0];
             if *at > asked.deadline {
                 return Err(why(format_args!(
                     "request {id:?} of {object} ended at {at:?}, past its deadline {:?}",
@@ -501,7 +501,7 @@ impl World {
                     bytes.as_slice().get(at..).and_then(|tail| tail.get(..len))
                         .ok_or_else(|| why(format_args!("range {range:?} exceeds {object}")))?
                 }
-                (Some(bytes), None) => bytes,
+                (Some(bytes), None) => bytes.as_slice(),
             };
             if heard.body.len() > expected.len() {
                 return Err(why(format_args!(
@@ -639,11 +639,11 @@ fn malformed_request_fields_are_refused_before_dispatch() {
         ], alloc());
         request.extend_from_slice(fields);
         let mut head = Scratch::new(alloc());
-        qpack::encode(&request, &mut head);
+        qpack::encode(request.as_slice(), &mut head);
         let mut bytes = Scratch::new(alloc());
-        frame::put(&mut bytes, frame::HEADERS, &head);
+        frame::put(&mut bytes, frame::HEADERS, head.as_slice());
         // QUIC cannot send STOP_SENDING once it has delivered the request FIN.
-        let stream = world.client.raw_request_with_fin(conn, &bytes, false);
+        let stream = world.client.raw_request_with_fin(conn, bytes.as_slice(), false);
         world.run(world.now + HOLD, |_| false);
         world.client.assert_request_message_error(conn, stream);
         assert!(world.served.is_empty(), "{fields:?}");
@@ -684,7 +684,7 @@ fn refusing_a_malformed_answer_leaves_the_request_answerable() {
     assert_eq!(heard.status, Some(200));
     assert_eq!(heard.body.as_slice(), b"x");
     assert_eq!(heard.ends.len(), 1);
-    assert_eq!(heard.ends[0].1, RequestEnd::Done);
+    assert_eq!(heard.ends.as_slice()[0].1, RequestEnd::Done);
 }
 
 /// The invariant: every completed read returns exactly the asked bytes of the asked object,
@@ -699,7 +699,7 @@ fn requests_over_a_lossy_network_end_once_with_their_bytes() {
         if let Err(why) = world.check() {
             panic!("seed {seed}: {why}, server answer failures: {:?}", world.answer_errors);
         }
-        early += world.served.iter().filter(|it| it.1).count();
+        early += world.served.as_slice().iter().filter(|it| it.1).count();
     }
     assert!(early > 0, "no request of {SEEDS} seeds came early: the 0-RTT path was not run");
 }
@@ -781,7 +781,7 @@ fn long_types(mut datagram: &[u8]) -> Scratch<'static, u8> {
 fn persisted_tickets_do_not_bypass_new_pins_or_a_new_name() {
     let mut world = World::new(4, false);
     first_connection(&mut world, false);
-    let ticket = world.tickets.first().expect("server issued a ticket");
+    let ticket = world.tickets.as_slice().first().expect("server issued a ticket");
     let mut changed = world.pin;
     changed[0] ^= 1;
     let make = |pin| super::super::config::client(
@@ -818,16 +818,16 @@ fn a_resumed_connection_sends_its_first_get_as_0rtt_before_hearing_the_server() 
     world.note(id, text("/o/0"), range, false);
     world.client.advance_clock(world.now);
     world.exchange();
-    let first_flight = world.client_sent.iter().filter(|(_, heard)| !heard).count();
+    let first_flight = world.client_sent.as_slice().iter().filter(|(_, heard)| !heard).count();
     assert!(
-        world.client_sent.iter().filter(|(_, heard)| !heard).any(|(it, _)| long_types(it).contains(&1)),
+        world.client_sent.as_slice().iter().filter(|(_, heard)| !heard).any(|(it, _)| long_types(it.as_slice()).as_slice().contains(&1)),
         "no 0-RTT packet in the {first_flight} datagrams sent before the server was heard"
     );
     assert_eq!(world.client.sent_log(conn).as_slice(), &[(0, true)], "the GET's HEADERS went early, once");
     world.run(world.now + DEADLINE + AFTER, World::all_ended);
     assert_eq!(world.check(), Ok(()));
-    assert_eq!(world.heard[&world.key(id)].ends[0].1, RequestEnd::Done);
-    let mut served = world.served.iter().map(|(m, early)| (m.as_str(), *early));
+    assert_eq!(world.heard[&world.key(id)].ends.as_slice()[0].1, RequestEnd::Done);
+    let mut served = world.served.as_slice().iter().map(|(m, early)| (m.as_str(), *early));
     assert_eq!(served.next(), Some(("GET", true)), "the server took it as early data");
     assert_eq!(served.next(), None, "the early request was served once");
 }
@@ -853,8 +853,8 @@ fn refused_early_data_sends_each_early_request_again_exactly_once() {
     }
     world.run(world.now + DEADLINE + AFTER, World::all_ended);
     assert_eq!(world.check(), Ok(()));
-    for id in ids.iter() {
-        assert_eq!(world.heard[&world.key(*id)].ends[0].1, RequestEnd::Done, "{id:?}");
+    for id in ids.as_slice() {
+        assert_eq!(world.heard[&world.key(*id)].ends.as_slice()[0].1, RequestEnd::Done, "{id:?}");
     }
     assert_eq!(
         world.client.sent_log(conn).as_slice(),
@@ -862,5 +862,5 @@ fn refused_early_data_sends_each_early_request_again_exactly_once() {
         "each early request went early once and again once after the handshake"
     );
     assert_eq!(world.served.len(), 3, "the server saw each request once: {:?}", world.served);
-    assert!(world.served.iter().all(|(method, early)| method == "GET" && !early), "{:?}", world.served);
+    assert!(world.served.as_slice().iter().all(|(method, early)| method == "GET" && !early), "{:?}", world.served);
 }

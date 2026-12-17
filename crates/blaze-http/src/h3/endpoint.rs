@@ -592,7 +592,7 @@ impl<'a> Endpoint<'a> {
                     if transmit.size == 0 {
                         return;
                     }
-                    let Some(packet) = buf.get(..transmit.size) else {
+                    let Some(packet) = buf.as_slice().get(..transmit.size) else {
                         let error = error(self.alloc, Some(from), Step::Datagram,
                             format_args!("QUIC refusal exceeds its output buffer"));
                         with alloc = self.alloc.local() { self.events.push_back(Event::Refused { peer: from, error }); }
@@ -622,7 +622,7 @@ impl<'a> Endpoint<'a> {
                     }
                     Err(refused) => {
                         if let Some(transmit) = refused.response {
-                            let Some(packet) = buf.get(..transmit.size) else {
+                            let Some(packet) = buf.as_slice().get(..transmit.size) else {
                                 let error = error(self.alloc, Some(from), Step::Datagram,
                                     format_args!("QUIC response exceeds its output buffer"));
                                 with alloc = self.alloc.local() { self.events.push_back(Event::Refused { peer: from, error }); }
@@ -668,7 +668,7 @@ impl<'a> Endpoint<'a> {
         );
         let ticket = client.tickets.take(name);
         let (handle, quic) = self.quic
-            .connect(self.now, config, to, name, ticket.as_deref(), seed, now)
+            .connect(self.now, config, to, name, ticket.as_ref().map(|it| it.data()), seed, now)
             .map_err(|why| error(alloc, Some(to), Step::Handshake, format_args!("{why}")))?;
         self.add(handle, quic, to, LinearGuard::dismiss(server_name), Side::Client, connect, pin_check)
     }
@@ -764,7 +764,7 @@ impl<'a> Endpoint<'a> {
             while self.transmits.len() < MOST_TRANSMITS {
                 let mut buf = blaze_quic::Buffer::new(self.alloc);
                 let Some(transmit) = conn.quic.poll_transmit(self.now, 1, &mut buf) else { break };
-                let Some(packet) = buf.get(..transmit.size) else {
+                let Some(packet) = buf.as_slice().get(..transmit.size) else {
                     conn.fail(code::H3_DATAGRAM_ERROR, Step::Datagram,
                         format_args!("QUIC transmit exceeds its output buffer"), &mut cx);
                     break;
@@ -884,7 +884,7 @@ impl<'a> Endpoint<'a> {
         fields.extend_from_slice(&pseudo);
         fields.extend_from_slice(headers);
         let mut size = 0usize;
-        for &(name, value) in fields.iter() {
+        for &(name, value) in fields.as_slice().iter() {
             size = size.saturating_add(name.len()).saturating_add(value.len()).saturating_add(32);
             if u64::try_from(size).map_or(true, |n| n > frame::MOST_FRAME) {
                 return Err(fail(format_args!("CONNECT field section exceeds the size limit")));
@@ -957,7 +957,7 @@ impl<'a> Endpoint<'a> {
             };
             stream.out.try_reserve(head.len().saturating_add(16)).map_err(reserve)?;
             entry.state = State::Open;
-            conn.send_frame(sid, frame::HEADERS, &head, cx);
+            conn.send_frame(sid, frame::HEADERS, head.as_slice(), cx);
             conn.release(sid, cx);
             Ok(())
         })
@@ -1190,7 +1190,7 @@ impl<'a> Endpoint<'a> {
             let peer = conn.peer;
             conn.quic
                 .datagrams()
-                .send(&payload)
+                .send(payload.as_slice())
                 .map_err(|why| error(alloc, Some(peer), Step::Datagram, format_args!("{why}")))
         })
     }
@@ -1505,7 +1505,7 @@ impl<'a> Conn<'a> {
         qpack::encode(&[(":status", digits.as_str())], &mut head);
         if let Some(stream) = self.streams.get_mut(&id) {
             stream.out.try_reserve(head.len().saturating_add(16)).map_err(reserve)?;
-            frame::put(&mut stream.out, frame::HEADERS, &head);
+            frame::put(&mut stream.out, frame::HEADERS, head.as_slice());
             stream.fin = true;
             stream.recv_open = false;
             stream.inbuf.clear();
@@ -1519,7 +1519,7 @@ impl<'a> Conn<'a> {
     fn flush(&mut self, id: StreamId, cx: &mut Cx<'_, 'a>) {
         let Some(stream) = self.streams.get_mut(&id) else { return };
         while stream.out_at < stream.out.len() {
-            let Some(pending) = stream.out.get(stream.out_at..) else {
+            let Some(pending) = stream.out.as_slice().get(stream.out_at..) else {
                 return self.fail(code::H3_FRAME_ERROR, Step::Stream,
                     format_args!("invalid write offset for stream {id}"), cx);
             };
@@ -1688,7 +1688,7 @@ impl<'a> Conn<'a> {
             blaze_quic::Event::DatagramReceived => {
                 loop {
                     let Some(bytes) = self.quic.datagrams().pop_received() else { break };
-                    let Some((sid, n)) = varint::get(&bytes).and_then(|(quarter, n)| {
+                    let Some((sid, n)) = varint::get(bytes.as_slice()).and_then(|(quarter, n)| {
                         quarter.checked_mul(4).and_then(quic_id).map(|sid| (sid, n))
                     }) else {
                         self.fail(
@@ -1703,7 +1703,7 @@ impl<'a> Conn<'a> {
                     // datagrams may be.
                     if matches!(self.sessions.get(&sid).map(|it| &it.state), Some(State::Open)) {
                         let session = SessionId { conn: cx.id, stream: u64::from(sid) };
-                        let Some(data) = bytes.get(n..) else {
+                        let Some(data) = bytes.as_slice().get(n..) else {
                             return self.fail(code::H3_DATAGRAM_ERROR, Step::Datagram,
                                 format_args!("truncated datagram stream ID"), cx);
                         };
@@ -1860,7 +1860,7 @@ impl<'a> Conn<'a> {
                     let remaining = room.saturating_sub(got.len());
                     match chunks.next(remaining) {
                         Ok(Some(chunk)) if !chunk.bytes.is_empty() && chunk.bytes.len() <= remaining => {
-                            if let Err(why) = got.try_extend_from_slice(&chunk.bytes) {
+                            if let Err(why) = got.try_extend_from_slice(chunk.bytes.as_slice()) {
                                 allocation_error = Some(why);
                                 break;
                             }
@@ -1913,7 +1913,7 @@ impl<'a> Conn<'a> {
         }
         if stream.inbuf.is_empty() {
             stream.inbuf = got;
-        } else if let Err(why) = stream.inbuf.try_extend_from_slice(&got) {
+        } else if let Err(why) = stream.inbuf.try_extend_from_slice(got.as_slice()) {
             return self.fail(code::H3_EXCESSIVE_LOAD, Step::Stream,
                 format_args!("cannot append input on stream {id}: {why:?}"), cx);
         }
@@ -2019,7 +2019,7 @@ impl<'a> Conn<'a> {
             let Some(stream) = self.streams.get_mut(&id) else { return };
             match stream.kind {
                 Kind::PeerUni => {
-                    let Some((ty, n)) = varint::get(&stream.inbuf) else { return };
+                    let Some((ty, n)) = varint::get(stream.inbuf.as_slice()) else { return };
                     match ty {
                         frame::STREAM_CONTROL => {
                             if self.peer_control.is_some() {
@@ -2076,7 +2076,7 @@ impl<'a> Conn<'a> {
                             return;
                         }
                         frame::STREAM_WEBTRANSPORT => {
-                            let Some((session, m)) = stream.inbuf.get(n..).and_then(varint::get) else { return };
+                            let Some((session, m)) = stream.inbuf.as_slice().get(n..).and_then(varint::get) else { return };
                             let Some(end) = frame_end(n, m, stream.inbuf.len()) else {
                                 return self.fail(code::H3_FRAME_ERROR, Step::Stream,
                                     format_args!("invalid WebTransport header length"), cx);
@@ -2093,9 +2093,9 @@ impl<'a> Conn<'a> {
                     }
                 }
                 Kind::PeerBidi => {
-                    let Some((first, n)) = varint::get(&stream.inbuf) else { return };
+                    let Some((first, n)) = varint::get(stream.inbuf.as_slice()) else { return };
                     if first == frame::WEBTRANSPORT_STREAM {
-                        let Some((session, m)) = stream.inbuf.get(n..).and_then(varint::get) else { return };
+                        let Some((session, m)) = stream.inbuf.as_slice().get(n..).and_then(varint::get) else { return };
                         let Some(end) = frame_end(n, m, stream.inbuf.len()) else {
                             return self.fail(code::H3_FRAME_ERROR, Step::Stream,
                                 format_args!("invalid WebTransport header length"), cx);
@@ -2192,7 +2192,7 @@ impl<'a> Conn<'a> {
         let mut at = 0;
         while self.failed.is_none() {
             let Some(stream) = self.streams.get_mut(&id) else { return };
-            let Some(rest) = stream.inbuf.get(at..) else {
+            let Some(rest) = stream.inbuf.as_slice().get(at..) else {
                 return self.fail(code::H3_FRAME_ERROR, Step::Settings,
                     format_args!("invalid control frame offset"), cx);
             };
@@ -2295,7 +2295,7 @@ impl<'a> Conn<'a> {
     fn settings_came(&mut self, cx: &mut Cx<'_, 'a>) {
         for (&sid, session) in self.sessions.iter_mut() {
             let State::Held(request) = &session.state else { continue };
-            let draft02 = draft02(request.headers.iter().map(|(n, v)| (n.as_str(), v.as_str())));
+            let draft02 = draft02(request.headers.as_slice().iter().map(|(n, v)| (n.as_str(), v.as_str())));
             let State::Held(request) =
                 core::mem::replace(&mut session.state, State::Requested { draft02 })
             else { continue };
@@ -2337,7 +2337,7 @@ impl<'a> Conn<'a> {
         if let Some(session) = self.sessions.get_mut(&sid) {
             session.state = State::Connecting;
         }
-        self.send_frame(sid, frame::HEADERS, &connect.head, cx);
+        self.send_frame(sid, frame::HEADERS, connect.head.as_slice(), cx);
     }
 
     fn request_frames(&mut self, id: StreamId, cx: &mut Cx<'_, 'a>) {
@@ -2350,7 +2350,7 @@ impl<'a> Conn<'a> {
             if stream.kind != Kind::Request || stream.fin || self.failed.is_some() {
                 return;
             }
-            let Some(rest) = input.get(at..) else {
+            let Some(rest) = input.as_slice().get(at..) else {
                 return self.fail(code::H3_FRAME_ERROR, Step::Connect,
                     format_args!("invalid CONNECT frame offset"), cx);
             };
@@ -2595,7 +2595,7 @@ impl<'a> Conn<'a> {
         }
         let mut at = 0;
         while at < session.capsules.len() {
-            let Some(rest) = session.capsules.get(at..) else {
+            let Some(rest) = session.capsules.as_slice().get(at..) else {
                 return self.fail(code::H3_FRAME_ERROR, Step::Session,
                     format_args!("invalid capsule offset"), cx);
             };

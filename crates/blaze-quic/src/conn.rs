@@ -133,19 +133,19 @@ impl<'a> PnSpace<'a> {
             return false;
         }
         let idx = self.recv_ranges.as_slice().partition_point(|&(_, end)| end < pn);
-        if self.recv_ranges.get(idx).is_some_and(|&(start, _)| start <= pn) {
+        if self.recv_ranges.as_slice().get(idx).is_some_and(|&(start, _)| start <= pn) {
             return false;
         }
-        let next = self.recv_ranges.get(idx).copied()
+        let next = self.recv_ranges.as_slice().get(idx).copied()
             .filter(|&(start, _)| pn.checked_add(1) == Some(start));
-        let prev = idx.checked_sub(1).and_then(|i| self.recv_ranges.get_mut(i))
+        let prev = idx.checked_sub(1).and_then(|i| self.recv_ranges.as_mut_slice().get_mut(i))
             .filter(|range| range.1.checked_add(1) == Some(pn));
         if let Some(left) = prev {
             left.1 = next.map_or(pn, |(_, end)| end);
             if next.is_some() {
                 self.recv_ranges.remove_shift(idx);
             }
-        } else if let Some(right) = self.recv_ranges.get_mut(idx).filter(|_| next.is_some()) {
+        } else if let Some(right) = self.recv_ranges.as_mut_slice().get_mut(idx).filter(|_| next.is_some()) {
             right.0 = pn;
         } else {
             // partition_point always returns an insertion position in 0..=len.
@@ -326,7 +326,7 @@ impl<'a> CryptoRecv<'a> {
                 .ok_or(TransportErrorCode::INTERNAL_ERROR)?;
             let len = u64::try_from(chunk.len())?;
             let end = off.checked_add(len).ok_or(TransportErrorCode::INTERNAL_ERROR)?;
-            out.try_extend_from_slice(chunk)?;
+            out.try_extend_from_slice(chunk.as_slice())?;
             self.chunks.pop_first().ok_or(TransportErrorCode::INTERNAL_ERROR)?;
             self.buffered_bytes = remaining;
             self.next_offset = end;
@@ -380,7 +380,7 @@ fn insert_disjoint_chunk<'a>(
         }
         let overlap = ex_off.max(cur);
         let overlap_end = ex_end.min(total_end);
-        let old = ex_buf.get(relative(overlap, ex_off)?..relative(overlap_end, ex_off)?)
+        let old = ex_buf.as_slice().get(relative(overlap, ex_off)?..relative(overlap_end, ex_off)?)
             .ok_or(TransportErrorCode::INTERNAL_ERROR)?;
         let new = data.get(relative(overlap, offset)?..relative(overlap_end, offset)?)
             .ok_or(TransportErrorCode::INTERNAL_ERROR)?;
@@ -606,7 +606,7 @@ impl<'a> SendStreamState<'a> {
                 let remaining = self.buf.len().checked_sub(self.buf_head)
                     .ok_or(TransportErrorCode::INTERNAL_ERROR)?;
                 if self.buf_head >= remaining {
-                    self.buf.copy_within(self.buf_head.., 0);
+                    self.buf.as_mut_slice().copy_within(self.buf_head.., 0);
                     self.buf.truncate(remaining);
                     self.buf_head = 0;
                 }
@@ -739,7 +739,7 @@ impl<'a> RecvStreamState<'a> {
         let invalid = TransportErrorCode::INTERNAL_ERROR;
         let (&off, first) = self.chunks.first_key_value().ok_or(invalid)?;
         let skip = usize::try_from(self.read_offset.checked_sub(off).ok_or(invalid)?)?;
-        let available = first.get(skip..).ok_or(invalid)?;
+        let available = first.as_slice().get(skip..).ok_or(invalid)?;
         let take = max_len.min(available.len());
         let remaining = self.buffered_bytes.checked_sub(take).ok_or(invalid)?;
         let next = self.read_offset.checked_add(u64::try_from(take)?).ok_or(invalid)?;
@@ -751,8 +751,8 @@ impl<'a> RecvStreamState<'a> {
         } else {
             let (_, mut chunk) = self.chunks.pop_first().ok_or(invalid)?;
             if skip > 0 {
-                chunk.get(skip..).ok_or(invalid)?;
-                chunk.copy_within(skip.., 0);
+                chunk.as_slice().get(skip..).ok_or(invalid)?;
+                chunk.as_mut_slice().copy_within(skip.., 0);
                 chunk.truncate(take);
             }
             chunk
@@ -1886,7 +1886,7 @@ impl<'a> Connection<'a> {
                             // We issue neither Retry nor NEW_TOKEN. An unrecognized
                             // client token never grants address validation.
                             if self.side == Side::Client
-                                && !matches!(crate::wire::initial_token(&pkt_buf), Ok([]))
+                                && !matches!(crate::wire::initial_token(pkt_buf.as_slice()), Ok([]))
                             {
                                 continue;
                             }
@@ -1894,7 +1894,7 @@ impl<'a> Connection<'a> {
                             let Some(sp) = self.spaces.get(PnSpaceId::Initial.index()) else { break };
                             let largest = sp.largest_recv_pn;
                             let opened = match unprotect_and_open(
-                                &mut pkt_buf,
+                                pkt_buf.as_mut_slice(),
                                 pn_offset,
                                 true,
                                 largest,
@@ -1911,7 +1911,7 @@ impl<'a> Connection<'a> {
                                 }
                                 Err(OpenPacketError::DecryptFailed | OpenPacketError::Record(_)) => continue,
                             };
-                            let Some(payload) = pkt_buf.get(opened.payload_start..opened.payload_end) else {
+                            let Some(payload) = pkt_buf.as_slice().get(opened.payload_start..opened.payload_end) else {
                                 self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"invalid packet payload range");
                                 break;
                             };
@@ -1945,7 +1945,7 @@ impl<'a> Connection<'a> {
                             if self.zero_rtt_keys.is_none() || self.pending_replay_check {
                                 // Buffer 0-RTT packets while ClientHello is incomplete or replay check is pending.
                                 let ch_still_pending = match &self.tls {
-                                    TlsRole::Server { tls } => !tls.is_client_hello_processed(),
+                                    TlsRole::Server { tls } => !tls.get().is_client_hello_processed(),
                                     TlsRole::Client { .. } => false,
                                 };
                                 if (ch_still_pending || self.pending_replay_check)
@@ -1958,14 +1958,14 @@ impl<'a> Connection<'a> {
                                 }
                                 continue;
                             }
-                            self.process_one_0rtt_packet(now, pn_offset, &mut pkt_buf);
+                            self.process_one_0rtt_packet(now, pn_offset, pkt_buf.as_mut_slice());
                         }
                         LongPacketType::Handshake => {
                             let Some(keys) = self.handshake_keys.as_ref() else { continue };
                             let Some(sp) = self.spaces.get(PnSpaceId::Handshake.index()) else { break };
                             let largest = sp.largest_recv_pn;
                             let opened = match unprotect_and_open(
-                                &mut pkt_buf,
+                                pkt_buf.as_mut_slice(),
                                 pn_offset,
                                 true,
                                 largest,
@@ -1982,7 +1982,7 @@ impl<'a> Connection<'a> {
                                 }
                                 Err(OpenPacketError::DecryptFailed | OpenPacketError::Record(_)) => continue,
                             };
-                            let Some(payload) = pkt_buf.get(opened.payload_start..opened.payload_end) else {
+                            let Some(payload) = pkt_buf.as_slice().get(opened.payload_start..opened.payload_end) else {
                                 self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"invalid packet payload range");
                                 break;
                             };
@@ -2020,7 +2020,7 @@ impl<'a> Connection<'a> {
                     let Some(sp) = self.spaces.get(PnSpaceId::AppData.index()) else { break };
                     let largest = sp.largest_recv_pn;
                     let opened = match unprotect_and_open(
-                        &mut pkt_buf,
+                        pkt_buf.as_mut_slice(),
                         pn_offset,
                         false,
                         largest,
@@ -2045,8 +2045,8 @@ impl<'a> Connection<'a> {
                             if let Some((old, expiry)) = self.previous_remote_keys.as_ref() {
                                 if now < *expiry {
                                     if pkt_buf.len() != packet.len() { break }
-                                    pkt_buf.copy_from_slice(packet);
-                                    match unprotect_and_open(&mut pkt_buf, pn_offset, false, largest, old) {
+                                    pkt_buf.as_mut_slice().copy_from_slice(packet);
+                                    match unprotect_and_open(pkt_buf.as_mut_slice(), pn_offset, false, largest, old) {
                                         Ok(o) => {
                                             if o.key_phase == self.one_rtt_key_phase
                                                 || !self.phase_bounds.record_previous(o.pn)
@@ -2071,9 +2071,9 @@ impl<'a> Connection<'a> {
                             } else {
                                 let Some(next) = self.next_one_rtt_keys.as_ref() else { continue };
                                 if pkt_buf.len() != packet.len() { break }
-                                pkt_buf.copy_from_slice(packet);
+                                pkt_buf.as_mut_slice().copy_from_slice(packet);
                                 let o = match unprotect_and_open(
-                                    &mut pkt_buf, pn_offset, false, largest, &next.remote,
+                                    pkt_buf.as_mut_slice(), pn_offset, false, largest, &next.remote,
                                 ) {
                                     Ok(o) => o,
                                     Err(OpenPacketError::DecryptFailed | OpenPacketError::Record(_)) => continue,
@@ -2092,8 +2092,8 @@ impl<'a> Connection<'a> {
                                 }
                                 let expiry = now.saturating_add(self.pto_duration(true).saturating_mul(3));
                                 match &mut self.tls {
-                                    TlsRole::Client { tls, .. } => tls.commit_one_rtt_key_update(),
-                                    TlsRole::Server { tls } => tls.commit_one_rtt_key_update(),
+                                    TlsRole::Client { tls, .. } => tls.get_mut().commit_one_rtt_key_update(),
+                                    TlsRole::Server { tls } => tls.get_mut().commit_one_rtt_key_update(),
                                 }
                                 self.phase_bounds.advance(largest, o.pn);
                                 self.previous_remote_keys = self.one_rtt_keys.take()
@@ -2110,7 +2110,7 @@ impl<'a> Connection<'a> {
                     if self.side == Side::Server {
                         self.zero_rtt_keys = None;
                     }
-                    let Some(payload) = pkt_buf.get(opened.payload_start..opened.payload_end) else {
+                    let Some(payload) = pkt_buf.as_slice().get(opened.payload_start..opened.payload_end) else {
                         self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"invalid packet payload range");
                         break;
                     };
@@ -2152,16 +2152,16 @@ impl<'a> Connection<'a> {
         }
         let mut buffered = core::mem::replace(&mut self.buffered_0rtt, Buffer::new(self.alloc));
         if self.zero_rtt_keys.is_some() && !self.pending_replay_check {
-            for slot in buffered.iter_mut() {
+            for slot in buffered.as_mut_slice() {
                 if !matches!(self.close_state, CloseState::Open) {
                     break;
                 }
                 // Release each packet before replaying the next one.
                 let mut pkt = core::mem::replace(slot, Buffer::new(self.alloc));
                 if let Ok(PacketHeader::Long { pn_offset, .. }) =
-                    inspect_packet(&pkt, self.local_cid.len())
+                    inspect_packet(pkt.as_slice(), self.local_cid.len())
                 {
-                    self.process_one_0rtt_packet(now, pn_offset, &mut pkt);
+                    self.process_one_0rtt_packet(now, pn_offset, pkt.as_mut_slice());
                 }
             }
         }
@@ -2499,20 +2499,21 @@ impl<'a> Connection<'a> {
             return None;
         }
 
-        let mut out = match TlsBox::try_new(QuicTlsOutput::empty(), self.alloc) {
+        let mut output = match TlsBox::try_new(QuicTlsOutput::empty(), self.alloc) {
             Ok(out) => out,
             Err(why) => {
                 self.close_transport(now, why, b"TLS output allocation failed");
                 return None;
             }
         };
+        let out = output.get_mut();
         let res = match &mut self.tls {
             TlsRole::Client { tls, verifier } => {
-                tls.handle_crypto_into(level, &bytes, verifier.as_ref(), &mut out)
+                tls.get_mut().handle_crypto_into(level, bytes.as_slice(), verifier.as_ref(), out)
             }
             TlsRole::Server { tls } => {
                 let check = |nonce: &[u8; 8]| is_ticket_replayed.is_some_and(|f| f(nonce));
-                tls.handle_crypto_into(level, &bytes, check, &mut out)
+                tls.get_mut().handle_crypto_into(level, bytes.as_slice(), check, out)
             }
         };
 
@@ -2533,14 +2534,14 @@ impl<'a> Connection<'a> {
                 if consumed.is_some() && is_ticket_replayed.is_none() {
                     self.pending_replay_check = true;
                 }
-                self.apply_tls_output(&mut out, now);
+                self.apply_tls_output(out, now);
                 if self.is_closed() {
                     return None;
                 }
                 // Only replay or discard buffered 0-RTT packets AFTER ClientHello has been processed
                 // and any async replay check has finished!
                 let ch_done = match &self.tls {
-                    TlsRole::Server { tls } => tls.is_client_hello_processed(),
+                    TlsRole::Server { tls } => tls.get().is_client_hello_processed(),
                     TlsRole::Client { .. } => false,
                 };
                 if self.side == Side::Server && ch_done && !self.pending_replay_check {
@@ -2561,8 +2562,8 @@ impl<'a> Connection<'a> {
     fn prepare_next_phase(&mut self) {
         let Some(keys) = self.one_rtt_keys.as_ref() else { return };
         self.next_one_rtt_keys = match &self.tls {
-            TlsRole::Client { tls, .. } => tls.peek_next_one_rtt_keys(keys),
-            TlsRole::Server { tls } => tls.peek_next_one_rtt_keys(keys),
+            TlsRole::Client { tls, .. } => tls.get().peek_next_one_rtt_keys(keys),
+            TlsRole::Server { tls } => tls.get().peek_next_one_rtt_keys(keys),
         };
     }
 
@@ -2574,15 +2575,15 @@ impl<'a> Connection<'a> {
                 // Until EncryptedExtensions arrives this accessor still exposes
                 // the ticket's parameters, including the previous connection IDs.
                 if out.handshake_complete {
-                    tls.peer_transport_params()
+                    tls.get().peer_transport_params()
                 } else {
                     None
                 }
             }
-            TlsRole::Server { tls } => tls.peer_transport_params(),
+            TlsRole::Server { tls } => tls.get().peer_transport_params(),
         };
         if peer_tp_raw.is_none() && (out.handshake_complete
-            || matches!(&self.tls, TlsRole::Server { tls } if tls.is_client_hello_processed()))
+            || matches!(&self.tls, TlsRole::Server { tls } if tls.get().is_client_hello_processed()))
         {
             self.close_transport(now, TransportErrorCode::TRANSPORT_PARAMETER_ERROR,
                 b"missing connection ID parameters");
@@ -2774,7 +2775,7 @@ impl<'a> Connection<'a> {
         // The decoder guarantees disjoint ranges. Seek each range once,
         // visiting only tracked packets, even across huge numeric gaps.
         let mut upper_bound = space.next_pn;
-        for &(start, end) in ack.ranges.iter() {
+        for &(start, end) in ack.ranges.as_slice() {
             if start > end || end >= upper_bound || end > ack.largest {
                 return Err(TransportErrorCode::PROTOCOL_VIOLATION.into());
             }
@@ -2820,7 +2821,7 @@ impl<'a> Connection<'a> {
             if pn == ack.largest {
                 newly_acked_largest = Some(pkt.time_sent);
             }
-            for &(sid, off, len, fin) in pkt.stream_chunks.iter() {
+            for &(sid, off, len, fin) in pkt.stream_chunks.as_slice() {
                 if let Some(st) = self.send_streams.get_mut(&sid) {
                     let (emit_fin, became_writable) = st.on_acked(off, len, fin)?;
                     if emit_fin {
@@ -2961,8 +2962,8 @@ impl<'a> Connection<'a> {
         let crypto_range = pkt.crypto_range;
         let mut stream_chunks = Buffer::new(self.alloc);
         let mut controls = Buffer::new(self.alloc);
-        if stream_chunks.try_extend_from_slice(&pkt.stream_chunks).is_err()
-            || controls.try_extend_from_slice(&pkt.controls).is_err()
+        if stream_chunks.try_extend_from_slice(pkt.stream_chunks.as_slice()).is_err()
+            || controls.try_extend_from_slice(pkt.controls.as_slice()).is_err()
         {
             self.close_transport(self.last_activity, TransportErrorCode::INTERNAL_ERROR, b"probe allocation failed");
             return;
@@ -2996,7 +2997,7 @@ impl<'a> Connection<'a> {
                 return;
             }
         }
-        for &(sid, off, len, fin) in stream_chunks.iter() {
+        for &(sid, off, len, fin) in stream_chunks.as_slice() {
             if let Some(st) = self.send_streams.get_mut(&sid) {
                 if let Err(code) = st.queue_lost(off, len, fin) {
                     self.close_transport(self.last_activity, code, b"STREAM retransmission failed");
@@ -3012,7 +3013,7 @@ impl<'a> Connection<'a> {
                 }
             }
         }
-        for &ctrl in controls.iter() {
+        for &ctrl in controls.as_slice() {
             self.queue_control(ctrl);
         }
     }
@@ -3368,7 +3369,7 @@ impl<'a> Connection<'a> {
                     &self.local_cid,
                     self.initial_token(),
                     pn,
-                    &payload,
+                    payload.as_slice(),
                     if self.side == Side::Client { 1200 } else { 0 },
                     &keys.local,
                     out,
@@ -3378,7 +3379,7 @@ impl<'a> Connection<'a> {
                     &self.remote_cid,
                     &self.local_cid,
                     pn,
-                    &payload,
+                    payload.as_slice(),
                     0,
                     &keys.local,
                     out,
@@ -3387,7 +3388,7 @@ impl<'a> Connection<'a> {
                     &self.remote_cid,
                     pn,
                     self.one_rtt_key_phase,
-                    &payload,
+                    payload.as_slice(),
                     &keys.local,
                     out,
                 ),
@@ -3524,7 +3525,7 @@ impl<'a> Connection<'a> {
         };
         let crypto = self.crypto_send.get_mut(space_idx)?;
         if let Some((off, len)) = crypto.take_chunk(budget) {
-            let bytes = off.checked_add(len).and_then(|end| crypto.buf.get(off..end));
+            let bytes = off.checked_add(len).and_then(|end| crypto.buf.as_slice().get(off..end));
             let (Ok(offset), Some(bytes)) = (u64::try_from(off), bytes) else {
                 self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"crypto range");
                 return None;
@@ -3568,7 +3569,7 @@ impl<'a> Connection<'a> {
         };
         let token = if ty == LongPacketType::Initial { self.initial_token() } else { &[] };
         if let Err(error) = write_long_packet_with_token(
-            ty, &self.remote_cid, &self.local_cid, token, pn, &payload, pad, keys, out,
+            ty, &self.remote_cid, &self.local_cid, token, pn, payload.as_slice(), pad, keys, out,
         ) {
             self.close_transport(now, error, b"long packet encoding");
             return None;
@@ -3658,7 +3659,7 @@ impl<'a> Connection<'a> {
             // Default ack_delay_exponent = 3.
             let delay = delay_us.checked_shr(3)?.min(u128::from(crate::VARINT_MAX));
             let Ok(delay_enc) = u64::try_from(delay) else { return None };
-            if let Err(error) = payload.put_ack(&state.recv_ranges, delay_enc) {
+            if let Err(error) = payload.put_ack(state.recv_ranges.as_slice(), delay_enc) {
                 self.close_transport(now, error, b"ACK encoding");
                 return None;
             }
@@ -3687,7 +3688,7 @@ impl<'a> Connection<'a> {
             let budget = MAX_FRAME_PAYLOAD.saturating_sub(payload.len()).saturating_sub(16);
             let crypto = self.crypto_send.get_mut(space_idx)?;
             if let Some((off, len)) = crypto.take_chunk(budget) {
-                let bytes = off.checked_add(len).and_then(|end| crypto.buf.get(off..end));
+                let bytes = off.checked_add(len).and_then(|end| crypto.buf.as_slice().get(off..end));
                 let (Ok(offset), Some(bytes)) = (u64::try_from(off), bytes) else {
                     self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"crypto range");
                     return None;
@@ -3739,7 +3740,7 @@ impl<'a> Connection<'a> {
                     break;
                 }
                 let Some(dgram) = self.send_datagrams.pop_front() else { break };
-                if let Err(error) = payload.put_datagram(&dgram) {
+                if let Err(error) = payload.put_datagram(dgram.as_slice()) {
                     self.close_transport(now, error, b"datagram frame");
                     return None;
                 }
@@ -3762,7 +3763,7 @@ impl<'a> Connection<'a> {
                 }
                 if let Some(st) = self.send_streams.get_mut(&id) {
                     if let Some((off, at, len, fin, fresh)) = st.take_send(budget, conn_credit) {
-                        let bytes = at.checked_add(len).and_then(|end| st.buf.get(at..end));
+                        let bytes = at.checked_add(len).and_then(|end| st.buf.as_slice().get(at..end));
                         let (Some(bytes), Some(credit), Some(total)) = (
                             bytes, conn_credit.checked_sub(fresh), self.total_sent_data.checked_add(fresh),
                         ) else {
@@ -3823,7 +3824,7 @@ impl<'a> Connection<'a> {
                 &self.remote_cid,
                 &self.local_cid,
                 pn,
-                &payload,
+                payload.as_slice(),
                 0,
                 keys,
                 out,
@@ -3834,7 +3835,7 @@ impl<'a> Connection<'a> {
                 &self.remote_cid,
                 pn,
                 self.one_rtt_key_phase,
-                &payload,
+                payload.as_slice(),
                 keys,
                 out,
             )
@@ -3869,7 +3870,7 @@ impl<'a> Connection<'a> {
         }
         // An ACK for reordered old packets alone cannot authorize another update.
         if send_ack && self.handshake_confirmed && self.next_one_rtt_keys.is_none()
-            && state.recv_ranges.last().is_some_and(|&(_, largest)| {
+            && state.recv_ranges.as_slice().last().is_some_and(|&(_, largest)| {
                 self.phase_bounds.current_min.is_some_and(|first| largest >= first)
             })
         {

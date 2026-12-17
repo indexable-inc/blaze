@@ -23,11 +23,11 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, AllocFailure, DropWith, cap::VecDeque, replace_linear};
+use blaze_own::{Alloc, AllocFailure, DropWith, cap::VecDeque, planted::Planted, replace_linear};
 
 use crate::Buffer;
 
-use crate::plant::{self, Plant};
+use crate::plant::{Control, Plant};
 
 /// RFC 7541 Appendix A, in index order (index 1 first). TO VERIFY AGAINST THE RFC TEXT: written
 /// from memory of the Appendix, not derived from blaze-http (QPACK's static table is another
@@ -133,6 +133,7 @@ struct Entry {
 
 /// A dynamic table.
 pub struct Table<'a> {
+    pub(super) plant: Control,
     side: Side,
     /// Live bytes, oldest entry first, following a dead prefix. The buffer starts at
     /// logical offset `origin`.
@@ -158,6 +159,7 @@ impl<'a> Table<'a> {
     /// An empty table of maximum size `max`.
     pub fn new(side: Side, max: u32, alloc: Alloc<'a>) -> Table<'a> {
         Table {
+            plant: Control::default(),
             side,
             bytes: Buffer::new_in(alloc),
             origin: 0,
@@ -209,7 +211,7 @@ impl<'a> Table<'a> {
         }
         if self.entries.is_empty() {
             // Nothing live: the whole buffer is dead.
-            self.bytes.clear();
+            self.bytes.vec_mut().clear();
             self.origin = self.end;
         }
     }
@@ -250,7 +252,7 @@ impl<'a> Table<'a> {
             size = size.saturating_sub(size_from_lengths(entry.name, entry.value));
             evict += 1;
         }
-        if evict > 0 && self.side == Side::Decoder && plant::on(Plant::EvictOneTooFew) {
+        if evict > 0 && self.side == Side::Decoder && self.plant.has(Plant::EvictOneTooFew) {
             evict -= 1;
         }
         for _ in 0..evict {
@@ -258,17 +260,17 @@ impl<'a> Table<'a> {
         }
         self.compact();
         let at = self.end;
-        let keep = self.bytes.len();
+        let keep = self.bytes.as_slice().len();
         with alloc = self.bytes.alloc() {
-            self.bytes.try_reserve(additional)?;
-            self.bytes.try_extend_from_slice(name)?;
-            if let Err(failure) = self.bytes.try_extend_from_slice(value) {
-                self.bytes.truncate(keep);
+            self.bytes.vec_mut().try_reserve(additional)?;
+            self.bytes.vec_mut().try_extend_from_slice(name)?;
+            if let Err(failure) = self.bytes.vec_mut().try_extend_from_slice(value) {
+                self.bytes.vec_mut().truncate(keep);
                 return Err(failure);
             }
             if let Err(refused) = self.entries.try_push_back(Entry { at, name: name.len(), value: value.len() }) {
                 // Keep the surviving entries and discard the uncommitted bytes.
-                self.bytes.truncate(keep);
+                self.bytes.vec_mut().truncate(keep);
                 return Err(refused.why);
             }
         }
@@ -281,12 +283,12 @@ impl<'a> Table<'a> {
     /// Drops the dead prefix when it is longer than the live part.
     fn compact(&mut self) {
         let Some(oldest) = self.entries.front() else {
-            self.bytes.clear();
+            self.bytes.vec_mut().clear();
             self.origin = self.end;
             return;
         };
         let dead = oldest.at.wrapping_sub(self.origin);
-        if self.bytes.len().checked_sub(dead).is_some_and(|live| dead > live) {
+        if self.bytes.as_slice().len().checked_sub(dead).is_some_and(|live| dead > live) {
             self.bytes.discard_prefix(dead);
             self.origin = oldest.at;
         }

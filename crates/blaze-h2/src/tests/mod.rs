@@ -11,7 +11,7 @@
 //! - `attacks`: rapid reset, the CONTINUATION flood, the SETTINGS and PING floods, the zero-window
 //!   stall, the header list bomb: each ends in its typed error within its cap.
 
-use std::{string::String, vec::Vec as StdVec};
+use alloc::{string::String, vec, vec::Vec};
 
 use blaze_own::Alloc;
 
@@ -27,25 +27,25 @@ pub(crate) fn alloc() -> Alloc<'static> {
 }
 
 /// The bytes a hex string names; spaces are ignored.
-pub(crate) fn hex(text: &str) -> StdVec<u8> {
-    let digits: StdVec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    let mut out = std::vec![0; digits.len() / 2];
+pub(crate) fn hex(text: &str) -> Vec<u8> {
+    let digits: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let mut out = vec![0; digits.len() / 2];
     blaze_hex::decode_into(&digits, &mut out).unwrap_or_else(|why| panic!("`{text}` is not hex: {why:?}"));
     out
 }
 
 /// The bytes of `pieces`, one after another.
-pub(crate) fn cat(pieces: &[&[u8]]) -> StdVec<u8> {
+pub(crate) fn cat(pieces: &[&[u8]]) -> Vec<u8> {
     pieces.concat()
 }
 
 /// Copy wire bytes for comparison with the test oracle.
-pub(crate) fn bytes(v: &[u8]) -> StdVec<u8> {
+pub(crate) fn bytes(v: &[u8]) -> Vec<u8> {
     v.to_vec()
 }
 
 /// A field list as text, for messages.
-pub(crate) fn show(fields: &[(StdVec<u8>, StdVec<u8>)]) -> String {
+pub(crate) fn show(fields: &[(Vec<u8>, Vec<u8>)]) -> String {
     let mut out = String::new();
     for (name, value) in fields {
         out.push_str(&String::from_utf8_lossy(name));

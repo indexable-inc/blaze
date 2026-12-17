@@ -14,7 +14,7 @@
 //! The message and stream tests also check what remains usable after an error.
 
 use core::time::Duration;
-use std::{vec, vec::Vec as StdVec};
+use alloc::{vec, vec::Vec};
 
 use crate::Buffer;
 
@@ -36,10 +36,10 @@ fn fault_of<T: core::fmt::Debug>(result: Result<T, H2Error>) -> (ErrorCode, Rule
 }
 
 /// A frame header alone.
-fn raw(len: u32, kind: FrameKind, flags: u8, stream: u32) -> StdVec<u8> {
+fn raw(len: u32, kind: FrameKind, flags: u8, stream: u32) -> Vec<u8> {
     let mut out = Buffer::new_in(alloc());
-    with alloc = out.alloc() { frame::write_header(&mut out, len, kind, flags, StreamId(stream)).unwrap(); }
-    bytes(&out)
+    with alloc = out.alloc() { frame::write_header(out.vec_mut(), len, kind, flags, StreamId(stream)).unwrap(); }
+    bytes(out.as_slice())
 }
 
 /// A server that has read a client preface with empty SETTINGS (it owes one ack).
@@ -57,8 +57,8 @@ fn client_ready(limits: Limits) -> Connection<'static> {
     client
 }
 
-fn drain(conn: &mut Connection<'_>) -> StdVec<u8> {
-    let mut all = StdVec::new();
+fn drain(conn: &mut Connection<'_>) -> Vec<u8> {
+    let mut all = Vec::new();
     let mut buf = vec![0u8; 1 << 16];
     loop {
         let n = conn.transmit(&mut buf);
@@ -70,8 +70,8 @@ fn drain(conn: &mut Connection<'_>) -> StdVec<u8> {
 }
 
 /// The resets told so far, other events dropped.
-fn resets(conn: &mut Connection<'_>) -> StdVec<(StreamId, ErrorCode, ResetBy)> {
-    let mut out = StdVec::new();
+fn resets(conn: &mut Connection<'_>) -> Vec<(StreamId, ErrorCode, ResetBy)> {
+    let mut out = Vec::new();
     while let Some(event) = conn.poll_event() {
         if let Event::Reset { stream, code, by } = event {
             out.push((stream, code, by));
@@ -255,8 +255,8 @@ fn a_header_list_bomb_resets_its_stream_and_keeps_hpack_whole() {
     block.extend_from_slice(&[0xbe; 1000]);
     assert!(block.len() < 5100);
     let mut out = Buffer::new_in(alloc());
-    with alloc = out.alloc() { frame::write_headers(&mut out, first, &block, true, 16_384).unwrap(); }
-    client.received(&bytes(&out), Instant::ZERO).unwrap();
+    with alloc = out.alloc() { frame::write_headers(out.vec_mut(), first, &block, true, 16_384).unwrap(); }
+    client.received(&bytes(out.as_slice()), Instant::ZERO).unwrap();
     let rule = Rule::HeaderListOverCap { most: 16 << 10 };
     let by = ResetBy::Us { frame: Some(FrameKind::Headers), rule };
     assert_eq!(resets(&mut client), [(first, ErrorCode::ENHANCE_YOUR_CALM, by)]);
@@ -264,8 +264,8 @@ fn a_header_list_bomb_resets_its_stream_and_keeps_hpack_whole() {
 
     let second = client.request(&get(b"/b"), true).unwrap();
     let mut out = Buffer::new_in(alloc());
-    with alloc = out.alloc() { frame::write_headers(&mut out, second, &hex("88 be"), true, 16_384).unwrap(); }
-    client.received(&bytes(&out), Instant::ZERO).unwrap();
+    with alloc = out.alloc() { frame::write_headers(out.vec_mut(), second, &hex("88 be"), true, 16_384).unwrap(); }
+    client.received(&bytes(out.as_slice()), Instant::ZERO).unwrap();
     let mut seen = false;
     while let Some(event) = client.poll_event() {
         if let Event::Headers { stream, fields, end } = event {
@@ -344,8 +344,8 @@ fn a_malformed_response_resets_its_stream() {
     drain(&mut client);
     let block = cat(&[&hex("88 00 0a"), b"connection", &hex("05"), b"close"]);
     let mut out = Buffer::new_in(alloc());
-    with alloc = out.alloc() { frame::write_headers(&mut out, id, &block, true, 16_384).unwrap(); }
-    client.received(&bytes(&out), Instant::ZERO).unwrap();
+    with alloc = out.alloc() { frame::write_headers(out.vec_mut(), id, &block, true, 16_384).unwrap(); }
+    client.received(&bytes(out.as_slice()), Instant::ZERO).unwrap();
     let rule = Rule::Malformed(HeadWhy::ConnectionSpecific);
     let by = ResetBy::Us { frame: Some(FrameKind::Headers), rule };
     assert_eq!(resets(&mut client), [(id, ErrorCode::PROTOCOL_ERROR, by)]);
@@ -680,8 +680,8 @@ fn polling_a_head_releases_its_decoded_queue_space() {
     for response in 1..=4 {
         let id = client.request(&get(b"/"), true).unwrap();
         let mut out = Buffer::new_in(alloc());
-        with alloc = out.alloc() { frame::write_headers(&mut out, id, &block, true, 16_384).unwrap(); }
-        let result = client.received(&bytes(&out), Instant::ZERO);
+        with alloc = out.alloc() { frame::write_headers(out.vec_mut(), id, &block, true, 16_384).unwrap(); }
+        let result = client.received(&bytes(out.as_slice()), Instant::ZERO);
         if response == 4 {
             assert_eq!(fault_of(result), (ErrorCode::ENHANCE_YOUR_CALM, Rule::HeaderListOverCap { most }));
         } else {

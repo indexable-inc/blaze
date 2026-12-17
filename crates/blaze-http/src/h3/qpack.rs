@@ -530,11 +530,11 @@ mod tests {
         let mut block = Scratch::new(alloc);
         put_int(&mut block, 6, 0, u64::MAX);
         let mut at = 0;
-        assert_eq!(get_int(&block, &mut at, 6), Ok((0, u64::MAX)));
+        assert_eq!(get_int(block.as_slice(), &mut at, 6), Ok((0, u64::MAX)));
         assert_eq!(at, block.len());
-        block[at - 1] = 2;
+        *block.as_mut_slice().last_mut().expect("encoded integer") = 2;
         at = 0;
-        assert_eq!(get_int(&block, &mut at, 6), Err(QpackError::IntegerPast64Bits));
+        assert_eq!(get_int(block.as_slice(), &mut at, 6), Err(QpackError::IntegerPast64Bits));
         assert_eq!(decode(&[0, 0x80], alloc).unwrap_err(), QpackError::NegativeBase);
     }
 
@@ -548,7 +548,7 @@ mod tests {
             let len = usize::try_from(MOST_FRAME).expect("the frame limit fits usize") - 33 + extra;
             put_int(&mut block, 7, 0, u64::try_from(len).expect("frame length fits u64"));
             block.try_resize(block.len() + len, b'a').expect("allocate the field section");
-            let result = decode(&block, alloc);
+            let result = decode(block.as_slice(), alloc);
             if extra == 0 {
                 assert_eq!(result.unwrap().get("x").unwrap().len(), len);
             } else {
@@ -571,7 +571,7 @@ mod tests {
         ];
         let mut block = Scratch::new(alloc);
         encode(&fields, &mut block);
-        let back = decode(&block, alloc).unwrap();
+        let back = decode(block.as_slice(), alloc).unwrap();
         assert!(back.iter().eq(fields.iter().copied()), "{back:?}");
         assert_eq!(back.get(":path"), Some("/explore/v1"));
         assert_eq!(back.get("content-type"), None);
@@ -580,7 +580,7 @@ mod tests {
         assert_eq!(ok.as_slice(), [0, 0, 0xd9], "`:status 200` is static entry 25");
         let mut forbidden = Scratch::new(alloc);
         encode(&[(":status", "403")], &mut forbidden);
-        let back = decode(&forbidden, alloc).unwrap();
+        let back = decode(forbidden.as_slice(), alloc).unwrap();
         assert!(back.iter().eq([(":status", "403")]), "{back:?}");
     }
 
@@ -595,7 +595,7 @@ mod tests {
         ]);
         // Indexed, static, index 95 (`user-agent`): 0xff then 95 - 63 = 32.
         block.extend_from_slice(&[0xff, 32]);
-        let fields = decode(&block, alloc).unwrap();
+        let fields = decode(block.as_slice(), alloc).unwrap();
         assert!(
             fields.iter().eq([(":authority", "www.example.com"), ("user-agent", "")]),
             "{fields:?}"

@@ -122,7 +122,7 @@ impl Credentials<'_> {
         // Reserve the exact encoded size before the infallible encoder runs.
         let mut value = String::try_with_capacity_in(total, alloc).map_err(TunnelWhy::Alloc)?;
         value.try_push_str("Basic ").map_err(TunnelWhy::Alloc)?;
-        blaze_base64::STANDARD.encode_append(&pair, &mut value);
+        blaze_base64::STANDARD.encode_append(pair.as_slice(), &mut value);
         Ok(value)
     }
 }
@@ -378,7 +378,7 @@ impl<'a> NoProxy<'a> {
         }
         let host = host.trim_end_matches('.');
         let address = host.parse::<IpAddr>();
-        self.entries.iter().any(|entry| match (entry, &address) {
+        self.entries.as_slice().iter().any(|entry| match (entry, &address) {
             (Bypass::Range { net, bits }, Ok(address)) => within(*address, *net, *bits),
             (Bypass::Range { .. }, Err(_)) | (Bypass::Name(_), Ok(_)) => false,
             (Bypass::Name(name), Err(_)) => {
@@ -563,7 +563,7 @@ fn percent_decoded<'a>(part: &str, alloc: SharedAlloc<'a>) -> Result<String<Shar
         out.try_push(byte).map_err(ProxyWhy::Alloc)?;
         bytes = tail;
     }
-    let text = core::str::from_utf8(&out).map_err(ProxyWhy::NotUtf8)?;
+    let text = core::str::from_utf8(out.as_slice()).map_err(ProxyWhy::NotUtf8)?;
     String::try_from_str_in(text, alloc).map_err(ProxyWhy::Alloc)
 }
 
@@ -890,7 +890,7 @@ impl<'a> Handshake<'a> {
                 State::Connect { mut taken } => {
                     // Count interim and final heads together. Each byte enters the buffer once.
                     let most = crate::client::ANSWER.most_head;
-                    while !self.input.ends_with(b"\r\n\r\n") {
+                    while !self.input.as_slice().ends_with(b"\r\n\r\n") {
                         if taken >= most {
                             return Err(over_budget());
                         }
@@ -898,7 +898,7 @@ impl<'a> Handshake<'a> {
                             self.state = State::Connect { taken };
                             return Ok(None);
                         };
-                        if (byte == b'\n') != (self.input.last() == Some(&b'\r')) {
+                        if (byte == b'\n') != (self.input.as_slice().last() == Some(&b'\r')) {
                             return Err(TunnelWhy::ConnectAnswer(blaze_h1::Error {
                                 at: u64::from(taken),
                                 why: blaze_h1::Why::HeaderLine,
@@ -911,7 +911,7 @@ impl<'a> Handshake<'a> {
                     // Validate framing fields as received. On 2xx the tunnel starts
                     // immediately after the head, regardless of any declared length.
                     let mut head = blaze_h1::Response::new_in(crate::client::ANSWER, false, self.alloc);
-                    head.feed_head(&self.input).map_err(TunnelWhy::ConnectAnswer)?;
+                    head.feed_head(self.input.as_slice()).map_err(TunnelWhy::ConnectAnswer)?;
                     self.input.clear();
                     if !head.has_head() {
                         self.state = State::Connect { taken };

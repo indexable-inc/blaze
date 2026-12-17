@@ -8,9 +8,8 @@
 //!   exactly the response past it (D165), each cap reached.
 
 use core::fmt;
-use std::{format, vec::Vec as StdVec};
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, Vec, format_in};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Point, Tape, check, controls};
 
 use crate::{
@@ -19,6 +18,8 @@ use crate::{
 };
 
 const LIMITS: Limits = Limits { most_head: 16 << 10, most_headers: 64, most_body: 1 << 24, most_chunk_line: 4096 };
+
+type Bytes = Vec<u8, Alloc<'static>>;
 
 /// The test's allocator (D102): the process heap's handle, never `Global`.
 fn heap() -> Alloc<'static> {
@@ -36,7 +37,7 @@ fn method(head: bool) -> Method {
 }
 
 /// `response` fed in the pieces `cuts` makes (offsets, ascending), then the connection closed.
-fn parse(response: &[u8], cuts: &[usize], head: bool) -> Result<(u16, StdVec<u8>), Error> {
+fn parse(response: &[u8], cuts: &[usize], head: bool) -> Result<(u16, Bytes), Error> {
     parse_planted(LIMITS, response, cuts, head, NoPlant)
 }
 
@@ -47,7 +48,7 @@ fn parse_planted(
     cuts: &[usize],
     head: bool,
     plant: impl Planted<H1Plant>,
-) -> Result<(u16, StdVec<u8>), Error> {
+) -> Result<(u16, Bytes), Error> {
     let mut r = parser(limits, method(head));
     let mut out = Vec::new_in(heap());
     let mut from = 0;
@@ -60,17 +61,17 @@ fn parse_planted(
         from = cut;
     }
     r.closed()?;
-    Ok((r.status(), out.as_slice().to_vec()))
+    Ok((r.status(), out))
 }
 
 /// A chunked response of `body`, cut into chunks of the drawn sizes, with extensions and a
 /// trailer now and then.
-fn chunked(tape: &Tape, body: &[u8]) -> StdVec<u8> {
-    let mut out = StdVec::from(&b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-A: b\r\n\r\n"[..]);
+fn chunked(tape: &Tape, body: &[u8]) -> Bytes {
+    let mut out = Vec::from_slice_in(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-A: b\r\n\r\n", heap());
     let mut at = 0;
     while at < body.len() {
         let size = tape.int_in(1usize..=300, "chunk").min(body.len() - at);
-        out.extend_from_slice(format!("{size:x}").as_bytes());
+        out.extend_from_slice(format_in!(heap(), "{size:x}").as_bytes());
         if tape.coin("extension") {
             out.extend_from_slice(b";name=value");
         }
@@ -136,7 +137,7 @@ fn every_split(tape: &Tape, plant: impl Planted<H1Plant>) -> Result<(), Broken<S
     for cut in 0..=response.len() {
         let (status, got) = parse_planted(LIMITS, &response, &[cut], false, plant)
             .map_err(|e| differs(Some(cut), Some(e)))?;
-        if status != 200 || got != body {
+        if status != 200 || got.as_slice() != body.as_slice() {
             return Err(differs(Some(cut), None));
         }
     }
@@ -146,7 +147,7 @@ fn every_split(tape: &Tape, plant: impl Planted<H1Plant>) -> Result<(), Broken<S
         cuts
     };
     let (_, got) = parse_planted(LIMITS, &response, &cuts, false, plant).map_err(|e| differs(None, Some(e)))?;
-    if got != body {
+    if got.as_slice() != body.as_slice() {
         return Err(differs(None, None));
     }
     Ok(())
@@ -204,7 +205,7 @@ blaze_sim::points! {
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum CapBroken {
     /// The parser's answer is not the one the caps say.
-    Disagrees { expected: Result<StdVec<u8>, Why>, got: Result<StdVec<u8>, Error> },
+    Disagrees { expected: Result<Bytes, Why>, got: Result<Bytes, Error> },
     /// The redirect at `hop` was answered other than the policy's count says.
     Redirect { hop: u8, most: u8, got: Result<bool, Why> },
 }
@@ -230,23 +231,24 @@ fn caps(tape: &Tape) -> Result<(), Broken<CapBroken>> {
     let headers = tape.int_in(0usize..=3, "headers");
     let ext = tape.int_in(0usize..=6, "extension");
     let data = tape.bytes(1..=8, "data");
-    let mut head = StdVec::from(&b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"[..]);
+    let mut head = Vec::from_slice_in(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n", heap());
     for _ in 0..headers {
         head.extend_from_slice(b"X-N: v\r\n");
     }
     head.extend_from_slice(b"\r\n");
-    let mut size_line = format!("{:x}", data.len()).into_bytes();
+    let mut size_line = format_in!(heap(), "{:x}", data.len()).into_bytes();
     if ext > 0 {
         size_line.push(b';');
         size_line.resize(size_line.len() + ext, b'a');
     }
     size_line.extend_from_slice(b"\r\n");
-    let mut bytes = head.clone();
+    let head_len = head.len();
+    let mut bytes = head;
     bytes.extend_from_slice(&size_line);
     bytes.extend_from_slice(&data);
     bytes.extend_from_slice(b"\r\n0\r\n\r\n");
     let line_most = usize::from(limits.most_chunk_line);
-    let (expected, point) = if usize::try_from(limits.most_head).is_ok_and(|most| head.len() > most) {
+    let (expected, point) = if usize::try_from(limits.most_head).is_ok_and(|most| head_len > most) {
         (Err(Why::HeadOver { most: limits.most_head }), CapPoint::HeadOver)
     } else if headers + 1 > usize::from(limits.most_headers) {
         (Err(Why::HeadersOver { most: limits.most_headers }), CapPoint::HeadersOver)
@@ -255,7 +257,7 @@ fn caps(tape: &Tape) -> Result<(), Broken<CapBroken>> {
     } else if usize::try_from(limits.most_body).is_ok_and(|most| data.len() > most) {
         (Err(Why::BodyOver { most: limits.most_body }), CapPoint::BodyOver)
     } else {
-        (Ok(data.to_vec()), CapPoint::Read)
+        (Ok(Vec::from_slice_in(&data, heap())), CapPoint::Read)
     };
     let got = parse_planted(limits, &bytes, &[], false, NoPlant).map(|(_, body)| body);
     if got.as_ref().map_err(|e| &e.why) != expected.as_ref() {
@@ -301,15 +303,16 @@ fn every_cap_refuses_exactly_what_passes_it() {
 #[test]
 fn length_close_and_empty_bodies() {
     let r = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
-    assert_eq!(parse(r, &[3, 30], false).expect("length"), (200, b"hello".to_vec()));
+    let (status, body) = parse(r, &[3, 30], false).expect("length");
+    assert_eq!((status, body.as_slice()), (200, &b"hello"[..]));
     let r = b"HTTP/1.0 200 OK\r\n\r\nuntil the end";
-    assert_eq!(parse(r, &[], false).expect("close").1, b"until the end");
+    assert_eq!(parse(r, &[], false).expect("close").1.as_slice(), b"until the end");
     let r = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n";
-    assert_eq!(parse(r, &[], true).expect("head").1, b"");
+    assert_eq!(parse(r, &[], true).expect("head").1.as_slice(), b"");
     let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n";
-    assert_eq!(parse(head, &[], true).expect("HEAD coding metadata").1, b"");
+    assert_eq!(parse(head, &[], true).expect("HEAD coding metadata").1.as_slice(), b"");
     let cached = b"HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: gzip, chunked\r\n\r\n";
-    assert_eq!(parse(cached, &[], false).expect("304 coding metadata").1, b"");
+    assert_eq!(parse(cached, &[], false).expect("304 coding metadata").1.as_slice(), b"");
     let r = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n";
     assert_eq!(parse(r, &[], false).expect("interim").0, 204);
     let r = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhello";
@@ -397,10 +400,10 @@ fn line_and_framing_errors_survive_every_split() {
     let reset = b"HTTP/1.1 205 Reset\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
     assert_eq!(parse(reset, &[], false).expect("empty reset").0, 205);
     let chunk = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1 ; x = \"a\\\"b\"\r\nx\r\n0\r\nX: a\r\nY: b\r\n\r\n";
-    assert_eq!(parse(chunk, &[], false).expect("quoted extension").1, b"x");
+    assert_eq!(parse(chunk, &[], false).expect("quoted extension").1.as_slice(), b"x");
     let tabs = b"HTTP/1.1 200 All\tGood\r\nTransfer-Encoding:\tchunked\t\r\n\r\n1\t;\tx\t=\ty\r\nx\r\n0\r\n\r\n";
     for cut in 0..=tabs.len() {
-        assert_eq!(parse(tabs, &[cut], false).expect("tab whitespace").1, b"x", "cut at {cut}");
+        assert_eq!(parse(tabs, &[cut], false).expect("tab whitespace").1.as_slice(), b"x", "cut at {cut}");
     }
     let limits = Limits { most_headers: 1, ..LIMITS };
     assert_eq!(parse_planted(limits, chunk, &[], false, NoPlant).map_err(|e| e.why), Err(Why::HeadersOver { most: 1 }));

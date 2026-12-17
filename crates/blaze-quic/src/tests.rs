@@ -10,7 +10,7 @@
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::time::Duration;
 
-use blaze_own::{Arc, SharedAlloc, testing::heap};
+use blaze_own::{Arc, SharedAlloc, Vec, testing::heap};
 use blaze_pqc::nist_ecc::{P256SigningKey, p256_scalar_from_random};
 use blaze_tls::{
     CertVerifier, OwnedPublicKey, QuicTicketData, ServerName, TlsClientConfig,
@@ -50,8 +50,8 @@ impl CertVerifier for PinVerifier {
     }
 }
 
-fn der_tlv(tag: u8, body: &[u8]) -> std::vec::Vec<u8> {
-    let mut out = std::vec::Vec::with_capacity(body.len() + 4);
+fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8, SharedAlloc<'static>> {
+    let mut out = Vec::with_capacity_in(body.len() + 4, alloc());
     out.push(tag);
     if let Ok(len) = u8::try_from(body.len()) {
         if len >= 0x80 {
@@ -67,22 +67,22 @@ fn der_tlv(tag: u8, body: &[u8]) -> std::vec::Vec<u8> {
     out
 }
 
-fn der_seq(parts: &[&[u8]]) -> std::vec::Vec<u8> {
-    let mut body = std::vec::Vec::new();
+fn der_seq(parts: &[&[u8]]) -> Vec<u8, SharedAlloc<'static>> {
+    let mut body = Vec::new_in(alloc());
     for p in parts {
         body.extend_from_slice(p);
     }
     der_tlv(0x30, &body)
 }
 
-fn der_bit_string(bytes: &[u8]) -> std::vec::Vec<u8> {
-    let mut body = std::vec::Vec::with_capacity(bytes.len() + 1);
+fn der_bit_string(bytes: &[u8]) -> Vec<u8, SharedAlloc<'static>> {
+    let mut body = Vec::with_capacity_in(bytes.len() + 1, alloc());
     body.push(0x00);
     body.extend_from_slice(bytes);
     der_tlv(0x03, &body)
 }
 
-fn make_test_identity(seed_byte: u8) -> (std::vec::Vec<u8>, std::vec::Vec<u8>, [u8; 32]) {
+fn make_test_identity(seed_byte: u8) -> (Vec<u8, SharedAlloc<'static>>, [u8; 67], [u8; 32]) {
     let scalar = p256_scalar_from_random([seed_byte; 32]);
     let key = P256SigningKey::from_scalar_be(&scalar).expect("valid P-256 scalar");
     let alg = &[0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
@@ -116,7 +116,7 @@ fn make_test_identity(seed_byte: u8) -> (std::vec::Vec<u8>, std::vec::Vec<u8>, [
     let (sig, sig_len) = key.sign_sha256_der(&tbs);
     let cert_der = der_seq(&[&tbs, alg, &der_bit_string(&sig[..sig_len])]);
     let pin = blaze_sha256::digest(&cert_der);
-    (cert_der, key.to_pkcs8_der().to_vec(), pin)
+    (cert_der, key.to_pkcs8_der(), pin)
 }
 
 struct LoopbackPair {
@@ -237,10 +237,10 @@ impl LoopbackPair {
                 if drop_every_n > 0 && pkt_counter % drop_every_n == 0 {
                     continue;
                 }
-                if let Some(ev) = self.route_to_server(&buf) {
+                if let Some(ev) = self.route_to_server(buf.as_slice()) {
                     let sc = self.server_conn.as_mut().unwrap();
                     if delay_early_data && matches!(
-                        inspect_packet(&buf, 0),
+                        inspect_packet(buf.as_slice(), 0),
                         Ok(PacketHeader::Long { ty: LongPacketType::ZeroRtt, .. })
                     ) {
                         assert!(sc.is_handshaking());
@@ -281,7 +281,7 @@ impl LoopbackPair {
                         continue;
                     }
                     if let Some(DatagramEvent::ConnectionEvent(_h, ev)) =
-                        self.client_ep.handle(self.now, SERVER_ADDR, &buf)
+                        self.client_ep.handle(self.now, SERVER_ADDR, buf.as_slice())
                     {
                         self.client_conn.handle_event(ev);
                     }
@@ -432,9 +432,9 @@ fn failed_authentication_does_not_consume_datagram_packet_number() {
     let server = pair.server_conn.as_mut().unwrap();
     // Corrupt the tag, restore it, then replay the authenticated packet.
     for (mask, deliver) in [(1u8, false), (1, true), (0, false)] {
-        *packet.last_mut().unwrap() ^= mask;
+        *packet.as_mut_slice().last_mut().unwrap() ^= mask;
         let Some(DatagramEvent::ConnectionEvent(_, event)) =
-            pair.server_ep.handle(pair.now, CLIENT_ADDR, &packet)
+            pair.server_ep.handle(pair.now, CLIENT_ADDR, packet.as_slice())
         else {
             panic!("expected routed short packet");
         };
@@ -456,7 +456,7 @@ fn closing_before_server_flight_sends_one_datagram_per_level() {
     let mut pair = LoopbackPair::new();
     let mut buf = Buffer::new(alloc());
     while let Some(tx) = pair.client_conn.poll_transmit(pair.now, 1, &mut buf) {
-        if let Some(ev) = pair.route_to_server(&buf[..tx.size]) {
+        if let Some(ev) = pair.route_to_server(&buf.as_slice()[..tx.size]) {
             pair.server_conn.as_mut().unwrap().handle_event(ev);
         }
         buf.clear();
@@ -470,7 +470,7 @@ fn closing_before_server_flight_sends_one_datagram_per_level() {
     for expected in [Some(LongPacketType::Initial), Some(LongPacketType::Handshake), None] {
         let start = buf.len();
         let tx = server.poll_transmit(pair.now, 1, &mut buf).unwrap();
-        let packet = &buf[start..];
+        let packet = &buf.as_slice()[start..];
         assert_eq!(tx.size, packet.len());
         assert!(tx.size <= 1200);
         let (level, end) = match inspect_packet(packet, crate::DEFAULT_CID_LEN).unwrap() {
@@ -510,14 +510,14 @@ fn loopback_handshake_streams_datagrams_and_close() {
     let accepted = sc.streams().accept(Dir::Bi).expect("server accepts stream");
     assert_eq!(accepted, sid);
 
-    let mut received = std::vec::Vec::new();
+    let mut received = Vec::new_in(alloc());
     let mut got_fin = false;
     {
         let mut rs = sc.recv_stream(accepted);
         let mut chunks = rs.read(true).unwrap();
         loop {
             match chunks.next(4096) {
-                Ok(Some(c)) => received.extend_from_slice(&c.bytes),
+                Ok(Some(c)) => received.extend_from_slice(c.bytes.as_slice()),
                 Ok(None) => {
                     got_fin = true;
                     break;
@@ -532,6 +532,7 @@ fn loopback_handshake_streams_datagrams_and_close() {
     assert!(got_fin);
     assert!(
         pair.client_events
+            .as_slice()
             .iter()
             .any(|e| matches!(e, Event::Stream(StreamEvent::Finished { id }) if *id == sid)),
         "client received StreamEvent::Finished after server ACK"
@@ -553,7 +554,7 @@ fn loopback_handshake_streams_datagrams_and_close() {
     pair.client_conn.close(pair.now, VarInt::from_u32(0x100), b"done");
     pair.pump();
     assert!(
-        pair.server_events.iter().any(|e| matches!(
+        pair.server_events.as_slice().iter().any(|e| matches!(
             e,
             Event::ConnectionLost { reason: ConnectionError::ApplicationClosed(c) }
             if c.error_code.into_inner() == 0x100 && c.reason.as_bytes() == b"done"
@@ -572,9 +573,10 @@ fn zero_rtt_ticket_acceptance_and_fresh_server_refusal() {
     first.pump();
     let ticket = first
         .client_events
+        .as_slice()
         .iter()
         .find_map(|e| match e {
-            Event::Ticket(t) => Some(t.clone_ticket()),
+            Event::Ticket(t) => Some(t.data().clone_ticket()),
             Event::HandshakeDataReady
             | Event::Connected
             | Event::ConnectionLost { .. }
@@ -597,16 +599,16 @@ fn zero_rtt_ticket_acceptance_and_fresh_server_refusal() {
     let sc = resumed.server_conn.as_mut().unwrap();
     let got_sid = sc.streams().accept(Dir::Bi).expect("server accepted 0-RTT stream");
     assert_eq!(got_sid, early_sid);
-    let mut early_buf = std::vec::Vec::new();
+    let mut early_buf = Vec::new_in(alloc());
     {
         let mut rs = sc.recv_stream(got_sid);
         let mut chunks = rs.read(true).unwrap();
         while let Ok(Some(c)) = chunks.next(256) {
-            early_buf.extend_from_slice(&c.bytes);
+            early_buf.extend_from_slice(c.bytes.as_slice());
         }
         let _ = chunks.finalize();
     }
-    assert_eq!(early_buf, b"early-get");
+    assert_eq!(early_buf.as_slice(), b"early-get");
     assert!(sc.streams().accept(Dir::Bi).is_none(), "early stream delivered exactly once");
 
     // Third connection to FRESH server with DIFFERENT ticket_key: 0-RTT refused cleanly & 1-RTT resend succeeds!
@@ -631,16 +633,16 @@ fn zero_rtt_ticket_acceptance_and_fresh_server_refusal() {
     refused.pump();
     let sc2 = refused.server_conn.as_mut().unwrap();
     let got_sid2 = sc2.streams().accept(Dir::Bi).expect("server accepted 1-RTT resend stream");
-    let mut retry_buf = std::vec::Vec::new();
+    let mut retry_buf = Vec::new_in(alloc());
     {
         let mut rs = sc2.recv_stream(got_sid2);
         let mut chunks = rs.read(true).unwrap();
         while let Ok(Some(c)) = chunks.next(256) {
-            retry_buf.extend_from_slice(&c.bytes);
+            retry_buf.extend_from_slice(c.bytes.as_slice());
         }
         let _ = chunks.finalize();
     }
-    assert_eq!(retry_buf, b"retry-1rtt");
+    assert_eq!(retry_buf.as_slice(), b"retry-1rtt");
 }
 
 #[test]
@@ -664,14 +666,14 @@ fn loss_recovery_delivers_stream_under_packet_drops() {
 
     let sc = pair.server_conn.as_mut().unwrap();
     let accepted = sc.streams().accept(Dir::Uni).expect("server accepted uni stream");
-    let mut got = std::vec::Vec::new();
+    let mut got = Vec::new_in(alloc());
     let mut fin = false;
     {
         let mut rs = sc.recv_stream(accepted);
         let mut chunks = rs.read(true).unwrap();
         loop {
             match chunks.next(4096) {
-                Ok(Some(c)) => got.extend_from_slice(&c.bytes),
+                Ok(Some(c)) => got.extend_from_slice(c.bytes.as_slice()),
                 Ok(None) => {
                     fin = true;
                     break;
@@ -694,15 +696,15 @@ fn initial_padding_and_exhausted_clock() {
     assert!(packet.is_empty());
     let tx = pair.client_conn.poll_transmit(pair.now, 1, &mut packet).unwrap();
     assert_eq!(tx.size, 1200);
-    assert!(pair.server_ep.handle(pair.now, CLIENT_ADDR, &packet[..1199]).is_none());
+    assert!(pair.server_ep.handle(pair.now, CLIENT_ADDR, &packet.as_slice()[..1199]).is_none());
     pair.client_conn.close(Duration::MAX, VarInt::ZERO, b"done");
     assert_eq!(pair.client_conn.poll_timeout(), Some(Duration::MAX));
     pair.client_conn.handle_timeout(Duration::MAX);
     assert!(pair.client_conn.is_drained());
 }
 
-fn retry_packet(odcid: &[u8], dcid: &[u8], scid: &[u8], token: &[u8]) -> std::vec::Vec<u8> {
-    let mut packet = std::vec::Vec::from([0xff, 0, 0, 0, 1]);
+fn retry_packet(odcid: &[u8], dcid: &[u8], scid: &[u8], token: &[u8]) -> Vec<u8, SharedAlloc<'static>> {
+    let mut packet = Vec::from_slice_in(&[0xff, 0, 0, 0, 1], alloc());
     for cid in [dcid, scid] {
         packet.push(u8::try_from(cid.len()).unwrap());
         packet.extend_from_slice(cid);
@@ -746,12 +748,12 @@ fn only_first_authenticated_retry_rekeys_and_replays_client_hello() {
 
     let mut pair = LoopbackPair::new();
     let mut packet = Buffer::new(alloc());
-    let mut hello = std::vec::Vec::new();
+    let mut hello = Vec::new_in(alloc());
     let mut next_pn = 0;
     let mut ids = None;
     let retry_scid = b"retrycid";
     for token in [b"".as_slice(), b"token".as_slice()] {
-        let mut flight = std::vec::Vec::new();
+        let mut flight = Vec::new_in(alloc());
         loop {
             packet.clear();
             let Some(tx) = pair.client_conn.poll_transmit(pair.now, 1, &mut packet) else {
@@ -759,7 +761,7 @@ fn only_first_authenticated_retry_rekeys_and_replays_client_hello() {
             };
             packet.truncate(tx.size);
             let PacketHeader::Long { ty: LongPacketType::Initial, dcid, scid, pn_offset, .. } =
-                inspect_packet(&packet, 0).unwrap()
+                inspect_packet(packet.as_slice(), 0).unwrap()
             else {
                 panic!("expected Initial");
             };
@@ -770,12 +772,12 @@ fn only_first_authenticated_retry_rekeys_and_replays_client_hello() {
             } else {
                 assert_eq!(dcid.as_bytes(), retry_scid);
             }
-            assert_eq!(initial_token(&packet).unwrap(), token);
+            assert_eq!(initial_token(packet.as_slice()).unwrap(), token);
             let keys = blaze_tls::derive_initial_keys(dcid.as_bytes(), false);
-            let opened = unprotect_and_open(&mut packet, pn_offset, true, None, &keys.remote).unwrap();
+            let opened = unprotect_and_open(packet.as_mut_slice(), pn_offset, true, None, &keys.remote).unwrap();
             assert_eq!(opened.pn, next_pn);
             next_pn += 1;
-            let payload = &packet[opened.payload_start..opened.payload_end];
+            let payload = &packet.as_slice()[opened.payload_start..opened.payload_end];
             let (Frame::Crypto { offset, data }, _) = decode_frame(payload, alloc()).unwrap() else {
                 panic!("expected ClientHello CRYPTO");
             };
@@ -784,7 +786,7 @@ fn only_first_authenticated_retry_rekeys_and_replays_client_hello() {
         }
         assert!(!flight.is_empty());
         if !token.is_empty() {
-            assert_eq!(flight, hello);
+            assert_eq!(flight.as_slice(), hello.as_slice());
             // An exact replay after the second flight must not rewind CRYPTO either.
             let (original, local) = ids.unwrap();
             let replay = retry_packet(original.as_bytes(), local.as_bytes(), retry_scid, token);
@@ -823,7 +825,7 @@ fn authenticated_server_initial_precludes_retry_even_with_matching_scid() {
     let mut pair = LoopbackPair::new();
     let mut packet = Buffer::new(alloc());
     pair.client_conn.poll_transmit(pair.now, 1, &mut packet).unwrap();
-    let PacketHeader::Long { dcid: original, scid: local, .. } = inspect_packet(&packet, 0).unwrap()
+    let PacketHeader::Long { dcid: original, scid: local, .. } = inspect_packet(packet.as_slice(), 0).unwrap()
     else {
         panic!("expected client Initial");
     };
@@ -834,7 +836,7 @@ fn authenticated_server_initial_precludes_retry_even_with_matching_scid() {
         LongPacketType::Initial, &local, &server, 0, &[u8::try_from(FRAME_PING).unwrap()], 1200,
         &keys.local, &mut packet,
     ), Ok(()));
-    pair.deliver_to_client(&packet);
+    pair.deliver_to_client(packet.as_slice());
     pair.deliver_to_client(&retry_packet(
         original.as_bytes(), local.as_bytes(), server.as_bytes(), b"late",
     ));
@@ -843,14 +845,14 @@ fn authenticated_server_initial_precludes_retry_even_with_matching_scid() {
     packet.clear();
     pair.client_conn.poll_transmit(pair.now, 1, &mut packet).unwrap();
     let PacketHeader::Long { ty: LongPacketType::Initial, dcid, pn_offset, .. } =
-        inspect_packet(&packet, 0).unwrap()
+        inspect_packet(packet.as_slice(), 0).unwrap()
     else {
         panic!("expected client Initial ACK");
     };
     assert_eq!(dcid, server);
-    assert!(initial_token(&packet).unwrap().is_empty());
-    let opened = unprotect_and_open(&mut packet, pn_offset, true, None, &keys.remote).unwrap();
-    let payload = &packet[opened.payload_start..opened.payload_end];
+    assert!(initial_token(packet.as_slice()).unwrap().is_empty());
+    let opened = unprotect_and_open(packet.as_mut_slice(), pn_offset, true, None, &keys.remote).unwrap();
+    let payload = &packet.as_slice()[opened.payload_start..opened.payload_end];
     assert!(matches!(decode_frame(payload, alloc()), Ok((Frame::Ack(_), _))));
 }
 

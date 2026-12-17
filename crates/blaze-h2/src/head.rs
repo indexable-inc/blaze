@@ -73,7 +73,7 @@ impl<'a> Fields<'a> {
 
     /// Appends a field.
     pub fn push(&mut self, name: &[u8], value: &[u8], sensitive: bool) -> Result<(), AllocFailure> {
-        let len = self.bytes.len();
+        let len = self.bytes.as_slice().len();
         let additional = name.len().saturating_add(value.len());
         let overflow = || AllocFailure::CapacityOverflow { what: "HTTP/2 field bytes", len, additional };
         let boundary = len.checked_add(name.len()).ok_or_else(overflow)?;
@@ -81,23 +81,23 @@ impl<'a> Fields<'a> {
         let name_end = crate::wire_len("HTTP/2 field name end", boundary)?;
         let value_end = crate::wire_len("HTTP/2 field value end", end)?;
         with alloc = self.bytes.alloc() {
-            self.bytes.try_reserve(additional)?;
-            self.spans.try_reserve(1)?;
-            self.bytes.try_extend_from_slice(name)?;
-            self.bytes.try_extend_from_slice(value)?;
-            self.spans.try_push(Span { name_end, value_end, sensitive }).map_err(|refused| refused.why)
+            self.bytes.vec_mut().try_reserve(additional)?;
+            self.spans.vec_mut().try_reserve(1)?;
+            self.bytes.vec_mut().try_extend_from_slice(name)?;
+            self.bytes.vec_mut().try_extend_from_slice(value)?;
+            self.spans.vec_mut().try_push(Span { name_end, value_end, sensitive }).map_err(|refused| refused.why)
         }
     }
 
     /// Empties the list, keeping its buffers.
     pub fn clear(&mut self) {
-        self.bytes.clear();
-        self.spans.clear();
+        self.bytes.vec_mut().clear();
+        self.spans.vec_mut().clear();
     }
 
     /// How many fields.
     pub fn len(&self) -> usize {
-        self.spans.len()
+        self.spans.as_slice().len()
     }
 
     /// RFC 9113 field section size, without walking the decoded list again.
@@ -109,7 +109,7 @@ impl<'a> Fields<'a> {
 
     /// Whether it holds no field.
     pub fn is_empty(&self) -> bool {
-        self.spans.is_empty()
+        self.spans.as_slice().is_empty()
     }
 
     /// The field at `i`, in the order it came.
