@@ -89,6 +89,17 @@ impl Edition {
         self.is_blaze_safe_by_default()
     }
 
+    /// Whether crates deny `macro_rules!` and procedural macros.
+    pub const fn denies_macros(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether crates enable `comptime fn(...) -> type` and synthesis of structs
+    /// and enums from reflected type information.
+    pub const fn enables_comptime_type_fns(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
     /// Decode a syntax-context discriminant. Unknown values use the default
     /// edition so they cannot enable newer syntax.
     pub fn from_u32(u32: u32) -> Edition {
@@ -329,6 +340,17 @@ impl BlazeEdition {
         self.is_blaze_safe_by_default()
     }
 
+    /// Whether crates deny `macro_rules!` and procedural macros.
+    pub const fn denies_macros(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether crates enable `comptime fn(...) -> type` and synthesis of structs
+    /// and enums from reflected type information.
+    pub const fn enables_comptime_type_fns(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
     /// Whether functions in this edition have closed (declared) effects by default.
     pub const fn closed_effects_by_default(self) -> bool {
         match self {
@@ -476,6 +498,17 @@ impl PackageEdition {
 
     /// Whether wire parsers must bound allocation counts and recursion depth.
     pub const fn enforces_bounded_wire_alloc(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether crates deny `macro_rules!` and procedural macros.
+    pub const fn denies_macros(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether crates enable `comptime fn(...) -> type` and synthesis of structs
+    /// and enums from reflected type information.
+    pub const fn enables_comptime_type_fns(self) -> bool {
         self.is_blaze_safe_by_default()
     }
 
@@ -802,7 +835,7 @@ mod blaze_edition_tests {
 
     #[test]
     fn only_blaze_editions_enable_safety_defaults() {
-        const fn syntax_policy(edition: Edition) -> [bool; 6] {
+        const fn syntax_policy(edition: Edition) -> [bool; 8] {
             [
                 edition.is_blaze_safe_by_default(),
                 edition.forbids_unsafe_by_default(),
@@ -810,10 +843,12 @@ mod blaze_edition_tests {
                 edition.denies_finite_enum_wildcards(),
                 edition.requires_deterministic_collections(),
                 edition.enforces_bounded_wire_alloc(),
+                edition.denies_macros(),
+                edition.enables_comptime_type_fns(),
             ]
         }
 
-        const fn blaze_policy(edition: BlazeEdition) -> [bool; 6] {
+        const fn blaze_policy(edition: BlazeEdition) -> [bool; 8] {
             [
                 edition.is_blaze_safe_by_default(),
                 edition.forbids_unsafe_by_default(),
@@ -821,10 +856,12 @@ mod blaze_edition_tests {
                 edition.denies_finite_enum_wildcards(),
                 edition.requires_deterministic_collections(),
                 edition.enforces_bounded_wire_alloc(),
+                edition.denies_macros(),
+                edition.enables_comptime_type_fns(),
             ]
         }
 
-        const fn package_policy(edition: PackageEdition) -> [bool; 6] {
+        const fn package_policy(edition: PackageEdition) -> [bool; 8] {
             [
                 edition.is_blaze_safe_by_default(),
                 edition.forbids_unsafe_by_default(),
@@ -832,23 +869,29 @@ mod blaze_edition_tests {
                 edition.denies_finite_enum_wildcards(),
                 edition.requires_deterministic_collections(),
                 edition.enforces_bounded_wire_alloc(),
+                edition.denies_macros(),
+                edition.enables_comptime_type_fns(),
             ]
         }
 
-        const RUST_2024: [bool; 6] = syntax_policy(Edition::Edition2024);
-        const BLAZE_2026_11: [bool; 6] = blaze_policy(BlazeEdition::Blaze2026_11);
-        assert_eq!(RUST_2024, [false; 6]);
-        assert_eq!(BLAZE_2026_11, [true; 6]);
+        const RUST_2024: [bool; 8] = syntax_policy(Edition::Edition2024);
+        const BLAZE_2026_11: [bool; 8] = blaze_policy(BlazeEdition::Blaze2026_11);
+        const RUST_DEFAULT: [bool; 8] = package_policy(PackageEdition::DEFAULT);
+        const BLAZE_DEFAULT: [bool; 8] = package_policy(PackageEdition::BLAZE_DEFAULT);
+        assert_eq!(RUST_2024, [false; 8]);
+        assert_eq!(BLAZE_2026_11, [true; 8]);
+        assert_eq!(RUST_DEFAULT, [false; 8]);
+        assert_eq!(BLAZE_DEFAULT, [true; 8]);
 
         for syntax in Edition::iter() {
             let package = PackageEdition { syntax, blaze: None };
-            assert_eq!(syntax_policy(syntax), [false; 6], "{syntax:?}");
-            assert_eq!(package_policy(package), [false; 6], "{package:?}");
+            assert_eq!(syntax_policy(syntax), [false; 8], "{syntax:?}");
+            assert_eq!(package_policy(package), [false; 8], "{package:?}");
         }
         for blaze in BlazeEdition::ALL {
             let package = PackageEdition::of_manifest(blaze.manifest()).expect("blaze edition");
-            assert_eq!(blaze_policy(blaze), [true; 6], "{blaze:?}");
-            assert_eq!(package_policy(package), [true; 6], "{package:?}");
+            assert_eq!(blaze_policy(blaze), [true; 8], "{blaze:?}");
+            assert_eq!(package_policy(package), [true; 8], "{package:?}");
         }
     }
 

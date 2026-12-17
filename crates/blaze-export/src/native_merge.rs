@@ -915,7 +915,7 @@ mod tests {
     }
 
     fn put32(bytes: &mut [u8], at: u64, value: u32) {
-        let i = (at - START) as usize;
+        let i = usize::try_from(at - START).expect("fixture byte offset");
         bytes[i..i + 4].copy_from_slice(&value.to_le_bytes());
     }
 
@@ -953,11 +953,11 @@ mod tests {
         for (region, at, len, align_log2) in rows {
             regions.push(Placed { region, at, len, align_log2 });
         }
-        let mut bytes = Vec::from_elem(0, (0xC040 - START) as usize);
+        let mut bytes = Vec::from_elem(0, usize::try_from(0xC040 - START).expect("fixture byte length"));
         put32(&mut bytes, 0x4000, RET);
         put32(&mut bytes, 0x4004, RET);
         put32(&mut bytes, 0x4010, 20); // the FDE's length
-        put32(&mut bytes, 0x4018, (0x4004i64 - 0x4018) as i32 as u32); // pc_begin, as lay wrote it
+        put32(&mut bytes, 0x4018, u32::from_le_bytes((0x4004i32 - 0x4018).to_le_bytes())); // pc_begin, as lay wrote it
         let first = if word_pointer { FixTo::Word { index: 0 } } else { FixTo::rebase(0x4000) };
         let mut libraries = Vec::with_capacity(2);
         libraries.push(mac_dylib("c", b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n...\n"));
@@ -1107,7 +1107,7 @@ mod tests {
     fn word_becomes_direct_address() {
         let alloc = alloc();
         with alloc = alloc {
-            let img = image(true);
+            let img = LinearGuard::new(image(true), |i| i.drop_with(alloc));
             let program = LinearGuard::new(laid(&[(Symbol::of_name("rust_six"), 0x5000)]), |v| v.free());
             let libs = super::libraries(&img).unwrap();
             let m = LinearGuard::new(merge(&program, &img, &exports(), libs).unwrap(), |v| v.free());
@@ -1128,7 +1128,7 @@ mod tests {
     fn merged_program_has_init_and_import() {
         let alloc = alloc();
         with alloc = alloc {
-            let img = image(false);
+            let img = LinearGuard::new(image(false), |i| i.drop_with(alloc));
             let program = LinearGuard::new(laid(&[(Symbol::of_name("rust_six"), 0x5000)]), |v| v.free());
             let libs = super::libraries(&img).unwrap();
             let m = LinearGuard::new(merge(&program, &img, &exports(), libs).unwrap(), |v| v.free());
@@ -1156,7 +1156,7 @@ mod tests {
     fn two_exports_of_one_name_refused() {
         let alloc = alloc();
         with alloc = alloc {
-            let img = image(false);
+            let img = LinearGuard::new(image(false), |i| i.drop_with(alloc));
             let program = LinearGuard::new(laid(&[]), |v| v.free());
             let two = [
                 CExport { name: b"rust_six", symbol: Symbol::of_name("a::rust_six") },
@@ -1177,7 +1177,7 @@ mod tests {
     fn program_import_the_image_defines_is_direct() {
         let alloc = alloc();
         with alloc = alloc {
-            let img = image(false);
+            let img = LinearGuard::new(image(false), |i| i.drop_with(alloc));
             let with = |name: &'static str| {
                 let mut program = LinearGuard::new(laid(&[(Symbol::of_name("rust_six"), 0x5000)]), |v| v.free());
                 program.imports.push(crate::layout::Import { symbol: Symbol::of_name(name), name, weak: false });
@@ -1205,7 +1205,7 @@ mod tests {
     fn native_eh_pointer_must_fit_the_copied_region() {
         let alloc = alloc();
         with alloc = alloc {
-            let mut img = image(false);
+            let mut img = LinearGuard::new(image(false), |i| i.drop_with(alloc));
             let program = LinearGuard::new(laid(&[]), |v| v.free());
             // The copied region is 0x4008..0x4028. Even the following terminator is off limits.
             for (at, width) in [(0x4007, 4), (0x4024, 8), (0x4028, 4), (0x4018, 2)] {
@@ -1233,17 +1233,18 @@ mod tests {
     fn native_rows_join_the_one_unwind_info() {
         let alloc = alloc();
         with alloc = alloc {
-            let img = image(false);
+            let img = LinearGuard::new(image(false), |i| i.drop_with(alloc));
             let program = LinearGuard::new(laid(&[]), |v| v.free());
             let outside = Outside { image: &img, shift: SHIFT };
             let eh = LinearGuard::new(eh_sections_with(&program, &[], None, Platform::MacosArm64, Some(&outside)).unwrap(), |v| v.free());
             let u = &eh.unwind_info;
             assert_eq!(u32_at(u, 16), 1, "one personality, the image's");
-            let personality_at = u32_at(u, 12) as usize;
+            let offset = |n: u32| usize::try_from(n).expect("unwind table offset fits usize");
+            let personality_at = offset(u32_at(u, 12));
             assert_eq!(u64::from(u32_at(u, personality_at)), 0x8000 + SHIFT, "named by its GOT cell, moved");
             // First-level entry 0, its regular page, the entries (function offset, encoding).
-            let index_at = u32_at(u, 20) as usize;
-            let page_at = u32_at(u, index_at + 4) as usize;
+            let index_at = offset(u32_at(u, 20));
+            let page_at = offset(u32_at(u, index_at + 4));
             assert_eq!(u32_at(u, page_at), 2, "a regular page");
             let entries_at = page_at + usize::from(u16_at(u, page_at + 4));
             let count = usize::from(u16_at(u, page_at + 6));
@@ -1255,12 +1256,12 @@ mod tests {
             }
             let dwarf = dwarf.expect("the C function has an entry");
             assert_eq!(dwarf & 0x0F00_0000, 0x0300_0000, "DWARF mode");
-            let fde = (dwarf & 0x00FF_FFFF) as usize;
+            let fde = offset(dwarf & 0x00FF_FFFF);
             // The FDE is the image's, copied into the one eh_frame; its pc_begin re-encoded.
             assert_eq!(u32_at(&eh.eh_frame, fde), 20, "the entry's offset reaches the image's FDE");
-            let field = eh.eh_frame_at + fde as u64 + 8;
-            let pc_begin = i64::from(u32_at(&eh.eh_frame, fde + 8) as i32);
-            assert_eq!(field.wrapping_add(pc_begin as u64), 0x4004 + SHIFT, "pc_begin reaches the moved function");
+            let field = eh.eh_frame_at + crate::par::usize_to_u64(fde) + 8;
+            let pc_begin = i32::from_le_bytes(u32_at(&eh.eh_frame, fde + 8).to_le_bytes());
+            assert_eq!(i128::from(field) + i128::from(pc_begin), i128::from(0x4004 + SHIFT), "pc_begin reaches the moved function");
 
             // Control: the image's rows dropped.
             let bare = LinearGuard::new(eh_sections_with(&program, &[], None, Platform::MacosArm64, None).unwrap(), |v| v.free());
@@ -1268,10 +1269,10 @@ mod tests {
             assert_eq!(u32_at(b, 16), 0, "control: no personality");
             let mut covered = 0;
             if b.len() > 28 {
-                let index_at = u32_at(b, 20) as usize;
-                let indexes = u32_at(b, 24) as usize;
+                let index_at = offset(u32_at(b, 20));
+                let indexes = u32_at(b, 24);
                 if indexes > 1 {
-                    let page_at = u32_at(b, index_at + 4) as usize;
+                    let page_at = offset(u32_at(b, index_at + 4));
                     let entries_at = page_at + usize::from(u16_at(b, page_at + 4));
                     for k in 0..usize::from(u16_at(b, page_at + 6)) {
                         covered += usize::from(u64::from(u32_at(b, entries_at + 8 * k)) == 0x4004 + SHIFT);

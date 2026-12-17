@@ -658,7 +658,7 @@ fn zstr(bytes: &[u8]) -> Result<&str, DiffError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BinaryFormat, DiffItem, diff_binaries, diff_images, parse_binary};
+    use super::{BinaryFormat, DiffItem, diff_binaries, diff_images, parse_binary, usize_to_u64};
     use crate::plant::{self, Plant};
     use crate::tests::{functions, program, tiny};
     use crate::{Data, DataPlace, DataWord, Platform};
@@ -894,7 +894,7 @@ mod tests {
             (256, 4, RELA, 128 * 24, 1),
         ] {
             bytes[row + 4] = kind;
-            set64(&mut bytes, row + 24, offset as u64);
+            set64(&mut bytes, row + 24, usize_to_u64(offset));
             set64(&mut bytes, row + 32, size);
             bytes[row + 40] = link;
             if link != 0 {
@@ -903,7 +903,7 @@ mod tests {
         }
         bytes[SYMBOLS + 24] = 1;
         for (i, row) in bytes[RELA..].chunks_exact_mut(24).enumerate() {
-            set64(row, 0, i as u64 * 8);
+            set64(row, 0, usize_to_u64(i) * 8);
             row[12] = 1;
         }
         let parse = |file: &[u8]| parse_binary(file, alloc).map(|image| {
@@ -918,7 +918,7 @@ mod tests {
     }
 
     #[test]
-    fn repeated_macho_symbol_names_have_a_bounded_expansion() {
+    fn repeated_macho_symbol_names_have_a_bounded_expansion() -> Result<(), core::num::TryFromIntError> {
         let alloc = blaze_own::testing::heap().alloc();
         const STRINGS: usize = 56 + 64 * 16;
         let mut bytes = [0u8; STRINGS + 1024];
@@ -929,7 +929,7 @@ mod tests {
         bytes[36] = 24;
         bytes[40] = 56;
         bytes[44] = 64;
-        bytes[48..52].copy_from_slice(&(STRINGS as u32).to_le_bytes());
+        bytes[48..52].copy_from_slice(&u32::try_from(STRINGS)?.to_le_bytes());
         bytes[52..56].copy_from_slice(&1024u32.to_le_bytes());
         for row in bytes[56..STRINGS].chunks_exact_mut(16) {
             row[0] = 1;
@@ -937,6 +937,7 @@ mod tests {
         bytes[STRINGS + 1..STRINGS + 1023].fill(b'a');
         let result = parse_binary(&bytes, alloc).map(|image| image.drop_with(alloc));
         assert_eq!(result, Err(super::DiffError::Unsupported("expanded name bytes")));
+        Ok(())
     }
 
     #[test]
@@ -962,14 +963,14 @@ mod tests {
     }
 
     #[test]
-    fn malformed_signature_blob_is_reported_as_invalid() {
+    fn malformed_signature_blob_is_reported_as_invalid() -> Result<(), core::num::TryFromIntError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut bytes = fixture(Platform::MacosArm64);
         let count = crate::bytes::get32(&bytes, 16);
         let mut command = 32;
         for _ in 0..count {
             if crate::bytes::get32(&bytes, command) == 0x1d {
-                let signature = crate::bytes::get32(&bytes, command + 8) as usize;
+                let signature = usize::try_from(crate::bytes::get32(&bytes, command + 8))?;
                 for field in [4, crate::sign::BLOB_HEADER + 56] {
                     bytes[signature + field] ^= 1;
                     let image = LinearGuard::new(parse_binary(&bytes, alloc).unwrap(), move |image| image.drop_with(alloc));
@@ -977,9 +978,9 @@ mod tests {
                     assert!(!image.integrity.code_signature_valid);
                     bytes[signature + field] ^= 1;
                 }
-                return;
+                return Ok(());
             }
-            command += crate::bytes::get32(&bytes, command + 4) as usize;
+            command += usize::try_from(crate::bytes::get32(&bytes, command + 4))?;
         }
         panic!("export has no code signature command");
     }

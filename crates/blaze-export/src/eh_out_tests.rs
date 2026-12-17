@@ -164,9 +164,16 @@ fn get32(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
+/// Decode a signed four-byte displacement relative to the field or section base.
+fn relative(b: &[u8], at: usize, base: u64) -> u64 {
+    let delta = i32::from_le_bytes(get32(b, at).to_le_bytes());
+    base.checked_add_signed(i64::from(delta)).expect("relative pointer fits the image address space")
+}
+
 /// A `pcrel|sdata4` pointer at `at` of a section placed at image offset `section_at`.
 fn pcrel(b: &[u8], at: usize, section_at: u64) -> u64 {
-    (section_at as i64 + at as i64 + i64::from(get32(b, at) as i32)) as u64
+    let offset = crate::par::usize_to_u64(at);
+    relative(b, at, section_at.checked_add(offset).expect("field address fits u64"))
 }
 
 /// What a CIE says: its personality (image offset) and whether its FDEs carry an LSDA.
@@ -227,12 +234,12 @@ fn read_eh_frame(b: &[u8], section_at: u64) -> Vec<FdeRead> using alloc: Alloc<'
     let mut fdes = Vec::new();
     let mut at = 0usize;
     loop {
-        let len = get32(b, at) as usize;
+        let len = usize::try_from(get32(b, at)).expect("table field fits usize");
         if len == 0 {
             assert_eq!(at + 4, b.len(), "the zero terminator ends eh_frame");
             return fdes;
         }
-        let id = get32(b, at + 4) as usize;
+        let id = usize::try_from(get32(b, at + 4)).expect("table field fits usize");
         if id != 0 {
             let cie = read_cie(b, at + 4 - id, section_at);
             let pc_begin = pcrel(b, at + 8, section_at);
@@ -249,7 +256,7 @@ fn read_eh_frame(b: &[u8], section_at: u64) -> Vec<FdeRead> using alloc: Alloc<'
                     None
                 }
             };
-            fdes.push(FdeRead { offset: at as u32, pc_begin, pc_range, personality: cie.personality, lsda });
+            fdes.push(FdeRead { offset: u32::try_from(at).expect("FDE offset fits u32"), pc_begin, pc_range, personality: cie.personality, lsda });
         }
         at += 4 + len;
     }
@@ -268,7 +275,7 @@ fn read_lsda(b: &[u8], at: usize) -> Vec<(u32, u32, u32, u64)> using alloc: Allo
     }
     assert_eq!(b[p], 0x03, "call sites in udata4");
     p += 1;
-    let table = blaze_leb128::read_u64(b, &mut p).unwrap() as usize;
+    let table = usize::try_from(blaze_leb128::read_u64(b, &mut p).unwrap()).expect("LSDA length fits usize");
     let end = p + table;
     let mut rows = Vec::new();
     while p < end {
@@ -305,9 +312,9 @@ fn read_back(laid: &Laid<'_, '_>, eh: &EhSections) -> Vec<FdeRead> using alloc: 
     assert_eq!(main.pc_range, main_len);
     assert_eq!(main.personality, Some(personality_at), "main's CIE names the personality routine");
     let lsda = main.lsda.expect("main lands, so its FDE points to an LSDA");
-    let except_end = eh.except_tab_at + eh.except_tab.len() as u64;
+    let except_end = eh.except_tab_at + crate::par::usize_to_u64(eh.except_tab.len());
     assert!(lsda >= eh.except_tab_at && lsda < except_end, "the LSDA pointer points into except_tab");
-    let rows = read_lsda(&eh.except_tab, (lsda - eh.except_tab_at) as usize);
+    let rows = read_lsda(&eh.except_tab, usize::try_from(lsda - eh.except_tab_at).expect("LSDA offset fits usize"));
     assert_eq!(&rows[..], &[(MAIN_ROW.start, MAIN_ROW.len, MAIN_ROW.landing, 0)], "the call site equals main's cleanup row");
     rows.free();
     if eh.platform != Platform::MacosArm64 {
@@ -348,12 +355,12 @@ fn eh_out_macho_tables_describe_every_row() {
         let u = &eh.unwind_info;
         assert!(eh.eh_frame_hdr.is_empty());
         assert_eq!(get32(u, 0), 1, "unwind_info version 1");
-        let index_at = get32(u, 20) as usize;
-        let index_count = get32(u, 24) as usize;
+        let index_at = usize::try_from(get32(u, 20)).expect("table field fits usize");
+        let index_count = get32(u, 24);
         assert_eq!(index_count, 2, "one page and the end sentinel");
-        let page = get32(u, index_at + 4) as usize;
+        let page = usize::try_from(get32(u, index_at + 4)).expect("table field fits usize");
         assert_eq!(get32(u, page), 2, "a regular second-level page");
-        let count = u16::from_le_bytes([u[page + 6], u[page + 7]]) as usize;
+        let count = usize::from(u16::from_le_bytes([u[page + 6], u[page + 7]]));
         assert_eq!(count, 3, "an entry for every placed function, framed or not");
         let mut seen = 0;
         for k in 0..count {
@@ -388,12 +395,12 @@ fn eh_out_elf_tables_describe_every_row() {
         assert!(eh.unwind_info.is_empty());
         assert_eq!(&h[..4], &[1, 0x1b, 0x03, 0x3b], "version 1, pcrel|sdata4, udata4, datarel|sdata4");
         assert_eq!(pcrel(h, 4, hdr), eh.eh_frame_at, "eh_frame_ptr points at eh_frame");
-        let count = get32(h, 8) as usize;
+        let count = usize::try_from(get32(h, 8)).expect("table field fits usize");
         assert_eq!(count, fdes.len());
         let mut last = 0u64;
         for k in 0..count {
-            let loc = (hdr as i64 + i64::from(get32(h, 12 + 8 * k) as i32)) as u64;
-            let fde = (hdr as i64 + i64::from(get32(h, 16 + 8 * k) as i32)) as u64;
+            let loc = relative(h, 12 + 8 * k, hdr);
+            let fde = relative(h, 16 + 8 * k, hdr);
             assert!(loc >= last, "the table is sorted by initial location");
             last = loc;
             let read = fdes.iter().find(|f| eh.eh_frame_at + u64::from(f.offset) == fde).expect("each entry names an FDE");

@@ -106,8 +106,10 @@ fn program<T>(platform: Platform, run: impl FnOnce(&RecordsProgramIn<'_>) -> T) 
 }
 
 fn traps(platform: Platform, image: &[u8], slot: SlotRecord) {
-    let start = slot.file_offset as usize;
-    let tail = &image[start + slot.code_len as usize..start + slot.slot_capacity as usize];
+    let start = usize::try_from(slot.file_offset).expect("image offset");
+    let used = usize::try_from(slot.code_len).expect("code length");
+    let capacity = usize::try_from(slot.slot_capacity).expect("slot capacity");
+    let tail = &image[start + used..start + capacity];
     assert!(!tail.is_empty());
     if platform.is_x86_64() {
         assert!(tail.iter().all(|&byte| byte == 0xcc));
@@ -118,7 +120,8 @@ fn traps(platform: Platform, image: &[u8], slot: SlotRecord) {
 }
 
 fn tail_target(platform: Platform, image: &[u8], slot: SlotRecord) -> u64 {
-    let field = slot.file_offset as usize + slot.code_len as usize - 4;
+    let end = slot.file_offset + u64::from(slot.code_len);
+    let field = usize::try_from(end).expect("slot end") - 4;
     let pc = slot.vaddr + u64::from(slot.code_len) - 4;
     let bytes = image[field..field + 4].try_into().unwrap();
     if platform.is_x86_64() {
@@ -134,7 +137,7 @@ fn link(platform: Platform, mode: ElfLinkMode, padding: SlotPadding) -> (TestByt
     let (summary, table) = program(platform, |input| {
         with alloc = alloc() { export_records_with_padding(input, platform, mode, padding, &mut image) }.unwrap()
     });
-    assert_eq!(summary.len, image.len() as u64);
+    assert_eq!(summary.len, crate::par::usize_to_u64(image.len()));
     assert_eq!(table.overflow_remaining(), 0);
     assert_eq!(table.fn_got_at(), 0);
     let dir = SlotDirectory::new(&table).unwrap();
@@ -235,7 +238,7 @@ fn directory_round_trips_and_matches_parallel_export() {
     let signature = dir.code_signature(&image).unwrap().unwrap();
     assert_eq!(signature.code_slots, facts.pages);
     assert_eq!((signature.hash_size, signature.page_shift), (32, 12));
-    assert_eq!(signature.signature_offset + signature.signature_len, image.len() as u64);
+    assert_eq!(signature.signature_offset + signature.signature_len, crate::par::usize_to_u64(image.len()));
     assert_eq!(signature.code_limit, signature.signature_offset);
     assert_spans(&dir);
     let encoded = guard_bytes(with alloc = alloc() { table.encode().unwrap() });
@@ -284,7 +287,7 @@ fn same_page_edits_share_one_hash_and_update_sparse_metadata() {
         end = offset + u64::try_from(bytes.len()).unwrap();
     }
     // The first two writes fit but the final hash does not. Neither edit may leak through.
-    let mut truncated = snapshot(&image[..at as usize + 31]);
+    let mut truncated = snapshot(&image[..usize::try_from(at).expect("image offset") + 31]);
     assert!(matches!(ops.apply_to_slice(&mut truncated), Err(RelinkRequired::InvalidPatchOp)));
     assert_eq!(truncated.as_slice(), &image[..truncated.len()]);
     ops.apply_to_slice(&mut image).unwrap();
@@ -338,7 +341,7 @@ fn crossing_pages_hashes_each_intersected_page_exactly_once() {
     let ops = plan_inplace_patch_par(
         &image, &dir, &[edit(middle, long.as_slice())], alloc(), &ThreadExportRunner::new_forced(3),
     ).unwrap();
-    let first = slot.file_offset as usize / 4096;
+    let first = usize::try_from(slot.file_offset).expect("image offset") / 4096;
     let limit = usize::try_from(slot.file_offset.checked_add(u64::from(slot.slot_capacity)).unwrap()).unwrap();
     let end = limit / 4096 + usize::from(limit % 4096 != 0);
     assert!(end - first >= 2);
@@ -346,8 +349,8 @@ fn crossing_pages_hashes_each_intersected_page_exactly_once() {
     assert_eq!(ops.write_count(), 1 + end - first);
     ops.apply_to_slice(&mut image).unwrap();
     for (page, (at, bytes)) in (first..end).zip(ops.iter().skip(1)) {
-        assert_eq!(at, sig.hash_table_offset + page as u64 * 32);
-        let limit = ((page + 1) * 4096).min(sig.code_limit as usize);
+        assert_eq!(at, sig.hash_table_offset + crate::par::usize_to_u64(page) * 32);
+        let limit = ((page + 1) * 4096).min(usize::try_from(sig.code_limit).expect("image offset"));
         assert_eq!(bytes, sign::page_digest(&image[page * 4096..limit]));
     }
     check::macho(&image).unwrap();
@@ -398,15 +401,15 @@ fn elf_relocates_at_original_pc_and_preserves_every_byte_outside_the_slot() {
                 assert_eq!((ops.write_count(), ops.rehashed_pages()), (1, 0));
                 let (offset, bytes) = ops.iter().next().unwrap();
                 assert_eq!(offset, caller.file_offset);
-                assert_eq!(bytes.len(), caller.slot_capacity as usize);
+                assert_eq!(bytes.len(), usize::try_from(caller.slot_capacity).expect("slot capacity"));
                 ops.apply_to_slice(&mut image).unwrap();
-                let start = offset as usize;
+                let start = usize::try_from(offset).expect("image offset");
                 let end = start + bytes.len();
                 assert_eq!(&image[..start], &original[..start]);
                 assert_eq!(&image[end..], &original[end..]);
                 ops.apply_slot_updates(&mut table).unwrap();
                 let updated = SlotDirectory::new(&table).unwrap().lookup(middle).unwrap();
-                assert_eq!(updated.code_len as usize, replacement.record.code().len());
+                assert_eq!(usize::try_from(updated.code_len).expect("code length"), replacement.record.code().len());
                 assert_eq!(tail_target(platform, &image, updated), callee.vaddr);
                 traps(platform, &image, updated);
                 verify_elf(platform, mode, &image);
@@ -618,7 +621,8 @@ fn stale_identity_and_damaged_signature_are_refused() {
             let sig = dir.code_signature(&image).unwrap().unwrap();
             let page = dir.lookup(middle).unwrap().file_offset / 4096;
             for offset in [sig.signature_offset, sig.hash_table_offset + page * 32] {
-                image[offset as usize] ^= 1;
+                let offset = usize::try_from(offset).expect("signature offset");
+                image[offset] ^= 1;
                 assert!(matches!(
                     plan_inplace_patch(&image, &dir, &edits, alloc()),
                     Err(RelinkRequired::InvalidCodeSignature)
@@ -631,7 +635,7 @@ fn stale_identity_and_damaged_signature_are_refused() {
                         crate::DeltaRefusal::MachoPatchRefused(crate::PatchSkipReason::SignatureMissing)
                     )
                 ));
-                image[offset as usize] ^= 1;
+                image[offset] ^= 1;
             }
         }
         table.set_commit_state(PatchCommitState::InProgress);

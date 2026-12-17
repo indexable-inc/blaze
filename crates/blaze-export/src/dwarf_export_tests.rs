@@ -19,17 +19,19 @@ fn record<'a>(code: &[u8], platform: Platform, alloc: Alloc<'a>) -> RecordBytes<
 
 fn code_address(image: &[u8], code: &[u8], platform: Platform) -> u64 {
     let find = |start: u64, size: u64, va: u64| {
-        let text = &image[start as usize..(start + size) as usize];
+        let start = usize::try_from(start).expect("text offset");
+        let size = usize::try_from(size).expect("text size");
+        let text = &image[start..start + size];
         let mut matches = text.windows(code.len()).enumerate().filter(|(_, bytes)| *bytes == code);
         let (offset, _) = matches.next()?;
         assert!(matches.next().is_none(), "test function must have unique code");
-        Some(va + offset as u64)
+        Some(va + crate::par::usize_to_u64(offset))
     };
     if platform == Platform::MacosArm64 {
         let (start, size) = check::macho(image).unwrap().text;
         return find(start, size, crate::macho::BASE + start).unwrap();
     }
-    let phoff = get64(image, 32) as usize;
+    let phoff = usize::try_from(get64(image, 32)).expect("program header offset");
     let entsize = usize::from(get16(image, 54));
     for i in 0..usize::from(get16(image, 56)) {
         let at = phoff + entsize * i;
@@ -95,9 +97,9 @@ fn records_export_embeds_resolvable_debug_lines_for_each_platform() {
             Platform::WindowsX86_64 | Platform::WindowsArm64 => { crate::pe::verify_pe32plus(&image).unwrap(); }
         }
         let line_bytes = extract(&image).unwrap().unwrap();
-        assert_eq!(get32(line_bytes, 0) as usize, line_bytes.len() - 4);
+        assert_eq!(usize::try_from(get32(line_bytes, 0)).expect("line unit length"), line_bytes.len() - 4);
         assert_eq!(get16(line_bytes, 4), 4);
-        let body = 10 + get32(line_bytes, 6) as usize;
+        let body = 10 + usize::try_from(get32(line_bytes, 6)).expect("line header length");
         assert_eq!(line_bytes[body - 1], 0);
         assert_eq!(&line_bytes[body..body + 3], &[0, 9, 2]);
         let table = decode_debug_line(line_bytes, frame.arena().bump()).unwrap();
@@ -106,7 +108,7 @@ fn records_export_embeds_resolvable_debug_lines_for_each_platform() {
             let address = code_address(&image, code, platform);
             let resolved = table.lookup_address(address).unwrap();
             assert_eq!((resolved.file, resolved.line, resolved.column), (file, line, 7));
-            let end = address + code.len() as u64;
+            let end = address + crate::par::usize_to_u64(code.len());
             let last = table.lookup_address(end - 1).unwrap();
             assert_eq!((last.file, last.line), (file, line));
             final_end = final_end.max(end);
@@ -117,7 +119,8 @@ fn records_export_embeds_resolvable_debug_lines_for_each_platform() {
         assert_eq!(image.as_slice(), parallel.as_slice());
 
         if platform == Platform::MacosArm64 {
-            let line_offset = line_bytes.as_ptr() as usize - image.as_ptr() as usize;
+            let line_offset = image.iter().position(|byte| core::ptr::eq(byte, line_bytes.as_ptr()))
+                .expect("line table belongs to the image");
             parallel[line_offset] ^= 1;
             assert!(matches!(check::macho(&parallel), Err(check::CheckError::PageHash { .. })));
         } else {

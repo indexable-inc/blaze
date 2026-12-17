@@ -2,7 +2,7 @@
   "crate": "blaze-native",
   "status": "clean",
   "wave": 3,
-  "last_pr": 4007,
+  "last_pr": 4187,
   "fixed": [
     {
       "pr": 3873,
@@ -89,6 +89,7 @@
       ]
     },
     {
+      "pr": 4041,
       "lane": "H174",
       "severity": "P1",
       "summary": "Harden native object parsing and image layout while isolating archive and format readers.",
@@ -109,6 +110,7 @@
       ]
     },
     {
+      "pr": 4067,
       "lane": "H208",
       "severity": "P1",
       "summary": "Bound native image growth, validate object and descriptor mappings, and check relocation arithmetic.",
@@ -124,6 +126,7 @@
       ]
     },
     {
+      "pr": 4084,
       "lane": "H233",
       "severity": "P1",
       "summary": "Reject competing definitions of the native image descriptor. Review symbol resolution, layout, workspace signatures and Stage-0 compatibility.",
@@ -135,6 +138,7 @@
       ]
     },
     {
+      "pr": 4128,
       "lane": "H250",
       "severity": "P1",
       "summary": "Fix ELF common versus weak resolution, TLS classification, symbol extents and Mach-O TLV packing.",
@@ -148,6 +152,7 @@
       ]
     },
     {
+      "pr": 4157,
       "lane": "H294",
       "severity": "P1",
       "summary": "Complete the Stage-0 resolver sweep after H250 and check native dependency and reader boundaries.",
@@ -161,6 +166,7 @@
       ]
     },
     {
+      "pr": 4187,
       "lane": "H324",
       "severity": "P1",
       "summary": "Remove unchecked production indexing and integer casts, and replace ten Stage-0-incompatible Option calls.",
@@ -201,6 +207,7 @@
     "H233 reviewed sorted resolver output, relocation checks and zero-filled padding. Static signature review and Stage-0 scans found no additional issues. No build, test or stage comparison ran.",
     "H250 added inline regressions for resolver precedence, ELF TLS flags and symbol bounds, and incomplete or misaligned TLV descriptors. Static review only. No builds or tests ran.",
     "H294 reviewed all 12 source files against origin/main. No API mismatch found for blaze-own, blaze-hash, blaze-code, blaze-coff, blaze-tbd or blaze-unwind. The archive reader has no local dependencies. ELF and Mach-O use the object model without root re-exports. No unsafe code found in src. Static review only, without compilation or tests.",
-    "H324 audited production code in all 12 source files and included inline tests in the Stage-0 scan. Allocation sizes are bounded by validated tables, input lengths or the initialized-image budget. Map iteration does not determine symbol indices. Remaining wildcard arms handle numeric fields or byte strings. Static review only, without compilation or tests."
+    "H324 audited production code in all 12 source files and included inline tests in the Stage-0 scan. Allocation sizes are bounded by validated tables, input lengths or the initialized-image budget. Map iteration does not determine symbol indices. Remaining wildcard arms handle numeric fields or byte strings. Static review only, without compilation or tests.",
+    "H354 removed the remaining integer casts from descriptor tests. Production vectors already use cap::Vec with explicit allocator teardown. Public APIs and the archive, ELF and Mach-O reader boundaries are unchanged. No compilation or tests ran."
   ]
 }

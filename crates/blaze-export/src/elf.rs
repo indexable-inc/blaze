@@ -1816,13 +1816,14 @@ fn metadata_preserves_overaligned_tls_after_bss() {
 
 #[cfg(test)]
 #[test]
-fn patch_rejects_load_overlapping_unwind_tail_or_misaligned() {
+fn patch_rejects_load_overlapping_unwind_tail_or_misaligned() -> Result<(), core::num::TryFromIntError> {
     let mut image = [0u8; 8192];
     image[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
     image[56..58].copy_from_slice(&3u16.to_le_bytes());
-    let note = EHDR as usize;
-    let rx = note + PHDR as usize;
-    let rw = rx + PHDR as usize;
+    let note = usize::try_from(EHDR)?;
+    let phdr = usize::try_from(PHDR)?;
+    let rx = note + phdr;
+    let rw = rx + phdr;
     for (row, kind, flags, at, size, align) in [
         (note, PT_NOTE, PF_R, NOTE_AT, NOTE_LEN, 4),
         (rx, PT_LOAD, PF_R | PF_X, 0, PAGE_X86_64, PAGE_X86_64),
@@ -1843,4 +1844,5 @@ fn patch_rejects_load_overlapping_unwind_tail_or_misaligned() {
     bytes::set64(&mut image, rx + 32, PAGE_X86_64 + 1);
     bytes::set64(&mut image, rx + 40, PAGE_X86_64 + 1);
     assert!(!patch_text_matches(&image, TEXT_AT, 16));
+    Ok(())
 }

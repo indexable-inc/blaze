@@ -2,7 +2,7 @@
   "crate": "blaze-export",
   "status": "clean",
   "wave": 3,
-  "last_pr": 3984,
+  "last_pr": 4187,
   "fixed": [
     {
       "pr": 3873,
@@ -82,6 +82,7 @@
       ]
     },
     {
+      "pr": 4041,
       "lane": "H174",
       "severity": "P1",
       "summary": "Reject malformed image ranges and overflowing layout calculations, and isolate signing, DWARF and ICF cores.",
@@ -120,6 +121,7 @@
       ]
     },
     {
+      "pr": 4067,
       "lane": "H208",
       "severity": "P1",
       "summary": "Bound allocation growth and validate binary layout, relocation sites, signing and unwind metadata across emission, verification, diff and incremental patching.",
@@ -156,6 +158,7 @@
       ]
     },
     {
+      "pr": 4084,
       "lane": "H233",
       "severity": "P1",
       "summary": "Resolve ordering ties in binary emission and review workspace signatures, allocator requirements and Stage-0 compatibility.",
@@ -183,6 +186,7 @@
       ]
     },
     {
+      "pr": 4128,
       "lane": "H250",
       "severity": "P1",
       "summary": "Fix ELF TLS and RELRO handling, Mach-O load commands and large image bounds, PE imports and Stage-0 compatibility.",
@@ -210,6 +214,7 @@
       ]
     },
     {
+      "pr": 4157,
       "lane": "H294",
       "severity": "P1",
       "summary": "Complete the Stage-0 sweep after H250 and check exporter dependencies and module boundaries.",
@@ -234,6 +239,7 @@
       ]
     },
     {
+      "pr": 4187,
       "lane": "H324",
       "severity": "P1",
       "summary": "Check exporter field access, integer conversions, allocation sizes and worker ranges across all output formats.",
@@ -293,6 +299,7 @@
     "H233 checked dependency signatures and in-source fixtures. Static scans found no listed Stage-0 constructs or unsafe code. Compilation and stage byte equality remain unverified.",
     "H250 added inline regressions for TLS alignment and endpoints, RELRO ranges, Mach-O paths, signature and unwind bounds, and PE imports. Static review only. No builds or tests ran.",
     "H294 reviewed all 35 source files and found no workspace API mismatch against origin/main. H250 uses is_some_and. Signing, DWARF, ICF and the ELF and Mach-O writers forbid unsafe code locally and use sibling modules directly. Exporter adapters still supply layout and runner types. No unsafe code found in src. Static review only, without compilation or tests.",
-    "H324 reviewed all 35 source files, including test code for Stage-0 compatibility. Static review found no production panic calls, unchecked indexing, lossy integer casts, unordered map output or finite-enum wildcard arms. The crate and all five format and algorithm boundaries forbid unsafe code. Public APIs are unchanged. Compilation and runtime behavior were not verified."
+    "H324 reviewed all 35 source files, including test code for Stage-0 compatibility. Static review found no production panic calls, unchecked indexing, lossy integer casts, unordered map output or finite-enum wildcard arms. The crate and all five format and algorithm boundaries forbid unsafe code. Public APIs are unchanged. Compilation and runtime behavior were not verified.",
+    "H354 moved decoded DWARF line ranges to cap::Vec and removed the remaining integer casts from export code and tests. The public decoder signature and signing, DWARF and ICF boundaries are unchanged. No compilation or tests ran."
   ]
 }
