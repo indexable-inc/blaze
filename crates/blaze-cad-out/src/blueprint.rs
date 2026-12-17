@@ -49,7 +49,15 @@ pub enum BlueprintUnit {
 }
 
 impl BlueprintUnit {
-    metre_scale!(length_scale);
+    /// Multiplier converting metres to this unit.
+    #[inline]
+    pub const fn length_scale(self) -> f64 {
+        match self {
+            Self::Millimeter => crate::MM_PER_M,
+            Self::Meter => 1.0,
+            Self::Inch => crate::MM_PER_M / crate::MM_PER_INCH,
+        }
+    }
 
     const fn labels(self) -> [&'static str; 3] {
         match self {
@@ -119,7 +127,11 @@ pub enum BlueprintError {
     Alloc(AllocFailure),
 }
 
-alloc_error!(BlueprintError);
+impl From<AllocFailure> for BlueprintError {
+    fn from(e: AllocFailure) -> Self {
+        Self::Alloc(e)
+    }
+}
 
 /// Render a 1200×900 4-view dimensioned engineering blueprint SVG for `mesh`.
 pub fn blueprint<'a>(

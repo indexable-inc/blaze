@@ -401,7 +401,9 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         if stroke_count == 0 {
             return Err(bad("text", Value::Count(0), "at least one non-space glyph"));
         }
-        let stroke_u64 = u64::try_from(stroke_count).map_err(|_| bad("text", Value::Count(u64::MAX), "at most u64::MAX strokes"))?;
+        let Ok(stroke_u64) = u64::try_from(stroke_count) else {
+            return Err(bad("text", Value::Count(u64::MAX), "at most u64::MAX strokes"));
+        };
         if stroke_u64 > u64::from(self.limits().most_copies) {
             return Err(bad(
                 "text",

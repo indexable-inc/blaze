@@ -31,7 +31,7 @@ use blaze_ecs_explorer::ui::ExplorerApp;
 #[cfg(target_arch = "wasm32")]
 use blaze_own::Erased;
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, Box as OwnBox, DropWith, LinearGuard, String as OwnString, replace_linear};
+use blaze_own::{Alloc, AllocFailure, Box as OwnBox, DropWith, LinearGuard, String as OwnString, replace_linear};
 
 #[cfg(all(target_arch = "wasm32", not(test)))]
 #[panic_handler]
@@ -93,33 +93,31 @@ fn align_up(addr: usize, align: usize) -> Option<usize> {
     addr.checked_add(mask).map(|v| v & !mask)
 }
 
+#[cfg(target_arch = "wasm32")]
 fn grow_arena(st: &mut ArenaState, size: usize, align: usize) -> Option<usize> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        // Extend the current tail only if no host growth intervened. Check
-        // the actual aligned end before irreversibly consuming any pages.
-        let old_pages = core::arch::wasm32::memory_size::<0>();
-        let base = old_pages.checked_mul(WASM_PAGE_BYTES)?;
-        if base == 0 || base < st.bump_end { return None; }
-        let cursor = if base == st.bump_end { st.bump_ptr } else { base };
-        let start = align_up(cursor, align)?;
-        let end = start.checked_add(size)?;
-        let growth = end.checked_sub(base)?;
-        let pages = growth / WASM_PAGE_BYTES + usize::from(growth % WASM_PAGE_BYTES != 0);
-        let bytes = pages.checked_mul(WASM_PAGE_BYTES)?;
-        if core::arch::wasm32::memory_grow::<0>(pages) != old_pages {
-            return None;
-        }
-        // Leave the last byte unused if the exclusive end is 4 GiB.
-        st.bump_end = base.saturating_add(bytes);
-        st.bump_ptr = end;
-        Some(start)
+    // Extend the current tail only if no host growth intervened. Check
+    // the actual aligned end before irreversibly consuming any pages.
+    let old_pages = core::arch::wasm32::memory_size::<0>();
+    let base = old_pages.checked_mul(WASM_PAGE_BYTES)?;
+    if base == 0 || base < st.bump_end { return None; }
+    let cursor = if base == st.bump_end { st.bump_ptr } else { base };
+    let start = align_up(cursor, align)?;
+    let end = start.checked_add(size)?;
+    let growth = end.checked_sub(base)?;
+    let pages = growth / WASM_PAGE_BYTES + usize::from(growth % WASM_PAGE_BYTES != 0);
+    let bytes = pages.checked_mul(WASM_PAGE_BYTES)?;
+    if core::arch::wasm32::memory_grow::<0>(pages) != old_pages {
+        return None;
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = (st, size, align);
-        None
-    }
+    // Leave the last byte unused if the exclusive end is 4 GiB.
+    st.bump_end = base.saturating_add(bytes);
+    st.bump_ptr = end;
+    Some(start)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn grow_arena(_st: &mut ArenaState, _size: usize, _align: usize) -> Option<usize> {
+    None
 }
 
 fn new_arena() -> Option<*mut Registry> {
@@ -598,7 +596,18 @@ struct ShaderWriter<'a>(&'a mut OwnString<WasmAlloc>);
 
 impl core::fmt::Write for ShaderWriter<'_> {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        self.0.try_push_str(s).map_err(|_| core::fmt::Error)
+        match self.0.try_push_str(s) {
+            Ok(()) => Ok(()),
+            Err(AllocFailure::CapacityOverflow { .. }) => {
+                self.0.clear();
+                Err(core::fmt::Error)
+            }
+            Err(AllocFailure::Refused { .. }) => {
+                // Return the partial buffer to the arena under memory pressure.
+                *self.0 = OwnString::new_in(*self.0.allocator());
+                Err(core::fmt::Error)
+            }
+        }
     }
 }
 

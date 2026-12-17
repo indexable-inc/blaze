@@ -394,7 +394,9 @@ impl<'a, 's> MapTarget<'a, 's> {
         if pixels > MOST_PIXELS {
             return Err(BakeError::TooLarge { pixels, most: MOST_PIXELS });
         }
-        let pixels = usize::try_from(pixels).map_err(|_| BakeError::TooLarge { pixels, most: MOST_PIXELS })?;
+        let Ok(pixels) = usize::try_from(pixels) else {
+            return Err(BakeError::TooLarge { pixels, most: MOST_PIXELS });
+        };
         Ok(Self { width, height, gutter_px, pixels, alloc, scratch })
     }
 }
@@ -438,7 +440,10 @@ fn rasterize<'a, T: Copy>(
         // Finite UVs may tile far outside the image. Allow an empty inclusive range.
         let [[x0, y0], [x1, y1], [x2, y2]] = [uv0, uv1, uv2];
         let bound = |value: f64, limit: f64| {
-            u32::try_from(crate::geom::trunc_i64(value.clamp(0.0, limit))).map_err(|_| PIXEL_ERROR)
+            let Ok(index) = u32::try_from(crate::geom::trunc_i64(value.clamp(0.0, limit))) else {
+                return Err(PIXEL_ERROR);
+            };
+            Ok(index)
         };
         let x_min = bound(x0.min(x1).min(x2) - 0.5, w_f)?;
         let x_max = bound(blaze_math::ceil(x0.max(x1).max(x2) + 0.5), w_f - 1.0)?;
@@ -685,7 +690,10 @@ fn to_u8(v: f64) -> Result<u8, BakeError> {
         return Err(BakeError::InvalidParameter { arg: "baked channel" });
     }
     let channel = crate::geom::trunc_i64(round_even(v.clamp(0.0, 1.0) * 255.0));
-    u8::try_from(channel).map_err(|_| BakeError::InvalidParameter { arg: "baked channel" })
+    let Ok(byte) = u8::try_from(channel) else {
+        return Err(BakeError::InvalidParameter { arg: "baked channel" });
+    };
+    Ok(byte)
 }
 
 const PIXEL_ERROR: BakeError = BakeError::InvalidParameter { arg: "pixel index" };
@@ -738,7 +746,10 @@ fn dilate_rgba8(
             let rgba = pixels.get_mut(4 * i..4 * i + 4).ok_or(PIXEL_ERROR)?;
             for (channel, total) in rgba.iter_mut().zip(sum) {
                 let average = (total + count / 2).checked_div(count).ok_or(PIXEL_ERROR)?;
-                *channel = u8::try_from(average).map_err(|_| PIXEL_ERROR)?;
+                let Ok(byte) = u8::try_from(average) else {
+                    return Err(PIXEL_ERROR);
+                };
+                *channel = byte;
             }
         }
         if pass + 1 == passes {

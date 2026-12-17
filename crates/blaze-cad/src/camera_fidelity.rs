@@ -459,18 +459,18 @@ pub fn check_camera_fidelity_planted<'a>(
     let mut frames: VecGuard<'_, CameraFrame> = VecGuard::new(s);
     frames
         .try_reserve(o.cameras.len())
-        .map_err(|_| ModelError::Alloc { what: "camera fidelity frames" })?;
+        .map_err(crate::allocation("camera fidelity frames"))?;
     for cam in o.cameras {
         frames
             .try_push(CameraFrame::new(cam)?)
-            .map_err(|_| ModelError::Alloc { what: "camera fidelity frames" })?;
+            .map_err(crate::push_failure("camera fidelity frames"))?;
     }
 
     // Validate seams and precompute world-space centers.
     let mut seam_world_centers: VecGuard<'_, Vec3> = VecGuard::new(s);
     seam_world_centers
         .try_reserve(o.seams.len())
-        .map_err(|_| ModelError::Alloc { what: "camera fidelity seams" })?;
+        .map_err(crate::allocation("camera fidelity seams"))?;
     for seam in o.seams {
         if seam.width < Length::ZERO || seam.depth < Length::ZERO {
             return Err(ModelError::Argument {
@@ -501,14 +501,14 @@ pub fn check_camera_fidelity_planted<'a>(
         checked_point(world)?;
         seam_world_centers
             .try_push(world)
-            .map_err(|_| ModelError::Alloc { what: "camera fidelity seams" })?;
+            .map_err(crate::push_failure("camera fidelity seams"))?;
     }
 
     // Validate decals and precompute world-space centers & unit normals.
     let mut decal_world: VecGuard<'_, (Vec3, Vec3)> = VecGuard::new(s);
     decal_world
         .try_reserve(o.decals.len())
-        .map_err(|_| ModelError::Alloc { what: "camera fidelity decals" })?;
+        .map_err(crate::allocation("camera fidelity decals"))?;
     for decal in o.decals {
         if !(decal.center.x.is_finite() && decal.center.y.is_finite() && decal.center.z.is_finite()) {
             return Err(ModelError::Argument {
@@ -545,13 +545,13 @@ pub fn check_camera_fidelity_planted<'a>(
         checked_point(world)?;
         decal_world
             .try_push((world, world_n))
-            .map_err(|_| ModelError::Alloc { what: "camera fidelity decals" })?;
+            .map_err(crate::push_failure("camera fidelity decals"))?;
     }
 
     let mut lod_reports: Vec<CameraLodReport, Alloc<'a>> = Vec::new_in(o.alloc);
     lod_reports
         .try_reserve(report_cap)
-        .map_err(|_| ModelError::Alloc { what: "camera fidelity lod reports" })?;
+        .map_err(crate::allocation("camera fidelity lod reports"))?;
     let mut silhouette_issues: Vec<SilhouetteShift, Alloc<'a>> = Vec::new_in(o.alloc);
     let mut seam_checks: Vec<SeamVisibility, Alloc<'a>> = Vec::new_in(o.alloc);
     let mut decal_checks: Vec<DecalLegibility, Alloc<'a>> = Vec::new_in(o.alloc);
@@ -572,7 +572,7 @@ pub fn check_camera_fidelity_planted<'a>(
     // Scratch storage indexed by `lod_idx * o.seams.len() + seam_idx`.
     seam_tri_counts
         .try_reserve(total_seam_slots)
-        .map_err(|_| ModelError::Alloc { what: "camera fidelity seam triangle counts" })?;
+        .map_err(crate::allocation("camera fidelity seam triangle counts"))?;
     let seam_index = crate::check::spatial_index(o.seams.iter().map(|seam| seam.region.aabb()), s)?;
     let invalid_seam = ModelError::Argument {
         function: "check_camera_fidelity", arg: "seam index", accepted: "an existing seam for this LOD",
@@ -585,7 +585,7 @@ pub fn check_camera_fidelity_planted<'a>(
             let base = seam_tri_counts.len();
             for _ in o.seams {
                 seam_tri_counts.try_push(0)
-                    .map_err(|_| ModelError::Alloc { what: "camera fidelity seam triangle counts" })?;
+                    .map_err(crate::push_failure("camera fidelity seam triangle counts"))?;
             }
             let counts = seam_tri_counts.get_mut(base..).ok_or(invalid_seam)?;
             for &tri in tris {
@@ -608,9 +608,9 @@ pub fn check_camera_fidelity_planted<'a>(
 
     for frame in frames.iter() {
         for (lod_idx, mesh) in lod_meshes.iter().enumerate() {
-            let lod_u32 = u32::try_from(lod_idx).map_err(|_| ModelError::Argument {
+            let lod_u32 = u32::try_from(lod_idx).map_err(crate::out_of_range(ModelError::Argument {
                 function: "check_camera_fidelity", arg: "lod_meshes", accepted: "32-bit LOD indices",
-            })?;
+            }))?;
             let pos = mesh.positions();
             let tris = mesh.triangles();
             let tri_count = mesh.triangle_count();
@@ -623,11 +623,11 @@ pub fn check_camera_fidelity_planted<'a>(
                 tri_normals.clear();
                 tri_normals
                     .try_reserve(tris.len())
-                    .map_err(|_| ModelError::Alloc { what: "camera fidelity triangle normals" })?;
+                    .map_err(crate::allocation("camera fidelity triangle normals"))?;
                 half_edges.clear();
                 half_edges
                     .try_reserve(tris.len().saturating_mul(3))
-                    .map_err(|_| ModelError::Alloc { what: "camera fidelity edge adjacency" })?;
+                    .map_err(crate::allocation("camera fidelity edge adjacency"))?;
 
                 for (ti, &tri) in tris.iter().enumerate() {
                     let points = triangle_values(pos, tri)?;
@@ -637,7 +637,7 @@ pub fn check_camera_fidelity_planted<'a>(
                     let world_n = local_n.and_then(|n| lin.apply(n).normalized());
                     tri_normals
                         .try_push(world_n)
-                        .map_err(|_| ModelError::Alloc { what: "camera fidelity triangle normals" })?;
+                        .map_err(crate::push_failure("camera fidelity triangle normals"))?;
                     if world_n.is_none() {
                         continue;
                     }
@@ -649,7 +649,7 @@ pub fn check_camera_fidelity_planted<'a>(
                         let (lo, hi) = if ku < kv { (ku, kv) } else { (kv, ku) };
                         half_edges
                             .try_push(HalfEdge { lo, hi, tri: ti })
-                            .map_err(|_| ModelError::Alloc { what: "camera fidelity edge adjacency" })?;
+                            .map_err(crate::push_failure("camera fidelity edge adjacency"))?;
                     }
                 }
 
@@ -748,7 +748,7 @@ pub fn check_camera_fidelity_planted<'a>(
                             }
                             silhouette_issues
                                 .try_push(shift)
-                                .map_err(|_| ModelError::Alloc { what: "camera fidelity silhouette issues" })?;
+                                .map_err(crate::push_failure("camera fidelity silhouette issues"))?;
                         }
                     }
                 }
@@ -787,7 +787,7 @@ pub fn check_camera_fidelity_planted<'a>(
                         resolved_triangles,
                         visible,
                     })
-                    .map_err(|_| ModelError::Alloc { what: "camera fidelity seam checks" })?;
+                    .map_err(crate::push_failure("camera fidelity seam checks"))?;
             }
 
             // 3. Decal & marking legibility across this camera & LOD.
@@ -830,7 +830,7 @@ pub fn check_camera_fidelity_planted<'a>(
                         facing_cos,
                         legible,
                     })
-                    .map_err(|_| ModelError::Alloc { what: "camera fidelity decal checks" })?;
+                    .map_err(crate::push_failure("camera fidelity decal checks"))?;
             }
 
             let sil_ok = ignore_silhouette || max_shift_px <= o.max_silhouette_shift_px;
@@ -849,7 +849,7 @@ pub fn check_camera_fidelity_planted<'a>(
                     decals_broken,
                     passed,
                 })
-                .map_err(|_| ModelError::Alloc { what: "camera fidelity lod reports" })?;
+                .map_err(crate::push_failure("camera fidelity lod reports"))?;
         }
     }
 
@@ -926,7 +926,7 @@ impl GameCameraRig {
 
         let mut out: Vec<(GameCameraPreset, NamedCamera), Alloc<'a>> = Vec::new_in(alloc);
         out.try_reserve(6)
-            .map_err(|_| ModelError::Alloc { what: "standard game camera views" })?;
+            .map_err(crate::allocation("standard game camera views"))?;
 
         // 1. Aiming: close low-angle foreshortened FPS view (fov = 38°, front-left shoulder).
         let aiming_target = center + Vec3::new(-raw_half.x * 0.15, -raw_half.y * 0.10, raw_half.z * 0.10);
@@ -942,7 +942,7 @@ impl GameCameraRig {
             height,
         )?;
         out.try_push((GameCameraPreset::Aiming, NamedCamera::new(GameCameraPreset::Aiming.name(), aiming_view)))
-            .map_err(|_| ModelError::Alloc { what: "standard game camera views" })?;
+            .map_err(crate::push_failure("standard game camera views"))?;
 
         // 2. Carried: mid-distance 3/4 carried-prop view (fov = 45°, elevated right-front).
         let carried_view = perspective_view(
@@ -957,7 +957,7 @@ impl GameCameraRig {
             height,
         )?;
         out.try_push((GameCameraPreset::Carried, NamedCamera::new(GameCameraPreset::Carried.name(), carried_view)))
-            .map_err(|_| ModelError::Alloc { what: "standard game camera views" })?;
+            .map_err(crate::push_failure("standard game camera views"))?;
 
         // 3. Inspect: tight hero close-up inspection view (fov = 34°, primary front/shoulder face).
         let inspect_target = center + Vec3::new(0.0, -raw_half.y * 0.15, raw_half.z * 0.05);
@@ -973,7 +973,7 @@ impl GameCameraRig {
             height,
         )?;
         out.try_push((GameCameraPreset::Inspect, NamedCamera::new(GameCameraPreset::Inspect.name(), inspect_view)))
-            .map_err(|_| ModelError::Alloc { what: "standard game camera views" })?;
+            .map_err(crate::push_failure("standard game camera views"))?;
 
         // 4. HeroThreeQuarter: classic studio 3/4 turnaround view (fov = 40°).
         let hero_view = perspective_view(
@@ -991,7 +991,7 @@ impl GameCameraRig {
             GameCameraPreset::HeroThreeQuarter,
             NamedCamera::new(GameCameraPreset::HeroThreeQuarter.name(), hero_view),
         ))
-        .map_err(|_| ModelError::Alloc { what: "standard game camera views" })?;
+        .map_err(crate::push_failure("standard game camera views"))?;
 
         // 5. TopOrthographic: orthographic top-down plan view (looking down -Z with +Y up).
         let span_x = (2.0 * raw_half.x).max(1e-4);
@@ -1011,7 +1011,7 @@ impl GameCameraRig {
             GameCameraPreset::TopOrthographic,
             NamedCamera::new(GameCameraPreset::TopOrthographic.name(), top_view),
         ))
-        .map_err(|_| ModelError::Alloc { what: "standard game camera views" })?;
+        .map_err(crate::push_failure("standard game camera views"))?;
 
         // 6. ZebraInspect: close oblique inspection angle for Class-A zebra reflection evaluation.
         let zebra_view = perspective_view(
@@ -1026,7 +1026,7 @@ impl GameCameraRig {
             height,
         )?;
         out.try_push((GameCameraPreset::ZebraInspect, NamedCamera::new(GameCameraPreset::ZebraInspect.name(), zebra_view)))
-            .map_err(|_| ModelError::Alloc { what: "standard game camera views" })?;
+            .map_err(crate::push_failure("standard game camera views"))?;
 
         Ok(out)
     }
@@ -1095,11 +1095,11 @@ fn build_scene_bindings<'m, 's>(source: &'m GlbWithMaterials<'_>, scratch: Alloc
     let mut parts: VecGuard<'s, MeshScenePart<'m>> = VecGuard::new(scratch);
     parts
         .try_reserve(loaded.parts.len())
-        .map_err(|_| ModelError::Alloc { what: "glb preview scene parts" })?;
+        .map_err(crate::allocation("glb preview scene parts"))?;
     // The reader guarantees parent-before-child order, including empty groups.
     // Compose each ancestor once even in a deeply nested scene.
     let mut worlds: VecGuard<'s, Matrix> = VecGuard::new(scratch);
-    worlds.try_reserve(loaded.parts.len()).map_err(|_| ModelError::Alloc { what: "glb world matrices" })?;
+    worlds.try_reserve(loaded.parts.len()).map_err(crate::allocation("glb world matrices"))?;
     for part in loaded.parts.iter() {
         let local = part.local_matrix();
         let matrix = match part.parent {
@@ -1108,7 +1108,8 @@ fn build_scene_bindings<'m, 's>(source: &'m GlbWithMaterials<'_>, scratch: Alloc
                 let invalid_parent = ModelError::Argument {
                     function: "build_scene_bindings", arg: "parent", accepted: "a preceding scene node",
                 };
-                let parent = worlds.get(usize::try_from(index).map_err(|_| invalid_parent)?).ok_or(invalid_parent)?;
+                let at = usize::try_from(index).map_err(crate::out_of_range(invalid_parent))?;
+                let parent = worlds.get(at).ok_or(invalid_parent)?;
                 parent.compose(local)
             }
         };
@@ -1118,24 +1119,24 @@ fn build_scene_bindings<'m, 's>(source: &'m GlbWithMaterials<'_>, scratch: Alloc
                 function: "build_scene_bindings", arg: "transform", accepted: "a finite nonsingular world matrix",
             });
         }
-        worlds.try_push(matrix).map_err(|_| ModelError::Alloc { what: "glb world matrices" })?;
+        worlds.try_push(matrix).map_err(crate::push_failure("glb world matrices"))?;
         let Some(ref mesh) = part.mesh else {
             continue;
         };
         let world = Transform::Matrix(matrix);
         parts
             .try_push(MeshScenePart { mesh: mesh.view(), parent: None, transform: world, tint_override: None })
-            .map_err(|_| ModelError::Alloc { what: "glb preview scene parts" })?;
+            .map_err(crate::push_failure("glb preview scene parts"))?;
     }
 
     let mut materials: VecGuard<'s, Material<'m>> = VecGuard::new(scratch);
     materials
         .try_reserve(loaded.materials.len())
-        .map_err(|_| ModelError::Alloc { what: "glb preview materials" })?;
+        .map_err(crate::allocation("glb preview materials"))?;
     let mut material_maps: VecGuard<'s, MaterialMaps<'m>> = VecGuard::new(scratch);
     material_maps
         .try_reserve(loaded.materials.len())
-        .map_err(|_| ModelError::Alloc { what: "glb preview material maps" })?;
+        .map_err(crate::allocation("glb preview material maps"))?;
 
     let tex_of = |img_idx: Option<u32>| -> Result<Option<TextureMap<'m>>, ModelError> {
         let Some(index) = img_idx else { return Ok(None) };
@@ -1145,8 +1146,8 @@ fn build_scene_bindings<'m, 's>(source: &'m GlbWithMaterials<'_>, scratch: Alloc
         let invalid_texture = ModelError::Argument {
             function: "build_scene_bindings", arg: "texture", accepted: "a nonempty RGBA8 image matching its dimensions",
         };
-        let width = usize::try_from(img.width).map_err(|_| invalid_texture)?;
-        let height = usize::try_from(img.height).map_err(|_| invalid_texture)?;
+        let width = usize::try_from(img.width).map_err(crate::out_of_range(invalid_texture))?;
+        let height = usize::try_from(img.height).map_err(crate::out_of_range(invalid_texture))?;
         let bytes = width.checked_mul(height).and_then(|n| n.checked_mul(4));
         if width == 0 || height == 0 || bytes != Some(img.rgba.len()) {
             return Err(invalid_texture);
@@ -1156,7 +1157,7 @@ fn build_scene_bindings<'m, 's>(source: &'m GlbWithMaterials<'_>, scratch: Alloc
     for (mat, scalar) in loaded.materials.iter().zip(source.materials()) {
         materials
             .try_push(scalar)
-            .map_err(|_| ModelError::Alloc { what: "glb preview materials" })?;
+            .map_err(crate::push_failure("glb preview materials"))?;
         material_maps
             .try_push(MaterialMaps {
                 base_colour: tex_of(mat.textures.base_colour)?,
@@ -1164,7 +1165,7 @@ fn build_scene_bindings<'m, 's>(source: &'m GlbWithMaterials<'_>, scratch: Alloc
                 normal: tex_of(mat.textures.normal)?,
                 normal_scale: mat.textures.normal_scale,
             })
-            .map_err(|_| ModelError::Alloc { what: "glb preview material maps" })?;
+            .map_err(crate::push_failure("glb preview material maps"))?;
     }
 
     Ok(GlbSceneBindings { parts, materials, material_maps })
@@ -1195,7 +1196,7 @@ pub fn render_glb_views<'a>(
     let mut rendered: Vec<GlbViewRender<'a>, Alloc<'a>> = Vec::new_in(o.alloc);
     rendered
         .try_reserve(views.len())
-        .map_err(|_| ModelError::Alloc { what: "glb rendered views" })?;
+        .map_err(crate::allocation("glb rendered views"))?;
 
     for &(preset, named_cam) in views {
         let mode = mode_for_preset(preset);
@@ -1221,17 +1222,17 @@ pub fn render_glb_views<'a>(
         })?;
         rendered
             .try_push(GlbViewRender { name: named_cam.name, preset, picture, png })
-            .map_err(|_| ModelError::Alloc { what: "glb rendered views" })?;
+            .map_err(crate::push_failure("glb rendered views"))?;
     }
 
     let mut panel_refs: VecGuard<'_, &Picture<'a>> = VecGuard::new(o.scratch);
     panel_refs
         .try_reserve(rendered.len())
-        .map_err(|_| ModelError::Alloc { what: "glb contact sheet panels" })?;
+        .map_err(crate::allocation("glb contact sheet panels"))?;
     for v in rendered.iter() {
         panel_refs
             .try_push(&v.picture)
-            .map_err(|_| ModelError::Alloc { what: "glb contact sheet panels" })?;
+            .map_err(crate::push_failure("glb contact sheet panels"))?;
     }
     let contact_sheet = compose_grid(&panel_refs, 2, CONTACT_SHEET_GAP_PX, CONTACT_SHEET_BG, o.alloc)?;
     drop(panel_refs);
@@ -1273,7 +1274,7 @@ pub fn compare_glb_revisions<'a>(
     let mut compared: Vec<GlbRevisionView<'a>, Alloc<'a>> = Vec::new_in(o.alloc);
     compared
         .try_reserve(views.len())
-        .map_err(|_| ModelError::Alloc { what: "glb revision comparison views" })?;
+        .map_err(crate::allocation("glb revision comparison views"))?;
 
     for &(preset, named_cam) in views {
         let mode = mode_for_preset(preset);
@@ -1328,17 +1329,17 @@ pub fn compare_glb_revisions<'a>(
                 side_by_side: strip,
                 side_by_side_png: strip_png,
             })
-            .map_err(|_| ModelError::Alloc { what: "glb revision comparison views" })?;
+            .map_err(crate::push_failure("glb revision comparison views"))?;
     }
 
     let mut row_refs: VecGuard<'_, &Picture<'a>> = VecGuard::new(o.scratch);
     row_refs
         .try_reserve(compared.len())
-        .map_err(|_| ModelError::Alloc { what: "glb revision comparison sheet panels" })?;
+        .map_err(crate::allocation("glb revision comparison sheet panels"))?;
     for v in compared.iter() {
         row_refs
             .try_push(&v.side_by_side)
-            .map_err(|_| ModelError::Alloc { what: "glb revision comparison sheet panels" })?;
+            .map_err(crate::push_failure("glb revision comparison sheet panels"))?;
     }
     let sheet = compose_grid(&row_refs, 1, CONTACT_SHEET_GAP_PX, CONTACT_SHEET_BG, o.alloc)?;
     drop(row_refs);
@@ -1455,7 +1456,7 @@ fn perspective_view(
 
 fn map_glb_read_err(function: &'static str, err: GlbReadError) -> ModelError {
     match err {
-        GlbReadError::Alloc(_) => ModelError::Alloc { what: "glb reader" },
+        GlbReadError::Alloc(cause) => crate::allocation("glb reader")(cause),
         GlbReadError::Shape(e) => ModelError::Shape(e),
         GlbReadError::Png { error, .. } => ModelError::Png(error),
         GlbReadError::TooShort { .. }

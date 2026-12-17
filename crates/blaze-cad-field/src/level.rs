@@ -126,22 +126,32 @@ pub struct Inside;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Bound;
 
-macro_rules! levels {
-    ($($t:ident => $c:ident, $r:ident;)*) => {$(
-        impl sealed::Sealed for $t {}
-        impl Ex for $t {
-            const LEVEL: Level = Level::$t;
-            type Complement = $c;
-            type Repeated = $r;
-        }
-    )*};
+impl sealed::Sealed for Exact {}
+impl Ex for Exact {
+    const LEVEL: Level = Level::Exact;
+    type Complement = Exact;
+    type Repeated = Inside;
 }
 
-levels! {
-    Exact => Exact, Inside;
-    Outside => Inside, Bound;
-    Inside => Outside, Inside;
-    Bound => Bound, Bound;
+impl sealed::Sealed for Outside {}
+impl Ex for Outside {
+    const LEVEL: Level = Level::Outside;
+    type Complement = Inside;
+    type Repeated = Bound;
+}
+
+impl sealed::Sealed for Inside {}
+impl Ex for Inside {
+    const LEVEL: Level = Level::Inside;
+    type Complement = Outside;
+    type Repeated = Inside;
+}
+
+impl sealed::Sealed for Bound {}
+impl Ex for Bound {
+    const LEVEL: Level = Level::Bound;
+    type Complement = Bound;
+    type Repeated = Bound;
 }
 
 impl Level {
@@ -163,46 +173,80 @@ impl Lipschitz for Exact {}
 impl Lipschitz for Outside {}
 impl Lipschitz for Inside {}
 
-macro_rules! joins {
-    ($($a:ident, $b:ident => $u:ident, $i:ident;)*) => {$(
-        impl Join<$b> for $a {
-            type Union = $u;
-            type Intersect = $i;
-        }
-    )*};
+impl Join<Exact> for Exact {
+    type Union = Outside;
+    type Intersect = Inside;
+}
+impl Join<Outside> for Exact {
+    type Union = Outside;
+    type Intersect = Bound;
+}
+impl Join<Inside> for Exact {
+    type Union = Bound;
+    type Intersect = Inside;
+}
+impl Join<Bound> for Exact {
+    type Union = Bound;
+    type Intersect = Bound;
+}
+impl Join<Exact> for Outside {
+    type Union = Outside;
+    type Intersect = Bound;
+}
+impl Join<Outside> for Outside {
+    type Union = Outside;
+    type Intersect = Bound;
+}
+impl Join<Inside> for Outside {
+    type Union = Bound;
+    type Intersect = Bound;
+}
+impl Join<Bound> for Outside {
+    type Union = Bound;
+    type Intersect = Bound;
+}
+impl Join<Exact> for Inside {
+    type Union = Bound;
+    type Intersect = Inside;
+}
+impl Join<Outside> for Inside {
+    type Union = Bound;
+    type Intersect = Bound;
+}
+impl Join<Inside> for Inside {
+    type Union = Bound;
+    type Intersect = Inside;
+}
+impl Join<Bound> for Inside {
+    type Union = Bound;
+    type Intersect = Bound;
+}
+impl Join<Exact> for Bound {
+    type Union = Bound;
+    type Intersect = Bound;
+}
+impl Join<Outside> for Bound {
+    type Union = Bound;
+    type Intersect = Bound;
+}
+impl Join<Inside> for Bound {
+    type Union = Bound;
+    type Intersect = Bound;
+}
+impl Join<Bound> for Bound {
+    type Union = Bound;
+    type Intersect = Bound;
 }
 
-joins! {
-    Exact, Exact => Outside, Inside;
-    Exact, Outside => Outside, Bound;
-    Exact, Inside => Bound, Inside;
-    Exact, Bound => Bound, Bound;
-    Outside, Exact => Outside, Bound;
-    Outside, Outside => Outside, Bound;
-    Outside, Inside => Bound, Bound;
-    Outside, Bound => Bound, Bound;
-    Inside, Exact => Bound, Inside;
-    Inside, Outside => Bound, Bound;
-    Inside, Inside => Bound, Inside;
-    Inside, Bound => Bound, Bound;
-    Bound, Exact => Bound, Bound;
-    Bound, Outside => Bound, Bound;
-    Bound, Inside => Bound, Bound;
-    Bound, Bound => Bound, Bound;
-}
-
-macro_rules! weakens {
-    ($($a:ident => $($k:ident),*;)*) => {$($(
-        impl Weakens<$k> for $a {}
-    )*)*};
-}
-
-weakens! {
-    Exact => Exact, Outside, Inside, Bound;
-    Outside => Outside, Bound;
-    Inside => Inside, Bound;
-    Bound => Bound;
-}
+impl Weakens<Exact> for Exact {}
+impl Weakens<Outside> for Exact {}
+impl Weakens<Inside> for Exact {}
+impl Weakens<Bound> for Exact {}
+impl Weakens<Outside> for Outside {}
+impl Weakens<Bound> for Outside {}
+impl Weakens<Inside> for Inside {}
+impl Weakens<Bound> for Inside {}
+impl Weakens<Bound> for Bound {}
 
 /// A level at least [`Outside`]: what growing needs.
 pub trait AtLeastOutside: Ex {}

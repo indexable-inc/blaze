@@ -668,7 +668,7 @@ pub(crate) fn test_archive_dir() -> Result<ErrorMsg, ErrorMsg> {
     let end = buf.iter().position(|&byte| byte == 0)
         .ok_or_else(|| ErrorMsg::from_str_trunc("unterminated mkdtemp result"))?;
     let path = core::str::from_utf8(&buf[..end])
-        .map_err(|_| ErrorMsg::from_str_trunc("invalid UTF-8 in mkdtemp result"))?;
+        .map_err(|err| ErrorMsg::from_fmt(format_args!("invalid UTF-8 in mkdtemp result: {err}")))?;
     Ok(ErrorMsg::from_str_trunc(path))
 }
 
@@ -766,6 +766,12 @@ pub(crate) fn posix_file_size(path: &str) -> Result<usize, ErrorMsg> {
     // SAFETY: `fd` is a valid open file descriptor exclusively owned by this function.
     let close_rc = unsafe { close(fd) };
     if end < 0 {
+        if close_rc != 0 {
+            return Err(ErrorMsg::from_fmt(format_args!(
+                "lseek failed with errno={seek_err}; close failed with errno={} for '{path}'",
+                last_errno()
+            )));
+        }
         return Err(ErrorMsg::from_fmt(format_args!(
             "lseek('{path}', 0, SEEK_END) failed with errno={seek_err}"
         )));
@@ -775,5 +781,7 @@ pub(crate) fn posix_file_size(path: &str) -> Result<usize, ErrorMsg> {
             "close('{path}') failed with errno={}", last_errno()
         )));
     }
-    usize::try_from(end).map_err(|_| ErrorMsg::from_str_trunc("file size overflows usize"))
+    usize::try_from(end).map_err(|err| {
+        ErrorMsg::from_fmt(format_args!("file size {end} overflows usize: {err} for '{path}'"))
+    })
 }

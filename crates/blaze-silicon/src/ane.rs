@@ -315,20 +315,16 @@ impl IoSurfaceBuf {
         struct SurfaceLock<'a> {
             buf: &'a IoSurfaceBuf,
             options: u32,
-        }
-
-        impl SurfaceLock<'_> {
-            fn unlock(&self) -> i32 {
-                // SAFETY: the borrow keeps the locked surface live, options match the
-                // lock, and the consuming normal path suppresses the unwind cleanup.
-                unsafe { objc::IOSurfaceUnlock(self.buf.surface, self.options, core::ptr::null_mut()) }
-            }
+            unlock_status: &'a mut i32,
         }
 
         impl Drop for SurfaceLock<'_> {
             fn drop(&mut self) {
-                // Only reached on unwind, where there is no caller to report an error to.
-                let _ = self.unlock();
+                // SAFETY: the borrow keeps the surface live. Drop pairs each successful
+                // lock with exactly one unlock using the same options, even on unwind.
+                *self.unlock_status = unsafe {
+                    objc::IOSurfaceUnlock(self.buf.surface, self.options, core::ptr::null_mut())
+                };
             }
         }
 
@@ -339,16 +335,17 @@ impl IoSurfaceBuf {
                 "IOSurfaceLock(options={options}) failed with kern_return_t={rc}"
             ))));
         }
-        let lock = SurfaceLock { buf: self, options };
+        let mut unlock_status = 0;
+        let lock = SurfaceLock { buf: self, options, unlock_status: &mut unlock_status };
         // SAFETY: the surface is locked for the entire callback. Check for nil before access.
         let base = unsafe { objc::IOSurfaceGetBaseAddress(self.surface) };
         if !base.is_null() {
             access(base.cast::<u8>());
         }
-        let rc = core::mem::ManuallyDrop::new(lock).unlock();
-        if rc != 0 {
+        drop(lock);
+        if unlock_status != 0 {
             return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_fmt(format_args!(
-                "IOSurfaceUnlock(options={options}) failed with kern_return_t={rc}"
+                "IOSurfaceUnlock(options={options}) failed with kern_return_t={unlock_status}"
             ))));
         }
         if base.is_null() {
@@ -461,8 +458,10 @@ pub const ANE_WEIGHT_BLOB_HEADER_BYTES: usize = 128;
 /// Builds the 128-byte CoreML `BLOBFILE` header for a single contiguous IEEE-754 FP16 weight
 /// payload of `data_bytes` bytes (offset `64` in MIL `BLOBFILE(..., offset=uint64(64))`).
 pub fn build_fp16_weight_blob_header(data_bytes: usize) -> Result<[u8; ANE_WEIGHT_BLOB_HEADER_BYTES], SiliconError> {
-    let data_bytes = u32::try_from(data_bytes).map_err(|_| {
-        SiliconError::InvalidArgument(ErrorMsg::from_str_trunc("ANE weight payload exceeds u32"))
+    let data_bytes = u32::try_from(data_bytes).map_err(|err| {
+        SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
+            "ANE weight payload exceeds u32 ({data_bytes} bytes): {err}"
+        )))
     })?;
     if data_bytes == 0 || data_bytes % 2 != 0 {
         return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
@@ -493,7 +492,10 @@ fn write_all_posix_file(path: &PathBuf1024, bytes: &[u8], label: &str) -> Result
     }
 
     let mut rem = bytes;
-    while !rem.is_empty() {
+    let write_error = loop {
+        if rem.is_empty() {
+            break None;
+        }
         // SAFETY: `fd` is an open writable descriptor and `rem.as_ptr()` is valid for `rem.len()` bytes.
         let n = unsafe { objc::write(fd, rem.as_ptr().cast::<c_void>(), rem.len()) };
         if n < 0 {
@@ -501,34 +503,38 @@ fn write_all_posix_file(path: &PathBuf1024, bytes: &[u8], label: &str) -> Result
             if err == EINTR {
                 continue;
             }
-            // SAFETY: `fd` is open and must be closed before returning error.
-            let _ = unsafe { objc::close(fd) };
-            return Err(SiliconError::AneIoFailed(ErrorMsg::from_fmt(format_args!(
+            break Some(ErrorMsg::from_fmt(format_args!(
                 "write({label}) failed (errno={err})"
-            ))));
+            )));
         }
         let Some(tail) = usize::try_from(n)
             .map_or(None, |len| rem.get(len..))
             .filter(|tail| tail.len() < rem.len())
         else {
-            // SAFETY: `fd` is open and must be closed before returning error.
-            let _ = unsafe { objc::close(fd) };
-            return Err(SiliconError::AneIoFailed(ErrorMsg::from_fmt(format_args!(
+            break Some(ErrorMsg::from_fmt(format_args!(
                 "write({label}) returned invalid count {n}"
-            ))));
+            )));
         };
         rem = tail;
-    }
+    };
 
     // SAFETY: `fd` is open and no longer referenced after `close`.
     let close_rc = unsafe { objc::close(fd) };
     if close_rc < 0 {
         let err = last_errno();
+        if let Some(cause) = write_error {
+            return Err(SiliconError::AneIoFailed(ErrorMsg::from_fmt(format_args!(
+                "{cause}; close({label}) failed (errno={err})"
+            ))));
+        }
         return Err(SiliconError::AneIoFailed(ErrorMsg::from_fmt(format_args!(
             "close({label}) failed (errno={err})"
         ))));
     }
-    Ok(())
+    match write_error {
+        Some(cause) => Err(SiliconError::AneIoFailed(cause)),
+        None => Ok(()),
+    }
 }
 
 #[cfg(target_os = "macos")]

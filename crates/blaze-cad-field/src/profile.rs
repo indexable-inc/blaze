@@ -214,7 +214,9 @@ pub(crate) fn reduce(
             if points.len() < 3 {
                 return Err(bad("points", Value::Count(crate::wide(points.len())), "at least 3"));
             }
-            let count = u32::try_from(points.len()).map_err(|_| too_many(crate::wide(points.len())))?;
+            let Ok(count) = u32::try_from(points.len()) else {
+                return Err(too_many(crate::wide(points.len())));
+            };
             if count > most_points {
                 return Err(too_many(u64::from(count)));
             }
@@ -234,7 +236,9 @@ pub(crate) fn reduce(
             if segments.is_empty() {
                 return Err(bad("segments", Value::Count(0), "at least 1"));
             }
-            let count = u32::try_from(segments.len()).map_err(|_| too_many(crate::wide(segments.len())))?;
+            let Ok(count) = u32::try_from(segments.len()) else {
+                return Err(too_many(crate::wide(segments.len())));
+            };
             if count > most_points {
                 return Err(too_many(u64::from(count)));
             }
@@ -338,7 +342,9 @@ pub(crate) fn reduce(
             if segments.is_empty() {
                 return Err(bad("segments", Value::Count(0), "at least 1"));
             }
-            let count = u32::try_from(segments.len()).map_err(|_| too_many(crate::wide(segments.len())))?;
+            let Ok(count) = u32::try_from(segments.len()) else {
+                return Err(too_many(crate::wide(segments.len())));
+            };
             if steps == 0 || count > most_points / steps {
                 return Err(bad("steps", Value::Count(u64::from(steps)), "1 or more, segments times steps within Limits::most_profile_points"));
             }

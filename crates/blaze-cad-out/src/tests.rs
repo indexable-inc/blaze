@@ -1174,10 +1174,8 @@ fn triangles_of(g: &Parsed, mesh: &J) -> StdVec<(Option<u32>, [u32; 3])> {
     out
 }
 
-macro_rules! glb_opts {
-    ($encoding:expr, $up:expr) => {
-        GlbOpts { encoding: $encoding, up: $up, limits: Limits::SHIPPED, alloc: heap(), scratch: heap() }
-    };
+fn glb_opts(encoding: Encoding, up: Up) -> GlbOpts<'static, 'static> {
+    GlbOpts { encoding, up, limits: Limits::SHIPPED, alloc: heap(), scratch: heap() }
 }
 
 fn glb_case(tape: &Tape, plant: GlbPlant) -> Result<(), Broken<OutBroken>> {
@@ -1190,9 +1188,9 @@ fn glb_case(tape: &Tape, plant: GlbPlant) -> Result<(), Broken<OutBroken>> {
         .unwrap_or(&Encoding::Float);
     let up = if tape.coin("z up") { Up::Z } else { Up::Y };
     drawn.with_scene(|scene| {
-        let first = glb_planted(scene, glb_opts!(encoding, up), plant).map_err(harness)?;
+        let first = glb_planted(scene, glb_opts(encoding, up), plant).map_err(harness)?;
         let parsed = parse(&first).map_err(|why| Broken::Oracle(OutBroken::Invalid { why }))?;
-        let second = glb_planted(scene, glb_opts!(encoding, up), plant).map_err(harness)?;
+        let second = glb_planted(scene, glb_opts(encoding, up), plant).map_err(harness)?;
         if first[..] != second[..] {
             return Err(Broken::Oracle(OutBroken::NotDeterministic { what: "two exports of one scene" }));
         }
@@ -1292,7 +1290,7 @@ fn golden_case(plant: GlbPlant) -> Result<(), Broken<OutBroken>> {
         ..
     }];
     let scene = Scene { parts: &parts, materials: &materials, .. };
-    let got = glb_planted(&scene, glb_opts!(Encoding::Float, Up::Y), plant).map_err(harness)?;
+    let got = glb_planted(&scene, glb_opts(Encoding::Float, Up::Y), plant).map_err(harness)?;
     parse(&got).map_err(|why| Broken::Oracle(OutBroken::Invalid { why }))?;
     let want = golden_bytes();
     if let Some(i) = (0..got.len().max(want.len())).find(|&i| got.get(i) != want.get(i)) {
@@ -2747,8 +2745,8 @@ fn glb_textured_writes_uvs_tangents_embedded_pngs_and_round_trips_through_read_g
         Encoding::Quantized { normals: NormalBits::Eight },
     ] {
         for up in [Up::Z, Up::Y] {
-            let first = glb_textured(&scene, &tex_pack, glb_opts!(encoding, up)).expect("glb_textured");
-            let second = glb_textured(&scene, &tex_pack, glb_opts!(encoding, up)).expect("glb_textured deterministic");
+            let first = glb_textured(&scene, &tex_pack, glb_opts(encoding, up)).expect("glb_textured");
+            let second = glb_textured(&scene, &tex_pack, glb_opts(encoding, up)).expect("glb_textured deterministic");
             assert_eq!(&first[..], &second[..], "textured GLB must be byte-deterministic");
 
             // Validate against independent glTF 2.0 parser.
@@ -2844,11 +2842,11 @@ fn glb_textured_writes_uvs_tangents_embedded_pngs_and_round_trips_through_read_g
     let bad_img: [&[u8]; 1] = [b"not a png"];
     let bad_pack = TexturePack { png_images: &bad_img, material_textures: &[] };
     assert_eq!(
-        glb_textured(&scene, &bad_pack, glb_opts!(Encoding::Float, Up::Y)),
+        glb_textured(&scene, &bad_pack, glb_opts(Encoding::Float, Up::Y)),
         Err(GlbError::InvalidPngImage { image: 0 }),
     );
     let export = |material_textures: &[MaterialTextures]| {
-        glb_textured(&scene, &TexturePack { png_images: &png_slices, material_textures }, glb_opts!(Encoding::Float, Up::Y))
+        glb_textured(&scene, &TexturePack { png_images: &png_slices, material_textures }, glb_opts(Encoding::Float, Up::Y))
     };
     assert_eq!(
         export(&[MaterialTextures { base_colour: Some(9), ..MaterialTextures::NONE }]),
@@ -2905,8 +2903,8 @@ fn glb_emits_uvs_tangents_colors_textures_pbr_extensions_and_sockets() {
         ..
     }];
     let scene = Scene { parts: &parts, materials: &materials, images: &images };
-    let a = glb(&scene, glb_opts!(Encoding::Float, Up::Z)).expect("textured glb");
-    let b = glb(&scene, glb_opts!(Encoding::Float, Up::Z)).expect("deterministic glb");
+    let a = glb(&scene, glb_opts(Encoding::Float, Up::Z)).expect("textured glb");
+    let b = glb(&scene, glb_opts(Encoding::Float, Up::Z)).expect("deterministic glb");
     assert_eq!(&*a, &*b, "textured GLB must be byte-for-byte deterministic");
 
     let parsed = parse(&a).expect("valid glTF 2.0");
@@ -2938,7 +2936,7 @@ fn glb_emits_uvs_tangents_colors_textures_pbr_extensions_and_sockets() {
         ..
     }];
     let bad_scene = Scene { parts: &parts, materials: &bad_mat, images: &images };
-    assert_eq!(glb(&bad_scene, glb_opts!(Encoding::Float, Up::Z)), Err(GlbError::UnknownImage { material: 0, image: ImageId(99) }));
+    assert_eq!(glb(&bad_scene, glb_opts(Encoding::Float, Up::Z)), Err(GlbError::UnknownImage { material: 0, image: ImageId(99) }));
 }
 
 #[test]

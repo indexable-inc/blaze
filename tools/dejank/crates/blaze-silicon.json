@@ -128,6 +128,23 @@
         "crates/blaze-silicon/src/metal.rs",
         "crates/blaze-silicon/src/objc.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H364",
+      "severity": "P1",
+      "summary": "Replace Pod and Metal slice guard macros with explicit implementations and preserve driver error details.",
+      "mechanism": "Use checked narrowing and lossless widening for frame and probe values. Propagate warmup dispatch errors directly, retain Metal borrow and capacity failures, check lease rollback and IOSurface unlock status, and report file close errors alongside the original failure.",
+      "files": [
+        "crates/blaze-silicon/src/abi.rs",
+        "crates/blaze-silicon/src/ane.rs",
+        "crates/blaze-silicon/src/gpu_backend.rs",
+        "crates/blaze-silicon/src/graph.rs",
+        "crates/blaze-silicon/src/metal.rs",
+        "crates/blaze-silicon/src/objc.rs",
+        "crates/blaze-silicon/src/probe_live.rs",
+        "crates/blaze-silicon/src/rt.rs"
+      ]
     }
   ],
   "open": [],
@@ -146,6 +163,7 @@
     "H255 source audit — 0 release_unified_slice callers remain in blaze-silicon and 0 borrow_unified_bytes callers remain, including mutable variants. Verification was static only. No compilation or tests ran.",
     "H279 (P2) Kept native C string literals. Replaced is_aligned with address remainders against the alignment of Self in abi.rs and T at both metal.rs sites. In objc.rs, test_archive_dir finds the first NUL and validates UTF-8. Two pre-existing CStr::from_bytes_with_nul calls remain in the macOS ane.rs test to supply checked paths to staging_dir. In rt.rs, a four-byte suffix pattern replaces last_chunk. In gpu_backend.rs, MetalGpuBackend::perform marks Out linear and deliver consuming to match Handler. Static review only. No builds or tests ran.",
     "H326 Check GPU descriptor alignment, readback slots and numeric conversions. Static review of all six production safety rules only. No compilation or tests ran.",
-    "H345 found no remaining production casts targeted by blaze_edition_as_cast or stored-allocator vectors. Static verification only. No compilation or tests ran."
+    "H345 found no remaining production casts targeted by blaze_edition_as_cast or stored-allocator vectors. Static verification only. No compilation or tests ran.",
+    "H364 found no macro_rules! definitions or allow attributes in src and no production as casts, wildcard map_err closures or let _ bindings. Static review only. No builds or tests ran."
   ]
 }

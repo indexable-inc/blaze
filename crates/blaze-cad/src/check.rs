@@ -827,7 +827,7 @@ fn walk_surface<'s, W>(
     let floor = leaf / f64::from(1u32 << SPLIT_LEVELS);
     let mut frames: VecGuard<'_, TapeFrame<'_>> = VecGuard::new(scratch);
     let mut stack: VecGuard<'_, (Aabb3, bool)> = VecGuard::new(scratch);
-    stack.try_push((root, false)).map_err(|_| ModelError::Alloc { what: "a check's box stack" })?;
+    stack.try_push((root, false)).map_err(crate::push_failure("a check's box stack"))?;
     let mut samples: u64 = 0;
     let mut open: u64 = 0;
     let mut near: Option<Vec3> = None;
@@ -876,13 +876,13 @@ fn walk_surface<'s, W>(
                 if let Some(tape) = sub {
                     frames
                         .try_push(TapeFrame { tape, region: c, stack_base: stack.len() })
-                        .map_err(|_| ModelError::Alloc { what: "a check's tape stack" })?;
+                        .map_err(crate::push_failure("a check's tape stack"))?;
                 }
                 let child_tape = active_tape(s_tape, &frames);
                 let kids = split(&c)?;
-                let n = u64::try_from(kids.len()).map_err(|_| ModelError::Argument {
+                let n = u64::try_from(kids.len()).map_err(crate::out_of_range(ModelError::Argument {
                     function: "walk_surface", arg: "kids", accepted: "a representable batch size",
-                })?;
+                }))?;
                 if most_boxes - boxes >= n {
                     batch_eval_centers(child_tape, kids.as_slice(), &mut vals, sc)?;
                     points = points.saturating_add(n);
@@ -894,12 +894,12 @@ fn walk_surface<'s, W>(
                                 samples += 1;
                             }
                         } else {
-                            stack.try_push((k, true)).map_err(|_| ModelError::Alloc { what: "a check's box stack" })?;
+                            stack.try_push((k, true)).map_err(crate::push_failure("a check's box stack"))?;
                         }
                     }
                 } else {
                     for k in kids.as_slice() {
-                        stack.try_push((*k, false)).map_err(|_| ModelError::Alloc { what: "a check's box stack" })?;
+                        stack.try_push((*k, false)).map_err(crate::push_failure("a check's box stack"))?;
                     }
                 }
                 continue;
@@ -919,7 +919,7 @@ fn walk_surface<'s, W>(
             }
             CellResult::Refine if side > floor => {
                 for k in split(&c)?.as_slice() {
-                    stack.try_push((*k, false)).map_err(|_| ModelError::Alloc { what: "a check's box stack" })?;
+                    stack.try_push((*k, false)).map_err(crate::push_failure("a check's box stack"))?;
                 }
             }
             CellResult::Refine | CellResult::Open => {
@@ -1074,7 +1074,7 @@ pub(crate) fn spatial_index<'a>(boxes: impl Iterator<Item = Aabb3>, alloc: Alloc
             return Err(ModelError::Inspect(InspectError::Unbounded { what: "spatial index bounds" }));
         }
         nodes.try_push(PartNode { index, bounds, subtree: bounds })
-            .map_err(|_| ModelError::Alloc { what: "spatial index" })?;
+            .map_err(crate::push_failure("spatial index"))?;
     }
     build(&mut nodes);
     Ok(nodes)
@@ -1127,12 +1127,12 @@ pub fn no_interference_assembly<P: Planted<CadPlant>>(
     }
     let s = o.scratch;
     let n = parts.len();
-    u32::try_from(n).map_err(|_| ModelError::TooManyParts { most: u32::MAX })?;
+    crate::part_number(n)?;
     let mut tapes: VecGuard<'_, Tape<'_>> = VecGuard::new(s);
 
     for part in parts {
         let t = placed_tape(g, part, Detail::Shape, s)?;
-        tapes.try_push(t).map_err(|_| ModelError::Alloc { what: "assembly interference tapes" })?;
+        tapes.try_push(t).map_err(crate::push_failure("assembly interference tapes"))?;
     }
 
     // A finding names the first offending pair by input index and name.
@@ -1160,23 +1160,22 @@ pub fn no_interference_assembly<P: Planted<CadPlant>>(
 
     let tree = spatial_index(tapes.iter().map(|t| t.aabb()), s)?;
     let mut candidates = VecGuard::new(s);
-    let part_id = |i: usize| u32::try_from(i).map_err(|_| ModelError::TooManyParts { most: u32::MAX });
     for (i, (part, tape)) in parts.iter().zip(tapes.iter()).enumerate() {
         candidates.clear();
         let mut radius = c;
         let bounds = tape.aabb();
         visit_parts(&tree, &bounds, &mut radius, &mut |j, _| {
             if j > i {
-                let other = tapes.get(j).ok_or(ModelError::NoPart { id: part_id(j)? })?;
+                let other = tapes.get(j).ok_or(ModelError::NoPart { id: crate::part_number(j)? })?;
                 if bounds.gap(&other.aabb()) < c {
-                    candidates.try_push(j).map_err(|_| ModelError::Alloc { what: "interference candidates" })?;
+                    candidates.try_push(j).map_err(crate::push_failure("interference candidates"))?;
                 }
             }
             Ok(())
         })?;
         candidates.as_mut_slice().sort_unstable();
         for &j in candidates.as_slice() {
-            let id = part_id(j)?;
+            let id = crate::part_number(j)?;
             let other = tapes.get(j).ok_or(ModelError::NoPart { id })?;
             let checked = no_interference(tape, other, o)?;
             total_boxes = total_boxes.saturating_add(checked.boxes);
@@ -1184,7 +1183,7 @@ pub fn no_interference_assembly<P: Planted<CadPlant>>(
                 Verdict::Pass => {}
                 Verdict::Found(f) => {
                     let found = AssemblyInterference {
-                        pair: [part_id(i)?, id],
+                        pair: [crate::part_number(i)?, id],
                         names: [part.name, parts.get(j).ok_or(ModelError::NoPart { id })?.name],
                         gap: f.gap,
                         clearance: o.clearance,
@@ -1308,7 +1307,7 @@ pub fn fits_within_planted<P: Planted<CadPlant>>(
         if let Some(tape) = sub {
             frames
                 .try_push(TapeFrame { tape, region: c, stack_base: stack.len() })
-                .map_err(|_| ModelError::Alloc { what: "a check's tape stack" })?;
+                .map_err(crate::push_failure("a check's tape stack"))?;
         }
         for k in split(&c)?.as_slice() {
             push(&mut stack, *k)?;
@@ -1352,7 +1351,7 @@ const INVALID_HEAP: ModelError = ModelError::Argument {
 
 fn min_heap_push(h: &mut VecGuard<'_, MinNode>, node: MinNode) -> Result<(), ModelError> {
     let mut i = h.len();
-    h.try_push(node).map_err(|_| ModelError::Alloc { what: "a check's extent heap" })?;
+    h.try_push(node).map_err(crate::push_failure("a check's extent heap"))?;
     while i > 0 {
         let p = (i - 1) / 2;
         let parent = *h.get(p).ok_or(INVALID_HEAP)?;
@@ -1791,7 +1790,7 @@ pub fn draft_angle_check_planted<K: Ex, P: Planted<CadPlant>>(
 // ---- common helpers ----------------------------------------------------------------------
 
 fn push(stack: &mut VecGuard<'_, Aabb3>, b: Aabb3) -> Result<(), ModelError> {
-    stack.try_push(b).map_err(|_| ModelError::Alloc { what: "a check's box stack" })
+    stack.try_push(b).map_err(crate::push_failure("a check's box stack"))
 }
 
 /// The cell cut at the middle of each axis at least half as long as its longest (so cells stay
@@ -1827,7 +1826,7 @@ fn split(b: &Aabb3) -> Result<FixedVec<Aabb3, 8>, ModelError> {
         if cut_z {
             if z { lo.z = mid.z } else { hi.z = mid.z }
         }
-        out.push(Aabb3::new(lo, hi)).map_err(|_| ModelError::Argument {
+        out.push(Aabb3::new(lo, hi)).map_err(|blaze_own::Full { .. }| ModelError::Argument {
             function: "split", arg: "bounds", accepted: "at most eight children",
         })?;
     }

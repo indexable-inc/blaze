@@ -144,7 +144,7 @@ pub fn subdivide_cloth_loop<'a>(
     }
     // Copy original vertices first (even vertices will be updated on welded roots & synced).
     for i in 0..n_verts {
-        let r = mesh.weld_of(u32::try_from(i).map_err(|_| ClothError::Invalid("Loop vertex index"))?);
+        let r = mesh.weld_of(crate::checked_int::<u32, _>(i, ClothError::Invalid("Loop vertex index"))?);
         let uv = at(&mesh.uvs, i)?;
         let rp = mesh.rest_pos_m.get(i).copied().unwrap_or(uv);
         out.append_vertex(
@@ -225,7 +225,7 @@ pub fn subdivide_cloth_loop<'a>(
             if out.positions.len() >= crate::MAX_ELEMENTS {
                 return Err(ClothError::Invalid("Loop midpoint vertex count"));
             }
-            let mid_vert = u32::try_from(out.positions.len()).map_err(|_| ClothError::Invalid("Loop midpoint index"))?;
+            let mid_vert = crate::checked_int::<u32, _>(out.positions.len(), ClothError::Invalid("Loop midpoint index"))?;
             if canon_mid_vert == u32::MAX {
                 canon_mid_vert = mid_vert;
             }
@@ -264,8 +264,9 @@ pub fn subdivide_cloth_loop<'a>(
     let find_mid = |u: u32, v: u32| -> Result<u32, ClothError> {
         let (lo, hi) = if u < v { (u, v) } else { (v, u) };
         let key = (lo, hi);
-        let pos = edge_table.binary_search_by(|e| (e.lo, e.hi).cmp(&key))
-            .map_err(|_| ClothError::Invalid("missing Loop edge midpoint"))?;
+        let Ok(pos) = edge_table.binary_search_by(|e| (e.lo, e.hi).cmp(&key)) else {
+            return Err(ClothError::Invalid("missing Loop edge midpoint"));
+        };
         Ok(at(&edge_table, pos)?.mid_vert)
     };
 

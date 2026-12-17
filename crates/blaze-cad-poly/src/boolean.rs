@@ -445,7 +445,8 @@ fn split_convex_polygon_by_plane(
     for side in [&mut *neg_out, &mut *pos_out] {
         if let [first, .., last] = side.as_slice() {
             if dist_sq(*first, *last) <= 1e-18 {
-                let _ = side.pop();
+                let unique_len = side.len() - 1;
+                side.truncate(unique_len);
             }
         }
     }

@@ -78,6 +78,7 @@
     "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests.",
     "H279 Reviewed blaze-own vector, allocator and linear ownership APIs. No source changes. Static review only. No builds or tests ran.",
     "H326 Check active-tab access, cycling and split-coordinate conversions. Static review of all six production safety rules only. No compilation or tests ran.",
-    "H345 No legacy vectors or production casts targeted by blaze_edition_as_cast remain. Static verification only. No compilation or tests ran."
+    "H345 No legacy vectors or production casts targeted by blaze_edition_as_cast remain. Static verification only. No compilation or tests ran.",
+    "H364 static review only. No builds or tests ran. No macro_rules, allow attributes, production wildcard map_err, ignored Results or production casts found. No source changes required."
   ]
 }

@@ -706,7 +706,7 @@ impl BytePut<Vec<u8, Alloc<'_>>> {
         if self.failed.is_some() {
             return;
         }
-        let _ = self.float(round(v * 100.0) / 100.0);
+        self.float(round(v * 100.0) / 100.0);
     }
 }
 
@@ -718,9 +718,11 @@ pub fn export_pattern_svg<'a>(patterns: &PatternSet<'_>, alloc: Alloc<'a>) -> Re
     let cell_w = 620.0f64; // mm
     let cell_h = 1120.0f64; // mm
     let margin = 45.0f64; // mm
-    let count = u32::try_from(patterns.panels.len()).map_err(|_| AllocFailure::CapacityOverflow {
-        what: "SVG panels", len: 0, additional: patterns.panels.len(),
-    })?;
+    let Ok(count) = u32::try_from(patterns.panels.len()) else {
+        return Err(AllocFailure::CapacityOverflow {
+            what: "SVG panels", len: 0, additional: patterns.panels.len(),
+        });
+    };
     let rows = count / cols + u32::from(count % cols != 0);
     let width = f64::from(cols) * cell_w + 2.0 * margin;
     let height = f64::from(rows.max(1)) * cell_h + 2.0 * margin;
@@ -805,11 +807,11 @@ pub fn export_pattern_svg<'a>(patterns: &PatternSet<'_>, alloc: Alloc<'a>) -> Re
             emit_pt(p, &mut first, &mut out);
         }
         out.push_str("Z\" fill=\"rgb(");
-        let _ = out.int(r);
+        out.int(r);
         out.push_str(",");
-        let _ = out.int(g);
+        out.int(g);
         out.push_str(",");
-        let _ = out.int(b);
+        out.int(b);
         out.push_str(")\" fill-opacity=\"0.22\" stroke=\"#1f242d\" stroke-width=\"1.8\"/>\n");
 
         // Grainline vertical arrow at panel centre.

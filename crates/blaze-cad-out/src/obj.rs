@@ -40,7 +40,15 @@ pub enum ObjUnit {
 }
 
 impl ObjUnit {
-    metre_scale!(scale_from_metres);
+    /// Multiplier converting metres to this unit.
+    #[inline]
+    pub const fn scale_from_metres(self) -> f64 {
+        match self {
+            Self::Millimeter => MM_PER_M,
+            Self::Meter => 1.0,
+            Self::Inch => MM_PER_M / MM_PER_INCH,
+        }
+    }
 
     #[inline]
     pub const fn scale_to_metres(self) -> f64 {
@@ -95,7 +103,11 @@ pub enum ObjError {
     Alloc(AllocFailure),
 }
 
-alloc_error!(ObjError);
+impl From<AllocFailure> for ObjError {
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
 
 /// Export a single [`Verified`] mesh as deterministic Wavefront OBJ.
 pub fn obj_verified<'a>(mesh: &Verified<'_>, opts: ObjOpts<'a, '_>) -> Result<Vec<u8, Alloc<'a>>, ObjError> {
@@ -291,7 +303,6 @@ pub enum ObjReadError {
     TooLarge { bytes: u64, most: u64 },
     TooManyVertices { vertices: u32, most: u32 },
     TooManyTriangles { triangles: u32, most: u32 },
-    InvalidUtf8,
     Empty,
     Syntax { line: u32, expected: &'static str },
     BadFloat { line: u32 },
@@ -302,9 +313,14 @@ pub enum ObjReadError {
     DegenerateFace { line: u32, corners: usize },
     Weld(WeldError),
     Alloc(AllocFailure),
+    Utf8(core::str::Utf8Error),
 }
 
-alloc_error!(ObjReadError);
+impl From<AllocFailure> for ObjReadError {
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
 
 /// Strictly parse a Wavefront OBJ byte buffer into [`LoadedObj`] (coordinates scaled into metres).
 pub fn read_obj<'a>(bytes: &[u8], opts: ObjReadOpts<'a, '_>) -> Result<LoadedObj<'a>, ObjReadError> {
@@ -312,7 +328,7 @@ pub fn read_obj<'a>(bytes: &[u8], opts: ObjReadOpts<'a, '_>) -> Result<LoadedObj
     if byte_len > opts.max_bytes {
         return Err(ObjReadError::TooLarge { bytes: byte_len, most: opts.max_bytes });
     }
-    let text = core::str::from_utf8(bytes).map_err(|_| ObjReadError::InvalidUtf8)?;
+    let text = core::str::from_utf8(bytes).map_err(ObjReadError::Utf8)?;
     let to_m = opts.unit.scale_to_metres();
 
     let mut positions: Vec<P3, Alloc<'a>> = Vec::new_in(opts.alloc);
@@ -479,10 +495,10 @@ pub fn read_obj<'a>(bytes: &[u8], opts: ObjReadOpts<'a, '_>) -> Result<LoadedObj
         return Err(ObjReadError::Empty);
     }
 
-    let part_count = u32::try_from(group_names.len()).map_err(|_| ObjReadError::Syntax {
+    let part_count: u32 = crate::checked_int(group_names.len(), ObjReadError::Syntax {
         line: u32::MAX, expected: "part count in u32",
     })?;
-    let role_count = u32::try_from(mat_names.len()).map_err(|_| ObjReadError::Syntax {
+    let role_count: u32 = crate::checked_int(mat_names.len(), ObjReadError::Syntax {
         line: u32::MAX, expected: "material count in u32",
     })?;
 
@@ -560,14 +576,16 @@ fn parse_face_corner(
 
 fn resolve_obj_index<T: Copy>(tok: &str, values: &[T], line: u32) -> Result<T, ObjReadError> {
     let len = values.len();
-    let raw = tok.parse::<i64>().map_err(|_| ObjReadError::Syntax { line, expected: "integer index" })?;
+    let Ok(raw) = tok.parse::<i64>() else {
+        return Err(ObjReadError::Syntax { line, expected: "integer index" });
+    };
     if raw == 0 {
         return Err(ObjReadError::ZeroIndex { line });
     }
     let resolved: i64 = if raw > 0 {
         raw - 1
     } else {
-        let len_i64 = i64::try_from(len).map_err(|_| ObjReadError::IndexOutOfRange { line, index: raw, len })?;
+        let len_i64: i64 = crate::checked_int(len, ObjReadError::IndexOutOfRange { line, index: raw, len })?;
         len_i64.checked_add(raw).ok_or(ObjReadError::IndexOutOfRange { line, index: raw, len })?
     };
     let Ok(u) = usize::try_from(resolved) else {
@@ -612,7 +630,9 @@ fn parse_finite_f64(tok: &str, line: u32) -> Result<f64, ObjReadError> {
     {
         return Err(ObjReadError::BadFloat { line });
     }
-    let v = tok.parse::<f64>().map_err(|_| ObjReadError::BadFloat { line })?;
+    let Ok(v) = tok.parse::<f64>() else {
+        return Err(ObjReadError::BadFloat { line });
+    };
     if !v.is_finite() {
         return Err(ObjReadError::NonFinite { line });
     }

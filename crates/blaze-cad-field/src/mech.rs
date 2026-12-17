@@ -239,7 +239,9 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             ));
         }
 
-        let cap = usize::try_from(est_total).map_err(|_| bad("teeth", Value::Count(est_total), "addressable gear polygon"))?;
+        let Ok(cap) = usize::try_from(est_total) else {
+            return Err(bad("teeth", Value::Count(est_total), "addressable gear polygon"));
+        };
         let mut pts = with alloc = self.alloc() { crate::work_vec::<Point2>(cap) };
         let samples = o.samples_per_flank;
         let samples_f = f64::from(samples);
@@ -378,7 +380,9 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         let n = o.angular_samples;
         let n_f = f64::from(n);
         let starts_f = f64::from(o.starts);
-        let cap = usize::try_from(n).map_err(|_| bad("angular_samples", Value::Count(u64::from(n)), "addressable sample count"))?;
+        let Ok(cap) = usize::try_from(n) else {
+            return Err(bad("angular_samples", Value::Count(u64::from(n)), "addressable sample count"));
+        };
         let lead_m = o.pitch.as_m() * starts_f;
         let rate = (2.0 * PI) / lead_m;
         if rate >= Angle::<blaze_units::Plain>::microarcsec(i64::MAX).as_radians() {
@@ -465,7 +469,9 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
     ) -> Result<Solid<Inside>, CadError> {
         let kind = NodeKind::ProfileWithHoles;
         positive(kind, o.name, "height", o.height)?;
-        let hole_count = u64::try_from(p.holes.len()).map_err(|_| CadError::argument(kind, o.name, "holes", Value::Count(u64::MAX), "addressable hole count"))?;
+        let Ok(hole_count) = u64::try_from(p.holes.len()) else {
+            return Err(CadError::argument(kind, o.name, "holes", Value::Count(u64::MAX), "addressable hole count"));
+        };
         if hole_count > u64::from(self.limits().most_copies) {
             return Err(CadError::argument(kind, o.name, "holes", Value::Count(hole_count), "at most Limits::most_copies hole loops"));
         }

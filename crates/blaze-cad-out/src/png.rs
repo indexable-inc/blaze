@@ -123,7 +123,11 @@ pub enum PngError {
     BadFilter { row: u32, filter: u8 },
 }
 
-alloc_error!(PngError);
+impl From<AllocFailure> for PngError {
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
 
 pub fn png<'a>(image: Image<'_>, opts: PngOpts<'a, '_>) -> Result<Vec<u8, Alloc<'a>>, PngError> {
     png_planted(image, opts, NoPlant)
@@ -171,7 +175,7 @@ impl<P: Planted<PngPlant>> Chunks<'_, '_, P> {
     /// A chunk: length, type, data, CRC of type and data.
     fn put(&mut self, kind: &[u8; 4], data: &[u8]) -> Result<(), PngError> {
         // At most `MOST_IDAT` bytes (13 for IHDR): below `2^31`.
-        let len = u32::try_from(data.len()).map_err(|_| PngError::Length {
+        let len: u32 = crate::checked_int(data.len(), PngError::Length {
             want: MOST_IDAT.widen_to::<u64>(),
             got: data.len(),
         })?;
@@ -267,8 +271,10 @@ pub fn png_planted<'a>(
 
 fn chunk_word(bytes: &[u8], at: usize) -> Result<[u8; 4], PngError> {
     let truncated = PngError::Truncated { at };
-    let end = at.checked_add(4).ok_or(truncated)?;
-    bytes.get(at..end).ok_or(truncated)?.try_into().map_err(|_| truncated)
+    let slice = at.checked_add(4).and_then(|end| bytes.get(at..end)).ok_or(truncated)?;
+    let mut word = [0u8; 4];
+    word.copy_from_slice(slice);
+    Ok(word)
 }
 
 // Floor of the average without overflowing a byte.

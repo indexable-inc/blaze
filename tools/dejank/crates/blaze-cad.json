@@ -132,6 +132,27 @@
         "crates/blaze-cad/src/region.rs",
         "crates/blaze-cad/src/surface.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H364",
+      "severity": "P2",
+      "summary": "Preserve allocation causes and replace two local test macros.",
+      "mechanism": "ModelError::Allocation carries both the operation and the original allocation failure. Check conversion bounds and UTF-8 names explicitly. Use plain Rust for property and lint tests.",
+      "files": [
+        "crates/blaze-cad/src/asset.rs",
+        "crates/blaze-cad/src/camera_fidelity.rs",
+        "crates/blaze-cad/src/check.rs",
+        "crates/blaze-cad/src/export.rs",
+        "crates/blaze-cad/src/fidelity.rs",
+        "crates/blaze-cad/src/lib.rs",
+        "crates/blaze-cad/src/lint.rs",
+        "crates/blaze-cad/src/place.rs",
+        "crates/blaze-cad/src/region.rs",
+        "crates/blaze-cad/src/surface.rs",
+        "crates/blaze-cad/src/tests.rs",
+        "crates/blaze-cad/src/tx.rs"
+      ]
     }
   ],
   "open": [
@@ -184,6 +205,7 @@
     "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests.",
     "H279 Removed the redundant trailing .. from the mesh decimation test's PartOpts in tests.rs. In check.rs, spatial_index sorts nodes by center and index with sort_unstable_by, stores subtree bounds at the median and recurses on the slices excluding it. Static review only. No builds or tests ran.",
     "H326 Checked part, checkpoint, mesh, grid and texture access. Bounded contact and sweep work, replaced numeric casts, and made infallible length and mass conversions saturate on overflow. Six-rule static audit only. No builds or tests ran.",
-    "H345 Guarded scratch vectors and found no production casts targeted by blaze_edition_as_cast. Static verification only. No compilation or tests ran."
+    "H345 Guarded scratch vectors and found no production casts targeted by blaze_edition_as_cast. Static verification only. No compilation or tests ran.",
+    "H364 reviewed allocation failures, conversions and test macro replacements. Static review only. No builds or tests ran."
   ]
 }

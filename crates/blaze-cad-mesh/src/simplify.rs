@@ -1706,6 +1706,92 @@ fn cut_line<const SNAP: bool, const NEG: bool>(
     Ok(CutResult::Clipped { len, on_line })
 }
 
+#[derive(Clone, Copy)]
+enum ClipSource {
+    Projected,
+    StackA(usize),
+    StackB(usize),
+    HeapA,
+    HeapB,
+    Empty,
+}
+
+/// Each cut writes to the opposite buffer. A short polygon can grow past
+/// eleven corners, in which case the next cut spills it to scratch once.
+struct Clip<'a, 's> {
+    projected: &'a [Vtx],
+    stack_a: &'a mut [Vtx; 24],
+    stack_b: &'a mut [Vtx; 24],
+    stack_vals: &'a mut [f64; 24],
+    poly_a: &'a mut V<'s, Vtx>,
+    poly_b: &'a mut V<'s, Vtx>,
+    vals: &'a mut V<'s, f64>,
+    source: ClipSource,
+    flat: bool,
+}
+
+fn stack_polygon(stack: &[Vtx; 24], len: usize) -> Result<&[Vtx], AllocFailure> {
+    stack.get(..len).ok_or_else(|| range_error(stack.len(), len))
+}
+
+impl Clip<'_, '_> {
+    #[inline(always)]
+    fn cut<const SNAP: bool, const NEG: bool>(&mut self, line: Line, tau: f64) -> Result<(), AllocFailure> {
+        use ClipSource::{Empty, HeapA, HeapB, Projected, StackA, StackB};
+        self.source = match self.source {
+            StackA(n) if n > 11 => {
+                self.poly_a.clear();
+                extend(self.poly_a, stack_polygon(self.stack_a, n)?)?;
+                HeapA
+            }
+            StackB(n) if n > 11 => {
+                self.poly_b.clear();
+                extend(self.poly_b, stack_polygon(self.stack_b, n)?)?;
+                HeapB
+            }
+            Projected | StackA(_) | StackB(_) | HeapA | HeapB | Empty => self.source,
+        };
+        let result = match self.source {
+            Empty => return Ok(()),
+            Projected if self.projected.len() <= 11 => {
+                cut_line::<SNAP, NEG>(self.projected, line, tau, self.stack_vals, self.stack_a)?
+            }
+            StackA(n) => cut_line::<SNAP, NEG>(stack_polygon(self.stack_a, n)?, line, tau, self.stack_vals, self.stack_b)?,
+            StackB(n) => cut_line::<SNAP, NEG>(stack_polygon(self.stack_b, n)?, line, tau, self.stack_vals, self.stack_a)?,
+            Projected => cut_line::<SNAP, NEG>(self.projected, line, tau, self.vals, self.poly_a)?,
+            HeapA => cut_line::<SNAP, NEG>(self.poly_a.as_slice(), line, tau, self.vals, self.poly_b)?,
+            HeapB => cut_line::<SNAP, NEG>(self.poly_b.as_slice(), line, tau, self.vals, self.poly_a)?,
+        };
+        match result {
+            CutResult::Empty => self.source = Empty,
+            CutResult::AllInside => {}
+            CutResult::Clipped { len, on_line } => {
+                self.flat |= on_line;
+                self.source = match self.source {
+                    Projected if self.projected.len() <= 11 => StackA(len),
+                    StackA(_) => StackB(len),
+                    StackB(_) => StackA(len),
+                    Projected | HeapB => HeapA,
+                    HeapA => HeapB,
+                    Empty => Empty,
+                };
+            }
+        }
+        Ok(())
+    }
+
+    fn polygon(&self) -> Result<&[Vtx], AllocFailure> {
+        match self.source {
+            ClipSource::Empty => Ok(&[]),
+            ClipSource::Projected => Ok(self.projected),
+            ClipSource::StackA(n) => stack_polygon(self.stack_a, n),
+            ClipSource::StackB(n) => stack_polygon(self.stack_b, n),
+            ClipSource::HeapA => Ok(self.poly_a.as_slice()),
+            ClipSource::HeapB => Ok(self.poly_b.as_slice()),
+        }
+    }
+}
+
 /// The barycentric map (module documentation): `None` when an edge triangle's far corner is in
 /// no fan triangle, or a region triangle has no area.
 fn barycentric(w: &Work<'_, '_>, lists: &mut Lists<'_>, plan: &Plan, limit: f64) -> Result<Option<f64>, AllocFailure> {
@@ -1945,75 +2031,24 @@ fn vertical(w: &Work<'_, '_>, lists: &mut Lists<'_>, plan: &Plan, limit: f64) ->
                 };
                 // Inside spoke `c` (its left), inside spoke `d` (its right), each snapped to the
                 // line within `tau`; inside the link edge (its left) or within `tau` outside it.
-                let mut flat = false;
-                let mut use_stack = p_end - p_start <= 11;
-                let mut cur_buf: u8 = 0; // 0 = proj, 1 = buf_a, 2 = buf_b
-                let mut cur_len = p_end - p_start;
-                let mut empty = false;
-
-                macro_rules! do_cut {
-                    ($snap:expr, $neg:expr, $line:expr) => {
-                        if !empty {
-                            let (res, next_buf) = if use_stack && cur_len <= 11 {
-                                match cur_buf {
-                                    0 => (cut_line::<$snap, $neg>(projected, $line, tau, &mut stack_vals, &mut stack_a)?, 1u8),
-                                    1 => (cut_line::<$snap, $neg>(stack_a.get(..cur_len).ok_or_else(|| range_error(stack_a.len(), cur_len))?, $line, tau, &mut stack_vals, &mut stack_b)?, 2u8),
-                                    _ => (cut_line::<$snap, $neg>(stack_b.get(..cur_len).ok_or_else(|| range_error(stack_b.len(), cur_len))?, $line, tau, &mut stack_vals, &mut stack_a)?, 1u8),
-                                }
-                            } else {
-                                if use_stack {
-                                    // Spill current stack buffer into `poly_a` / `poly_b` before falling back.
-                                    if cur_buf == 1 {
-                                        lists.poly_a.clear();
-                                        extend(&mut lists.poly_a, stack_a.get(..cur_len).ok_or_else(|| range_error(stack_a.len(), cur_len))?)?;
-                                    } else if cur_buf == 2 {
-                                        lists.poly_b.clear();
-                                        extend(&mut lists.poly_b, stack_b.get(..cur_len).ok_or_else(|| range_error(stack_b.len(), cur_len))?)?;
-                                    }
-                                    use_stack = false;
-                                }
-                                match cur_buf {
-                                    0 => (cut_line::<$snap, $neg>(projected, $line, tau, &mut lists.vals, &mut lists.poly_a)?, 1u8),
-                                    1 => (cut_line::<$snap, $neg>(&lists.poly_a, $line, tau, &mut lists.vals, &mut lists.poly_b)?, 2u8),
-                                    _ => (cut_line::<$snap, $neg>(&lists.poly_b, $line, tau, &mut lists.vals, &mut lists.poly_a)?, 1u8),
-                                }
-                            };
-                            match res {
-                                CutResult::Empty => empty = true,
-                                CutResult::AllInside => {}
-                                CutResult::Clipped { len, on_line } => {
-                                    cur_buf = next_buf;
-                                    cur_len = len;
-                                    flat |= on_line;
-                                }
-                            }
-                        }
-                    };
-                }
-
-                do_cut!(true, false, fd.sc);
-                do_cut!(true, true, fd.sd);
-                do_cut!(false, false, link);
-
-                if empty {
-                    continue;
-                }
-                let clipped: &[Vtx] = if use_stack {
-                    match cur_buf {
-                        0 => projected,
-                        1 => stack_a.get(..cur_len).ok_or_else(|| range_error(stack_a.len(), cur_len))?,
-                        _ => stack_b.get(..cur_len).ok_or_else(|| range_error(stack_b.len(), cur_len))?,
-                    }
-                } else {
-                    match cur_buf {
-                        0 => projected,
-                        1 => &lists.poly_a,
-                        _ => &lists.poly_b,
-                    }
+                let mut clip = Clip {
+                    projected,
+                    stack_a: &mut stack_a,
+                    stack_b: &mut stack_b,
+                    stack_vals: &mut stack_vals,
+                    poly_a: &mut lists.poly_a,
+                    poly_b: &mut lists.poly_b,
+                    vals: &mut lists.vals,
+                    source: ClipSource::Projected,
+                    flat: false,
                 };
+                clip.cut::<true, false>(fd.sc, tau)?;
+                clip.cut::<true, true>(fd.sd, tau)?;
+                clip.cut::<false, false>(link, tau)?;
+                let clipped = clip.polygon()?;
                 // A cut with no area is the neighbour's (its closure holds it), unless the piece
                 // is squashed: it never had area, and every part of it must stay claimed.
-                if clipped.is_empty() || (!piece.squashed && (clipped.len() < 3 || flat)) {
+                if clipped.is_empty() || (!piece.squashed && (clipped.len() < 3 || clip.flat)) {
                     continue;
                 }
                 let [q0, q1, q2] = fd.q;
@@ -2114,7 +2149,9 @@ fn place<'s>(
     while i < total {
         // Every owner is a fan triangle, alive after the collapse.
         let owner = item(&lists.piece_order, i)?.0 >> 32;
-        let slot = u32::try_from(owner).map_err(|_| range_error(w.own.len(), i))?;
+        let Ok(slot) = u32::try_from(owner) else {
+            return Err(range_error(w.own.len(), i));
+        };
         let mut end = i;
         while end < total && item(&lists.piece_order, end)?.0 >> 32 == owner {
             end += 1;

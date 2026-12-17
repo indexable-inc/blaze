@@ -98,7 +98,7 @@ fn min_heap_push(h: &mut VecGuard<'_, MinEntry>, entry: MinEntry) -> Result<(), 
             arg: "branch-and-bound key", value: entry.key, accepted: "an ordered bound",
         }.into());
     }
-    h.try_push(entry).map_err(|_| ModelError::Alloc { what: "branch-and-bound heap" })?;
+    h.try_push(entry).map_err(crate::push_failure("branch-and-bound heap"))?;
     let mut i = h.len().saturating_sub(1);
     while i > 0 {
         let p = (i - 1) / 2;
@@ -662,29 +662,28 @@ pub fn contact_graph<'a, P: Planted<CadPlant>>(
     if pair_cap > (128 << 20) / core::mem::size_of::<ContactPair>() {
         return Err(InspectError::Budget { what: "contact_graph result bytes", most: 128 << 20 }.into());
     }
-    u32::try_from(n).map_err(|_| ModelError::TooManyParts { most: u32::MAX })?;
+    crate::part_number(n)?;
     let mut out: Vec<ContactPair, Alloc<'a>> = Vec::try_with_capacity_in(pair_cap, alloc)
-        .map_err(|_| ModelError::Alloc { what: "contact_graph pairs" })?;
+        .map_err(crate::allocation("contact_graph pairs"))?;
     if n < 2 {
         return Ok(out);
     }
 
     let mut tapes: VecGuard<'_, Tape<'_>> = VecGuard::try_with_capacity(n, scratch)
-        .map_err(|_| ModelError::Alloc { what: "contact_graph tapes" })?;
+        .map_err(crate::allocation("contact_graph tapes"))?;
     for part in parts {
         let t = placed_tape(g, part, Detail::Shape, scratch)?;
         tapes
             .try_push(t)
-            .map_err(|_| ModelError::Alloc { what: "contact_graph tapes" })?;
+            .map_err(crate::push_failure("contact_graph tapes"))?;
     }
 
     let mut sc = Scratch::new(scratch);
     for (i, (pi, ti)) in parts.iter().zip(tapes.iter()).enumerate() {
         for (j, (pj, tj)) in parts.iter().zip(tapes.iter()).enumerate().skip(i + 1) {
-            let too_many = |_| ModelError::TooManyParts { most: u32::MAX };
-            let pair = [u32::try_from(i).map_err(too_many)?, u32::try_from(j).map_err(too_many)?];
+            let pair = [crate::part_number(i)?, crate::part_number(j)?];
             let entry = contact_pair(pi, pj, ti, tj, pair, o, &mut sc)?;
-            out.try_push(entry).map_err(|_| ModelError::Alloc { what: "contact_graph pairs" })?;
+            out.try_push(entry).map_err(crate::push_failure("contact_graph pairs"))?;
         }
     }
 
@@ -876,18 +875,18 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
         });
     }
 
-    let nx = u32::try_from(cells_x + 1).map_err(|_| ModelError::Argument {
+    let nx = u32::try_from(cells_x + 1).map_err(crate::out_of_range(ModelError::Argument {
         function: "section_metrics",
         arg: "step",
         accepted: "grid width fits in u32",
-    })?;
-    let ny = u32::try_from(cells_y + 1).map_err(|_| ModelError::Argument {
+    }))?;
+    let ny = u32::try_from(cells_y + 1).map_err(crate::out_of_range(ModelError::Argument {
         function: "section_metrics",
         arg: "step",
         accepted: "grid height fits in u32",
-    })?;
-    let nx_us = usize::try_from(nx).map_err(|_| ModelError::Alloc { what: "section grid width" })?;
-    let ny_us = usize::try_from(ny).map_err(|_| ModelError::Alloc { what: "section grid height" })?;
+    }))?;
+    let nx_us = usize::try_from(nx).map_err(crate::out_of_range(ModelError::Alloc { what: "section grid width" }))?;
+    let ny_us = usize::try_from(ny).map_err(crate::out_of_range(ModelError::Alloc { what: "section grid height" }))?;
     let total_samples = nx_us
         .checked_mul(ny_us)
         .ok_or(ModelError::Alloc { what: "section sample grid" })?;
@@ -916,22 +915,22 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
     let eval_tape = simplified.as_ref().unwrap_or(&t2);
 
     let mut xs: VecGuard<'_, f64> = VecGuard::try_with_capacity(nx_us, scratch)
-        .map_err(|_| ModelError::Alloc { what: "section x coords" })?;
+        .map_err(crate::allocation("section x coords"))?;
     let mut ys: VecGuard<'_, f64> = VecGuard::try_with_capacity(nx_us, scratch)
-        .map_err(|_| ModelError::Alloc { what: "section y coords" })?;
+        .map_err(crate::allocation("section y coords"))?;
     let mut zs: VecGuard<'_, f64> = VecGuard::try_with_capacity(nx_us, scratch)
-        .map_err(|_| ModelError::Alloc { what: "section z coords" })?;
+        .map_err(crate::allocation("section z coords"))?;
     for ix in 0..nx {
         xs.try_push(origin_x + f64::from(ix) * step_m)
-            .map_err(|_| ModelError::Alloc { what: "section x coords" })?;
-        ys.try_push(0.0).map_err(|_| ModelError::Alloc { what: "section y coords" })?;
-        zs.try_push(0.0).map_err(|_| ModelError::Alloc { what: "section z coords" })?;
+            .map_err(crate::push_failure("section x coords"))?;
+        ys.try_push(0.0).map_err(crate::push_failure("section y coords"))?;
+        zs.try_push(0.0).map_err(crate::push_failure("section z coords"))?;
     }
 
     let mut values: VecGuard<'_, f64> = VecGuard::try_with_capacity(total_samples, scratch)
-        .map_err(|_| ModelError::Alloc { what: "section sample grid" })?;
+        .map_err(crate::allocation("section sample grid"))?;
     for _ in 0..total_samples {
-        values.try_push(0.0).map_err(|_| ModelError::Alloc { what: "section sample grid" })?;
+        values.try_push(0.0).map_err(crate::push_failure("section sample grid"))?;
     }
 
     for (iy, row) in (0..ny).zip(values.chunks_exact_mut(nx_us)) {
@@ -946,12 +945,12 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
     }
 
     let mut parent: VecGuard<'_, usize> = VecGuard::try_with_capacity(edge_table_len, scratch)
-        .map_err(|_| ModelError::Alloc { what: "section union-find" })?;
+        .map_err(crate::allocation("section union-find"))?;
     let mut rank: VecGuard<'_, u8> = VecGuard::try_with_capacity(edge_table_len, scratch)
-        .map_err(|_| ModelError::Alloc { what: "section active edges" })?;
+        .map_err(crate::allocation("section active edges"))?;
     for k in 0..edge_table_len {
-        parent.try_push(k).map_err(|_| ModelError::Alloc { what: "section union-find" })?;
-        rank.try_push(0).map_err(|_| ModelError::Alloc { what: "section active edges" })?;
+        parent.try_push(k).map_err(crate::push_failure("section union-find"))?;
+        rank.try_push(0).map_err(crate::push_failure("section active edges"))?;
     }
 
     let mut area_m2 = 0.0f64;

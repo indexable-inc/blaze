@@ -19,6 +19,7 @@
 //!   zero-allocation encoder unifying compute `dispatch`, `draw_indirect`, `kick_meshlets`,
 //!   split timeline signals, and TDR-safe bounded `spawn_wave`.
 
+use bstd::int::Int;
 use core::hash::{Hash, Hasher};
 use core::marker::PhantomData;
 use core::mem::{align_of, size_of};
@@ -86,18 +87,21 @@ pub unsafe trait Pod: Copy + 'static {
     }
 }
 
-macro_rules! impl_pod_prim {
-    ($($t:ty),+) => {$(
-        // SAFETY: Plain numeric primitive or transparent/packed ABI wrapper with no padding and
-        // every bit pattern valid.
-        unsafe impl Pod for $t {}
-    )+};
-}
-
-impl_pod_prim!(
-    u8, i8, u16, i16, u32, i32, u64, i64, u128, i128, usize, isize, f32, f64, GpuAddr, TexId,
-    TexDesc256
-);
+// SAFETY: These numeric primitives have no padding and accept every bit pattern.
+unsafe impl Pod for u8 {}
+unsafe impl Pod for i8 {}
+unsafe impl Pod for u16 {}
+unsafe impl Pod for i16 {}
+unsafe impl Pod for u32 {}
+unsafe impl Pod for i32 {}
+unsafe impl Pod for u64 {}
+unsafe impl Pod for i64 {}
+unsafe impl Pod for u128 {}
+unsafe impl Pod for i128 {}
+unsafe impl Pod for usize {}
+unsafe impl Pod for isize {}
+unsafe impl Pod for f32 {}
+unsafe impl Pod for f64 {}
 
 // SAFETY: An array of `Pod` has no padding between its elements and every bit pattern is valid.
 unsafe impl<T: Pod, const N: usize> Pod for [T; N] {}
@@ -110,6 +114,9 @@ unsafe impl<T: Pod, const N: usize> Pod for [T; N] {}
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GpuAddr(pub u64);
+
+// SAFETY: Transparent over a Pod u64.
+unsafe impl Pod for GpuAddr {}
 
 impl GpuAddr {
     /// The null GPU address (`0`).
@@ -230,6 +237,12 @@ pub enum FrameAllocError {
     OutOfMemory { requested: usize, available: usize },
     /// Computing the aligned GPU virtual address overflowed `u64`.
     AddressOverflow,
+}
+
+impl From<core::num::TryFromIntError> for FrameAllocError {
+    fn from(_overflow: core::num::TryFromIntError) -> Self {
+        Self::AddressOverflow
+    }
 }
 
 impl FrameAllocError {
@@ -357,10 +370,8 @@ impl<'frame> GpuFrameAlloc<'frame> {
         let root_bytes: &[u8] = if size == 0 { &[0] } else { value_bytes };
 
         let effective_align = align.max(align_of::<T>());
-        let cursor_u64 =
-            u64::try_from(self.cursor).map_err(|_| FrameAllocError::AddressOverflow)?;
-        let align_u64 =
-            u64::try_from(effective_align).map_err(|_| FrameAllocError::AddressOverflow)?;
+        let cursor_u64 = self.cursor.widen_to::<u64>();
+        let align_u64 = effective_align.widen_to::<u64>();
         let cur_gpu = self
             .base_gpu_addr
             .checked_add(cursor_u64)
@@ -371,8 +382,7 @@ impl<'frame> GpuFrameAlloc<'frame> {
             .checked_add(mask)
             .ok_or(FrameAllocError::AddressOverflow)?
             & !mask;
-        let pad = usize::try_from(aligned_gpu - cur_gpu.0)
-            .map_err(|_| FrameAllocError::AddressOverflow)?;
+        let pad = usize::try_from(aligned_gpu - cur_gpu.0)?;
 
         let available = self.remaining();
         let total = pad.checked_add(root_bytes.len()).ok_or(FrameAllocError::OutOfMemory {
@@ -388,8 +398,7 @@ impl<'frame> GpuFrameAlloc<'frame> {
         }
 
         // Checking the aligned start alone misses roots spanning the end of GPU VA space.
-        let last = u64::try_from(root_bytes.len() - 1)
-            .map_err(|_| FrameAllocError::AddressOverflow)?;
+        let last = (root_bytes.len() - 1).widen_to::<u64>();
         aligned_gpu.checked_add(last).ok_or(FrameAllocError::AddressOverflow)?;
         let bytes: &mut [u8] = match &mut self.storage {
             FrameStorage::Slice(bytes) => bytes,
@@ -437,6 +446,9 @@ impl<'frame> GpuFrameAlloc<'frame> {
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TexId(pub u32);
+
+// SAFETY: Transparent over a Pod u32, including the invalid descriptor sentinel.
+unsafe impl Pod for TexId {}
 
 impl TexId {
     /// Sentinel invalid descriptor index.
@@ -487,6 +499,9 @@ impl TexId {
 #[repr(C, align(32))]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct TexDesc256(pub [u8; 32]);
+
+// SAFETY: The 32 bytes of Pod data fill the entire aligned object as asserted below.
+unsafe impl Pod for TexDesc256 {}
 
 const _: [(); 32] = [(); size_of::<TexDesc256>()];
 const _: [(); 32] = [(); align_of::<TexDesc256>()];

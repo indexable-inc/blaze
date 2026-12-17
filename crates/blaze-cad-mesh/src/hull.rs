@@ -370,7 +370,9 @@ pub fn convex_hull_planted<'a>(
             return Err(invalid);
         }
         let total = st.faces.len().checked_add(horizon.len()).ok_or(HullError::TooManyFaces)?;
-        let end = u32::try_from(total).map_err(|_| HullError::TooManyFaces)?;
+        let Ok(end) = u32::try_from(total) else {
+            return Err(HullError::TooManyFaces);
+        };
         let new_start = len32(st.faces.len());
         for &(a, b, g) in horizon.iter() {
             let Some(mut f) = st.face([a, b, eye]) else {

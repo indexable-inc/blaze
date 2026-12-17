@@ -9,12 +9,12 @@
 
 use blaze_cad_mesh::geom::{P3, add, cross, narrow, plus_zero, plus_zeros, round_even, sub, unit, wide};
 use blaze_cad_mesh::{MaterialRole, Mesh, MeshVecs, PartId, ShapeError};
-use blaze_int::{Int, idx, len32};
+use blaze_int::{Int, idx};
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, String, Vec, cap};
 use blaze_units::Length;
 
 use crate::Limits;
-use crate::glb::{BYTE, FLOAT, SHORT, UNSIGNED_BYTE, UNSIGNED_INT, UNSIGNED_SHORT};
+use crate::glb::{BYTE, FLOAT, MaterialField, SHORT, UNSIGNED_BYTE, UNSIGNED_INT, UNSIGNED_SHORT};
 use crate::png::{PngError, PngKind, decode_png};
 use crate::scene::{
     Anisotropy, Clearcoat, MassFacts, Material, MaterialTextures, Matrix, Sheen, Transform, Transmission, Trs, Up,
@@ -59,7 +59,11 @@ pub enum GlbReadError {
     Alloc(AllocFailure),
 }
 
-alloc_error!(GlbReadError);
+impl From<AllocFailure> for GlbReadError {
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
 
 /// An embedded PNG image decoded to RGBA8 (greyscale PNGs expanded to `[g, g, g, 255]`).
 #[derive(Debug)]
@@ -214,13 +218,15 @@ impl<'a> LoadedGlb<'a> {
 }
 
 fn count32(n: usize) -> Result<u32, GlbReadError> {
-    len32(n).map_err(|_| GlbReadError::TooLarge { bytes: n.widen_to(), most: u64::from(u32::MAX) })
+    crate::checked_int(n, GlbReadError::TooLarge { bytes: n.widen_to(), most: u64::from(u32::MAX) })
 }
 
 fn read_bytes<const N: usize>(bytes: &[u8], at: usize) -> Result<[u8; N], GlbReadError> {
     let truncated = GlbReadError::BadChunk { why: "truncated binary field" };
-    let field = bytes.get(at..).and_then(|tail| tail.get(..N)).ok_or(truncated)?;
-    field.try_into().map_err(|_| truncated)
+    let slice = at.checked_add(N).and_then(|end| bytes.get(at..end)).ok_or(truncated)?;
+    let mut out = [0u8; N];
+    out.copy_from_slice(slice);
+    Ok(out)
 }
 
 fn le32(bytes: &[u8], at: usize) -> Result<u32, GlbReadError> {
@@ -658,7 +664,9 @@ impl<'i, 's> JParser<'i, 's> {
                 return self.push_val(JVal::Uint(n));
             }
         }
-        let f = slice.parse::<f64>().map_err(|_| self.err("unparseable float"))?;
+        let Ok(f) = slice.parse::<f64>() else {
+            return Err(self.err("unparseable float"));
+        };
         if !f.is_finite() {
             return Err(self.err("non-finite number"));
         }
@@ -1039,8 +1047,9 @@ impl ReadCtx<'_, '_> {
                             }
                             let byte = exact_uint53(round_even(x * 255.0))
                                 .ok_or(GlbReadError::BadMesh { mesh: mesh_id, why: "invalid colour" })?;
-                            *channel = u8::try_from(byte)
-                                .map_err(|_| GlbReadError::BadMesh { mesh: mesh_id, why: "colour overflow" })?;
+                            *channel = crate::checked_int(byte, GlbReadError::BadMesh {
+                                mesh: mesh_id, why: "colour overflow",
+                            })?;
                         }
                     }
                     colours.try_push(rgba).map_err(|r| r.why)?;
@@ -1245,7 +1254,7 @@ fn decode_glb<'a>(
         [buffer] => {
             let bl = doc.uint(*buffer, "byteLength")
                 .ok_or(GlbReadError::InvalidStructure { why: "buffers[0].byteLength missing" })?;
-            let bl_usize = bl.narrow::<usize>().map_err(|_| GlbReadError::InvalidStructure {
+            let bl_usize: usize = crate::checked_int(bl, GlbReadError::InvalidStructure {
                 why: "buffers[0].byteLength out of range",
             })?;
             if bl_usize > bin.len() {
@@ -1265,12 +1274,12 @@ fn decode_glb<'a>(
         let offset = match doc.get(vj, "byteOffset") {
             Some(v) => {
                 let bad = GlbReadError::InvalidStructure { why: "bad bufferView.byteOffset" };
-                doc.as_u64(v).ok_or(bad)?.narrow::<usize>().map_err(|_| bad)?
+                crate::checked_int::<_, usize, _>(doc.as_u64(v).ok_or(bad)?, bad)?
             }
             None => 0,
         };
         let bad_length = GlbReadError::InvalidStructure { why: "bad bufferView.byteLength" };
-        let length = doc.uint(vj, "byteLength").ok_or(bad_length)?.narrow::<usize>().map_err(|_| bad_length)?;
+        let length = crate::checked_int(doc.uint(vj, "byteLength").ok_or(bad_length)?, bad_length)?;
         let end = offset
             .checked_add(length)
             .ok_or(GlbReadError::InvalidStructure { why: "bufferView range overflow" })?;
@@ -1281,7 +1290,7 @@ fn decode_glb<'a>(
             None => None,
             Some(v) => {
                 let bad = GlbReadError::InvalidStructure { why: "bad bufferView.byteStride" };
-                let st = doc.as_u64(v).ok_or(bad)?.narrow::<usize>().map_err(|_| bad)?;
+                let st: usize = crate::checked_int(doc.as_u64(v).ok_or(bad)?, bad)?;
                 if !(4..=252).contains(&st) || st % 4 != 0 {
                     return Err(GlbReadError::InvalidStructure { why: "bufferView.byteStride out of range" });
                 }
@@ -1310,13 +1319,14 @@ fn decode_glb<'a>(
             .and_then(type_comps)
             .ok_or(bad("unknown accessor type"))?;
         let count_u = doc.uint(aj, "count").ok_or(bad("missing count"))?;
-        let count = count_u.narrow::<u32>().map_err(|_| bad("count exceeds u32"))?;
+        let count: u32 = crate::checked_int(count_u, bad("count exceeds u32"))?;
         if count == 0 {
             return Err(bad("zero count"));
         }
         let offset = match doc.get(aj, "byteOffset") {
-            Some(v) => doc.as_u64(v).ok_or(bad("bad byteOffset"))?
-                .narrow::<usize>().map_err(|_| bad("bad byteOffset"))?,
+            Some(v) => crate::checked_int::<_, usize, _>(
+                doc.as_u64(v).ok_or(bad("bad byteOffset"))?, bad("byteOffset exceeds usize"),
+            )?,
             None => 0,
         };
         let normalized = match doc.get(aj, "normalized") {
@@ -1403,6 +1413,7 @@ fn decode_glb<'a>(
     };
 
     let materials_json = doc.list(root, "materials")?;
+    count32(materials_json.len())?;
     let mut materials: V<'a, LoadedMaterial<'a>> =
         Vec::try_with_capacity_in(materials_json.len().min(MAX_INITIAL_ROWS), a)?;
     for &mj in materials_json {
@@ -1509,8 +1520,23 @@ fn decode_glb<'a>(
         };
         let mut scalar = material.as_material();
         extra.apply(&mut scalar);
-        crate::glb::check_material(count32(materials.len())?, &scalar)
-            .map_err(|_| GlbReadError::InvalidStructure { why: "PBR material factor out of range" })?;
+        crate::glb::check_material(&scalar).map_err(|field| {
+            let why = match field {
+                MaterialField::BaseColour => "baseColorFactor out of range",
+                MaterialField::Metallic => "metallicFactor out of range",
+                MaterialField::Roughness => "roughnessFactor out of range",
+                MaterialField::Emissive => "emissiveFactor out of range",
+                MaterialField::EmissiveStrength => "emissiveStrength out of range",
+                MaterialField::Clearcoat => "clearcoatFactor out of range",
+                MaterialField::ClearcoatRoughness => "clearcoatRoughnessFactor out of range",
+                MaterialField::NormalScale => "normalTexture.scale out of range",
+                MaterialField::Anisotropy => "anisotropy out of range",
+                MaterialField::Sheen => "sheen out of range",
+                MaterialField::Transmission => "transmission out of range",
+                MaterialField::OcclusionStrength => "occlusionTexture.strength out of range",
+            };
+            GlbReadError::InvalidStructure { why }
+        })?;
         if extra.anisotropy.is_some() || extra.sheen.is_some() || extra.transmission.is_some() {
             if let Some(out) = factors.as_mut() {
                 out.try_push(extra).map_err(|r| r.why)?;

@@ -271,8 +271,10 @@ impl MetalDevice {
             vertices.raw_buffer(),
             12,
             indices.raw_buffer(),
-            usize::try_from(primitive_count).map_err(|_| {
-                SiliconError::InvalidArgument(ErrorMsg::from_str_trunc("BLAS primitive count overflow"))
+            usize::try_from(primitive_count).map_err(|err| {
+                SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
+                    "BLAS primitive count {primitive_count} overflows usize: {err}"
+                )))
             })?,
         )?;
         self.blas_sizes(desc)
@@ -467,8 +469,10 @@ impl MetalDevice {
                 "missing compacted BLAS size word",
             )));
         };
-        let compacted_size = usize::try_from(word).map_err(|_| {
-            SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc("compacted BLAS size overflow"))
+        let compacted_size = usize::try_from(word).map_err(|err| {
+            SiliconError::MetalExecutionFailed(ErrorMsg::from_fmt(format_args!(
+                "compacted BLAS size {word} overflows usize: {err}"
+            )))
         })?;
         if compacted_size == 0 || compacted_size > uncompacted_size {
             return Err(SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc(

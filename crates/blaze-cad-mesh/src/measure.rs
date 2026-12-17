@@ -225,9 +225,12 @@ pub fn topology(view: &MeshView<'_>, scratch: Alloc<'_>) -> Result<Topology, All
         let two_g = 2 * i64::from(comps.count) - euler;
         if two_g >= 0 && two_g % 2 == 0 {
             // E <= 3F, C <= F, so g <= 2F and MeshView bounds F by u32::MAX / 3.
-            Some(u32::try_from(two_g / 2).map_err(|_| AllocFailure::CapacityOverflow {
-                what: "mesh genus", len: at(triangles), additional: at(triangles),
-            })?)
+            let Ok(genus) = u32::try_from(two_g / 2) else {
+                return Err(AllocFailure::CapacityOverflow {
+                    what: "mesh genus", len: at(triangles), additional: at(triangles),
+                });
+            };
+            Some(genus)
         } else {
             None
         }

@@ -293,8 +293,10 @@ pub enum ModelError {
     NoPart { id: u32 },
     /// More parts than the model's cap.
     TooManyParts { most: u32 },
-    /// An allocation for `what` refused.
+    /// The requested storage size cannot be represented.
     Alloc { what: &'static str },
+    /// An allocator or collection rejected a request for `what`.
+    Allocation { what: &'static str, cause: blaze_own::AllocFailure },
     /// The kernel refused a node (it names the node and the argument).
     Cad(CadError),
     Compile(CompileError),
@@ -316,6 +318,23 @@ pub enum ModelError {
     Stl(StlError),
     Svg(SvgError),
     Png(PngError),
+}
+
+fn allocation(what: &'static str) -> impl FnOnce(blaze_own::AllocFailure) -> ModelError {
+    move |cause| ModelError::Allocation { what, cause }
+}
+
+fn push_failure<T>(what: &'static str) -> impl FnOnce(blaze_own::Refused<T>) -> ModelError {
+    move |blaze_own::Refused { why, .. }| ModelError::Allocation { what, cause: why }
+}
+
+// TryFromIntError carries no payload. Name the domain bound at the conversion site.
+fn out_of_range(error: ModelError) -> impl FnOnce(core::num::TryFromIntError) -> ModelError {
+    move |_range| error
+}
+
+fn part_number(index: usize) -> Result<u32, ModelError> {
+    u32::try_from(index).map_err(out_of_range(ModelError::TooManyParts { most: u32::MAX }))
 }
 
 // `?` on a layer's error gives the model's: one error type for an author to match.
@@ -514,14 +533,14 @@ impl<'a> Model<'a> {
         if self.names.contains(&NameKey(name)) {
             return Err(ModelError::DuplicateName { name });
         }
-        let id = u32::try_from(self.parts.len()).map_err(|_| ModelError::TooManyParts { most: self.most_parts })?;
+        let id = u32::try_from(self.parts.len()).map_err(out_of_range(ModelError::TooManyParts { most: self.most_parts }))?;
         if id >= self.most_parts {
             return Err(ModelError::TooManyParts { most: self.most_parts });
         }
         let part = Part::new(&mut self.graph, o)?;
         with alloc = *self.names.allocator() {
-            self.parts.try_reserve(1).map_err(|_| ModelError::Alloc { what: "the model's parts" })?;
-            self.names.try_insert(NameKey(name)).map_err(|_| ModelError::Alloc { what: "the model's part names" })?;
+            self.parts.try_reserve(1).map_err(allocation("the model's parts"))?;
+            self.names.try_insert(NameKey(name)).map_err(push_failure("the model's part names"))?;
             self.parts.push(part.weaken::<Bound>());
         }
         Ok((PartId(id), part))
@@ -534,12 +553,12 @@ impl<'a> Model<'a> {
 
     /// One part.
     pub fn part(&self, id: PartId) -> Result<&Part, ModelError> {
-        let at = usize::try_from(id.0).map_err(|_| ModelError::NoPart { id: id.0 })?;
+        let at = usize::try_from(id.0).map_err(out_of_range(ModelError::NoPart { id: id.0 }))?;
         self.parts.get(at).ok_or(ModelError::NoPart { id: id.0 })
     }
 
     fn part_mut(&mut self, id: PartId) -> Result<&mut Part, ModelError> {
-        let at = usize::try_from(id.0).map_err(|_| ModelError::NoPart { id: id.0 })?;
+        let at = usize::try_from(id.0).map_err(out_of_range(ModelError::NoPart { id: id.0 }))?;
         self.parts.get_mut(at).ok_or(ModelError::NoPart { id: id.0 })
     }
 
@@ -579,9 +598,9 @@ impl<'a> Model<'a> {
         let part_name = self.part(id)?.name;
         asset::validate_feature_target(part_name, &target)?;
         with alloc = *self.names.allocator() {
-            self.features.try_reserve(1).map_err(|_| ModelError::Alloc { what: "the model's critical features" })?;
+            self.features.try_reserve(1).map_err(allocation("the model's critical features"))?;
             if !self.feature_names.try_insert((NameKey(part_name), NameKey(target.name)))
-                .map_err(|_| ModelError::Alloc { what: "the model's feature names" })?
+                .map_err(push_failure("the model's feature names"))?
             {
                 return Err(ModelError::DuplicateFeatureName { part: part_name, feature: target.name });
             }
@@ -656,7 +675,7 @@ impl<'a> Model<'a> {
                 });
             }
             part.budget.validate()?;
-            if !names.try_insert(NameKey(part.name)).map_err(|_| ModelError::Alloc { what: "the model's part names" })? {
+            if !names.try_insert(NameKey(part.name)).map_err(push_failure("the model's part names"))? {
                 return Err(ModelError::DuplicateName { name: part.name });
             }
         }
@@ -666,7 +685,7 @@ impl<'a> Model<'a> {
             }
             asset::validate_feature_target(pf.part, &pf.target)?;
             if !feature_names.try_insert((NameKey(pf.part), NameKey(pf.target.name)))
-                .map_err(|_| ModelError::Alloc { what: "the model's feature names" })?
+                .map_err(push_failure("the model's feature names"))?
             {
                 return Err(ModelError::DuplicateFeatureName { part: pf.part, feature: pf.target.name });
             }
@@ -675,10 +694,10 @@ impl<'a> Model<'a> {
         with alloc = alloc {
             self.parts
                 .try_reserve(parts.len().saturating_sub(self.parts.len()))
-                .map_err(|_| ModelError::Alloc { what: "the model's parts" })?;
+                .map_err(allocation("the model's parts"))?;
             self.features
                 .try_reserve(features.len().saturating_sub(self.features.len()))
-                .map_err(|_| ModelError::Alloc { what: "the model's critical features" })?;
+                .map_err(allocation("the model's critical features"))?;
             self.parts.clear();
             self.parts.extend_from_slice(parts);
             self.features.clear();

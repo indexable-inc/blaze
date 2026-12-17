@@ -145,7 +145,10 @@ pub fn clusters_planted<'a>(
                 }
                 // At most 255 vertices a cluster (the caps), so a local index fits a byte; the
                 // planted cap is at most 256, whose last index is 255.
-                *corner = u8::try_from(*index).map_err(|_| ClusterError::BadCaps { caps })?;
+                let Ok(local_index) = u8::try_from(*index) else {
+                    return Err(ClusterError::BadCaps { caps });
+                };
+                *corner = local_index;
             }
             push(&mut out.triangles, l)?;
             push(&mut out.sources, TriId(t))?;

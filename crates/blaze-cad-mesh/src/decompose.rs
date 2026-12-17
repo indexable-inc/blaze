@@ -138,7 +138,10 @@ fn rays<'s>(view: &MeshView<'_>, side: u32, s: Alloc<'s>) -> Result<Rays<'s>, De
                 return Err(DecomposeError::InvalidHull { cell: box_ });
             }
             let bounded = x.clamp(0.0, f64::from(side.saturating_sub(1)));
-            u32::try_from(trunc_i64(bounded)).map_err(|_| DecomposeError::BadRays { rays: side })
+            let Ok(index) = u32::try_from(trunc_i64(bounded)) else {
+                return Err(DecomposeError::BadRays { rays: side });
+            };
+            Ok(index)
         };
         let ([ax, ay, az], [bx, by, bz], [cx, cy, cz]) = (a, b, cc);
         let (i0, i1) = (index(ax.min(bx).min(cx), lx, sx)?, index(ax.max(bx).max(cx), lx, sx)?);

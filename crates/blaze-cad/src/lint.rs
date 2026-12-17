@@ -366,7 +366,7 @@ pub fn lint_model_planted<P: Planted<CadPlant>>(
         findings: FixedVec::new(),
         total_found: 0,
         truncated: false,
-        parts_checked: u32::try_from(n).map_err(|_| ModelError::TooManyParts { most: u32::MAX })?,
+        parts_checked: crate::part_number(n)?,
     };
     if n == 0 {
         return Ok(report);
@@ -381,7 +381,7 @@ pub fn lint_model_planted<P: Planted<CadPlant>>(
         let b = exact_bounds(&tape, Length::nm(1_000), o.most_boxes, &mut sc)?;
         bounds_list
             .try_push(b)
-            .map_err(|_| ModelError::Alloc { what: "lint bounds" })?;
+            .map_err(crate::push_failure("lint bounds"))?;
 
         let center = if b.is_empty() {
             [Length::ZERO; 3]
@@ -432,7 +432,7 @@ pub fn lint_model_planted<P: Planted<CadPlant>>(
                 });
             }
         }
-        tapes.try_push(tape).map_err(|_| ModelError::Alloc { what: "lint tapes" })?;
+        tapes.try_push(tape).map_err(crate::push_failure("lint tapes"))?;
     }
 
     if n < 2 {
@@ -449,13 +449,13 @@ pub fn lint_model_planted<P: Planted<CadPlant>>(
     let mut comp = VecGuard::new(scratch);
     let mut nearest = VecGuard::new(scratch);
     for i in 0..n {
-        comp.try_push(i).map_err(|_| ModelError::Alloc { what: "lint components" })?;
-        nearest.try_push(f64::INFINITY).map_err(|_| ModelError::Alloc { what: "lint distances" })?;
+        comp.try_push(i).map_err(crate::push_failure("lint components"))?;
+        nearest.try_push(f64::INFINITY).map_err(crate::push_failure("lint distances"))?;
     }
     let mut pair = |a: usize, b: usize| {
         let (i, j) = (a.min(b), a.max(b));
-        let first = u32::try_from(i).map_err(|_| ModelError::TooManyParts { most: u32::MAX })?;
-        let second = u32::try_from(j).map_err(|_| ModelError::TooManyParts { most: u32::MAX })?;
+        let first = crate::part_number(i)?;
+        let second = crate::part_number(j)?;
         contact_pair(
             parts.get(i).ok_or(ModelError::NoPart { id: first })?,
             parts.get(j).ok_or(ModelError::NoPart { id: second })?,
@@ -475,7 +475,7 @@ pub fn lint_model_planted<P: Planted<CadPlant>>(
         let mut radius = limit;
         visit_parts(&tree, &tape.aabb(), &mut radius, &mut |j, _| {
             if j > i {
-                candidates.try_push(j).map_err(|_| ModelError::Alloc { what: "lint contact candidates" })?;
+                candidates.try_push(j).map_err(crate::push_failure("lint contact candidates"))?;
             }
             Ok(())
         })?;

@@ -703,6 +703,7 @@ impl<'a> Tape<'a> {
                 FinishError::Operand { at, operand } => DecodeError::Operand { at, operand },
                 FinishError::Registers(most) => DecodeError::TooWide { most },
                 FinishError::Grid(at) => DecodeError::Table { at },
+                FinishError::Alloc(error) => DecodeError::Alloc(error),
             })
     }
 }
@@ -717,7 +718,9 @@ impl<'b> Reader<'b> {
     fn take<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
         let end = self.at.saturating_add(N);
         let short = DecodeError::Short { need: wide(end), have: wide(self.bytes.len()) };
-        let bytes = self.bytes.get(self.at..end).ok_or(short)?.try_into().map_err(|_| short)?;
+        let slice = self.bytes.get(self.at..).and_then(|tail| tail.get(..N)).ok_or(short)?;
+        let mut bytes = [0u8; N];
+        bytes.copy_from_slice(slice);
         self.at = end;
         Ok(bytes)
     }
@@ -754,6 +757,7 @@ enum FinishError {
     Operand { at: u64, operand: u32 },
     Registers(u64),
     Grid(u64),
+    Alloc(blaze_own::AllocFailure),
 }
 
 /// Builds the register program, counts the sites and takes the digest.
@@ -770,7 +774,9 @@ fn finish<'a>(
     let n = instrs.len();
     // Last uses: a value is freed after the last instruction reading it; the root never is.
     let mut last = crate::work_vec::<u32>(n);
-    let end = u32::try_from(n).map_err(|_| FinishError::Operand { at: wide(n), operand: root })?;
+    let Ok(end) = u32::try_from(n) else {
+        return Err(FinishError::Operand { at: wide(n), operand: root });
+    };
     for j in 0..end {
         last.push(j);
     }
@@ -801,7 +807,9 @@ fn finish<'a>(
                 if next >= limits.most_registers.min(65_535) {
                     return Err(FinishError::Registers(u64::from(limits.most_registers.min(65_535))));
                 }
-                let r = u16::try_from(next).map_err(|_| FinishError::Registers(u64::from(u16::MAX)))?;
+                let Ok(r) = u16::try_from(next) else {
+                    return Err(FinishError::Registers(u64::from(u16::MAX)));
+                };
                 next += 1;
                 r
             }
@@ -832,7 +840,7 @@ fn finish<'a>(
         // summary level uses at most 1/8 of its disjoint u32-sized rows.
         let b1_start = grid_blocks.len();
         let b1_len = bx * by * bz;
-        grid_blocks.try_reserve(b1_len).map_err(|_| bad)?;
+        grid_blocks.try_reserve(b1_len).map_err(FinishError::Alloc)?;
         for _ in 0..b1_len {
             grid_blocks.push([f64::INFINITY, f64::NEG_INFINITY]);
         }
@@ -853,7 +861,7 @@ fn finish<'a>(
         let [sx, sy, sz] = b1.map(blocks);
         let b2_start = grid_blocks.len();
         let b2_len = sx * sy * sz;
-        grid_blocks.try_reserve(b2_len).map_err(|_| bad)?;
+        grid_blocks.try_reserve(b2_len).map_err(FinishError::Alloc)?;
         for _ in 0..b2_len {
             grid_blocks.push([f64::INFINITY, f64::NEG_INFINITY]);
         }
@@ -871,7 +879,10 @@ fn finish<'a>(
                 }
             }
         }
-        let count = |n| u32::try_from(n).map_err(|_| bad);
+        let count = |n: usize| match u32::try_from(n) {
+            Ok(count) => Ok(count),
+            Err(_) => Err(bad),
+        };
         grid_summaries.push(GridSummary {
             b1_start: count(b1_start)?,
             b1_dims: [count(bx)?, count(by)?, count(bz)?],
@@ -880,6 +891,7 @@ fn finish<'a>(
         });
     }
     let Parts { instrs, pool, tables, data, root } = LinearGuard::dismiss(parts);
+    let release: for<'b> fn(TapeBuffers<'b>) = free_tape;
     let mut tape = Tape {
         buffers: LinearGuard::new(TapeBuffers {
             alloc,
@@ -890,7 +902,7 @@ fn finish<'a>(
             grid_blocks: LinearGuard::dismiss(grid_blocks),
             grid_summaries: LinearGuard::dismiss(grid_summaries),
             prog: LinearGuard::dismiss(prog),
-        }, free_tape as for<'b> fn(TapeBuffers<'b>)),
+        }, release),
         root,
         level,
         aabb,
@@ -989,7 +1001,7 @@ impl<'a> Emit<'a> {
         if let Some(i) = self.by_group.get(&key) {
             return Ok(*i);
         }
-        let i = u32::try_from(self.buffers.pool.len()).map_err(|_| CompileError::StorageOverflow)?;
+        let i = u32::try_from(self.buffers.pool.len())?;
         if values.len() > idx(u32::MAX - i) {
             return Err(CompileError::StorageOverflow);
         }
@@ -1003,9 +1015,9 @@ impl<'a> Emit<'a> {
         if let Some(i) = self.by_table.get(&(kind.byte(), key)) {
             return Ok(*i);
         }
-        let i = u32::try_from(self.buffers.tables.len()).map_err(|_| CompileError::StorageOverflow)?;
-        let start = u32::try_from(self.buffers.data.len()).map_err(|_| CompileError::StorageOverflow)?;
-        let len = u32::try_from(rows.len()).map_err(|_| CompileError::StorageOverflow)?;
+        let i = u32::try_from(self.buffers.tables.len())?;
+        let start = u32::try_from(self.buffers.data.len())?;
+        let len = u32::try_from(rows.len())?;
         if start.checked_add(len).is_none() || i == u32::MAX {
             return Err(CompileError::StorageOverflow);
         }
@@ -1119,7 +1131,7 @@ impl<'a> Emit<'a> {
         if let Some(v) = self.by_instr.get(&i) {
             return Ok(*v);
         }
-        let v = u32::try_from(self.buffers.instrs.len()).map_err(|_| CompileError::StorageOverflow)?;
+        let v = u32::try_from(self.buffers.instrs.len())?;
         if v >= self.most {
             return Err(CompileError::TooLong { most: u64::from(self.most) });
         }
@@ -1274,6 +1286,7 @@ pub(crate) fn rebuild<'a>(
 
     with alloc = alloc { finish(parts, level, aabb, limits, plant) }.map_err(|err| match err {
         FinishError::Registers(most) => CompileError::TooWide { most },
+        FinishError::Alloc(error) => CompileError::Alloc(error),
         FinishError::Grid(_) | FinishError::Operand { .. } => CompileError::StorageOverflow,
     })
 }

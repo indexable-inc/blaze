@@ -60,12 +60,33 @@ pub enum CadGearError {
     Alloc(AllocFailure),
 }
 
-blaze_own::enum_from!(CadGearError {
-    Cad(CadError),
-    Compile(CompileError),
-    Mesh(MeshError),
-    Alloc(AllocFailure),
-});
+impl From<CadError> for CadGearError {
+    #[inline]
+    fn from(error: CadError) -> Self {
+        Self::Cad(error)
+    }
+}
+
+impl From<CompileError> for CadGearError {
+    #[inline]
+    fn from(error: CompileError) -> Self {
+        Self::Compile(error)
+    }
+}
+
+impl From<MeshError> for CadGearError {
+    #[inline]
+    fn from(error: MeshError) -> Self {
+        Self::Mesh(error)
+    }
+}
+
+impl From<AllocFailure> for CadGearError {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
 
 // Reject dimensions outside the mesher's metric domain before fractional
 // feature sizes are rounded to nanometres or clamped to minimum stock.
@@ -643,7 +664,7 @@ pub fn append_cad_solid_to_garment(
             tolerance,
             piece: grid.piece,
             feature: grid.feature,
-            most_cells: u64::try_from(crate::MAX_ELEMENTS).map_err(|_| MeshError::OutOfRange)?,
+            most_cells: blaze_int::Cast::<usize, u64>::widen(crate::MAX_ELEMENTS),
             ..
         },
     )?;
@@ -701,8 +722,8 @@ pub fn append_cad_solid_to_garment(
     garment.tri_fabric.try_reserve(nt)?;
     garment.tri_panel.try_reserve(nt)?;
     garment.tri_layer.try_reserve(nt)?;
-    let base_v = u32::try_from(base).map_err(|_| MeshError::OutOfRange)?;
-    let tri_count = u32::try_from(nt).map_err(|_| MeshError::OutOfRange)?;
+    let base_v = crate::checked_int::<u32, _>(base, MeshError::OutOfRange)?;
+    let tri_count = crate::checked_int::<u32, _>(nt, MeshError::OutOfRange)?;
     let cad_panel_id = garment.register_panel("cad_hardware", PanelKind::Hardware, 3, fabric_idx, None)?;
 
     // The validated combined vertex count fits MAX_ELEMENTS, including every rebased ID.

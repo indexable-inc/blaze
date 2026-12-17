@@ -66,7 +66,7 @@ pub fn compile<'a, P: Planted<CadPlant>>(g: &Graph<'_, P>, root: NodeId, o: Comp
             }
             expansions = expansions.checked_sub(1).ok_or(CompileError::TooLong { most: u64::from(o.limits.most_instrs) })?;
             let mut f = top;
-            pre(g, &mut e, &mut f, plant, o.detail)?;
+            pre(g, &mut e, &mut f)?;
             f.ready = true;
             if let Some(t) = stack.last_mut() {
                 *t = f;
@@ -111,15 +111,6 @@ impl Frame {
     }
 }
 
-macro_rules! constant_ops {
-    ($($name:ident => $op:ident),+) => {$(
-        fn $name(&mut self, a: u32, v: f64) -> R {
-            let k = self.k(v)?;
-            self.bin(Op::$op, a, k)
-        }
-    )+};
-}
-
 /// The instruction helpers the formulas are written with.
 impl Emit<'_> {
     fn leaf(&mut self, op: Op) -> R {
@@ -158,7 +149,28 @@ impl Emit<'_> {
         let (c, h) = (b.center(), b.half());
         self.pooled(Op::BoxBound, [x, y, z, 0], &[c.x, c.y, c.z, h.x, h.y, h.z])
     }
-    constant_ops!(addk => Add, subk => Sub, mulk => Mul, divk => Div, maxk => Max, mink => Min);
+    fn bin_const(&mut self, op: Op, a: u32, v: f64) -> R {
+        let k = self.k(v)?;
+        self.bin(op, a, k)
+    }
+    fn addk(&mut self, a: u32, v: f64) -> R {
+        self.bin_const(Op::Add, a, v)
+    }
+    fn subk(&mut self, a: u32, v: f64) -> R {
+        self.bin_const(Op::Sub, a, v)
+    }
+    fn mulk(&mut self, a: u32, v: f64) -> R {
+        self.bin_const(Op::Mul, a, v)
+    }
+    fn divk(&mut self, a: u32, v: f64) -> R {
+        self.bin_const(Op::Div, a, v)
+    }
+    fn maxk(&mut self, a: u32, v: f64) -> R {
+        self.bin_const(Op::Max, a, v)
+    }
+    fn mink(&mut self, a: u32, v: f64) -> R {
+        self.bin_const(Op::Min, a, v)
+    }
     fn clampk(&mut self, a: u32, lo: f64, hi: f64) -> R {
         let t = self.mink(a, hi)?;
         self.maxk(t, lo)
@@ -369,8 +381,7 @@ fn shape(e: &mut Emit<'_>, s: &Shape, l: [u32; 3]) -> R {
 }
 
 /// The coordinates the operands are lowered at, emitted.
-fn pre<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &mut Frame, plant: P, detail: Detail) -> Result<(), CompileError> {
-    let _ = (plant, detail);
+fn pre<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &mut Frame) -> Result<(), CompileError> {
     let at = f.at;
     let [x, y, z] = at;
     let one = |f: &mut Frame, inner: NodeId, c: [u32; 3]| {
@@ -486,7 +497,7 @@ fn affine_of(key: &[i64; 12]) -> Result<Affine3, CompileError> {
     let [a, b, c, d, e, f, g, h, i, x, y, z] = *key;
     let rows = [[a, b, c], [d, e, f], [g, h, i]].map(|row| row.map(|v| i64_f64(v) * LINEAR_GRID));
     let t = Vec3::new(m(x), m(y), m(z));
-    Affine3::general(Mat3::new(rows), t).map_err(|_| CompileError::NonFinite)
+    Affine3::general(Mat3::new(rows), t).map_err(CompileError::Singular)
 }
 
 /// The node's value from its operands' values, emitted.

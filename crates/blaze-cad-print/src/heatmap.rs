@@ -291,11 +291,8 @@ pub fn render_heatmap_rgba<'a>(
     if pixel_count > most {
         return Err(PrintError::LimitExceeded { what: "heatmap pixels", got: pixel_count, most });
     }
-    let npix = pixel_count.narrow::<usize>().map_err(|_| PrintError::LimitExceeded {
-        what: "heatmap pixels",
-        got: pixel_count,
-        most,
-    })?;
+    // The checked byte bound above makes this conversion exact.
+    let npix = pixel_count.truncate_to::<usize>();
 
     // Build orthonormal camera basis from `camera_dir` looking at mesh bounding-box center.
     validate_rotation(opts.rotation)?;

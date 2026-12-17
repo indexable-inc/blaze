@@ -31,7 +31,7 @@ pub(crate) fn finite_uv(p: Vec2) -> bool {
 }
 
 fn fabric_id(index: usize) -> Result<u16, Mesh2DError> {
-    u16::try_from(index).map_err(|_| Mesh2DError::SizeOverflow)
+    u16::try_from(index).map_err(Mesh2DError::from)
 }
 
 /// Semantic kind of a named garment panel or tailoring detail inside [`GarmentMesh`].
@@ -152,7 +152,7 @@ impl<'a> GarmentMesh<'a> {
     }
 
     fn next_vertex(&self) -> Result<u32, Mesh2DError> {
-        u32::try_from(self.positions.len()).map_err(|_| Mesh2DError::SizeOverflow)
+        u32::try_from(self.positions.len()).map_err(Mesh2DError::from)
     }
 
     pub(crate) fn append_vertex(
@@ -234,7 +234,7 @@ impl<'a> GarmentMesh<'a> {
         fabric_idx: u16,
         host_panel: Option<&'static str>,
     ) -> Result<u16, AllocFailure> {
-        let id = u16::try_from(self.panels.len()).map_err(|_| AllocFailure::CapacityOverflow {
+        let id = crate::checked_int::<u16, _>(self.panels.len(), AllocFailure::CapacityOverflow {
             what: "garment panel index", len: self.panels.len(), additional: 1,
         })?;
         push(&mut self.panels, PanelMeta { id, name, kind, layer, fabric_idx, host_panel })?;
@@ -364,8 +364,9 @@ impl<'a> GarmentMesh<'a> {
                 None,
             )?;
             push(&mut panel_id_map, pid)?;
-            let idx = grains.binary_search_by(|&(name, _)| name.cmp(pslice.name))
-                .map_err(|_| Mesh2DError::MissingPanel { name: pslice.name })?;
+            let Ok(idx) = grains.binary_search_by(|&(name, _)| name.cmp(pslice.name)) else {
+                return Err(Mesh2DError::MissingPanel { name: pslice.name });
+            };
             let grain = column(&grains, idx)?.1;
             if !grain.grain_angle_rad.is_finite() || !grain.uv_rotation_rad.is_finite()
                 || !grain.uv_scale.iter().chain(grain.uv_offset.iter()).all(|x| x.is_finite())
@@ -1148,10 +1149,14 @@ impl<'a> GarmentMesh<'a> {
                 return Err(ClothError::Invalid("garment curvature overflow"));
             }
             let [wear, ao, stitch, mobility] = *color;
-            let ridge_wear = u8::try_from(crate::trunc_i64((signed_h * 450.0).clamp(0.0, 1.0) * 180.0))
-                .map_err(|_| ClothError::Invalid("ridge wear"))?;
-            let trough_dark = u8::try_from(crate::trunc_i64((-signed_h * 520.0).clamp(0.0, 1.0) * 120.0))
-                .map_err(|_| ClothError::Invalid("trough darkness"))?;
+            let ridge_wear = crate::checked_int::<u8, _>(
+                crate::trunc_i64((signed_h * 450.0).clamp(0.0, 1.0) * 180.0),
+                ClothError::Invalid("ridge wear"),
+            )?;
+            let trough_dark = crate::checked_int::<u8, _>(
+                crate::trunc_i64((-signed_h * 520.0).clamp(0.0, 1.0) * 120.0),
+                ClothError::Invalid("trough darkness"),
+            )?;
             *color = [
                 wear.saturating_add(ridge_wear).min(240),
                 ao.saturating_sub(trough_dark).max(75),

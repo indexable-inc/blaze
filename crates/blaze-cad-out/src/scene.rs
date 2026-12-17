@@ -386,7 +386,7 @@ impl<'a> Children<'a> {
         overflow: E,
     ) -> Result<LinearGuard<Self, fn(Self)>, E> {
         let n = parts.len();
-        u32::try_from(n).map_err(|_| overflow)?;
+        let part_count: u32 = crate::checked_int(n, overflow)?;
         let mut start = crate::work_vec::<u32>(n.checked_add(1).ok_or(overflow)?, scratch)?;
         for _ in parts {
             with alloc = scratch { start.try_push(0).map_err(|r| r.why)? };
@@ -406,11 +406,11 @@ impl<'a> Children<'a> {
         for _ in 0..total {
             with alloc = scratch { kids.try_push(0).map_err(|r| r.why)? };
         }
-        for (i, part) in parts.iter().enumerate().rev() {
+        for (i, part) in (0..part_count).zip(parts).rev() {
             if let Some(parent) = part.parent {
                 let end = start.get_mut(idx(parent)).ok_or(overflow)?;
                 *end = end.checked_sub(1).ok_or(overflow)?;
-                *kids.get_mut(idx(*end)).ok_or(overflow)? = u32::try_from(i).map_err(|_| overflow)?;
+                *kids.get_mut(idx(*end)).ok_or(overflow)? = i;
             }
         }
         let children = Self {

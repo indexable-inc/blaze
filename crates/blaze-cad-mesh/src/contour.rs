@@ -522,12 +522,17 @@ fn grid_float(value: i64) -> f64 {
     f64::from(i32::from_le_bytes([e, f, g, h])) * 4_294_967_296.0 + f64::from(u32::from_le_bytes([a, b, c, d]))
 }
 
+// Integer conversions have a single failure mode and no payload.
+fn grid_overflow(_: core::num::TryFromIntError) -> MeshError {
+    MeshError::OutOfRange
+}
+
 fn grid_index(index: usize) -> Result<f64, MeshError> {
-    u32::try_from(index).map(f64::from).map_err(|_| MeshError::OutOfRange)
+    u32::try_from(index).map(f64::from).map_err(grid_overflow)
 }
 
 fn eval_count(n: usize) -> Result<u64, MeshError> {
-    u64::try_from(n).map_err(|_| MeshError::OutOfRange)
+    u64::try_from(n).map_err(grid_overflow)
 }
 
 /// Nanometres to metres: THE conversion (blaze-units' `as_m`, blaze-cad-field's `m`).
@@ -765,66 +770,62 @@ fn contour<'a>(
     let mut stack: V<'_, SkelFrame> = V::new_in(s);
     let mut kept_pieces: V<'_, ([i64; 3], usize)> = V::new_in(s);
 
-    macro_rules! visit_skel_cell {
-        ($c:expr, $sh:expr, $tidx:expr) => {{
-            let c = $c;
-            let sh = $sh;
-            let tidx: usize = $tidx;
-            if stats.boxes >= o.most_cells {
-                return Err(MeshError::TooManyCells { most: o.most_cells });
-            }
-            let cur = if tidx == 0 { t } else { tapes.get(tidx - 1).ok_or(MeshError::OutOfRange)? };
-            count_evals(&mut stats.boxes, &mut stats.work, 1, eval_count(cur.len())?)?;
-            let (iv, ch_e) = eval_box(cur, &cell_box(c, sh, 0), &mut sc);
-            if spans_zero(iv) {
-                let sites_total = ch_e.as_slice().len();
-                if sh == piece {
-                    let piece_tidx = if sites_total == 0 {
-                        tidx
-                    } else {
-                        if stats.boxes >= o.most_cells {
-                            return Err(MeshError::TooManyCells { most: o.most_cells });
-                        }
-                        count_evals(&mut stats.boxes, &mut stats.work, 1, eval_count(cur.len())?)?;
-                        let (_, ch_g) = eval_box(cur, &cell_box(c, piece, leaf_nm), &mut sc);
-                        if ch_g.decided() == 0 {
-                            tidx
-                        } else {
-                            let region = simplify(cur, ch_g, s).map_err(MeshError::Compile)?;
-                            push(&mut tapes, region)?;
-                            tapes.len()
-                        }
-                    };
-                    // Each piece may miss both cache inserts. All piece counters are u32.
-                    if kept_pieces.len() >= blaze_int::idx(u32::MAX / 2) {
-                        return Err(MeshError::TooManyCells { most: u64::from(u32::MAX / 2) });
-                    }
-                    push(&mut kept_pieces, (c, piece_tidx))?;
+    let mut visit = |c: [i64; 3], sh: u32, tidx: usize, stack: &mut V<'_, SkelFrame>| -> Result<(), MeshError> {
+        if stats.boxes >= o.most_cells {
+            return Err(MeshError::TooManyCells { most: o.most_cells });
+        }
+        let cur = if tidx == 0 { t } else { tapes.get(tidx - 1).ok_or(MeshError::OutOfRange)? };
+        count_evals(&mut stats.boxes, &mut stats.work, 1, eval_count(cur.len())?)?;
+        let (iv, ch_e) = eval_box(cur, &cell_box(c, sh, 0), &mut sc);
+        if spans_zero(iv) {
+            let sites_total = ch_e.as_slice().len();
+            if sh == piece {
+                let piece_tidx = if sites_total == 0 {
+                    tidx
                 } else {
-                    let next_tidx = if cur.len() >= SIMPLIFY_MIN_OPS && sites_total > 0 && ch_e.decided().saturating_mul(4) >= sites_total {
-                        if stats.boxes >= o.most_cells {
-                            return Err(MeshError::TooManyCells { most: o.most_cells });
-                        }
-                        count_evals(&mut stats.boxes, &mut stats.work, 1, eval_count(cur.len())?)?;
-                        let (_, ch_g) = eval_box(cur, &cell_box(c, sh, leaf_nm), &mut sc);
-                        if ch_g.decided().saturating_mul(4) >= sites_total {
-                            let sub = simplify(cur, ch_g, s).map_err(MeshError::Compile)?;
-                            push(&mut tapes, sub)?;
-                            tapes.len()
-                        } else {
-                            tidx
-                        }
+                    if stats.boxes >= o.most_cells {
+                        return Err(MeshError::TooManyCells { most: o.most_cells });
+                    }
+                    count_evals(&mut stats.boxes, &mut stats.work, 1, eval_count(cur.len())?)?;
+                    let (_, ch_g) = eval_box(cur, &cell_box(c, piece, leaf_nm), &mut sc);
+                    if ch_g.decided() == 0 {
+                        tidx
+                    } else {
+                        let region = simplify(cur, ch_g, s).map_err(MeshError::Compile)?;
+                        push(&mut tapes, region)?;
+                        tapes.len()
+                    }
+                };
+                // Each piece may miss both cache inserts. All piece counters are u32.
+                if kept_pieces.len() >= blaze_int::idx(u32::MAX / 2) {
+                    return Err(MeshError::TooManyCells { most: u64::from(u32::MAX / 2) });
+                }
+                push(&mut kept_pieces, (c, piece_tidx))?;
+            } else {
+                let next_tidx = if cur.len() >= SIMPLIFY_MIN_OPS && sites_total > 0 && ch_e.decided().saturating_mul(4) >= sites_total {
+                    if stats.boxes >= o.most_cells {
+                        return Err(MeshError::TooManyCells { most: o.most_cells });
+                    }
+                    count_evals(&mut stats.boxes, &mut stats.work, 1, eval_count(cur.len())?)?;
+                    let (_, ch_g) = eval_box(cur, &cell_box(c, sh, leaf_nm), &mut sc);
+                    if ch_g.decided().saturating_mul(4) >= sites_total {
+                        let sub = simplify(cur, ch_g, s).map_err(MeshError::Compile)?;
+                        push(&mut tapes, sub)?;
+                        tapes.len()
                     } else {
                         tidx
-                    };
-                    push(&mut stack, SkelFrame { cell: c, shift: sh, next_child: 0, tape_idx: next_tidx })?;
-                }
+                    }
+                } else {
+                    tidx
+                };
+                push(stack, SkelFrame { cell: c, shift: sh, next_child: 0, tape_idx: next_tidx })?;
             }
-        }};
-    }
+        }
+        Ok(())
+    };
 
     for &rc in root_cells.iter() {
-        visit_skel_cell!(rc, root, 0);
+        visit(rc, root, 0, &mut stack)?;
         while let Some(top) = stack.last_mut() {
             if top.next_child == 8 {
                 stack.pop();
@@ -835,7 +836,7 @@ fn contour<'a>(
             let c = child(top.cell, i64::from(d));
             let child_shift = top.shift - 1;
             let tidx = top.tape_idx;
-            visit_skel_cell!(c, child_shift, tidx);
+            visit(c, child_shift, tidx, &mut stack)?;
         }
     }
     kept_pieces.sort_unstable_by_key(|&(c, _)| c);
@@ -1165,7 +1166,7 @@ fn join(parent: &mut [u8; 12], a: usize, b: usize) -> Result<(), MeshError> {
     // The lesser root stays: the result does not depend on the order of joins.
     let (keep, gone) = if ra < rb { (ra, rb) } else { (rb, ra) };
     // Below 12.
-    *slot(parent, gone)? = u8::try_from(keep).map_err(|_| MeshError::OutOfRange)?;
+    *slot(parent, gone)? = u8::try_from(keep).map_err(grid_overflow)?;
     Ok(())
 }
 
@@ -1181,7 +1182,7 @@ fn settles(r: &Tape<'_>, c: Cell, g: &Grid, sc: &mut Scratch<'_>, stats: &mut Me
     // Padded to 32 lanes so `eval_points(..., Lanes::Eight, sc)` runs 4 full SIMD8 passes with no scalar tail.
     let [x0, y0, z0] = lo;
     let point = |n: usize| -> Result<[i64; 3], MeshError> {
-        let n = i64::try_from(n).map_err(|_| MeshError::OutOfRange)?;
+        let n = i64::try_from(n).map_err(grid_overflow)?;
         Ok([x0 + n % 3 * half, y0 + (n / 3 % 3) * half, z0 + n / 9 * half])
     };
     let lat = |x: usize, y: usize, z: usize| x + 3 * y + 9 * z;
@@ -1250,7 +1251,7 @@ fn settles(r: &Tape<'_>, c: Cell, g: &Grid, sc: &mut Scratch<'_>, stats: &mut Me
     let mut parent = [0u8; 12];
     for (e, p) in parent.iter_mut().enumerate() {
         // Below 12.
-        *p = u8::try_from(e).map_err(|_| MeshError::OutOfRange)?;
+        *p = u8::try_from(e).map_err(grid_overflow)?;
     }
     for face in 0..6usize {
         let (k, high) = (face / 2, face % 2);
@@ -2242,7 +2243,9 @@ fn piece_triangles(
                 }
                 let (a, b) = (item(&ps.walk, i)?, item(&ps.walk, j)?);
                 let key = if a < b { (a, b) } else { (b, a) };
-                let id = ps.segs.binary_search_by(|x| (x.p, x.q).cmp(&key)).map_err(|_| bug)?;
+                let Ok(id) = ps.segs.binary_search_by(|x| (x.p, x.q).cmp(&key)) else {
+                    return Err(bug);
+                };
                 // An ENTRY when the walk goes into the inside.
                 push(&mut ps.marks, (id, inside(item(&ps.wv, j)?)))?;
             }
@@ -2302,7 +2305,10 @@ fn piece_triangles(
                     push(&mut ps.all_poly, mp)?;
                     push(&mut ps.poly_n, None)?;
                 }
-                at = ps.links.binary_search_by_key(&l.to, |x| x.from).map_err(|_| bug)?;
+                let Ok(next) = ps.links.binary_search_by_key(&l.to, |x| x.from) else {
+                    return Err(bug);
+                };
+                at = next;
                 if at == start {
                     break;
                 }
@@ -2736,7 +2742,10 @@ pub fn solve_redistance_planted<P: Planted<CadPlant>>(
         let offset = span.checked_mul(step).ok_or(MeshError::OutOfRange)?;
         origin.get(k).ok_or(MeshError::OutOfRange)?.checked_add(offset).ok_or(MeshError::OutOfRange)?;
         let d = span.checked_add(1).ok_or(MeshError::OutOfRange)?;
-        *slot(&mut dims, k)? = u32::try_from(d).map_err(|_| MeshError::TooManyGridValues { values: u64::MAX, most: o.most_values })?;
+        let Ok(dim) = u32::try_from(d) else {
+            return Err(MeshError::TooManyGridValues { values: u64::MAX, most: o.most_values });
+        };
+        *slot(&mut dims, k)? = dim;
     }
     let most = o.most_values.min(u64::from(g.limits().most_grid_values));
     let [dx, dy, dz] = dims.map(u64::from);
@@ -2747,14 +2756,14 @@ pub fn solve_redistance_planted<P: Planted<CadPlant>>(
     }
     let [nx, ny, nz] = dims.map(blaze_int::idx);
     let [ox, oy, oz] = origin;
-    let n_total = usize::try_from(n).map_err(|_| MeshError::OutOfRange)?;
+    let n_total = usize::try_from(n).map_err(grid_overflow)?;
     let mut sc = Scratch::new(s);
     let mut vals = filled(n_total, 0.0f64, s)?;
 
     // Sample the entire 3D grid in 8-wide SIMD batches (64 points per batch).
     let mut px_table = filled(nx, 0.0f64, s)?;
     for ix in 0..nx {
-        *slot(&mut px_table, ix)? = m(ox + step * i64::try_from(ix).map_err(|_| MeshError::OutOfRange)?);
+        *slot(&mut px_table, ix)? = m(ox + step * i64::try_from(ix).map_err(grid_overflow)?);
     }
     let mut cxs = [0.0f64; 64];
     let mut cys = [0.0f64; 64];
@@ -2762,9 +2771,9 @@ pub fn solve_redistance_planted<P: Planted<CadPlant>>(
     let mut batch_len = 0usize;
     let mut batch_start = 0usize;
     for iz in 0..nz {
-        let pz = m(oz + step * i64::try_from(iz).map_err(|_| MeshError::OutOfRange)?);
+        let pz = m(oz + step * i64::try_from(iz).map_err(grid_overflow)?);
         for iy in 0..ny {
-            let py = m(oy + step * i64::try_from(iy).map_err(|_| MeshError::OutOfRange)?);
+            let py = m(oy + step * i64::try_from(iy).map_err(grid_overflow)?);
             for ix in 0..nx {
                 *slot(&mut cxs, batch_len)? = item(&px_table, ix)?;
                 *slot(&mut cys, batch_len)? = py;

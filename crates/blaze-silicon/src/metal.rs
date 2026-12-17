@@ -409,7 +409,9 @@ static NEXT_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
 #[cfg(any(target_os = "macos", test))]
 fn next_buffer_id() -> Result<u64, SiliconError> {
     NEXT_BUFFER_ID.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .map_err(|_| buffer_error("Metal buffer IDs exhausted"))
+        .map_err(|id| SiliconError::MetalBufferFailed(ErrorMsg::from_fmt(format_args!(
+            "Metal buffer IDs exhausted at {id}"
+        ))))
 }
 
 // MetalBuffer is Send but deliberately !Sync. Only its owner can start a host
@@ -445,15 +447,20 @@ impl AsyncLeases {
         let mut table = ASYNC_LEASES.lock();
         let total = ASYNC_INFLIGHT_TOTAL.load(Ordering::Relaxed).checked_add(1)
             .ok_or_else(|| buffer_error("Metal async lease count overflow"))?;
-        self.ids.try_push(id)
-            .map_err(|_| buffer_error("Metal command buffer lease capacity exceeded"))?;
+        self.ids.push(id).map_err(|full| SiliconError::MetalBufferFailed(
+            ErrorMsg::from_fmt(format_args!("Metal command buffer leases: {full}")),
+        ))?;
         if let Some(entry) = table.as_mut_slice().iter_mut().find(|entry| entry.0 == id) {
             // Each count is bounded by the aggregate checked above.
             entry.1 += 1;
-        } else if table.try_push((id, 1)).is_err() {
+        } else if let Err(full) = table.push((id, 1)) {
             // Roll back the just-appended ID before Drop can observe it.
-            let _ = self.ids.pop();
-            return Err(buffer_error("Metal async lease table full"));
+            if self.ids.pop() != Some(id) {
+                return Err(buffer_error("Metal async lease table full and rollback ID mismatch"));
+            }
+            return Err(SiliconError::MetalBufferFailed(ErrorMsg::from_fmt(format_args!(
+                "Metal async lease table full at {} entries", full.cap
+            ))));
         }
         ASYNC_INFLIGHT_TOTAL.store(total, Ordering::Release);
         Ok(())
@@ -505,8 +512,9 @@ impl<'a> SyncLeases<'a> {
         buffer.check_gpu_bind()?;
         let next = buffer.sync_gpu_inflight.load(Ordering::Relaxed).checked_add(1)
             .ok_or_else(|| buffer_error("Metal synchronous lease count overflow"))?;
-        self.buffers.try_push(buffer)
-            .map_err(|_| buffer_error("Metal synchronous buffer lease capacity exceeded"))?;
+        self.buffers.push(buffer).map_err(|full| SiliconError::MetalBufferFailed(
+            ErrorMsg::from_fmt(format_args!("Metal synchronous buffer leases: {full}")),
+        ))?;
         buffer.sync_gpu_inflight.store(next, Ordering::Release);
         Ok(())
     }
@@ -2093,43 +2101,67 @@ impl<T: Pod> Drop for MetalSliceMutGuard<'_, T> {
     }
 }
 
-macro_rules! slice_view {
-    ($guard:ident) => {
-        impl<T: Pod> core::ops::Deref for $guard<'_, T> {
-            type Target = [T];
-            fn deref(&self) -> &[T] { self.slice }
-        }
-
-        impl<T: Pod> AsRef<[T]> for $guard<'_, T> {
-            fn as_ref(&self) -> &[T] { self }
-        }
-
-        impl<T: Pod + PartialEq> PartialEq<[T]> for $guard<'_, T> {
-            fn eq(&self, rhs: &[T]) -> bool { self.as_ref() == rhs }
-        }
-
-        impl<T: Pod + PartialEq> PartialEq<&[T]> for $guard<'_, T> {
-            fn eq(&self, rhs: &&[T]) -> bool { self.as_ref() == *rhs }
-        }
-
-        impl<T: Pod + PartialEq, const N: usize> PartialEq<[T; N]> for $guard<'_, T> {
-            fn eq(&self, rhs: &[T; N]) -> bool { self.as_ref() == rhs.as_slice() }
-        }
-
-        impl<T: Pod + PartialEq, const N: usize> PartialEq<&[T; N]> for $guard<'_, T> {
-            fn eq(&self, rhs: &&[T; N]) -> bool { self.as_ref() == rhs.as_slice() }
-        }
-
-        impl<T: Pod + core::fmt::Debug> core::fmt::Debug for $guard<'_, T> {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                core::fmt::Debug::fmt(self.as_ref(), f)
-            }
-        }
-    };
+impl<T: Pod> core::ops::Deref for MetalSliceGuard<'_, T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] { self.slice }
 }
 
-slice_view!(MetalSliceGuard);
-slice_view!(MetalSliceMutGuard);
+impl<T: Pod> AsRef<[T]> for MetalSliceGuard<'_, T> {
+    fn as_ref(&self) -> &[T] { self }
+}
+
+impl<T: Pod + PartialEq> PartialEq<[T]> for MetalSliceGuard<'_, T> {
+    fn eq(&self, rhs: &[T]) -> bool { self.as_ref() == rhs }
+}
+
+impl<T: Pod + PartialEq> PartialEq<&[T]> for MetalSliceGuard<'_, T> {
+    fn eq(&self, rhs: &&[T]) -> bool { self.as_ref() == *rhs }
+}
+
+impl<T: Pod + PartialEq, const N: usize> PartialEq<[T; N]> for MetalSliceGuard<'_, T> {
+    fn eq(&self, rhs: &[T; N]) -> bool { self.as_ref() == rhs.as_slice() }
+}
+
+impl<T: Pod + PartialEq, const N: usize> PartialEq<&[T; N]> for MetalSliceGuard<'_, T> {
+    fn eq(&self, rhs: &&[T; N]) -> bool { self.as_ref() == rhs.as_slice() }
+}
+
+impl<T: Pod + core::fmt::Debug> core::fmt::Debug for MetalSliceGuard<'_, T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(self.as_ref(), f)
+    }
+}
+
+impl<T: Pod> core::ops::Deref for MetalSliceMutGuard<'_, T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] { self.slice }
+}
+
+impl<T: Pod> AsRef<[T]> for MetalSliceMutGuard<'_, T> {
+    fn as_ref(&self) -> &[T] { self }
+}
+
+impl<T: Pod + PartialEq> PartialEq<[T]> for MetalSliceMutGuard<'_, T> {
+    fn eq(&self, rhs: &[T]) -> bool { self.as_ref() == rhs }
+}
+
+impl<T: Pod + PartialEq> PartialEq<&[T]> for MetalSliceMutGuard<'_, T> {
+    fn eq(&self, rhs: &&[T]) -> bool { self.as_ref() == *rhs }
+}
+
+impl<T: Pod + PartialEq, const N: usize> PartialEq<[T; N]> for MetalSliceMutGuard<'_, T> {
+    fn eq(&self, rhs: &[T; N]) -> bool { self.as_ref() == rhs.as_slice() }
+}
+
+impl<T: Pod + PartialEq, const N: usize> PartialEq<&[T; N]> for MetalSliceMutGuard<'_, T> {
+    fn eq(&self, rhs: &&[T; N]) -> bool { self.as_ref() == rhs.as_slice() }
+}
+
+impl<T: Pod + core::fmt::Debug> core::fmt::Debug for MetalSliceMutGuard<'_, T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(self.as_ref(), f)
+    }
+}
 
 impl<T: Pod> core::ops::DerefMut for MetalSliceMutGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut [T] { self.slice }

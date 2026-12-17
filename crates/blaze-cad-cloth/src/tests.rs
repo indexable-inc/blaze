@@ -887,11 +887,11 @@ fn named_panels_ray_click_inspector_and_glb_round_trip() {
     assert_eq!(panel_map.tri_panel.len(), garment.triangles.len());
     for (orig, loaded) in garment.panels.iter().zip(panel_map.panels.iter()) {
         assert_eq!(orig.id, loaded.id);
-        assert_eq!(orig.name, loaded.name_str());
+        assert_eq!(Ok(orig.name), loaded.name_str());
         assert_eq!(orig.kind, loaded.kind);
         assert_eq!(orig.layer, loaded.layer);
         assert_eq!(orig.fabric_idx, loaded.fabric_idx);
-        assert_eq!(orig.host_panel, loaded.host_panel_str());
+        assert_eq!(Ok(orig.host_panel), loaded.host_panel_str());
     }
     for tri_idx in 0..panel_map.tri_panel.len() {
         assert!(panel_map.panel_for_triangle(tri_idx).is_some());

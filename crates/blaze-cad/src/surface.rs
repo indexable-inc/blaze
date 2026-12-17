@@ -90,7 +90,7 @@ pub(super) fn triangle_values<T: Copy>(values: &[T], tri: [u32; 3]) -> Result<[T
         function: "triangle_values", arg: "mesh", accepted: "vertex data for each triangle corner",
     };
     let [a, b, c] = tri.map(|i| {
-        let index = usize::try_from(i).map_err(|_| invalid)?;
+        let index = usize::try_from(i).map_err(crate::out_of_range(invalid))?;
         values.get(index).copied().ok_or(invalid)
     });
     Ok([a?, b?, c?])
@@ -906,7 +906,7 @@ pub fn parse_svg_path<'a>(d: &str, alloc: Alloc<'a>) -> Result<SvgPath2D<'a>, Mo
             max_y = max_y.max(a.y).max(b.y);
             segments
                 .try_push(SvgSegment { a, b, subpath, closed })
-                .map_err(|_| ModelError::Alloc { what: "parsed SVG path segments" })
+                .map_err(crate::push_failure("parsed SVG path segments"))
         },
         |subpath| {
             let idx = usize::from(subpath);
@@ -1677,7 +1677,7 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
     let mut rule_tapes: VecGuard<'_, Option<Tape<'_>>> = VecGuard::new(scratch);
     rule_tapes
         .try_reserve(regions.len())
-        .map_err(|_| ModelError::Alloc { what: "material region tapes" })?;
+        .map_err(crate::allocation("material region tapes"))?;
     for reg in regions {
         let compiled = match reg.rule {
             MaterialRule::SolidMask { solid, .. } => {
@@ -1691,7 +1691,7 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
         };
         rule_tapes
             .try_push(compiled)
-            .map_err(|_| ModelError::Alloc { what: "material region tapes" })?;
+            .map_err(crate::push_failure("material region tapes"))?;
     }
 
     // Only finite local regions admit spatial pruning. A field value need not be an
@@ -1704,11 +1704,11 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
             if !b.is_empty() && b.lo.to_array().iter().all(|v| v.is_finite())
                 && b.hi.to_array().iter().all(|v| v.is_finite())
             {
-                local.try_push((ri, b)).map_err(|_| ModelError::Alloc { what: "local material regions" })?;
+                local.try_push((ri, b)).map_err(crate::push_failure("local material regions"))?;
                 continue;
             }
         }
-        global.try_push(ri).map_err(|_| ModelError::Alloc { what: "global material regions" })?;
+        global.try_push(ri).map_err(crate::push_failure("global material regions"))?;
     }
     let tree = crate::check::spatial_index(local.iter().map(|entry| entry.1), scratch)?;
     let c = mesh.columns();
@@ -1729,7 +1729,7 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
     let mut roles: Vec<MaterialRole, Alloc<'a>> = Vec::new_in(alloc);
     roles
         .try_reserve(n_tris)
-        .map_err(|_| ModelError::Alloc { what: "material region roles" })?;
+        .map_err(crate::allocation("material region roles"))?;
     let mut sc = Scratch::new(scratch);
     let has_vtx_normals = c.normals.len() == c.positions.len();
 
@@ -1835,41 +1835,41 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
         }
         roles
             .try_push(assigned)
-            .map_err(|_| ModelError::Alloc { what: "material region roles" })?;
+            .map_err(crate::push_failure("material region roles"))?;
     }
 
     // Copy all remaining mesh columns untouched into `alloc`.
     let mut positions = Vec::new_in(alloc);
     positions
         .try_extend_from_slice(c.positions)
-        .map_err(|_| ModelError::Alloc { what: "material region positions" })?;
+        .map_err(crate::allocation("material region positions"))?;
     let mut normals = Vec::new_in(alloc);
     normals
         .try_extend_from_slice(c.normals)
-        .map_err(|_| ModelError::Alloc { what: "material region normals" })?;
+        .map_err(crate::allocation("material region normals"))?;
     let mut tangents = Vec::new_in(alloc);
     tangents
         .try_extend_from_slice(c.tangents)
-        .map_err(|_| ModelError::Alloc { what: "material region tangents" })?;
+        .map_err(crate::allocation("material region tangents"))?;
     let mut uvs = Vec::new_in(alloc);
     uvs.try_extend_from_slice(c.uvs)
-        .map_err(|_| ModelError::Alloc { what: "material region uvs" })?;
+        .map_err(crate::allocation("material region uvs"))?;
     let mut colours = Vec::new_in(alloc);
     colours
         .try_extend_from_slice(c.colours)
-        .map_err(|_| ModelError::Alloc { what: "material region colours" })?;
+        .map_err(crate::allocation("material region colours"))?;
     let mut triangles = Vec::new_in(alloc);
     triangles
         .try_extend_from_slice(c.triangles)
-        .map_err(|_| ModelError::Alloc { what: "material region triangles" })?;
+        .map_err(crate::allocation("material region triangles"))?;
     let mut parts = Vec::new_in(alloc);
     parts
         .try_extend_from_slice(c.parts)
-        .map_err(|_| ModelError::Alloc { what: "material region parts" })?;
+        .map_err(crate::allocation("material region parts"))?;
     let mut creases = Vec::new_in(alloc);
     creases
         .try_extend_from_slice(c.creases)
-        .map_err(|_| ModelError::Alloc { what: "material region creases" })?;
+        .map_err(crate::allocation("material region creases"))?;
 
     Mesh::new(MeshVecs { positions, normals, tangents, uvs, colours, triangles, parts, roles, creases })
         .map_err(ModelError::Shape)
@@ -2220,9 +2220,9 @@ pub fn baked_material(name: &str) -> Material<'_> {
 fn filled_rgba<'a>(pixels: usize, fill: [u8; 4], alloc: Alloc<'a>, what: &'static str) -> Result<Vec<u8, Alloc<'a>>, ModelError> {
     let total = pixels.checked_mul(4).ok_or(ModelError::Alloc { what })?;
     let mut v: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
-    v.try_reserve(total).map_err(|_| ModelError::Alloc { what })?;
+    v.try_reserve(total).map_err(crate::allocation(what))?;
     for _ in 0..pixels {
-        v.try_extend_from_slice(&fill).map_err(|_| ModelError::Alloc { what })?;
+        v.try_extend_from_slice(&fill).map_err(crate::allocation(what))?;
     }
     Ok(v)
 }
@@ -2230,9 +2230,9 @@ fn filled_rgba<'a>(pixels: usize, fill: [u8; 4], alloc: Alloc<'a>, what: &'stati
 /// Allocate a zero-filled `u8` buffer in `alloc`.
 fn filled_u8<'a>(len: usize, alloc: Alloc<'a>, what: &'static str) -> Result<VecGuard<'a, u8>, ModelError> {
     let mut v: VecGuard<'a, u8> = VecGuard::new(alloc);
-    v.try_reserve(len).map_err(|_| ModelError::Alloc { what })?;
+    v.try_reserve(len).map_err(crate::allocation(what))?;
     for _ in 0..len {
-        v.try_push(0).map_err(|_| ModelError::Alloc { what })?;
+        v.try_push(0).map_err(crate::push_failure(what))?;
     }
     Ok(v)
 }
@@ -2245,7 +2245,9 @@ const INVALID_TEXEL: ModelError = ModelError::Argument {
 fn rgba_mut(bytes: &mut [u8], index: usize) -> Result<&mut [u8; 4], ModelError> {
     let offset = index.checked_mul(4).ok_or(INVALID_TEXEL)?;
     let end = offset.checked_add(4).ok_or(INVALID_TEXEL)?;
-    bytes.get_mut(offset..end).ok_or(INVALID_TEXEL)?.try_into().map_err(|_| INVALID_TEXEL)
+    let texel = bytes.get_mut(offset..end).ok_or(INVALID_TEXEL)?;
+    let Ok(rgba) = texel.try_into() else { return Err(INVALID_TEXEL) };
+    Ok(rgba)
 }
 
 #[inline]
@@ -2272,7 +2274,7 @@ fn dilate_gutter(
     let invalid = ModelError::Argument {
         function: "bake_surface_maps", arg: "gutter", accepted: "square coverage and matching RGBA buffers",
     };
-    let s = usize::try_from(size).map_err(|_| invalid)?;
+    let s = usize::try_from(size).map_err(crate::out_of_range(invalid))?;
     let total_px = s.checked_mul(s).ok_or(invalid)?;
     let bytes = total_px.checked_mul(4).ok_or(invalid)?;
     if covered.len() != total_px || base_rgba.len() != bytes || mr_rgba.len() != bytes || norm_rgba.len() != bytes {
@@ -2336,7 +2338,7 @@ fn dilate_gutter(
                     let half = count / 2;
                     for (dst, sums) in [(rgba_mut(&mut next_base, idx)?, sum_b), (rgba_mut(&mut next_mr, idx)?, sum_m)] {
                         for (channel, sum) in dst.iter_mut().zip(sums) {
-                            *channel = u8::try_from((sum + half) / count).map_err(|_| invalid)?;
+                            *channel = u8::try_from((sum + half) / count).map_err(crate::out_of_range(invalid))?;
                         }
                     }
                     let nv = Vec3::new(sum_n.x, sum_n.y, sum_n.z.max(0.05))
@@ -2423,14 +2425,14 @@ pub fn bake_surface_maps<'a>(
     }
 
     let s = o.scratch;
-    let size_us = usize::try_from(o.size).map_err(|_| INVALID_TEXEL)?;
-    let total_px = usize::try_from(total_px_u64).map_err(|_| ModelError::Alloc { what: "baked texture pixels" })?;
+    let size_us = usize::try_from(o.size).map_err(crate::out_of_range(INVALID_TEXEL))?;
+    let total_px = usize::try_from(total_px_u64).map_err(crate::out_of_range(INVALID_TEXEL))?;
 
     // Pre-parse any SVG decals once in scratch + precompute conservative world AABBs for culling.
     let mut parsed_svgs: VecGuard<'_, Option<SvgPath2D<'_>>> = VecGuard::new(s);
     parsed_svgs
         .try_reserve(decals.len())
-        .map_err(|_| ModelError::Alloc { what: "baked decal SVG paths" })?;
+        .map_err(crate::allocation("baked decal SVG paths"))?;
     for dec in decals {
         let parsed = match dec.shape {
             DecalShape::SvgPath { d, .. } => Some(parse_svg_path(d, s)?),
@@ -2439,7 +2441,7 @@ pub fn bake_surface_maps<'a>(
         };
         parsed_svgs
             .try_push(parsed)
-            .map_err(|_| ModelError::Alloc { what: "baked decal SVG paths" })?;
+            .map_err(crate::push_failure("baked decal SVG paths"))?;
     }
 
     let decal_aabbs = crate::check::spatial_index(
@@ -2449,7 +2451,7 @@ pub fn bake_surface_maps<'a>(
     let mut finish_order = VecGuard::new(s);
     for (index, finish) in finishes.iter().enumerate() {
         finish_order.try_push((finish.role.0, index))
-            .map_err(|_| ModelError::Alloc { what: "baked finish index" })?;
+            .map_err(crate::push_failure("baked finish index"))?;
     }
     finish_order.sort_unstable();
 
@@ -2462,7 +2464,7 @@ pub fn bake_surface_maps<'a>(
     let mut active_decals: VecGuard<'_, usize> = VecGuard::new(s);
     active_decals
         .try_reserve(decals.len())
-        .map_err(|_| ModelError::Alloc { what: "baked active decals" })?;
+        .map_err(crate::allocation("baked active decals"))?;
 
     let positions = mesh.positions();
     let normals = mesh.normals();
@@ -2506,7 +2508,7 @@ pub fn bake_surface_maps<'a>(
             .map(|[x, y, z, w]| (to_v3([x, y, z]), f64::from(w)));
 
         let role = *roles.get(ti).ok_or(invalid_mesh)?;
-        let material_index = usize::try_from(role.0).map_err(|_| invalid_mesh)?;
+        let material_index = usize::try_from(role.0).map_err(crate::out_of_range(invalid_mesh))?;
         let mat = materials.get(material_index).ok_or(ModelError::Argument {
             function: "bake_surface_maps", arg: "materials", accepted: "a material for every rasterized role",
         })?;
@@ -2528,7 +2530,7 @@ pub fn bake_surface_maps<'a>(
             let tri_aabb = Aabb3::new(p0.min(p1).min(p2), p0.max(p1).max(p2));
             let mut radius = 0.0;
             crate::check::visit_parts(&decal_aabbs, &tri_aabb, &mut radius, &mut |di, _| {
-                active_decals.try_push(di).map_err(|_| ModelError::Alloc { what: "baked active decals" })
+                active_decals.try_push(di).map_err(crate::push_failure("baked active decals"))
             })?;
             active_decals.sort_unstable();
         }
@@ -2540,7 +2542,7 @@ pub fn bake_surface_maps<'a>(
         // The finite area check excludes non-finite UVs.
         let pixel = |v: f64| {
             let clamped = v.clamp(0.0, f64::from(o.size - 1));
-            u32::try_from(crate::trunc_u64(clamped)).map_err(|_| INVALID_TEXEL)
+            u32::try_from(crate::trunc_u64(clamped)).map_err(crate::out_of_range(INVALID_TEXEL))
         };
         let min_x = pixel(blaze_math::floor(min_xf))?;
         let max_x = pixel(blaze_math::ceil(max_xf))?;
@@ -2619,8 +2621,8 @@ pub fn bake_surface_maps<'a>(
                 }
 
                 // 3. Anti-aliased surface decals + optional emboss/deboss relief normals.
-                let idx = usize::try_from(py).map_err(|_| INVALID_TEXEL)? * size_us
-                    + usize::try_from(px).map_err(|_| INVALID_TEXEL)?;
+                let idx = usize::try_from(py).map_err(crate::out_of_range(INVALID_TEXEL))? * size_us
+                    + usize::try_from(px).map_err(crate::out_of_range(INVALID_TEXEL))?;
                 for &di in active_decals.iter() {
                     let dec = decals.get(di).ok_or(invalid_decal)?;
                     if let Some(ds) = evaluate_decal_inner(

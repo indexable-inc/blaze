@@ -1648,8 +1648,9 @@ pub fn bisect_mesh(
                         }
                         i += 1;
                     }
-                    if clipped.len() >= 2 && clipped.first() == clipped.last() {
-                        let _ = clipped.pop();
+                    let len = clipped.len();
+                    if len >= 2 && clipped.first() == clipped.last() {
+                        clipped.truncate(len - 1);
                     }
                     if clipped.len() >= 3 {
                         out.add_face(clipped.as_slice(), meta, alloc)?;
@@ -1720,8 +1721,9 @@ pub fn bisect_mesh(
                                 }
                                 i += 1;
                             }
-                            if clipped.len() >= 2 && clipped.first() == clipped.last() {
-                                let _ = clipped.pop();
+                            let len = clipped.len();
+                            if len >= 2 && clipped.first() == clipped.last() {
+                                clipped.truncate(len - 1);
                             }
                             if clipped.len() >= 3 {
                                 out.add_face(clipped.as_slice(), meta, alloc)?;

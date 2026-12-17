@@ -282,8 +282,8 @@ impl<T: Pod + Default, const N: usize> ReadbackRing<T, N> {
         // FixedVec drops the initialized prefix if allocation or mapping fails.
         let mut prefix = FixedVec::new();
         for _ in 1..N {
-            prefix.try_push(new_slot()?).map_err(|_| SiliconError::InvalidArgument(
-                ErrorMsg::from_str_trunc("readback ring capacity exceeded"),
+            prefix.push(new_slot()?).map_err(|full| SiliconError::InvalidArgument(
+                ErrorMsg::from_fmt(format_args!("readback ring: {full}")),
             ))?;
         }
         Ok(Self { prefix, last: new_slot()?, elems_per_slot })

@@ -150,15 +150,15 @@ fn apply_ink_overlay(
     let cam = Camera::new(view)?;
     let w = pic.width;
     let h = pic.height;
-    let w_us = usize::try_from(w).map_err(|_| PictureError::Empty { width: w, height: h })?;
     let total = crate::frame_pixels(w, h, crate::MAX_FRAME_PIXELS)?;
+    let w_us = usize::try_from(w)?;
 
     let mut normals = crate::work_vec::<Option<Vec3>>(total, scratch)?;
     let mut sc = Scratch::new(scratch);
     for py in 0..h {
-        let row_base = usize::try_from(py).unwrap_or(0).saturating_mul(w_us);
+        let row_base = usize::try_from(py)? * w_us;
         for px in 0..w {
-            let idx = row_base.saturating_add(usize::try_from(px).unwrap_or(0));
+            let idx = row_base + usize::try_from(px)?;
             let d = pic.depth.get(idx).copied().unwrap_or(f64::INFINITY);
             let n = if d.is_finite() {
                 let (origin, dir) = cam.ray(px, py);
@@ -177,11 +177,9 @@ fn apply_ink_overlay(
     let [ink_r, ink_g, ink_b, ink_alpha_base] = o.ink_colour.map(|v| f64::from(v) / 255.0);
 
     for py in 0..h {
-        let py_us = usize::try_from(py).unwrap_or(0);
-        let row_base = py_us.saturating_mul(w_us);
+        let row_base = usize::try_from(py)? * w_us;
         for px in 0..w {
-            let px_us = usize::try_from(px).unwrap_or(0);
-            let idx = row_base.saturating_add(px_us);
+            let idx = row_base + usize::try_from(px)?;
             let d = pic.depth.get(idx).copied().unwrap_or(f64::INFINITY);
             if !d.is_finite() {
                 continue;

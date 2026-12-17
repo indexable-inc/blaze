@@ -54,33 +54,19 @@ fn work_vec<'a, T: 'a>(
     Ok(LinearGuard::new(buf, move |v: cap::Vec<T>| v.drop_with(alloc)))
 }
 
-macro_rules! alloc_error {
-    ($error:ident) => {
-        impl From<blaze_own::AllocFailure> for $error {
-            fn from(e: blaze_own::AllocFailure) -> Self {
-                Self::Alloc(e)
-            }
-        }
-    };
+// TryFromIntError carries only the range failure. Name it in the caller's error domain.
+fn checked_int<T, U, E>(value: T, overflow: E) -> Result<U, E>
+where
+    U: TryFrom<T, Error = core::num::TryFromIntError>,
+{
+    match U::try_from(value) {
+        Ok(n) => Ok(n),
+        Err(_) => Err(overflow),
+    }
 }
 
 const MM_PER_M: f64 = 1000.0;
 const MM_PER_INCH: f64 = 25.4;
-
-// OBJ, STEP and blueprint expose distinct unit types but use the same three scales.
-macro_rules! metre_scale {
-    ($method:ident) => {
-        /// Multiplier converting metres to this unit.
-        #[inline]
-        pub const fn $method(self) -> f64 {
-            match self {
-                Self::Millimeter => $crate::MM_PER_M,
-                Self::Meter => 1.0,
-                Self::Inch => $crate::MM_PER_M / $crate::MM_PER_INCH,
-            }
-        }
-    };
-}
 
 pub mod blueprint;
 pub mod flecs;

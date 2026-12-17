@@ -126,14 +126,8 @@ pub fn compose_side_by_side<'a>(
     background: [u8; 4],
     alloc: Alloc<'a>,
 ) -> Result<Picture<'a>, PictureError> {
-    if panels.is_empty() {
-        return Err(PictureError::Empty { width: 0, height: 0 });
-    }
-    let cols = u32::try_from(panels.len()).map_err(|_| PictureError::TooManyPixels {
-        pixels: u64::try_from(panels.len()).unwrap_or(u64::MAX),
-        most: MAX_FRAME_PIXELS,
-    })?;
-    compose_grid(panels, cols, gap_px, background, alloc)
+    // The grid clamps its column count to the number of panels.
+    compose_grid(panels, u32::MAX, gap_px, background, alloc)
 }
 
 /// Arrange `panels` in a contact-sheet grid of up to `cols` columns with `gap_px` gutters and
@@ -153,10 +147,11 @@ pub fn compose_grid<'a>(
     if panels.is_empty() || cols == 0 {
         return Err(PictureError::Empty { width: 0, height: 0 });
     }
-    let count_u32 = u32::try_from(panels.len()).map_err(|_| PictureError::TooManyPixels {
-        pixels: u64::try_from(panels.len()).unwrap_or(u64::MAX),
-        most: MAX_FRAME_PIXELS,
-    })?;
+    let count = u64::try_from(panels.len())?;
+    if count > u64::from(u32::MAX) {
+        return Err(PictureError::TooManyPixels { pixels: count, most: MAX_FRAME_PIXELS });
+    }
+    let count_u32 = u32::try_from(count)?;
     // Every panel occupies at least one pixel plus a border on each side.
     let min_pixels = u64::from(count_u32) * u64::from(1 + 2 * PANEL_BORDER_PX).pow(2);
     if min_pixels > MAX_FRAME_PIXELS {
@@ -213,8 +208,8 @@ pub fn compose_grid<'a>(
     if total_pixels > MAX_FRAME_PIXELS {
         return Err(PictureError::TooManyPixels { pixels: total_pixels, most: MAX_FRAME_PIXELS });
     }
-    let out_w = u32::try_from(total_w).map_err(|_| PictureError::TooManyPixels { pixels: total_pixels, most: MAX_FRAME_PIXELS })?;
-    let out_h = u32::try_from(total_h).map_err(|_| PictureError::TooManyPixels { pixels: total_pixels, most: MAX_FRAME_PIXELS })?;
+    let out_w = u32::try_from(total_w)?;
+    let out_h = u32::try_from(total_h)?;
     let n = crate::frame_pixels(out_w, out_h, MAX_FRAME_PIXELS)?;
     let n_bytes = n * 4;
 

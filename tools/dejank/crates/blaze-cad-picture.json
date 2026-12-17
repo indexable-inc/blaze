@@ -55,6 +55,19 @@
         "crates/blaze-cad-picture/src/mesh.rs",
         "crates/blaze-cad-picture/src/quad.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H364",
+      "severity": "P3",
+      "summary": "Consolidate checked rendering conversions and grid validation.",
+      "mechanism": "Propagate payload-free integer conversion errors through PictureError::Unbounded while retaining pixel counts and budgets for oversized frames. Validate panels once, use exact RGBA chunks directly and remove zero substitutions for overlay coordinates.",
+      "files": [
+        "crates/blaze-cad-picture/src/compare.rs",
+        "crates/blaze-cad-picture/src/lib.rs",
+        "crates/blaze-cad-picture/src/mesh.rs",
+        "crates/blaze-cad-picture/src/quad.rs"
+      ]
     }
   ],
   "open": [
@@ -93,6 +106,7 @@
     "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests.",
     "H279 In tests.rs, view converts both azimuth and elevation to radians by multiplying each f64 angle by (PI / 180.0). Static review only. No builds or tests ran.",
     "H326 (#4160) Checked ray packets, texture reads, frame writes and BVH traversal, bounded scene reservations and replaced narrowing pixel, channel and sample conversions. Six-rule static audit only. No builds or tests ran.",
-    "H345 Static verification found no production casts flagged by blaze_edition_as_cast. No compilation or tests ran."
+    "H345 Static verification found no production casts flagged by blaze_edition_as_cast. No compilation or tests ran.",
+    "H364 Static review only. No builds or tests ran. No macro_rules! or allow attributes remain in src, and production has no wildcard map_err closures, let _ bindings or as casts."
   ]
 }

@@ -11,7 +11,7 @@
 
 #![blaze::sans_io]
 
-use blaze_int::{idx, len32};
+use blaze_int::idx;
 use blaze_math::{Vec3, sin};
 use blaze_own::planted::{NoPlant, Planted, Plants};
 use blaze_own::{Alloc, Vec};
@@ -21,7 +21,7 @@ use crate::collider::MeshCollider;
 use crate::detail::{GarmentMesh, PanelKind, finite_point};
 use crate::gltf_io::LoadedGlb;
 use crate::ipc::contact_point_valid;
-use crate::skin::{PoseMode, PosedMannequin, SkinnedWeights, check_skin, clearance_length, lbs_point, pose_joints, valid_mesh};
+use crate::skin::{PoseMode, PosedMannequin, SkinnedWeights, check_skin, checked_length, lbs_point, pose_joints, valid_mesh};
 use crate::{ClothError, Scratch, push};
 use crate::ClothError::Invalid;
 
@@ -286,7 +286,7 @@ fn host_collider<'a>(
     let mut local = Scratch::new(scratch);
     for tri in triangles {
         // The triangle limit above leaves room for both remaining corner IDs.
-        let base = len32(corners.len()).map_err(|_| Invalid("sweep host corner id"))?;
+        let base = crate::checked_int::<u32, _>(corners.len(), Invalid("sweep host corner id"))?;
         for &vertex in tri {
             push(&mut corners, *positions.get(idx(vertex)).ok_or(Invalid("sweep host vertex"))?)?;
         }
@@ -502,8 +502,8 @@ pub fn pose_sweep_check_planted<'a>(
                             phase,
                             position: p,
                             kind: SweepFailureKind::BodyPenetration {
-                                depth: clearance_length(depth_m).map_err(|_| Invalid("sweep depth outside length range"))?,
-                                vertex: len32(vi).map_err(|_| Invalid("sweep penetration vertex id"))?,
+                                depth: checked_length(depth_m).ok_or(Invalid("sweep depth outside length range"))?,
+                                vertex: crate::checked_int::<u32, _>(vi, Invalid("sweep penetration vertex id"))?,
                                 panel_id,
                             },
                         });
@@ -534,7 +534,7 @@ pub fn pose_sweep_check_planted<'a>(
                     for (ti, ((&tri, &layer), &kind)) in triangles.clone().enumerate() {
                         if layer == outer_layer && kind == PanelKind::PatternPiece {
                             push(&mut outer_tris, tri)?;
-                            push(&mut outer_orig_idx, len32(ti).map_err(|_| Invalid("sweep outer triangle id"))?)?;
+                            push(&mut outer_orig_idx, crate::checked_int::<u32, _>(ti, Invalid("sweep outer triangle id"))?)?;
                         }
                         has_inner |= is_inner(layer, kind);
                     }
@@ -596,9 +596,9 @@ pub fn pose_sweep_check_planted<'a>(
                                     kind: SweepFailureKind::LayerBreakthrough {
                                         inner_layer,
                                         outer_layer,
-                                        breakthrough: clearance_length(dn)
-                                            .map_err(|_| Invalid("sweep breakthrough outside length range"))?,
-                                        inner_tri: len32(inner_ti).map_err(|_| Invalid("sweep inner triangle id"))?,
+                                        breakthrough: checked_length(dn)
+                                            .ok_or(Invalid("sweep breakthrough outside length range"))?,
+                                        inner_tri: crate::checked_int::<u32, _>(inner_ti, Invalid("sweep inner triangle id"))?,
                                         outer_tri: orig_outer_ti,
                                         inner_panel,
                                         outer_panel,
@@ -643,8 +643,8 @@ pub fn pose_sweep_check_planted<'a>(
                                 phase,
                                 position: p,
                                 kind: SweepFailureKind::PocketPullAway {
-                                    gap: clearance_length(posed_dist_m).map_err(|_| Invalid("posed pocket gap outside length range"))?,
-                                    rest_gap: clearance_length(anchor.rest_dist_m).map_err(|_| Invalid("rest pocket gap outside length range"))?,
+                                    gap: checked_length(posed_dist_m).ok_or(Invalid("posed pocket gap outside length range"))?,
+                                    rest_gap: checked_length(anchor.rest_dist_m).ok_or(Invalid("rest pocket gap outside length range"))?,
                                     pocket_vertex: anchor.vertex,
                                     pocket_panel: anchor.pocket_panel,
                                     host_panel: hid,

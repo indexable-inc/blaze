@@ -158,33 +158,21 @@ fn part_case(tape: &Tape, plant: impl Planted<PartPlant> + Copy) -> Result<(), B
     Ok(())
 }
 
-macro_rules! cad_property {
-    ($case:ident, $baseline:ident($runs:literal), $control:ident($checks:literal),
-     $name:ident { $($bugs:tt)* }) => {
-        blaze_sim::plants! {
-            impl $name breaks CadBroken {
-                None,
-                $($bugs)*
-            }
-        }
-
-        #[test]
-        fn $baseline() {
-            check(Config::cases($runs), |tape| $case(tape, NoPlant));
-        }
-
-        #[test]
-        fn $control() {
-            controls(Config::cases($checks), |tape, plant: $name| $case(tape, plant));
-        }
-    };
-}
-
-cad_property! {
-    part_case, placement_is_not_geometry(80), part_plants_are_caught(40),
-    PartPlant {
+blaze_sim::plants! {
+    impl PartPlant breaks CadBroken {
+        None,
         PlacementKept => CadBroken::KeyMoved { .. },
     }
+}
+
+#[test]
+fn placement_is_not_geometry() {
+    check(Config::cases(80), |tape| part_case(tape, NoPlant));
+}
+
+#[test]
+fn part_plants_are_caught() {
+    controls(Config::cases(40), |tape, plant: PartPlant| part_case(tape, plant));
 }
 
 fn round_case(tape: &Tape, plant: impl Planted<RoundPlant> + Copy) -> Result<(), Broken<CadBroken>> {
@@ -226,11 +214,21 @@ fn round_case(tape: &Tape, plant: impl Planted<RoundPlant> + Copy) -> Result<(),
     Ok(())
 }
 
-cad_property! {
-    round_case, rounded_edges_are_placed_right(6), round_plants_are_caught(6),
-    RoundPlant {
+blaze_sim::plants! {
+    impl RoundPlant breaks CadBroken {
+        None,
         GrowShort => CadBroken::RoundWrong { .. },
     }
+}
+
+#[test]
+fn rounded_edges_are_placed_right() {
+    check(Config::cases(6), |tape| round_case(tape, NoPlant));
+}
+
+#[test]
+fn round_plants_are_caught() {
+    controls(Config::cases(6), |tape, plant: RoundPlant| round_case(tape, plant));
 }
 
 fn mass_case(tape: &Tape, plant: impl Planted<MassPlant> + Copy) -> Result<(), Broken<CadBroken>> {
@@ -282,11 +280,21 @@ fn mass_case(tape: &Tape, plant: impl Planted<MassPlant> + Copy) -> Result<(), B
     Ok(())
 }
 
-cad_property! {
-    mass_case, mass_of_a_sphere(6), mass_plants_are_caught(6),
-    MassPlant {
+blaze_sim::plants! {
+    impl MassPlant breaks CadBroken {
+        None,
         InertiaUnscaled => CadBroken::MassWrong { .. },
     }
+}
+
+#[test]
+fn mass_of_a_sphere() {
+    check(Config::cases(6), |tape| mass_case(tape, NoPlant));
+}
+
+#[test]
+fn mass_plants_are_caught() {
+    controls(Config::cases(6), |tape, plant: MassPlant| mass_case(tape, plant));
 }
 
 /// The most field evaluations a sample may average (module documentation of `check`, COST: about
@@ -356,12 +364,22 @@ fn wall_case(tape: &Tape, plant: impl Planted<WallPlant> + Copy) -> Result<(), B
     Ok(())
 }
 
-cad_property! {
-    wall_case, thin_walls_are_found_and_thick_ones_pass(16), wall_plants_are_caught(16),
-    WallPlant {
+blaze_sim::plants! {
+    impl WallPlant breaks CadBroken {
+        None,
         TangentBall => CadBroken::WallWrong { thin: false, .. },
         NoBracket => CadBroken::WallOpen { .. },
     }
+}
+
+#[test]
+fn thin_walls_are_found_and_thick_ones_pass() {
+    check(Config::cases(16), |tape| wall_case(tape, NoPlant));
+}
+
+#[test]
+fn wall_plants_are_caught() {
+    controls(Config::cases(16), |tape, plant: WallPlant| wall_case(tape, plant));
 }
 
 fn interference_case(tape: &Tape, plant: impl Planted<InterferencePlant> + Copy) -> Result<(), Broken<CadBroken>> {
@@ -400,11 +418,21 @@ fn interference_case(tape: &Tape, plant: impl Planted<InterferencePlant> + Copy)
     }
 }
 
-cad_property! {
-    interference_case, interference_is_never_a_false_pass(80), interference_plants_are_caught(120),
-    InterferencePlant {
+blaze_sim::plants! {
+    impl InterferencePlant breaks CadBroken {
+        None,
         UnknownPasses => CadBroken::InterferenceWrong { .. },
     }
+}
+
+#[test]
+fn interference_is_never_a_false_pass() {
+    check(Config::cases(80), |tape| interference_case(tape, NoPlant));
+}
+
+#[test]
+fn interference_plants_are_caught() {
+    controls(Config::cases(120), |tape, plant: InterferencePlant| interference_case(tape, plant));
 }
 
 fn fit_case(tape: &Tape, plant: impl Planted<FitPlant> + Copy) -> Result<(), Broken<CadBroken>> {
@@ -430,11 +458,21 @@ fn fit_case(tape: &Tape, plant: impl Planted<FitPlant> + Copy) -> Result<(), Bro
     if right { Ok(()) } else { Err(Broken::Oracle(CadBroken::FitWrong { inside, verdict: format!("{:?}", got.verdict) })) }
 }
 
-cad_property! {
-    fit_case, fits_within_agrees_with_the_boxes(60), fit_plants_are_caught(60),
-    FitPlant {
+blaze_sim::plants! {
+    impl FitPlant breaks CadBroken {
+        None,
         Reversed => CadBroken::FitWrong { inside: true, .. },
     }
+}
+
+#[test]
+fn fits_within_agrees_with_the_boxes() {
+    check(Config::cases(60), |tape| fit_case(tape, NoPlant));
+}
+
+#[test]
+fn fit_plants_are_caught() {
+    controls(Config::cases(60), |tape, plant: FitPlant| fit_case(tape, plant));
 }
 
 /// The model builder refuses a second part of one name, and a moved part keeps its tape.
@@ -826,11 +864,21 @@ fn overhang_case(tape: &Tape, plant: impl Planted<OverhangPlant> + Copy) -> Resu
     }
 }
 
-cad_property! {
-    overhang_case, overhang_check_agrees_with_geometry(20), overhang_plants_are_caught(20),
-    OverhangPlant {
+blaze_sim::plants! {
+    impl OverhangPlant breaks CadBroken {
+        None,
         FlippedBuildDir => CadBroken::OverhangWrong { .. },
     }
+}
+
+#[test]
+fn overhang_check_agrees_with_geometry() {
+    check(Config::cases(20), |tape| overhang_case(tape, NoPlant));
+}
+
+#[test]
+fn overhang_plants_are_caught() {
+    controls(Config::cases(20), |tape, plant: OverhangPlant| overhang_case(tape, plant));
 }
 
 #[test]
@@ -946,11 +994,21 @@ fn draft_case(tape: &Tape, plant: impl Planted<DraftPlant> + Copy) -> Result<(),
     }
 }
 
-cad_property! {
-    draft_case, draft_angle_check_agrees_with_geometry(24), draft_plants_are_caught(24),
-    DraftPlant {
+blaze_sim::plants! {
+    impl DraftPlant breaks CadBroken {
+        None,
         IgnoreUndercutSign => CadBroken::DraftWrong { should_fail: true, .. },
     }
+}
+
+#[test]
+fn draft_angle_check_agrees_with_geometry() {
+    check(Config::cases(24), |tape| draft_case(tape, NoPlant));
+}
+
+#[test]
+fn draft_plants_are_caught() {
+    controls(Config::cases(24), |tape, plant: DraftPlant| draft_case(tape, plant));
 }
 
 // ---- Kernel & Studio picture ergonomics --------------------------------------------------
@@ -2558,43 +2616,48 @@ fn lint_model_clean_and_all_five_planted_controls() {
     let clean = lint_model(&mut g, &[p1.weaken(), p2.weaken()], LintOpts { .. }, alloc).unwrap();
     assert!(clean.is_clean(), "clean assembly must produce 0 warnings, got {}", Shown(&clean));
 
-    macro_rules! check_lint {
-        ($parts:expr, $kind:ident, $plant:ident $(, $field:ident: $value:expr)*) => {{
-            let parts: &[Part] = $parts;
-            let kind = LintKind::$kind;
-            let actual = lint_model(&mut g, parts, LintOpts { $($field: $value,)* .. }, alloc).unwrap();
-            assert_eq!(actual.count(kind), 1, "{}", kind.word());
-            let planted = lint_model_planted(
-                &mut g, parts, LintOpts { $($field: $value,)* .. }, alloc, LintPlant::$plant,
-            ).unwrap();
-            assert_eq!(planted.count(kind), 0, "{}", kind.word());
-        }};
-    }
+    let check_lint = |g: &mut Graph<'_>, parts: &[Part], kind: LintKind, plant: LintPlant, opts: LintOpts| {
+        let actual = lint_model(g, parts, opts, alloc).unwrap();
+        assert_eq!(actual.count(kind), 1, "{}", kind.word());
+        let planted = lint_model_planted(g, parts, opts, alloc, plant).unwrap();
+        assert_eq!(planted.count(kind), 0, "{}", kind.word());
+    };
 
     // 1. RawUnbeveledBox + planted control
     let raw_s = g.cuboid(BoxOpts { size: mm3(20.0, 20.0, 20.0), round: Length::ZERO, .. }).unwrap();
     let raw_p = Part::new(&mut g, PartOpts { solid: raw_s, name: "raw" }).unwrap();
-    check_lint!(&[raw_p.weaken()], RawUnbeveledBox, SkipRawUnbeveledBox);
+    check_lint(
+        &mut g, &[raw_p.weaken()], LintKind::RawUnbeveledBox, LintPlant::SkipRawUnbeveledBox, LintOpts { .. },
+    );
 
     // 2. ExtremeAspect + planted control
     let needle_s = g.cuboid(BoxOpts { size: mm3(100.0, 2.0, 2.0), round: Length::mm(0.2), .. }).unwrap();
     let needle_p = Part::new(&mut g, PartOpts { solid: needle_s, name: "needle" }).unwrap();
-    check_lint!(&[needle_p.weaken()], ExtremeAspect, SkipExtremeAspect);
+    check_lint(
+        &mut g, &[needle_p.weaken()], LintKind::ExtremeAspect, LintPlant::SkipExtremeAspect, LintOpts { .. },
+    );
 
     // 3. ThinWall + planted control
     let thin_s = g.cuboid(BoxOpts { size: mm3(20.0, 20.0, 0.4), round: Length::mm(0.1), .. }).unwrap();
     let thin_p = Part::new(&mut g, PartOpts { solid: thin_s, name: "wafer" }).unwrap();
-    check_lint!(&[thin_p.weaken()], ThinWall, SkipThinWall, min_wall: Length::mm(1.0), max_aspect_ratio: 100.0);
+    check_lint(
+        &mut g, &[thin_p.weaken()], LintKind::ThinWall, LintPlant::SkipThinWall,
+        LintOpts { min_wall: Length::mm(1.0), max_aspect_ratio: 100.0, .. },
+    );
 
     // 4. SelfOverlap + planted control
     let s_ov = g.place(b2, Placement::shift(Length::mm(5.0), Length::ZERO, Length::ZERO)).unwrap();
     let ov_p = Part::new(&mut g, PartOpts { solid: s_ov, name: "overlap" }).unwrap();
-    check_lint!(&[p1.weaken(), ov_p.weaken()], SelfOverlap, SkipSelfOverlap);
+    check_lint(
+        &mut g, &[p1.weaken(), ov_p.weaken()], LintKind::SelfOverlap, LintPlant::SkipSelfOverlap, LintOpts { .. },
+    );
 
     // 5. FloatingShell + planted control
     let s_fl = g.place(b2, Placement::shift(Length::ZERO, Length::ZERO, Length::mm(40.0))).unwrap();
     let fl_p = Part::new(&mut g, PartOpts { solid: s_fl, name: "floater" }).unwrap();
-    check_lint!(&[p1.weaken(), fl_p.weaken()], FloatingShell, SkipFloatingShell);
+    check_lint(
+        &mut g, &[p1.weaken(), fl_p.weaken()], LintKind::FloatingShell, LintPlant::SkipFloatingShell, LintOpts { .. },
+    );
 }
 
 #[test]

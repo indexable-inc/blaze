@@ -152,16 +152,110 @@ pub use uv_project::{
 pub use vecs::Spots;
 pub use weld::{Soup, Twins, WeldError, WeldOpts, Welded, weld};
 
-macro_rules! from_alloc_failure {
-    ($($error:ident),+ $(,)?) => {
-        $(blaze_own::enum_from!($error { Alloc(blaze_own::AllocFailure) });)+
-    };
+impl From<AllocFailure> for BakeError {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
 }
 
-from_alloc_failure!(
-    BakeError, CacheError, CanonError, Defect, ClusterError, MeshError, DecomposeError, HullError,
-    LodError, QuantError, ShadeError, DecimateError, UvError, ProjectUvError, WeldError,
-);
+impl From<AllocFailure> for CacheError {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
+
+impl From<AllocFailure> for CanonError {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
+
+impl From<AllocFailure> for Defect {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
+
+impl From<AllocFailure> for ClusterError {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
+
+impl From<AllocFailure> for MeshError {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
+
+impl From<AllocFailure> for DecomposeError {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
+
+impl From<AllocFailure> for HullError {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
+
+impl From<AllocFailure> for LodError {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
+
+impl From<AllocFailure> for QuantError {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
+
+impl From<AllocFailure> for ShadeError {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
+
+impl From<AllocFailure> for DecimateError {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
+
+impl From<AllocFailure> for UvError {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
+
+impl From<AllocFailure> for ProjectUvError {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
+
+impl From<AllocFailure> for WeldError {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
 
 /// The caps of every algorithm here (D165: a field each, the shipped values one constant, drawn
 /// down by the simulation). Passing one is a typed refusal naming it, never a truncated result.

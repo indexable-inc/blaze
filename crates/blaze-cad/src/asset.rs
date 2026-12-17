@@ -41,6 +41,10 @@ use crate::{
     part_tape, transform_of,
 };
 
+fn mesh_range(_: core::num::TryFromIntError) -> MeshError {
+    MeshError::OutOfRange
+}
+
 /// Scale-aware tessellation and fidelity preset for [`build_game_asset`].
 ///
 /// Instead of hardcoding a fixed millimeter grid (which explodes meter-scale flat walls into
@@ -945,7 +949,7 @@ impl GameAsset<'_> {
         what: &'static str,
     ) -> Result<VecGuard<'s, MeshScenePart<'_>>, ModelError> {
         let mut scene_parts: VecGuard<'_, MeshScenePart<'_>> = VecGuard::new(scratch);
-        scene_parts.try_reserve(self.parts.len()).map_err(|_| ModelError::Alloc { what })?;
+        scene_parts.try_reserve(self.parts.len()).map_err(crate::allocation(what))?;
         for (i, p) in self.parts.iter().enumerate() {
             scene_parts
                 .try_push(MeshScenePart {
@@ -956,7 +960,7 @@ impl GameAsset<'_> {
                     )?,
                     tint_override: if colors { PART_PALETTE.get(i % PART_PALETTE.len()).copied() } else { None },
                 })
-                .map_err(|_| ModelError::Alloc { what })?;
+                .map_err(crate::push_failure(what))?;
         }
         Ok(scene_parts)
     }
@@ -971,7 +975,7 @@ impl GameAsset<'_> {
             return Ok(None);
         }
         let mut palette = VecGuard::new(scratch);
-        palette.try_extend_from_slice(materials).map_err(|_| ModelError::Alloc { what: "asset materials" })?;
+        palette.try_extend_from_slice(materials).map_err(crate::allocation("asset materials"))?;
         let mut next = None;
         for p in self.parts.iter() {
             if p.baked.is_some() != p.baked_role.is_some() {
@@ -980,7 +984,7 @@ impl GameAsset<'_> {
                 });
             }
             if let (Some(_), Some(role)) = (&p.baked, p.baked_role) {
-                let idx = usize::try_from(role.0).map_err(|_| MeshError::OutOfRange)?;
+                let idx = usize::try_from(role.0).map_err(mesh_range)?;
                 // Each indexed material occupies at least one byte of the GLB JSON.
                 if idx >= self.glb.len() || next.is_some_and(|expected| idx != expected) {
                     return Err(ModelError::Argument {
@@ -990,7 +994,7 @@ impl GameAsset<'_> {
                 next = Some(idx + 1);
                 while palette.len() <= idx {
                     palette.try_push(baked_material(p.name.as_str()))
-                        .map_err(|_| ModelError::Alloc { what: "asset baked materials" })?;
+                        .map_err(crate::push_failure("asset baked materials"))?;
                 }
                 *palette.get_mut(idx).ok_or(MeshError::OutOfRange)? = baked_material(p.name.as_str());
             }
@@ -1006,13 +1010,13 @@ impl GameAsset<'_> {
     ) -> Result<VecGuard<'s, MaterialMaps<'m>>, ModelError> {
         let mut maps = VecGuard::new(scratch);
         if let Some(len) = palette_len {
-            maps.try_extend_from_slice(overrides).map_err(|_| ModelError::Alloc { what: "preview maps" })?;
+            maps.try_extend_from_slice(overrides).map_err(crate::allocation("preview maps"))?;
             while maps.len() < len {
-                maps.try_push(MaterialMaps::NONE).map_err(|_| ModelError::Alloc { what: "preview maps" })?;
+                maps.try_push(MaterialMaps::NONE).map_err(crate::push_failure("preview maps"))?;
             }
             for p in self.parts.iter() {
                 if let (Some(baked), Some(role)) = (&p.baked, p.baked_role) {
-                    let idx = usize::try_from(role.0).map_err(|_| MeshError::OutOfRange)?;
+                    let idx = usize::try_from(role.0).map_err(mesh_range)?;
                     if idx >= overrides.len() {
                         *maps.get_mut(idx).ok_or(MeshError::OutOfRange)? = baked.as_material_maps(1.0);
                     }
@@ -1125,7 +1129,7 @@ impl GameAsset<'_> {
         }
         let mut all_sockets: VecGuard<'_, Socket<'_>> = VecGuard::new(s);
         let mut sock_ranges: VecGuard<'_, (usize, usize)> = VecGuard::new(s);
-        sock_ranges.try_reserve(self.parts.len()).map_err(|_| ModelError::Alloc { what: "flecs socket ranges" })?;
+        sock_ranges.try_reserve(self.parts.len()).map_err(crate::allocation("flecs socket ranges"))?;
         let by_part = part_index(sockets, |ps| ps.part, s)?;
         for ep in self.parts.iter() {
             let start = all_sockets.len();
@@ -1133,13 +1137,13 @@ impl GameAsset<'_> {
                 let ps = sockets.get(j).ok_or(MeshError::OutOfRange)?;
                 all_sockets
                     .try_push(Socket { name: ps.name, transform: transform_of(&ps.placement) })
-                    .map_err(|_| ModelError::Alloc { what: "flecs sockets" })?;
+                    .map_err(crate::push_failure("flecs sockets"))?;
             }
-            sock_ranges.try_push((start, all_sockets.len())).map_err(|_| ModelError::Alloc { what: "flecs socket ranges" })?;
+            sock_ranges.try_push((start, all_sockets.len())).map_err(crate::push_failure("flecs socket ranges"))?;
         }
 
         let mut nodes: VecGuard<'_, blaze_cad_out::Part<'_>> = VecGuard::new(s);
-        nodes.try_reserve(self.parts.len()).map_err(|_| ModelError::Alloc { what: "flecs nodes" })?;
+        nodes.try_reserve(self.parts.len()).map_err(crate::allocation("flecs nodes"))?;
         for (i, ep) in self.parts.iter().enumerate() {
             let (ss, se) = *sock_ranges.get(i).ok_or(MeshError::OutOfRange)?;
             nodes
@@ -1156,7 +1160,7 @@ impl GameAsset<'_> {
                     collider: None,
                     sockets: all_sockets.get(ss..se).ok_or(MeshError::OutOfRange)?,
                 })
-                .map_err(|_| ModelError::Alloc { what: "flecs nodes" })?;
+                .map_err(crate::push_failure("flecs nodes"))?;
         }
         if self.report.parts.len() != self.parts.len()
             || self.report.parts.iter().zip(self.parts.iter()).any(|(report, part)| report.name != part.name)
@@ -1244,17 +1248,17 @@ fn allocate_budgets_in<V: core::ops::DerefMut<Target = [u32]>>(
     if inputs.iter().any(|inp| !inp.weight.is_finite() || inp.weight <= 0.0) {
         return Err(ModelError::Argument { function: "allocate_budgets", arg: "weight", accepted: "finite and positive" });
     }
-    reserve(&mut out, n).map_err(|_| ModelError::Alloc { what: "budget allocation" })?;
+    reserve(&mut out, n).map_err(crate::allocation("budget allocation"))?;
 
     let mut fixed_sum = 0u64;
     let mut auto_natural_sum = 0u64;
     for inp in inputs {
         if let Some(cap) = inp.explicit_cap {
             let take = inp.natural_triangles.min(cap);
-            push(&mut out, take).map_err(|_| ModelError::Alloc { what: "budget allocation" })?;
+            push(&mut out, take).map_err(crate::push_failure("budget allocation"))?;
             fixed_sum += u64::from(take);
         } else {
-            push(&mut out, inp.natural_triangles).map_err(|_| ModelError::Alloc { what: "budget allocation" })?;
+            push(&mut out, inp.natural_triangles).map_err(crate::push_failure("budget allocation"))?;
             auto_natural_sum += u64::from(inp.natural_triangles);
         }
     }
@@ -1278,7 +1282,7 @@ fn allocate_budgets_in<V: core::ops::DerefMut<Target = [u32]>>(
             let floor = inp.natural_triangles.min(min_part_triangles);
             // Both factors fit in u32, and scaling down cannot exceed the floor.
             let f = if floor_sum > u64::from(remaining) {
-                u32::try_from(u64::from(floor) * u64::from(remaining) / floor_sum).map_err(|_| MeshError::OutOfRange)?
+                u32::try_from(u64::from(floor) * u64::from(remaining) / floor_sum).map_err(mesh_range)?
             } else {
                 floor
             };
@@ -1318,7 +1322,7 @@ fn allocate_budgets_in<V: core::ops::DerefMut<Target = [u32]>>(
                     return Err(ModelError::Argument { function: "allocate_budgets", arg: "weight", accepted: "finite triangle share" });
                 }
                 let share = u32::try_from(crate::trunc_u64(share.clamp(0.0, f64::from(surplus))))
-                    .map_err(|_| MeshError::OutOfRange)?;
+                    .map_err(mesh_range)?;
                 let room = inp.natural_triangles - *count;
                 let give = share.min(room);
                 if give > 0 {
@@ -1353,9 +1357,9 @@ fn part_index<'a, T>(
     alloc: Alloc<'a>,
 ) -> Result<VecGuard<'a, (NameKey, usize)>, ModelError> {
     let mut index = VecGuard::new(alloc);
-    index.try_reserve(items.len()).map_err(|_| ModelError::Alloc { what: "asset part index" })?;
+    index.try_reserve(items.len()).map_err(crate::allocation("asset part index"))?;
     for (i, item) in items.iter().enumerate() {
-        index.try_push((NameKey(name(item)), i)).map_err(|_| ModelError::Alloc { what: "asset part index" })?;
+        index.try_push((NameKey(name(item)), i)).map_err(crate::push_failure("asset part index"))?;
     }
     index.sort_unstable_by_key(|&entry| entry);
     Ok(index)
@@ -1443,9 +1447,9 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
     if u32::try_from(parts.len()).map_or(true, |n| n > o.limits.most_parts) {
         return Err(ModelError::Glb(blaze_cad_out::GlbError::TooManyParts { parts: parts.len(), most: o.limits.most_parts }));
     }
-    let requested_features = u32::try_from(o.features.len()).map_err(|_| ModelError::Argument {
+    let requested_features = u32::try_from(o.features.len()).map_err(crate::out_of_range(ModelError::Argument {
         function: "build_game_asset", arg: "features", accepted: "a count representable by u32",
-    })?;
+    }))?;
     let names = unique_part_index(parts, |p| p.name, s)?;
     let mut feature_names = BTreeSet::new_in(s);
     for pf in o.features {
@@ -1454,7 +1458,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
         }
         validate_feature_target(pf.part, &pf.target)?;
         if !feature_names.try_insert((NameKey(pf.part), NameKey(pf.target.name)))
-            .map_err(|_| ModelError::Alloc { what: "asset feature names" })?
+            .map_err(crate::push_failure("asset feature names"))?
         {
             return Err(ModelError::DuplicateFeatureName { part: pf.part, feature: pf.target.name });
         }
@@ -1470,7 +1474,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
     }
     let mut finishes = BTreeSet::new_in(s);
     for fa in o.finishes {
-        finishes.try_insert(fa.role.0).map_err(|_| ModelError::Alloc { what: "asset finish roles" })?;
+        finishes.try_insert(fa.role.0).map_err(crate::push_failure("asset finish roles"))?;
     }
     let cos_crease = o.cos_crease.unwrap_or_else(|| o.preset.default_cos_crease());
     if !(-1.0..=1.0).contains(&cos_crease) {
@@ -1489,11 +1493,11 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
     let mut part_feats: VecGuard<'_, FeatureTarget> = VecGuard::new(s);
     let mut part_zones: VecGuard<'_, FeatureZone> = VecGuard::new(s);
     let mut feat_ranges: VecGuard<'_, (usize, usize)> = VecGuard::new(s);
-    part_tols.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "asset part tolerances" })?;
-    part_grids.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "asset part grids" })?;
-    part_max_errs.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "asset part ceilings" })?;
-    meshes.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "asset meshes" })?;
-    feat_ranges.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "asset feature ranges" })?;
+    part_tols.try_reserve(parts.len()).map_err(crate::allocation("asset part tolerances"))?;
+    part_grids.try_reserve(parts.len()).map_err(crate::allocation("asset part grids"))?;
+    part_max_errs.try_reserve(parts.len()).map_err(crate::allocation("asset part ceilings"))?;
+    meshes.try_reserve(parts.len()).map_err(crate::allocation("asset meshes"))?;
+    feat_ranges.try_reserve(parts.len()).map_err(crate::allocation("asset feature ranges"))?;
 
     for part in parts {
         part.budget.validate()?;
@@ -1512,11 +1516,11 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
         for &(_, j) in for_part(&features, part.name) {
             let pf = o.features.get(j).ok_or(MeshError::OutOfRange)?;
             let zone = pf.target.to_zone(tol, default_norm_limit);
-            part_feats.try_push(pf.target).map_err(|_| ModelError::Alloc { what: "asset part features" })?;
-            part_zones.try_push(zone).map_err(|_| ModelError::Alloc { what: "asset feature zones" })?;
+            part_feats.try_push(pf.target).map_err(crate::push_failure("asset part features"))?;
+            part_zones.try_push(zone).map_err(crate::push_failure("asset feature zones"))?;
         }
         let f_end = part_feats.len();
-        feat_ranges.try_push((f_start, f_end)).map_err(|_| ModelError::Alloc { what: "asset feature ranges" })?;
+        feat_ranges.try_push((f_start, f_end)).map_err(crate::push_failure("asset feature ranges"))?;
 
         let mopts = MeshOpts {
             alloc: s,
@@ -1532,10 +1536,10 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
             None => mesh(&tape, mopts),
         }
         .map_err(ModelError::Mesh)?;
-        part_tols.try_push(tol).map_err(|_| ModelError::Alloc { what: "asset part tolerances" })?;
-        part_grids.try_push(grid).map_err(|_| ModelError::Alloc { what: "asset part grids" })?;
-        part_max_errs.try_push(max_err).map_err(|_| ModelError::Alloc { what: "asset part ceilings" })?;
-        meshes.try_push(meshed).map_err(|_| ModelError::Alloc { what: "asset meshes" })?;
+        part_tols.try_push(tol).map_err(crate::push_failure("asset part tolerances"))?;
+        part_grids.try_push(grid).map_err(crate::push_failure("asset part grids"))?;
+        part_max_errs.try_push(max_err).map_err(crate::push_failure("asset part ceilings"))?;
+        meshes.try_push(meshed).map_err(crate::push_failure("asset meshes"))?;
     }
 
     // Stage 2: Phase-1 decimation (assign per-part multi-material regions first so role borders
@@ -1544,9 +1548,9 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
     let mut decimated: VecGuard<'_, Decimated<'_>> = VecGuard::new(s);
     let mut budget_inputs: VecGuard<'_, BudgetInput> = VecGuard::new(s);
     let mut part_has_regions: VecGuard<'_, bool> = VecGuard::new(s);
-    decimated.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "asset phase-1 decimation" })?;
-    budget_inputs.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "asset budget inputs" })?;
-    part_has_regions.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "asset region flags" })?;
+    decimated.try_reserve(parts.len()).map_err(crate::allocation("asset phase-1 decimation"))?;
+    budget_inputs.try_reserve(parts.len()).map_err(crate::allocation("asset budget inputs"))?;
+    part_has_regions.try_reserve(parts.len()).map_err(crate::allocation("asset region flags"))?;
 
     let mut reg_buf: VecGuard<'_, MaterialRegion> = VecGuard::new(s);
     for (i, (part, m)) in parts.iter().zip(meshes.iter()).enumerate() {
@@ -1563,10 +1567,10 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
         reg_buf.clear();
         for &(_, j) in for_part(&regions, part.name) {
             let pm = o.material_regions.get(j).ok_or(MeshError::OutOfRange)?;
-            reg_buf.try_push(pm.region).map_err(|_| ModelError::Alloc { what: "asset part material regions" })?;
+            reg_buf.try_push(pm.region).map_err(crate::push_failure("asset part material regions"))?;
         }
         let has_regs = !reg_buf.is_empty();
-        part_has_regions.try_push(has_regs).map_err(|_| ModelError::Alloc { what: "asset region flags" })?;
+        part_has_regions.try_push(has_regs).map_err(crate::push_failure("asset region flags"))?;
         let d = if has_regs {
             let tape = part_tape(g, part, Detail::Full, s)?;
             let assigned = assign_material_regions(g, &m.mesh.view(), part.material, Some(&tape), &reg_buf, s, s)?;
@@ -1588,8 +1592,8 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
         let nat = d.mesh.view().triangle_count();
         budget_inputs
             .try_push(BudgetInput { natural_triangles: nat, explicit_cap: cap, weight: part.budget.weight() })
-            .map_err(|_| ModelError::Alloc { what: "asset budget inputs" })?;
-        decimated.try_push(d).map_err(|_| ModelError::Alloc { what: "asset phase-1 decimation" })?;
+            .map_err(crate::push_failure("asset budget inputs"))?;
+        decimated.try_push(d).map_err(crate::push_failure("asset phase-1 decimation"))?;
     }
 
     // Stage 3: Total-budget allocation and incremental Phase-2 decimation continuing directly from
@@ -1619,7 +1623,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
                         // Phase 2 so pinned features strictly keep their original error bound.
                         z3.max_error = Some(Length::ZERO);
                     }
-                    stage3_zones.try_push(z3).map_err(|_| ModelError::Alloc { what: "asset stage-3 feature zones" })?;
+                    stage3_zones.try_push(z3).map_err(crate::push_failure("asset stage-3 feature zones"))?;
                 }
                 let src = Source::Verified(crate::export::verified_output(current)?);
                 let mut d2 = decimate(
@@ -1643,18 +1647,18 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
     // Stage 4 & 5: GPU optimization, LODs, colliders, topology, per-part & per-feature fidelity
     // checks, and preview highlight collection.
     let mut exported_parts: Vec<ExportedPart<'a>, Alloc<'a>> = Vec::new_in(o.alloc);
-    exported_parts.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "asset exported parts" })?;
+    exported_parts.try_reserve(parts.len()).map_err(crate::allocation("asset exported parts"))?;
 
     let mut ready_lods: VecGuard<'_, ReadyLod<'_>> = VecGuard::new(s);
     let mut lod_ranges: VecGuard<'_, (usize, usize)> = VecGuard::new(s);
-    lod_ranges.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "asset lod ranges" })?;
+    lod_ranges.try_reserve(parts.len()).map_err(crate::allocation("asset lod ranges"))?;
 
     let mut ready_hulls: VecGuard<'_, Mesh<'_>> = VecGuard::new(s);
     let mut hull_ranges: VecGuard<'_, (usize, usize)> = VecGuard::new(s);
-    hull_ranges.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "asset hull ranges" })?;
+    hull_ranges.try_reserve(parts.len()).map_err(crate::allocation("asset hull ranges"))?;
 
     let mut part_reports: Vec<PartReport, Alloc<'a>> = Vec::new_in(o.alloc);
-    part_reports.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "asset part reports" })?;
+    part_reports.try_reserve(parts.len()).map_err(crate::allocation("asset part reports"))?;
 
     let mut feature_reports: Vec<PartFeatureReport, Alloc<'a>> = Vec::new_in(o.alloc);
     let mut missed_highlights: Vec<MeshHighlight, Alloc<'a>> = Vec::new_in(o.alloc);
@@ -1669,12 +1673,12 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
     let too_many_materials = ModelError::Argument {
         function: "build_game_asset", arg: "materials", accepted: "material and texture counts representable by u32",
     };
-    let input_role_count = u32::try_from(o.materials.len()).map_err(|_| too_many_materials)?;
+    let input_role_count = u32::try_from(o.materials.len()).map_err(crate::out_of_range(too_many_materials))?;
     let mut next_baked_role = input_role_count;
     let mut part_decals_buf: VecGuard<'_, Decal<'_>> = VecGuard::new(s);
 
     for (i, (part, m)) in parts.iter().zip(meshes.iter()).enumerate() {
-        let part_index = u32::try_from(i).map_err(|_| MeshError::OutOfRange)?;
+        let part_index = u32::try_from(i).map_err(mesh_range)?;
         let d = decimated.get(i).ok_or(MeshError::OutOfRange)?;
         let tol = *part_tols.get(i).ok_or(MeshError::OutOfRange)?;
         let feature_grid = part_grids.get(i).ok_or(MeshError::OutOfRange)?.feature;
@@ -1698,7 +1702,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
         part_decals_buf.clear();
         for &(_, j) in for_part(&decals, part.name) {
             let pd = o.decals.get(j).ok_or(MeshError::OutOfRange)?;
-            part_decals_buf.try_push(pd.decal).map_err(|_| ModelError::Alloc { what: "asset part decals" })?;
+            part_decals_buf.try_push(pd.decal).map_err(crate::push_failure("asset part decals"))?;
         }
         let has_matching_finish = if has_regions {
             base_view.roles().iter().any(|r| finishes.contains(&r.0))
@@ -1814,14 +1818,14 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
             )?;
         }
         let lod_end = ready_lods.len();
-        lod_ranges.try_push((lod_start, lod_end)).map_err(|_| ModelError::Alloc { what: "asset lod ranges" })?;
+        lod_ranges.try_push((lod_start, lod_end)).map_err(crate::push_failure("asset lod ranges"))?;
 
         let hull_start = ready_hulls.len();
         if let Some(mode) = o.colliders {
             append_colliders(&mut ready_hulls, &base_view, &verified_base, mode, s, "asset collider hulls")?;
         }
         let hull_end = ready_hulls.len();
-        hull_ranges.try_push((hull_start, hull_end)).map_err(|_| ModelError::Alloc { what: "asset hull ranges" })?;
+        hull_ranges.try_push((hull_start, hull_end)).map_err(crate::push_failure("asset hull ranges"))?;
 
         let allocated_cap = allocated.as_ref().map(|caps| caps.get(i).copied().ok_or(MeshError::OutOfRange)).transpose()?;
         let effective_budget = part.budget.explicit_cap().or(allocated_cap);
@@ -1900,7 +1904,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
             for fr in rep.features.iter() {
                 feature_reports
                     .try_push(PartFeatureReport { part: part.name, report: *fr })
-                    .map_err(|_| ModelError::Alloc { what: "asset feature reports" })?;
+                    .map_err(crate::push_failure("asset feature reports"))?;
                 let style = match fr.verdict {
                     Verdict::Pass => HighlightStyle::Outline { colour: PASS_OUTLINE_RGB },
                     Verdict::Unknown(_) => HighlightStyle::Outline { colour: [245, 166, 35] },
@@ -1908,13 +1912,13 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
                 };
                 let hl = MeshHighlight { part_index, region: fr.region, style };
                 if fr.missed() {
-                    missed_highlights.try_push(hl).map_err(|_| ModelError::Alloc { what: "asset missed highlights" })?;
+                    missed_highlights.try_push(hl).map_err(crate::push_failure("asset missed highlights"))?;
                 }
-                all_highlights.try_push(hl).map_err(|_| ModelError::Alloc { what: "asset all highlights" })?;
+                all_highlights.try_push(hl).map_err(crate::push_failure("asset all highlights"))?;
             }
             (Some(fc), fc.metrics.holes)
         } else {
-            let topo = topology(&opt_mesh.view(), s).map_err(|_| ModelError::Alloc { what: "asset part topology" })?;
+            let topo = topology(&opt_mesh.view(), s).map_err(crate::allocation("asset part topology"))?;
             (None, topo.genus)
         };
 
@@ -1935,12 +1939,12 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
                 feature_grid,
                 simplified_within: d.error_bound,
                 vertex_bound: m.vertex_bound,
-                lod_count: u32::try_from(lod_end - lod_start).map_err(|_| MeshError::OutOfRange)?,
-                collider_hulls: u32::try_from(hull_end - hull_start).map_err(|_| MeshError::OutOfRange)?,
+                lod_count: u32::try_from(lod_end - lod_start).map_err(mesh_range)?,
+                collider_hulls: u32::try_from(hull_end - hull_start).map_err(mesh_range)?,
                 holes,
                 fidelity,
             })
-            .map_err(|_| ModelError::Alloc { what: "asset part reports" })?;
+            .map_err(crate::push_failure("asset part reports"))?;
 
         exported_parts
             .try_push(ExportedPart {
@@ -1953,7 +1957,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
                 baked_role,
                 texels_per_metre,
             })
-            .map_err(|_| ModelError::Alloc { what: "asset exported parts" })?;
+            .map_err(crate::push_failure("asset exported parts"))?;
     }
 
     // Stage 6: Build GLB scene from the exact retained exported meshes (using `glb_textured` when
@@ -1964,20 +1968,20 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
 
     let mut all_sockets: VecGuard<'_, Socket<'_>> = VecGuard::new(s);
     let mut sock_ranges: VecGuard<'_, (usize, usize)> = VecGuard::new(s);
-    sock_ranges.try_reserve(exported_parts.len()).map_err(|_| ModelError::Alloc { what: "asset socket ranges" })?;
+    sock_ranges.try_reserve(exported_parts.len()).map_err(crate::allocation("asset socket ranges"))?;
     for ep in exported_parts.iter() {
         let start = all_sockets.len();
         for &(_, j) in for_part(&sockets, ep.name) {
             let ps = o.sockets.get(j).ok_or(MeshError::OutOfRange)?;
             all_sockets
                 .try_push(Socket { name: ps.name, transform: transform_of(&ps.placement) })
-                .map_err(|_| ModelError::Alloc { what: "asset sockets" })?;
+                .map_err(crate::push_failure("asset sockets"))?;
         }
-        sock_ranges.try_push((start, all_sockets.len())).map_err(|_| ModelError::Alloc { what: "asset socket ranges" })?;
+        sock_ranges.try_push((start, all_sockets.len())).map_err(crate::push_failure("asset socket ranges"))?;
     }
 
     let mut nodes: VecGuard<'_, blaze_cad_out::Part<'_>> = VecGuard::new(s);
-    nodes.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "asset glb nodes" })?;
+    nodes.try_reserve(parts.len()).map_err(crate::allocation("asset glb nodes"))?;
     for (i, (ep, m)) in exported_parts.iter().zip(meshes.iter()).enumerate() {
         let (ls, le) = *lod_ranges.get(i).ok_or(MeshError::OutOfRange)?;
         let (hs, he) = *hull_ranges.get(i).ok_or(MeshError::OutOfRange)?;
@@ -2008,7 +2012,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
                 collider,
                 sockets: all_sockets.get(ss..se).ok_or(MeshError::OutOfRange)?,
             })
-            .map_err(|_| ModelError::Alloc { what: "asset glb nodes" })?;
+            .map_err(crate::push_failure("asset glb nodes"))?;
     }
 
     let has_any_baked = exported_parts.iter().any(|ep| ep.baked.is_some());
@@ -2018,22 +2022,22 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
         let mut png_images: VecGuard<'_, &'_ [u8]> = VecGuard::new(s);
         let mut png_alpha = VecGuard::new(s);
         for &mat in o.materials {
-            all_mats.try_push(mat).map_err(|_| ModelError::Alloc { what: "asset materials" })?;
-            mat_tex.try_push(MaterialTextures::NONE).map_err(|_| ModelError::Alloc { what: "asset material textures" })?;
+            all_mats.try_push(mat).map_err(crate::push_failure("asset materials"))?;
+            mat_tex.try_push(MaterialTextures::NONE).map_err(crate::push_failure("asset material textures"))?;
         }
         for ep in exported_parts.iter() {
             if let Some(ref baked) = ep.baked {
-                let idx_base = u32::try_from(png_images.len()).map_err(|_| too_many_materials)?;
+                let idx_base = u32::try_from(png_images.len()).map_err(crate::out_of_range(too_many_materials))?;
                 idx_base.checked_add(3).ok_or(too_many_materials)?;
-                png_images.try_push(&baked.base_colour.png).map_err(|_| ModelError::Alloc { what: "asset pngs" })?;
-                png_images.try_push(&baked.metallic_roughness.png).map_err(|_| ModelError::Alloc { what: "asset pngs" })?;
-                png_images.try_push(&baked.normal.png).map_err(|_| ModelError::Alloc { what: "asset pngs" })?;
+                png_images.try_push(&baked.base_colour.png).map_err(crate::push_failure("asset pngs"))?;
+                png_images.try_push(&baked.metallic_roughness.png).map_err(crate::push_failure("asset pngs"))?;
+                png_images.try_push(&baked.normal.png).map_err(crate::push_failure("asset pngs"))?;
                 let translucent = baked.base_colour.rgba.iter().skip(3).step_by(4).any(|&alpha| alpha < 255);
                 png_alpha.try_extend_from_slice(&[translucent, false, false])
-                    .map_err(|_| ModelError::Alloc { what: "asset texture alpha" })?;
+                    .map_err(crate::allocation("asset texture alpha"))?;
                 all_mats
                     .try_push(baked_material(ep.name.as_str()))
-                    .map_err(|_| ModelError::Alloc { what: "asset baked materials" })?;
+                    .map_err(crate::push_failure("asset baked materials"))?;
                 mat_tex
                     .try_push(MaterialTextures {
                         base_colour: Some(idx_base),
@@ -2042,7 +2046,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
                         // bake_surface_maps already scaled the tangent-space XY components.
                         normal_scale: 1.0,
                     })
-                    .map_err(|_| ModelError::Alloc { what: "asset material textures" })?;
+                    .map_err(crate::push_failure("asset material textures"))?;
             }
         }
         let scene = blaze_cad_out::Scene { parts: &nodes, materials: &all_mats, images: o.images };
@@ -2084,7 +2088,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
         total_written,
         total_vertices,
         total_budget: total_budget_u32,
-        glb_bytes: u64::try_from(glb_bytes.len()).map_err(|_| MeshError::OutOfRange)?,
+        glb_bytes: u64::try_from(glb_bytes.len()).map_err(mesh_range)?,
         budget_passed: all_budgets_ok,
         fidelity_passed: all_fidelity_ok,
     };

@@ -402,7 +402,7 @@ pub fn project_ipc_barriers(
         }
         let p0 = prev_at(mesh, prev_pos, v)?;
         let p1 = at(&mesh.pos, v)?;
-        let vertex = u32::try_from(v).map_err(|_| Mesh2DError::SizeOverflow)?;
+        let vertex = u32::try_from(v)?;
         let (lo, hi) = swept_aabb(p0, p1, 0.0);
         let (x0, x1) = cell_span(lo.x, hi.x, inv_cell)?;
         let (y0, y1) = cell_span(lo.y, hi.y, inv_cell)?;
@@ -430,7 +430,7 @@ pub fn project_ipc_barriers(
         if ra == rb || rb == rc || rc == ra {
             continue;
         }
-        let triangle = u32::try_from(ti).map_err(|_| Mesh2DError::SizeOverflow)?;
+        let triangle = u32::try_from(ti)?;
         let pa0 = prev_at(mesh, prev_pos, idx(ra))?;
         let pb0 = prev_at(mesh, prev_pos, idx(rb))?;
         let pc0 = prev_at(mesh, prev_pos, idx(rc))?;
@@ -649,7 +649,7 @@ pub fn project_ipc_barriers(
     let half_pad = 0.5 * d_hat;
     let mut edge_cells = Scratch::<(i64, u32)>::new(scratch);
     for (ei, e) in edges.iter().enumerate() {
-        let edge = u32::try_from(ei).map_err(|_| Mesh2DError::SizeOverflow)?;
+        let edge = u32::try_from(ei)?;
         let a = idx(e.a);
         let b = idx(e.b);
         let pa0 = prev_at(mesh, prev_pos, a)?;
