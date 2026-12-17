@@ -38,6 +38,18 @@ pub enum DirModuleError<'a> {
     Duplicate { path: &'a str, first: &'a str, second: &'a str },
 }
 
+/// Check inventory path syntax before deciding which files belong to directory
+/// discovery. A root mod.rs is syntactically valid and may be claimed explicitly.
+pub fn validate_dir_module_path<'a>(file: &'a str) -> Result<(), DirModuleError<'a>> {
+    if file == "src" || file.contains('\\') || file.contains('\0')
+        || matches!(file.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
+        || file.split('/').any(|part| matches!(part, "" | "." | ".."))
+    {
+        return Err(DirModuleError::InvalidPath { file });
+    }
+    Ok(())
+}
+
 /// Discover modules relative to the crate root, stripping at most one leading `src/`.
 /// Every entry must be a relative file path with forward slashes, no empty,
 /// dot or parent components, and no bare `src`. Reject malformed paths even
@@ -55,12 +67,7 @@ pub fn discover_dir_modules<'alloc, 'a>(
     files.sort_unstable();
     let mut rows = ScratchVec::with_capacity_in(files.len(), alloc);
     for &file in files.iter() {
-        if file == "src" || file.contains('\\') || file.contains('\0')
-            || matches!(file.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
-            || file.split('/').any(|part| matches!(part, "" | "." | ".."))
-        {
-            return Err(DirModuleError::InvalidPath { file });
-        }
+        validate_dir_module_path(file)?;
         let relative = file.strip_prefix("src/").unwrap_or(file);
         let Some(stem) = relative.strip_suffix(".rs") else { continue };
         if matches!(stem, "lib" | "main") {
@@ -116,7 +123,7 @@ fn module_identifier(name: &str) -> bool {
 mod tests {
     use blaze_own::testing::heap;
 
-    use super::{DirModuleError, discover_dir_modules};
+    use crate::{DirModuleError, discover_dir_modules, validate_dir_module_path};
 
     #[test]
     fn directory_nodes_and_files_share_one_ordered_tree() {
@@ -203,11 +210,16 @@ mod tests {
         }
         for file in [
             "", "src", "src/", "/foo.rs", "./foo.rs", "foo//bar.rs", "../foo.rs",
-            r"foo\bar.rs", "foo/bar/", "mod.rs", "src/mod.rs", "src/a//b.rs", "src/../x.rs",
+            r"foo\bar.rs", "foo/bar/", "src/a//b.rs", "src/../x.rs",
             r"src\foo.rs", r"src/a\b.rs", "/src/foo.rs", "src/foo/./bar.rs", "foo\0.rs",
             "/README.md", "src/../notes.txt", r"src\notes.txt", "a//b.txt", "./Cargo.toml",
             "C:/README.md", "C:/src/foo.rs", "C:foo.rs", "c:foo.rs",
         ] {
+            assert_eq!(validate_dir_module_path(file), Err(DirModuleError::InvalidPath { file }));
+            assert_eq!(discover_dir_modules(&[file], alloc).err(), Some(DirModuleError::InvalidPath { file }));
+        }
+        for file in ["mod.rs", "src/mod.rs"] {
+            assert_eq!(validate_dir_module_path(file), Ok(()));
             assert_eq!(discover_dir_modules(&[file], alloc).err(), Some(DirModuleError::InvalidPath { file }));
         }
     }

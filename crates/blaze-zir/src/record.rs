@@ -154,7 +154,7 @@ const _: () = assert!(
 impl blaze_format::declared::Declared for ZirRecord {
     const SCHEMA: SchemaHash = schema_of(&[
         WirePart::Str("ZirRecord"),
-        WirePart::U64(7),
+        WirePart::U64(8),
         WirePart::Str("magic"),
         WirePart::U64(wire_size(Self::MAGIC)),
         WirePart::Schema(<[u8; 8] as Record>::SCHEMA),
@@ -1098,6 +1098,9 @@ impl<'a> ZirView<'a> {
         }
         if self.origin_map.iter().any(|origin| origin.token_origin().is_none()) {
             return Err(bad("expansion token origin"));
+        }
+        if self.holes.windows(2).any(|pair| matches!(pair, [a, b] if a.token >= b.token)) {
+            return Err(bad("location hole order"));
         }
         for hole in self.holes {
             let kind = hole.kind().ok_or(bad("location hole"))?;

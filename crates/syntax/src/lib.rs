@@ -281,7 +281,7 @@ impl<T> Parse<T> {
         }
         let root = self.root();
         if !self.outline {
-            validation::validate(root, errors);
+            validation::validate(root, self.extensions, errors);
             return;
         }
         let tree = self.syntax_tree().flat();
@@ -290,6 +290,7 @@ impl<T> Parse<T> {
         lazies.extend(tree.lazies().map(|at| (tree.range(at), at)));
         validation::validate_outline(
             root,
+            self.extensions,
             &lazies[..],
             |at, errors| {
                 if !all_bodies && !tree.is_parsed(at) {

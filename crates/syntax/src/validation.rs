@@ -4,7 +4,10 @@
 
 mod block;
 
-use parser::unescape::{EscapeError, Mode, check_for_errors};
+use parser::{
+    Extensions,
+    unescape::{EscapeError, Mode, check_for_errors},
+};
 use syntax_tree::Direction;
 
 use crate::{
@@ -17,7 +20,7 @@ use crate::{
     },
 };
 
-pub(crate) fn validate(root: Node<'_>, errors: &mut Vec<SyntaxError>) {
+pub(crate) fn validate(root: Node<'_>, extensions: Extensions, errors: &mut Vec<SyntaxError>) {
     let _p = blaze_trace::info_span!(target: "blaze", "parser::validate").entered();
     // FIXME:
     // * Add validation of doc comments are being attached to nodes
@@ -25,7 +28,7 @@ pub(crate) fn validate(root: Node<'_>, errors: &mut Vec<SyntaxError>) {
     let mut chains = Vec::new();
     let mut prefixes = Vec::new();
     for node in root.descendants() {
-        validate_node(node, errors, &mut chains, &mut prefixes);
+        validate_node(node, extensions, errors, &mut chains, &mut prefixes);
     }
 }
 
@@ -34,6 +37,7 @@ pub(crate) fn validate(root: Node<'_>, errors: &mut Vec<SyntaxError>) {
 /// body's parser errors; `body` is asked before anything walks into the node.
 pub(crate) fn validate_outline(
     root: Node<'_>,
+    extensions: Extensions,
     lazies: &[(TextRange, u32)],
     mut body: impl FnMut(u32, &mut Vec<SyntaxError>) -> bool,
     errors: &mut Vec<SyntaxError>,
@@ -50,18 +54,19 @@ pub(crate) fn validate_outline(
                 lazies.next();
                 preorder.skip_subtree();
                 if body(at, errors) {
-                    validate(node, errors);
+                    validate(node, extensions, errors);
                 }
                 continue;
             }
         }
-        validate_node(node, errors, &mut chains, &mut prefixes);
+        validate_node(node, extensions, errors, &mut chains, &mut prefixes);
     }
 }
 
 /// Dispatch only the kinds with a check. Each checked type is a single kind.
 fn validate_node<'t>(
     node: Node<'t>,
+    extensions: Extensions,
     errors: &mut Vec<SyntaxError>,
     chains: &mut Vec<(Node<'t>, bool)>,
     prefixes: &mut Vec<(Node<'t>, bool)>,
@@ -79,7 +84,7 @@ fn validate_node<'t>(
     } else if ast::RecordExprField::can_cast(kind) {
         validate_numeric_name(ast::RecordExprField { syntax: node }.name_ref(), errors);
     } else if ast::Visibility::can_cast(kind) {
-        validate_visibility(ast::Visibility { syntax: node }, errors);
+        validate_visibility(ast::Visibility { syntax: node }, extensions, errors);
     } else if ast::RangeExpr::can_cast(kind) {
         validate_range_expr(ast::RangeExpr { syntax: node }, errors);
     } else if ast::PathSegment::can_cast(kind) {
@@ -243,14 +248,26 @@ pub(crate) fn validate_block_structure(root: Node<'_>) {
                     root,
                 );
                 let valid_prefix = pair.prev_sibling_or_token().is_none_or(|prev| {
-                    if !pair.parent().is_some_and(|p| p.kind() == SyntaxKind::EFFECT_ROW) {
-                        return false;
-                    }
+                    use SyntaxKind::{
+                        BANG, EFFECT_ROW, MACHINE_DEF, MACHINE_KW, MACHINE_STATE, SLASH, STATE_KW,
+                        USING_CLAUSE, USING_KW,
+                    };
+                    let Some(parent) = pair.parent() else { return false };
+                    let kind = parent.kind();
                     let mut prefix = core::iter::successors(Some(prev), |s| s.prev_sibling_or_token())
-                        .filter(|s| !s.kind().is_trivia());
-                    prefix.next().and_then(|s| s.into_token()).is_some_and(|token| {
-                        matches!(token.kind(), SyntaxKind::SLASH | SyntaxKind::BANG)
-                    }) && prefix.next().is_none()
+                        .map(|s| s.kind())
+                        .filter(|k| !k.is_trivia());
+                    // Machine headers can also contain attributes, names and parameters.
+                    if matches!(kind, MACHINE_DEF | MACHINE_STATE) {
+                        return prefix.any(|k| matches!(
+                            (kind, k),
+                            (MACHINE_DEF, MACHINE_KW) | (MACHINE_STATE, STATE_KW)
+                        ));
+                    }
+                    matches!(
+                        (kind, prefix.next()),
+                        (EFFECT_ROW, Some(SLASH | BANG)) | (USING_CLAUSE, Some(USING_KW))
+                    ) && prefix.next().is_none()
                 });
                 assert!(
                     node.next_sibling_or_token().is_none() && valid_prefix,
@@ -280,14 +297,18 @@ fn validate_numeric_name(name_ref: Option<ast::NameRef<'_>>, errors: &mut Vec<Sy
     }
 }
 
-fn validate_visibility(vis: ast::Visibility<'_>, errors: &mut Vec<SyntaxError>) {
+fn validate_visibility(
+    vis: ast::Visibility<'_>,
+    extensions: Extensions,
+    errors: &mut Vec<SyntaxError>,
+) {
     let path_without_in_token = if let Some(inner) = vis.visibility_inner() {
         inner.in_token().is_none()
             && inner
                 .path()
                 .and_then(|p| p.as_single_name_ref())
                 .and_then(|n| n.ident_token())
-                .is_some()
+                .is_some_and(|id| extensions.is_none() || id.text() != "pkg")
     } else {
         false
     };
@@ -488,6 +509,9 @@ fn validate_let_expr<'t>(
     errors: &mut Vec<SyntaxError>,
     chains: &mut Vec<(Node<'t>, bool)>,
 ) {
+    if let_.is_token().is_some() {
+        return;
+    }
     // A left-associated chain of N lets otherwise checks N + (N-1) + ... parents.
     // In preorder, a binary ancestor left behind can never be visited again.
     let range = let_.syntax().text_range();

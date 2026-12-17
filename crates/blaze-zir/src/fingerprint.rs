@@ -2,6 +2,7 @@
 //! The crate's no_std and sans-IO attributes apply to this module.
 
 use blaze_blake3::Hasher;
+use blaze_expand::HoleOf;
 use blaze_own::{Alloc, DropWith, cap::Vec};
 use parser::SyntaxKind as K;
 
@@ -49,9 +50,9 @@ impl FingerprintPolicy for OmitInlineBodyFromSigPolicy {
 }
 
 pub const FINGERPRINT_SIG_DOMAIN: &str = "blaze ZIR span-free item sig 1";
-pub const FINGERPRINT_EXPANSION_SIG_DOMAIN: &str = "blaze ZIR span-free expansion sig 2";
+pub const FINGERPRINT_EXPANSION_SIG_DOMAIN: &str = "blaze ZIR span-free expansion sig 3";
 pub const FINGERPRINT_BODY_DOMAIN: &str = "blaze ZIR span-free item body 1";
-pub const FINGERPRINT_EXPANSION_BODY_DOMAIN: &str = "blaze ZIR span-free expansion body 2";
+pub const FINGERPRINT_EXPANSION_BODY_DOMAIN: &str = "blaze ZIR span-free expansion body 3";
 pub const FINGERPRINT_IDENTITY_DOMAIN: &str = "blaze ZIR span-free item identity 1";
 
 fn kind(view: ZirView<'_>, item: usize) -> ItemKind {
@@ -658,7 +659,7 @@ fn hash_source_token<const N: usize>(
 
 #[inline]
 fn hash_expansion_token<const N: usize>(
-    hashes: &mut [&mut Hasher; N], header: &[u8; 13], bytes: &[u8],
+    hashes: &mut [&mut Hasher; N], header: &[u8; 14], bytes: &[u8],
     input_contexts: &[u32], contexts: &[[u8; 32]],
 ) -> Option<()> {
     for hash in hashes {
@@ -690,6 +691,10 @@ fn hash_normalized_tokens<const N: usize>(
         Some((index, kind, preserve, was_in_attr || tracker.attr_depth != 0))
     }).peekable();
     let has_ctx = !view.token_contexts.is_empty();
+    // Input mapping and record validation guarantee a single hole per word,
+    // in token order. Normalization keeps every placeholder literal.
+    let first = view.holes.partition_point(|hole| hole.token < range.start);
+    let mut holes = view.holes.iter().skip(first).peekable();
     while let Some((index, kind, preserve, in_attr)) = tokens.next() {
         let Some(range) = view.token_ranges.get(index) else { return };
         let Some(bytes) = view.strings.get(range.as_range()) else { return };
@@ -714,7 +719,14 @@ fn hash_normalized_tokens<const N: usize>(
             let [a, b, c, d] = word.to_le_bytes();
             let [e, f, g, h] = range.len().to_le_bytes();
             let [i, j, k, l] = inputs.len().to_le_bytes();
-            let header = [a, b, c, d, e, f, g, h, i, j, k, l, u8::from(joint)];
+            let location = match holes.next_if(|hole| hole.token == index).and_then(|hole| hole.kind()) {
+                None => 0,
+                Some(HoleOf::Line) => 1,
+                Some(HoleOf::Column) => 2,
+                Some(HoleOf::File) => 3,
+                Some(HoleOf::ModulePath) => 4,
+            };
+            let header = [a, b, c, d, e, f, g, h, i, j, k, l, u8::from(joint), location];
             let Some(()) = hash_expansion_token(&mut hashes, &header, bytes, input_contexts, contexts)
                 else { return };
         }
@@ -875,7 +887,6 @@ pub fn compute_file_fingerprints_with<P: FingerprintPolicy>(file: &mut ZirFile) 
     for item in 0..item_count {
         order.push(item);
     }
-    file.order_rendered_holes();
     let keys = HashKeys::new(file.view());
     file.item_sig_hash.clear();
     file.item_body_hash.clear();
@@ -1296,7 +1307,8 @@ mod tests {
         let origins = (0..count).map(TokenOrigin::Def);
         let expansion = crate::expand::test_expansion(stream, origins, None);
         let slab = guard(crate::ZirSlab::from_expansion(
-            &expansion, Edition::Edition2021, crate::Extensions::NONE, Fragment::Items,
+            &expansion, Edition::Edition2021, crate::Extensions::NONE,
+            crate::VerificationEnabled::Disabled, Fragment::Items,
         ).map_err(|err| std::format!("lower marked function: {err:?}"))?, alloc);
         Ok(slab.view().item_body_hash[0])
     }
@@ -1617,6 +1629,45 @@ mod tests {
             }];
             view.item_sig_range = &ranges;
             assert!(view.item_exports_body(1));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn expansion_fingerprints_distinguish_location_holes() -> Result<(), &'static str> {
+        use blaze_expand::{Fragment, Hole, HoleOf, TokenOrigin};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            for (text, left, right) in [
+                ("const fn f(){0u32}", HoleOf::Line, HoleOf::Column),
+                ("const fn f(){\"\"}", HoleOf::File, HoleOf::ModulePath),
+            ] {
+                let tokens = blaze_expand::lex(text, blaze_expand::Edition::E2021, alloc)
+                    .map_err(|_| "lex location placeholder")?;
+                let origins = (0..8).map(TokenOrigin::Def);
+                let mut expansion = crate::expand::test_expansion(tokens, origins, None);
+                let lower = |expansion: &blaze_expand::Expansion<'_>| crate::ZirSlab::from_expansion(
+                    expansion, Edition::Edition2021, crate::Extensions::NONE,
+                    crate::VerificationEnabled::Disabled, Fragment::Items,
+                );
+                let mut previous = None;
+                for kind in [None, Some(left), Some(right)] {
+                    expansion.holes.truncate(0);
+                    if let Some(of) = kind {
+                        expansion.holes.push(Hole { token: 6, of });
+                    }
+                    let slab = guard(lower(&expansion).map_err(|_| "lower location placeholder")?, alloc);
+                    let fingerprint = slab.view().item_fingerprint(0);
+                    if let Some((sig, body)) = previous {
+                        assert_ne!(fingerprint.sig_hash, sig);
+                        assert_ne!(fingerprint.body_hash, body);
+                    }
+                    previous = Some((fingerprint.sig_hash, fingerprint.body_hash));
+                }
+                expansion.holes.push(Hole { token: 6, of: left });
+                assert!(matches!(lower(&expansion), Err(crate::ParseError::BadExpansion(_))));
+            }
         }
         Ok(())
     }

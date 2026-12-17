@@ -816,7 +816,7 @@ pub struct ZirFile {
     pub token_inputs: Vec<RangeU32>,
     pub token_contexts: Vec<u32>,
     pub origin_map: Vec<Origin>,
-    /// Rendered items keep holes in parser-token order for deferred body lookup.
+    /// At most one location hole per parser token, in token order.
     pub holes: Vec<Hole>,
     surface_record: Option<blaze_surface::OwnedFileItems>,
     surface_digest: [u8; 32],
@@ -839,14 +839,6 @@ impl ZirFile {
     pub fn item_count(&self) -> usize { self.item_kind.len() }
     pub fn inst_count(&self) -> usize { self.tags.len() }
     pub fn item_metadata(&self, item: usize) -> ItemMetadata { self.item_metadata.get(item).copied().unwrap_or_default() }
-
-    // The expander may provide holes in any order. Order them once when finalizing
-    // rendered items. Eager fragments retain the expander's original sequence.
-    fn order_rendered_holes(&mut self) {
-        if self.rendered_expansion && self.holes.windows(2).any(|pair| matches!(pair, [a, b] if a.token > b.token)) {
-            self.holes.sort_unstable_by_key(|hole| hole.token);
-        }
-    }
 
     /// Lower only the requested outlined function body. The parent remains byte-identical.
     /// A body slab has the same record schema as a file or macro expansion slab.
@@ -878,9 +870,8 @@ impl ZirFile {
                     message: parser::Message::Owned(surface.message(&error).into()) });
             }
         }
-        let file = lower::fill_file(Self::empty(self.edition, self.extensions), |file| {
+        let file = lower::fill_file(Self::empty(self.edition, self.extensions, self.verification), |file| {
             file.rendered_expansion = self.rendered_expansion;
-            file.verification = self.verification;
             file.source_len = hi.checked_sub(lo).ok_or_else(invalid)?;
             let mut previous = 0;
             for (range, &word) in ranges.iter().zip(words) {
@@ -925,7 +916,7 @@ impl ZirFile {
         Ok(ZirSlab { file })
     }
 
-    pub(crate) fn empty(edition: Edition, extensions: Extensions) -> Self {
+    pub(crate) fn empty(edition: Edition, extensions: Extensions, verification: VerificationEnabled) -> Self {
         Self {
             tags: Vec::new(), flags: Vec::new(), data: Vec::new(), extra: Vec::new(),
             item_kind: Vec::new(), item_flags: Vec::new(), item_metadata: Vec::new(), item_parent: Vec::new(),
@@ -939,7 +930,7 @@ impl ZirFile {
             hygiene: Vec::new(), token_inputs: Vec::new(), token_contexts: Vec::new(),
             origin_map: Vec::new(), holes: Vec::new(),
             surface_record: None, surface_digest: [0; 32], surface_names: Vec::new(),
-            edition, extensions, verification: VerificationEnabled::Disabled, source_len: 0, rendered_expansion: false,
+            edition, extensions, verification, source_len: 0, rendered_expansion: false,
         }
     }
 }
@@ -965,9 +956,10 @@ fn deferred_bodies_select_only_their_own_rendered_holes() -> Result<(), &'static
         let mut expansion = expand::test_expansion(tokens, origins, Some(18));
         expansion.holes.push(blaze_expand::Hole { token: 5, of: HoleOf::Column });
         let mut scratch = OutlineScratch::new_in(alloc);
-        let slab = guard(ZirSlab::from_expansion(&expansion, Edition::Edition2021, Extensions::NONE, RenderedItems {
-            text, columns: None, places: &places, scratch: &mut scratch,
-        }).map_err(|_| "lower rendered expansion")?, alloc);
+        let slab = guard(ZirSlab::from_expansion(
+            &expansion, Edition::Edition2021, Extensions::NONE, VerificationEnabled::Disabled,
+            RenderedItems { text, columns: None, places: &places, scratch: &mut scratch },
+        ).map_err(|_| "lower rendered expansion")?, alloc);
         let first = guard(slab.file.lower_body(ItemIdx(0)).map_err(|_| "lower first body")?, alloc);
         let middle = guard(slab.file.lower_body(ItemIdx(1)).map_err(|_| "lower middle body")?, alloc);
         let last = guard(slab.file.lower_body(ItemIdx(2)).map_err(|_| "lower last body")?, alloc);

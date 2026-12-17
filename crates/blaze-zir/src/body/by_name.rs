@@ -877,13 +877,14 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
 
     /// Replaces placeholder tokens recorded in `holes` (`line!()`, `column!()`, `file!()`,
     /// `module_path!()` outside eager input) with the host's answer at `written`, recording each
-    /// answered read. When the host refuses a position (e.g. a stub host with no place), the
-    /// placeholder token stands.
+    /// answered read. Refused or ill-typed answers fail the expansion before recording the read.
     fn fill_holes(&mut self, from: &TokenStream<'a>, holes: &[Hole], written: Option<u32>) -> Result<TokenStream<'a>, Refused<'a>> {
+        use blaze_expand::{HostAsk, HostError, HostWhy};
+
         let mut out = TokenStream::new_in(self.alloc);
         let mut next_hole = 0usize;
-        for at in 0..from.len() {
-            let hole = holes.get(next_hole).filter(|h| usize::try_from(h.token).ok() == Some(at));
+        for (at, tok) in from.tokens().iter().enumerate() {
+            let hole = holes.get(next_hole).filter(|h| usize::try_from(h.token) == Ok(at));
             let Some(hole) = hole else {
                 out.push_from(from, at).map_err(|e| Refused::Failed(Failure::Stream(e)))?;
                 continue;
@@ -895,24 +896,21 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                 HoleOf::File => (PlaceOf::File, ReadKind::File, false),
                 HoleOf::ModulePath => (PlaceOf::ModulePath, ReadKind::ModulePath, false),
             };
-            let got = match written {
+            let place = match written {
                 Some(call) => self.cx.place_of_call(ask, call),
                 None => self.cx.place(ask),
-            };
-            let Ok(place) = got else {
-                out.push_from(from, at).map_err(|e| Refused::Failed(Failure::Stream(e)))?;
-                continue;
-            };
+            }.map_err(|e| Refused::Failed(Failure::Expand(e.into())))?;
+            if matches!(place, Place::Number(_)) != number {
+                let error = HostError { ask: HostAsk::Place, why: HostWhy::Unreadable };
+                return Err(Refused::Failed(Failure::Expand(error.into())));
+            }
             if usize::try_from(self.read_cap).is_ok_and(|cap| self.reads.list().len() >= cap) {
                 return Err(Refused::ReadList(ReadLimit::Cap(self.read_cap)));
             }
             self.reads.push(read_kind, "", ReadAnswer::of_place(place)).map_err(|e| Refused::ReadList(ReadLimit::Table(e)))?;
-            let Some(tok) = from.tokens().get(at) else {
-                continue;
-            };
             let ctx = out.import_ctx(from, tok.ctx).map_err(|e| Refused::Failed(Failure::Stream(e)))?;
-            match (place, number) {
-                (Place::Number(value), true) => {
+            match place {
+                Place::Number(value) => {
                     use core::fmt::Write;
                     let mut text = FixedString::<13>::new();
                     if write!(text, "{value}u32").is_err() {
@@ -921,7 +919,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                     let kind = TokenKind::Literal { kind: LitKind::Integer, suffix_len: 3, spacing: Spacing::Alone };
                     out.push(kind, text.as_str(), ctx).map_err(|e| Refused::Failed(Failure::Stream(e)))?;
                 }
-                (Place::Text(value), false) => {
+                Place::Text(value) => {
                     // `TokenStream` stores the unquoted body of `LitKind::Str` and wraps it in
                     // `"` quotes on print (matching `blaze_expand::builtin::push_str_literal`).
                     let mut text = string(self.alloc);
@@ -945,9 +943,6 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                     }
                     let kind = TokenKind::Literal { kind: LitKind::Str, suffix_len: 0, spacing: Spacing::Alone };
                     out.push(kind, text.as_str(), ctx).map_err(|e| Refused::Failed(Failure::Stream(e)))?;
-                }
-                (Place::Text(_), true) | (Place::Number(_), false) => {
-                    out.push_from(from, at).map_err(|e| Refused::Failed(Failure::Stream(e)))?;
                 }
             }
         }

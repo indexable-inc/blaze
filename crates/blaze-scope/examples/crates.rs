@@ -665,7 +665,7 @@ fn inputs_of(plan: &Plan, target: &Target) -> Vec<CrateInput<'static>> {
         .map(|p| {
             let features = leak_all(p.features.iter().map(|f| leak(f.clone())).collect());
             let deps: Vec<(&'static str, usize)> = p.deps.iter().map(|(name, at)| (leak(name.clone()), *at)).collect();
-            let cfg = blaze_scope::task::Cfg::of(target, features, g());
+            let cfg = Box::leak(Box::new(blaze_scope::task::Cfg::of(target, features, g())));
             let shown_from = p.dir.parent().unwrap_or(&p.dir);
             CrateInput {
                 name: leak(p.name.clone()),
@@ -676,7 +676,7 @@ fn inputs_of(plan: &Plan, target: &Target) -> Vec<CrateInput<'static>> {
                 shown_from: leak(shown_from.to_string_lossy().into_owned()),
                 features,
                 deps: deps.leak(),
-                cfg: cfg.atoms().to_vec().leak(),
+                cfg: cfg.atoms(),
                 #[cfg(feature = "build-script")]
                 script: None,
             }

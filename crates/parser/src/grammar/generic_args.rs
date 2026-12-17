@@ -138,7 +138,7 @@ fn generic_arg_here<S: Sink>(p: &mut Parser<'_, S>) -> bool {
                 m.precede(p).complete(p, PATH_TYPE)
             };
             p.with_generic_closer(true, |p| {
-                types::finish_path_type(p, m, true).precede(p).complete(p, TYPE_ARG);
+                types::finish_path_type(p, m).precede(p).complete(p, TYPE_ARG);
             });
         }
     } else if p.at_ts(types::TYPE_FIRST) {

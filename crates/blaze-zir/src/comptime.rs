@@ -54,7 +54,8 @@ pub fn synthesize_struct_slab(
     edition: Edition,
     extensions: Extensions,
 ) -> Result<ZirSlab, ParseError> using alloc: Alloc<'_> {
-    let file = crate::lower::fill_file(ZirFile::empty(edition, extensions), |file| {
+    let empty = ZirFile::empty(edition, extensions, parser::VerificationEnabled::Disabled);
+    let file = crate::lower::fill_file(empty, |file| {
         file.line_starts.try_push(0).map_err(ParseError::refused)?;
 
         let fields = arena.synthesized_fields(entry);
@@ -165,10 +166,9 @@ pub fn expand_impl_for_to_slab_with_verification(
     extensions: Extensions,
     verification: parser::VerificationEnabled,
 ) -> Result<ZirSlab, ParseError> using alloc: Alloc<'_> {
-    let file = crate::lower::fill_file(ZirFile::empty(edition, extensions), |file| {
+    let file = crate::lower::fill_file(ZirFile::empty(edition, extensions, verification), |file| {
         file.line_starts.try_push(0).map_err(ParseError::refused)?;
 
-        file.verification = verification;
         let items = expanded.items();
         let count = u32::try_from(items.len()).map_err(ParseError::size_limit)?;
         let total_insts = 1u32.checked_add(count).ok_or(ParseError::TooLarge)?;

@@ -182,7 +182,7 @@ pub(crate) fn digest<C: Compress, F: Feed>(
         sibling_keys::<C>(own, out, bytes, siblings);
         // Editions use only bits 0..=1. The signature prefixes the item digest,
         // so a gate change invalidates both without changing sibling identities.
-        let syntax = edition | (u8::from(out.verification.is_enabled()) << 2);
+        let syntax = [edition | (u8::from(out.verification.is_enabled()) << 2), out.extensions.bits()];
         // Rows reserve each parent before its children, so one forward pass
         // propagates layout sensitivity even through deeply nested entries.
         by_bytes.clear();
@@ -352,7 +352,7 @@ fn key_batch<C: Compress>(
 /// index) is below the entry's end.
 fn entry_digests<C: Compress>(
     own: Own<'_>,
-    edition: u8,
+    syntax: [u8; 2],
     items: &mut [Item],
     scratch: &mut Guarded<'_, Vec<u8>>,
     held: &mut Vec<u8>,
@@ -378,7 +378,7 @@ fn entry_digests<C: Compress>(
                 held.resize(HELD, 0);
             }
             let mut signature = Buffered::of(&SIGNATURE, held);
-            let cut = feed_signature(&mut signature, own, edition, items, at, raw);
+            let cut = feed_signature(&mut signature, own, syntax, items, at, raw);
             let signature = signature.finish();
             let mut hash = Buffered::of(&ITEM, held);
             feed_rest(&mut hash, own, items, at, &signature, cut);
@@ -387,7 +387,7 @@ fn entry_digests<C: Compress>(
             continue;
         }
         let Some(cut) = batch.cuts.get_mut(batch.count) else { return };
-        *cut = feed_signature(scratch, own, edition, items, at, raw);
+        *cut = feed_signature(scratch, own, syntax, items, at, raw);
         let Some(entry) = batch.entries.get_mut(batch.count) else { return };
         *entry = at;
         batch.count += 1;
@@ -542,20 +542,20 @@ struct Cut {
     by_bytes: bool,
 }
 
-/// The signature's message of entry `at` (crate docs, "Identity"): the edition, then the
+/// The signature's message of entry `at`: edition, verification and extensions, then the
 /// entry's own text up to where the signature ends as tagged runs ([`run`]), with each direct
 /// child that starts before the cut as its digest where it stands.
 fn feed_signature(
     sink: &mut impl Sink,
     own: Own<'_>,
-    edition: u8,
+    syntax: [u8; 2],
     items: &[Item],
     at: usize,
     by_bytes: bool,
 ) -> Cut {
     let Some(item) = items.get(at) else { return Cut { fed: 0, child: items.len(), by_bytes } };
     let signature_end = item.range.start.saturating_add(item.signature.end).min(item.range.end);
-    sink.put(&[edition]);
+    sink.put(&syntax);
     let mut fed = item.range.start;
     let mut child = at + 1;
     while child < item.end.at() {

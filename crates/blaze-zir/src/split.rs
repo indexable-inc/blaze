@@ -4,7 +4,7 @@
 //!
 //! One scan ([`scan`]) makes every cut: a token scan outside top-level brace groups, whose ends
 //! `blaze_lex::skip_body_with` finds. Its state tracks bracket depth, a possible macro path and a cut it may
-//! make once it reads the next token ([`Pending`]). A cut is made only when that pending cut is
+//! make once it reads the next token or two ([`Pending`]). A cut is made only when that pending cut is
 //! decided, and a pending cut is only ever set at depth 0; so right after a cut is made, the
 //! state is the same however the scan got there: depth 0 (moved only by the tokens that decided
 //! the cut, which are the text's), nothing pending, at a token boundary of the text. Two scans
@@ -21,6 +21,7 @@ use blaze_surface::Range;
 
 pub use blaze_memchr::simd::{common_prefix_len as common_prefix, common_suffix_len as common_suffix};
 
+use crate::nested::HeaderTail;
 use crate::parallel::OutlinePar;
 use crate::scratch::{Guarded, SharedVec, vector};
 
@@ -120,8 +121,8 @@ pub fn part_digest(bytes: &[u8]) -> ContentId {
 /// The scan lexes only outside top-level brace groups, whose ends `blaze_lex::skip_body_with` finds.
 /// It cuts after a `;` outside brackets unless an inner attribute or doc comment follows (that
 /// is an error entry, which the walk tells apart only after an item), and after a top-level
-/// `}` outside nested macro input when what follows can only start an item: an identifier
-/// other than `as`, `else` or `where`, an outer attribute, or an outer doc comment.
+/// `}` outside nested macro input and signature clauses when what follows can only start
+/// an item: an identifier that cannot continue the header, an outer attribute, or an outer doc comment.
 /// Nowhere else: no expression or type at the top level
 /// has a `;` outside brackets, or a `}` followed by such a token, inside one item. A brace
 /// group with no end (an unclosed `{`) ends the cutting; the rest is one part.
@@ -268,7 +269,8 @@ pub(super) fn scan(text: &str, from: usize, options: SkipOptions, mut cut: impl 
     let mut path_only = true;
     let mut prev_ident = false;
     let mut prev_pound = false;
-    let mut nested_bang = false;
+    let mut header = HeaderTail::START;
+    let mut function = false;
     'restart: while pos < bytes.len() {
         let mut at = pos;
         let Some(tail) = text.get(pos..) else { return End::Unclosed };
@@ -306,30 +308,44 @@ pub(super) fn scan(text: &str, from: usize, options: SkipOptions, mut cut: impl 
                 Pending::Semi(cut) => {
                     ((!is_doc(kind, DocStyle::Inner)).then_some(cut), Pending::None)
                 }
+                Pending::Brace(cut) if ident && (word == "using" || HeaderTail::is_contract(word)) => {
+                    (None, Pending::Contextual(cut))
+                }
+                Pending::Contextual(cut) => ((kind == TokenKind::Bang).then_some(cut), Pending::None),
                 Pending::Brace(cut) => {
                     let item = ident && !matches!(word, "as" | "else" | "where");
                     ((item || is_doc(kind, DocStyle::Outer)).then_some(cut), Pending::None)
                 }
             };
-            pending = still;
             if let Some(at) = made {
                 if !cut(at) {
                     return End::Stopped;
                 }
                 path_only = true;
-                prev_ident = false;
+                // A contextual macro's name has already been consumed before its bang.
+                prev_ident = matches!(pending, Pending::Contextual(_));
                 prev_pound = false;
-                nested_bang = false;
+                header = HeaderTail::START;
+                function = false;
             }
+            pending = still;
             // A standalone invocation has only a path before `!`. A type
             // invocation in `fn f() -> ty!{} where ...` continues the item.
             // A bare `!` in `fn f() -> ! {}` denotes the never type.
-            let macro_input = nested_bang;
-            nested_bang = kind == TokenKind::Bang && prev_ident && !path_only;
+            let header_group = depth == 0 && kind == TokenKind::OpenBrace
+                && header.header_brace(function, text, start);
             // Both doc styles and attribute prefixes leave the item path intact.
             // Only the bang after '#' belongs to an inner attribute. Bracket
             // depth shields the contents of both #[...] and #![...].
             if depth == 0 {
+                function |= kind == TokenKind::Ident && word == "fn";
+                if kind == TokenKind::Bang && prev_ident {
+                    // Edition-dependent keywords can still be macro names.
+                    header = if path_only { HeaderTail::START } else { header.macro_bang() };
+                } else if !matches!(kind, TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace) {
+                    // As in the nested scan, feed a group once, at its closer.
+                    header = header.advance(kind, word);
+                }
                 path_only &= (ident && !prev_ident && word != "impl")
                     || matches!(kind, TokenKind::Colon | TokenKind::Pound | TokenKind::OpenBracket)
                     || (prev_pound && kind == TokenKind::Bang)
@@ -347,7 +363,8 @@ pub(super) fn scan(text: &str, from: usize, options: SkipOptions, mut cut: impl 
                 let Ok(inside) = skip_body_with(cpu, rest, options) else { return End::Unclosed };
                 if inside >= rest.len() { return End::Unclosed; }
                 pos = start.saturating_add(inside).saturating_add(1);
-                if !macro_input {
+                header = header.advance(TokenKind::CloseBrace, "}");
+                if !header_group {
                     pending = Pending::Brace(offset(pos));
                 }
                 frontmatter = FrontmatterAllowed::No;
@@ -359,6 +376,9 @@ pub(super) fn scan(text: &str, from: usize, options: SkipOptions, mut cut: impl 
             } else if matches!(kind, TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace) {
                 // An unbalanced closer is an error the parser reports; the scan stays at the top.
                 depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    header = header.advance(kind, word);
+                }
             }
         }
         break;
@@ -366,13 +386,15 @@ pub(super) fn scan(text: &str, from: usize, options: SkipOptions, mut cut: impl 
     End::Text
 }
 
-/// A cut the scan may make, once it reads the next token: after a `;`, after a top-level `}`,
-/// or after either when a `#` followed (the cut is made unless a `!` follows the `#`).
+/// A possible cut after `;` or a top-level `}`. A following `#` needs one more token
+/// to exclude inner attributes. A contextual clause name after `}` needs one more
+/// token to distinguish a standalone macro invocation from a signature continuation.
 #[derive(Clone, Copy)]
 enum Pending {
     None,
     Semi(u32),
     Brace(u32),
+    Contextual(u32),
     Pound(u32),
 }
 

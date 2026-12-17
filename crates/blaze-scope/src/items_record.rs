@@ -2649,11 +2649,12 @@ enum Snapshot<'a> {
 
 type FileMemo<'a> = HashMap<u32, Result<Snapshot<'a>, ItemsRecordError>, Alloc<'a>>;
 
-/// Hold the cache borrow until the error is expanded at the public boundary.
+/// Borrow cached failures and box only transient refusals to keep the hot result small.
 enum SnapshotError<'r, 'a> {
     MissingFile(u32),
     MissingEntry(ItemIndex),
     Cached(Ref<'r, FileMemo<'a>>, u32),
+    Unavailable(Box<ItemsRecordError, Alloc<'a>>),
 }
 
 const _: () = assert!(core::mem::size_of::<SnapshotError<'static, 'static>>() <= 32);
@@ -2668,6 +2669,7 @@ impl From<SnapshotError<'_, '_>> for ItemsRecordError {
             SnapshotError::MissingEntry(index) => Self::Short { what: "an entry of the current FileItems record", at: index.at() },
             SnapshotError::Cached(files, index) => files.get(&index).and_then(|answer| answer.as_ref().err())
                 .cloned().unwrap_or(Self::Short { what: "a cached file error", at: idx(index) }),
+            SnapshotError::Unavailable(error) => Box::into_inner(error),
         }
     }
 }
@@ -3851,6 +3853,10 @@ impl<'a> ItemsRecord<'a> {
             return Err(SnapshotError::MissingFile(index));
         }
         let answer = self.load_snapshot(index);
+        // A loader refusal says nothing about the next read of this file.
+        if let Err(error @ ItemsRecordError::FileItemsUnavailable { .. }) = answer {
+            return Err(SnapshotError::Unavailable(Box::new_in(error, self.alloc)));
+        }
         self.current.borrow_mut().insert(index, answer);
         let files = self.current.borrow();
         match files.get(&index) {
@@ -5025,7 +5031,7 @@ extern "system" { pub fn host_call(); }
     /// and out-of-range file indices); `find_item_prefix` matches every item key and rejects
     /// absent/foreign prefixes. Corrupt or pre-inventory bytes cannot certify code.
     #[test]
-    fn file_item_indices_and_prefix_lookup_match_full_scan() {
+    fn file_item_indices_and_prefix_lookup_match_full_scan() -> Result<(), super::ItemsRecordError> {
         use blaze_surface::Edition;
         use blaze_unit_graph::{Implicit, Prelude, StdIs};
         use crate::crate_scope::{Ready, resolve_by_records};
@@ -5100,6 +5106,27 @@ extern "system" { pub fn host_call(); }
         for file in 0..4 {
             record.current_file(file).expect("materialize FileItems");
         }
+        // A refused read can recover. A proven absence stays memoized.
+        let ready = record.current_file(0)?;
+        let first = core::cell::Cell::new(true);
+        let missing = core::cell::Cell::new(false);
+        let reader = super::ItemsRecord::open_with_files(aligned_bytes, g, move |file, _, _, _, _| {
+            if first.replace(false) {
+                return Err(super::ItemsRecordError::FileItemsUnavailable {
+                    file, what: "payload released", why: super::OpenRefusal::Released { bytes: 1 },
+                });
+            }
+            if file == 1 {
+                assert!(!missing.replace(true), "proven absence queried twice");
+                return Ok(None);
+            }
+            Ok(Some(ready))
+        })?;
+        assert!(matches!(reader.current_file(0), Err(super::ItemsRecordError::FileItemsUnavailable { .. })));
+        reader.current_file(0)?;
+        for _ in 0..2 {
+            assert!(matches!(reader.current_file(1), Err(super::ItemsRecordError::Gone { file: Some(1), .. })));
+        }
         assert_eq!(record.enclosing_keys().collect::<Result<StdVec<_>, _>>().expect("wire keys"), enclosing);
 
         // Compare `file_item_indices(file)` against a full scan for every file + OOB file.
@@ -5127,6 +5154,7 @@ extern "system" { pub fn host_call(); }
         let mut old = bytes.to_vec();
         old[4..8].copy_from_slice(&24u32.to_le_bytes());
         assert!(matches!(super::ItemsRecord::open(aligned(&old, bump), g), Err(super::ItemsRecordError::NotThisRecord)));
+        Ok(())
     }
 
     /// Regression test for massive crates (e.g. `aws_sdk_ec2`) whose Section 3 (`items`) record

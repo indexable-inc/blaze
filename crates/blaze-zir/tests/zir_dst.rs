@@ -18,7 +18,7 @@ use blaze_sim::{Broken, Config, Planted, Tape, controls, plants};
 use blaze_surface::{ContentId, CrateItemKey, ItemIndex};
 use blaze_zir::{
     Bodies, Edition, Extensions, ITEM_DOMAIN, ItemKind, MAGIC, NAMES_DOMAIN, NONE, NodeRow,
-    Outline, SIGNATURE_DOMAIN, ZirFile, ZirInst, ZirRecord, ZirSlab, ZirView,
+    Outline, SIGNATURE_DOMAIN, VerificationEnabled, ZirFile, ZirInst, ZirRecord, ZirSlab, ZirView,
     outline_auto_extensions,
 };
 
@@ -377,8 +377,9 @@ fn expansion_path(outline: Outline<'_>, plant: impl Planted<ZirPlant>, alloc: Al
 
 fn lower_expansion(expansion: &Expansion<'_>, fragment: Fragment, alloc: Alloc<'static>) -> Result<ZirSlab, Failure> {
     with alloc = alloc {
-        ZirSlab::from_expansion(expansion, Edition::Edition2021, Extensions::NONE, fragment)
-            .map_err(|_| Failure::Expansion)
+        ZirSlab::from_expansion(
+            expansion, Edition::Edition2021, Extensions::NONE, VerificationEnabled::Disabled, fragment,
+        ).map_err(|_| Failure::Expansion)
     }
 }
 
@@ -422,11 +423,12 @@ fn expansion_view<'a>(
     if view.holes.len() != expansion.holes.len() {
         return Err(Failure::Holes);
     }
-    for (hole, expected) in view.holes.iter().zip(expansion.holes.iter()) {
-        if hole.kind() != Some(expected.of)
-            || !view.token_input(hole.token)
-                .is_some_and(|range| range.as_range().contains(&expected.token.widen_to::<usize>()))
-        {
+    for expected in expansion.holes.iter() {
+        let at = view.holes.binary_search_by_key(&Some(expected.token), |hole| {
+            view.token_input(hole.token).map(|range| range.start)
+        }).map_err(|_| Failure::Holes)?;
+        let hole = view.holes.get(at).ok_or(Failure::Holes)?;
+        if hole.kind() != Some(expected.of) || !view.token_input(hole.token).is_some_and(|range| range.len() == 1) {
             return Err(Failure::Holes);
         }
     }
@@ -481,8 +483,8 @@ fn generated_files_and_expansions() {
 #[test]
 fn persisted_outline_corpus() -> Result<(), String> {
     assert_eq!(MAGIC, *b"BZZIR01\0");
-    assert_eq!(ITEM_DOMAIN, "blaze v2 file item merkle 3");
-    assert_eq!(SIGNATURE_DOMAIN, "blaze v2 file item signature 2");
+    assert_eq!(ITEM_DOMAIN, "blaze v2 file item merkle 4");
+    assert_eq!(SIGNATURE_DOMAIN, "blaze v2 file item signature 3");
     assert_eq!(NAMES_DOMAIN, "blaze v2 file item names 3");
     let alloc = blaze_own::testing::heap().alloc();
     for source in [

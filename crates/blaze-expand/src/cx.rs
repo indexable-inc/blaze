@@ -13,12 +13,12 @@ use crate::guarded::{GuardedVec, guard};
 use crate::{
     BlazeEdition,
     builtin::stringified,
-    cfg::{CfgPredicateError, cfg_predicate_with_version_hook},
+    cfg::{CfgPredicateError, TrailingComma, cfg_predicate_with_version_hook},
     def::{MacroDefinition, ProcKind},
     error::ExpandError,
     expansion::{ProcLevel, ReadAnswer, ReadKind, Reads, TokenOrigin},
     literal::{Buf, escape_str},
-    tokens::{Ctx, Edition, LitKind, Spacing, Text, TokenStream},
+    tokens::{Ctx, Edition, LitKind, Spacing, Text, TokenKind, TokenStream},
 };
 #[cfg(doc)]
 use crate::expansion::Diagnostic;
@@ -160,19 +160,26 @@ impl<'x, 'a, C: ExpandCx> Recorder<'x, 'a, C> {
     /// subject: `all(unix, feature = "x")` and `all(unix, any(feature = "x"))` read the same
     /// two facts, and a changed set reruns exactly the calls whose atoms moved. A predicate
     /// that is none is [`CfgPredicateError::Malformed`] or `NotTakesOne`, its token an index of
-    /// `predicate`; a failed ask is [`CfgPredicateError::Atom`].
-    pub(crate) fn cfg(&mut self, predicate: &TokenStream<'_>) -> Result<bool, CfgPredicateError<ExpandError>> {
+    /// the full input stream; a failed ask is [`CfgPredicateError::Atom`].
+    pub(crate) fn cfg(
+        &mut self,
+        input: &TokenStream<'_>,
+        predicate: core::ops::Range<usize>,
+        trailing: TrailingComma,
+    ) -> Result<bool, CfgPredicateError<ExpandError>> {
         let Recorder { cx, reads, edition, scratch } = self;
         let (cx, root, scratch) = (*cx, Ctx::root(*edition), *scratch);
         let cfg_version = cx.cfg_version_enabled();
         let mut saw_cfg_version = false;
         let outcome = cfg_predicate_with_version_hook(
+            input,
             predicate,
+            trailing,
             cfg_version,
             scratch,
-            &mut |name, value| -> Result<bool, ExpandError> {
+            &mut |name, raw, value| -> Result<bool, ExpandError> {
                 let mut atom = TokenStream::new_in(scratch);
-                atom.ident(name, root)?;
+                atom.push(TokenKind::Ident { raw, spacing: Spacing::Alone }, name, root)?;
                 if let Some(value) = value {
                     atom.punct('=', Spacing::Alone, root)?;
                     let mut text = Buf::new_in(scratch);

@@ -834,20 +834,19 @@ impl<'z> ZirView<'z> {
             parser::Edition::Edition2021 => super::Edition::E2021,
             parser::Edition::Edition2024 => super::Edition::E2024,
         };
+        // The item slice has lost the file's leading attributes. Replay the
+        // same grammar that produced the slab, including in nested expansions.
         let Some((range, text)) = source else {
-            let mut m = Machine::new("", mode, edition, self.extensions, cfg, values, alloc);
+            let mut m = Machine::new_with_scratch(
+                "", mode, edition, self.extensions, self.verification, cfg, values, alloc, alloc,
+            );
             m.parse_error();
             return m.finish();
         };
         super::item_end(text, alloc)?;
-        let mut m = Machine::new(text, mode, edition, self.extensions, cfg, values, alloc);
-        // The item slice has lost the file's leading attributes. Replay the
-        // same grammar that produced the slab, including in nested expansions.
-        let Some(verification) = m.out.head.get_mut(super::view::head::VERIFICATION) else {
-            m.parse_error();
-            return m.finish();
-        };
-        *verification = u32::from(self.verification.is_enabled());
+        let mut m = Machine::new_with_scratch(
+            text, mode, edition, self.extensions, self.verification, cfg, values, alloc, alloc,
+        );
         if let Some(origins) = origins {
             m.mark_item_words(super::mark_site::marks_in(origins, range.start, range.end));
         }
@@ -1044,7 +1043,7 @@ pub(super) mod macro_tests {
 }
 
 #[cfg(test)]
-mod match_tests {
+pub(super) mod match_tests {
     use crate::body::{
         Arm, DiagKind, Edition, Expr, ExprId, List, MatchSource, MethodCall, NoModule, RowIdx, Stmt, StmtId,
         TestCfg, ZirBody, ZirBodyView, lower_body,
@@ -1130,6 +1129,40 @@ mod match_tests {
         Ok(())
     }
 
+    pub(in crate::body) fn assert_hoisted_pipe(
+        view: &ZirBodyView<'_>,
+        block: ExprId,
+        (input, stage): (&str, &str),
+    ) -> Result<(), &'static str> {
+        let Expr::Block { stmts, tail: Some(tail), .. } = view.expr(block).map_err(|_| "invalid pipe")? else {
+            return Err("expected pipe block with tail");
+        };
+        let &[stmt] = view.ids(stmts).map_err(|_| "invalid pipe statements")? else {
+            return Err("expected one pipe statement");
+        };
+        let Stmt::Let { pat, init: Some(init), else_: None, .. } =
+            view.stmt(StmtId(stmt)).map_err(|_| "invalid let")? else {
+            return Err("expected pipe binding");
+        };
+        let call_args = |id, name: &str| {
+            let Expr::Call { callee, args } = view.expr(id).map_err(|_| "invalid call")? else {
+                return Err("expected call");
+            };
+            assert!(matches!(view.expr(callee), Ok(Expr::Path(_))));
+            assert_eq!(expr_text(view, callee)?, name);
+            view.ids(args).map_err(|_| "invalid call arguments")
+        };
+        assert!(call_args(init, input)?.is_empty());
+        assert_eq!(expr_text(view, init)?, std::format!("{input}()"));
+        let &[arg] = call_args(tail, stage)? else {
+            return Err("expected exactly one argument");
+        };
+        let local = ExprId(arg);
+        assert!(matches!(view.expr(local), Ok(Expr::Local { pat: binding, .. }) if binding == pat));
+        assert_eq!(expr_text(view, local)?, expr_text(view, init)?);
+        Ok(())
+    }
+
     #[test]
     fn pipe_match_keeps_the_call_and_guard_scrutinees_distinct() -> Result<(), &'static str> {
         let full = "input() |> f |> match { v if v.match { _ => true } => v, _ => 0 }";
@@ -1137,13 +1170,7 @@ mod match_tests {
         let body = lower(&src)?;
         let view = body.view();
         let (input, arms) = normal(&view, tail(&view)?, full, "input() |> f")?;
-        let Expr::Call { args, .. } = view.expr(input).map_err(|_| "invalid call")? else {
-            return Err("expected pipe call");
-        };
-        let [arg] = view.ids(args).map_err(|_| "invalid call arguments")? else {
-            return Err("expected exactly one argument");
-        };
-        assert_eq!(expr_text(&view, ExprId(*arg))?, "input()");
+        assert_hoisted_pipe(&view, input, ("input", "f"))?;
         let [first, _] = view.rows(arms).map_err(|_| "invalid arms")? else {
             return Err("expected two arms");
         };

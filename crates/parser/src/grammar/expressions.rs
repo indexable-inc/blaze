@@ -65,7 +65,8 @@ pub(super) fn expr_no_struct<S: Sink>(p: &mut Parser<'_, S>) {
 /// In a generic argument, group comparisons and shifts starting with `>` in parentheses.
 /// A top-level assignment power `=` starts a parameter default after the predicate.
 pub(super) fn refinement_expr<S: Sink>(p: &mut Parser<'_, S>) {
-    let r = Restrictions { forbid_structs: true, forbid_gt: p.generic_closer, ..Restrictions::EXPR };
+    let r =
+        Restrictions { forbid_structs: true, forbid_gt: p.generic_closer(), ..Restrictions::EXPR };
     let min_bp = if p.blaze_enabled_at(0) { 2 } else { 1 };
     expr_bp(p, None, r, min_bp);
 }

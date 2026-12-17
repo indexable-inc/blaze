@@ -592,7 +592,7 @@ pub fn expand_file_item_comptime_fors(
     // before try_new can return the refused payload.
     let payload = ExpandedItemForSlab {
         source: CapString::new(),
-        slab: ZirSlab { file: crate::ZirFile::empty(edition, extensions) },
+        slab: ZirSlab { file: crate::ZirFile::empty(edition, extensions, initial.verification) },
         expanded_block_count,
         expanded_item_count,
         digest,

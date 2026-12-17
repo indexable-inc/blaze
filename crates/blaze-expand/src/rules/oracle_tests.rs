@@ -227,6 +227,18 @@ fn marked(stream: &mut TokenStream<'_>, id: u32, transparency: Transparency) -> 
 }
 
 #[test]
+fn malformed_matchers_fail_at_definition_time() {
+    for (body, message) in [
+        ("($x:ident $($x:tt)*) => {}", "duplicate matcher binding"),
+        ("($x:unknown) => {}", "invalid fragment specifier"),
+    ] {
+        let def = definition(tokens(body));
+        let program = crate::ok(compile(&def));
+        assert_eq!(program.error, Some(super::DefError::Message(message)));
+    }
+}
+
+#[test]
 fn binder_names_ignore_only_transparent_marks() {
     let source = tokens("($x:ident $x:ident)=>{$x $x}");
     let mut body = TokenStream::new_in(alloc());

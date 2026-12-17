@@ -11,7 +11,7 @@ use crate::{
     def::{BuiltinAttr, LocalInner, MacroDefinition, MacroKind, ProcKind},
     derive,
     error::{ExpandError, ForbiddenMacroKind, Stream, StreamError, Table, Unbuilt},
-    expansion::{Diagnostic, Expanded, Expansion, NestedKind, PathScope, TokenOrigin},
+    expansion::{Diagnostic, Expanded, Expansion, NestedCall, NestedKind, PathScope, TokenOrigin},
     global_allocator, nested, rules,
     tokens::{Ctx, CtxNode, Delim, Spacing, Text, TokenKind, Transparency},
 };
@@ -83,6 +83,24 @@ pub fn check_macro_allowed_for_cx(
         cx.blaze_edition(),
         cx.allows_library_macros(def.at().site.krate),
     )
+}
+
+/// Check definitions introduced by fresh or cached output, even from builtins like `include!`.
+pub fn check_generated_macros(
+    calls: &[NestedCall],
+    blaze_edition: Option<BlazeEdition>,
+) -> Result<(), ExpandError> {
+    let Some(edition) = blaze_edition.filter(|e| e.denies_macros()) else {
+        return Ok(());
+    };
+    if let Some(kind) = calls.iter().find_map(|call| match call.kind {
+        NestedKind::MacroRules => Some(ForbiddenMacroKind::MacroRules),
+        NestedKind::Macro2 => Some(ForbiddenMacroKind::Macro2),
+        NestedKind::FnLike => None,
+    }) {
+        return Err(ExpandError::MacrosForbiddenInBlazeEdition { edition, kind });
+    }
+    Ok(())
 }
 
 /// Prepare a definition for a known calling edition, refusing forbidden macros up front.
@@ -462,16 +480,7 @@ impl<'a> Out<'_, 'a> {
         }
         self.exp.nested = nested::find_calls(&self.exp.tokens, self.alloc)?;
         let calls = &mut self.exp.nested;
-        // A builtin such as `include!` can introduce a forbidden definition.
-        if let Some(edition) = blaze_edition.filter(|e| e.denies_macros()) {
-            if let Some(kind) = calls.iter().find_map(|call| match call.kind {
-                NestedKind::MacroRules => Some(ForbiddenMacroKind::MacroRules),
-                NestedKind::Macro2 => Some(ForbiddenMacroKind::Macro2),
-                NestedKind::FnLike => None,
-            }) {
-                return Err(ExpandError::MacrosForbiddenInBlazeEdition { edition, kind });
-            }
-        }
+        check_generated_macros(calls.as_slice(), blaze_edition)?;
         if self.def.at().local_inner == LocalInner::Yes {
             for call in calls.iter_mut() {
                 let single = call.path.end - call.path.start == 1;
@@ -774,12 +783,16 @@ mod edition_policy_tests {
         ] {
             let input = crate::ok(lex(path, SITE.edition, alloc));
             let call = Call::fn_like(&input, SITE);
-            clean(expand(&def, &call, &Cx { edition: None, ran: Cell::new(false) }, alloc));
+            let rust = Cx { edition: None, ran: Cell::new(false) };
+            let cached = builtin(BuiltinFn::Include, &input, &rust, alloc);
+            assert!(!cached.tokens.is_empty());
+            assert_eq!(crate::check_generated_macros(cached.nested.as_slice(), None), Ok(()));
             let nested = crate::ok(lex(expression, SITE.edition, alloc));
             let answers = [&input];
             for edition in BlazeEdition::ALL {
                 let cx = Cx { edition: Some(edition), ran: Cell::new(false) };
                 let expected = Some(ExpandError::MacrosForbiddenInBlazeEdition { edition, kind });
+                assert_eq!(crate::check_generated_macros(cached.nested.as_slice(), Some(edition)).err(), expected);
                 assert_eq!(expand(&def, &call, &cx, alloc).err(), expected);
                 let mut eager = Call::fn_like(&nested, SITE);
                 assert!(matches!(

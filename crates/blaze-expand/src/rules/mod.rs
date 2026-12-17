@@ -840,10 +840,11 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
             alloc,
         );
         let slot = slots.get_mut(at).ok_or(Stop::BinderCapacity)?;
-        if *slot == 0 {
-            rows.push((name, hash));
-            *slot = crate::tokens::index(rows.len());
+        if *slot != 0 {
+            return Err(Stop::Def(DefError::Message("duplicate matcher binding")));
         }
+        rows.push((name, hash));
+        *slot = crate::tokens::index(rows.len());
         slot.checked_sub(1).ok_or(Stop::Def(INVALID_RULE))
     }
 
@@ -1186,7 +1187,7 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                         let (binder, kind, spec) = match mode {
                             Mode::Pattern => {
                                 let (kind, spec) = self.fragment_spec(c)?;
-                                (NONE, kind, spec)
+                                (NONE, Some(kind), spec)
                             }
                             Mode::Template => (self.binder(second_tok), None, DefTok(NONE)),
                         };
@@ -1228,13 +1229,15 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
     }
 
     /// `:spec` after a pattern's `$name`.
-    fn fragment_spec(&self, c: &mut Cur<'_>) -> Result<(Option<Frag>, DefTok), Stop> {
+    fn fragment_spec(&self, c: &mut Cur<'_>) -> Result<(Frag, DefTok), Stop> {
         let missing = DefError::Message("missing fragment specifier");
         if !self.expect_char(c, &[':']) {
             return Err(missing.into());
         }
         let spec = self.expect_ident(c, false).ok_or(missing)?;
-        Ok((Frag::of(self.def.text(spec), self.def.edition(spec)), spec))
+        let kind = Frag::of(self.def.text(spec), self.def.edition(spec))
+            .ok_or(DefError::Message("invalid fragment specifier"))?;
+        Ok((kind, spec))
     }
 
     /// rustc's `parse_sep_and_kleene_op`: after `$(..)`, a separator if any and the operator.

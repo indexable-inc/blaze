@@ -456,8 +456,33 @@ fn unfinished_literals_do_not_validate_a_partial_body() {
         let parse = ast::Expr::parse(text, Edition::CURRENT);
         assert!(parse.has_parser_errors(), "{text:?}");
         let mut errors = Vec::new();
-        crate::validation::validate(parse.root(), &mut errors);
+        crate::validation::validate(parse.root(), parse.extensions(), &mut errors);
         assert!(errors.is_empty(), "{text:?}: {errors:?}");
+    }
+}
+
+#[test]
+fn package_visibility_requires_extensions_and_an_unescaped_name() {
+    use parser::Extensions;
+
+    for (name, extensions, valid) in [
+        ("pkg", Extensions::NONE, false),
+        ("pkg", Extensions::UNIQ, true),
+        ("pkg", Extensions::ALL_BLAZE, true),
+        ("r#pkg", Extensions::ALL_BLAZE, false),
+        ("foo", Extensions::ALL_BLAZE, false),
+    ] {
+        let text = format!("pub({name}) fn f() {{ pub({name}) struct S; }}");
+        for parse in [
+            SourceFile::parse_shared_with(text.as_str(), Edition::CURRENT, extensions),
+            SourceFile::parse_outline_with(text.as_str(), Edition::CURRENT, extensions),
+        ] {
+            let errors = parse.errors_with_bodies();
+            assert_eq!(errors.len(), if valid { 0 } else { 2 }, "{text} {extensions:?} {errors:?}");
+            for error in errors {
+                assert_eq!(error.to_string(), "incorrect visibility restriction");
+            }
+        }
     }
 }
 

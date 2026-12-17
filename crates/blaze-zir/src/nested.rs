@@ -12,7 +12,7 @@
 //! A statement starts after a block's `{`, after a `;` and after a `}` directly in a brace
 //! group. An item is a statement that starts (after outer attributes and a visibility) with an
 //! item's keywords; it ends at its first `;` outside brackets or, for the forms with a body,
-//! at the `}` closing its first `{` outside brackets. Nothing inside an item is listed: its own
+//! at the `}` closing its body, skipping signature groups. Nothing inside an item is listed: its own
 //! bodies are other texts, scanned when they are lowered. One bit is read from a local `fn`'s,
 //! `const`'s or `static`'s own text, scanned the same way: whether it writes a block
 //! ([`NestedItem::body_writes`]), since then the names library must make the item a module's
@@ -329,25 +329,198 @@ enum Open {
     Call,
 }
 
-/// Significant suffix at header depth zero. Only a path's bang introduces a macro
-/// group: the bang in `fn f() -> ! {}` is the return type.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HeaderTail {
-    Other,
-    Name,
-    MacroBang,
+/// Both scanners skip delimited groups, but feed generic arguments token by token.
+#[derive(Clone, Copy)]
+pub(crate) struct HeaderTail {
+    suffix: HeaderSuffix,
+    angles: usize,
 }
 
 impl HeaderTail {
-    fn advance(self, kind: TokenKind, spelling: &str) -> Self {
-        if kind == TokenKind::RawIdent || (kind == TokenKind::Ident && !not_struct_head(spelling)) {
-            Self::Name
-        } else if kind == TokenKind::Bang && self == Self::Name {
+    pub(crate) const START: Self = Self { suffix: HeaderSuffix::Other, angles: 0 };
+
+    pub(crate) fn is_contract(name: &str) -> bool {
+        matches!(name, "requires" | "recommends" | "ensures" | "decreases")
+    }
+
+    pub(crate) fn macro_bang(self) -> Self {
+        Self { suffix: self.suffix.macro_bang(), ..self }
+    }
+
+    pub(crate) fn advance(mut self, kind: TokenKind, spelling: &str) -> Self {
+        if kind == TokenKind::Lt {
+            self.angles = self.angles.saturating_add(1);
+        } else if kind == TokenKind::Gt && self.suffix != HeaderSuffix::Minus {
+            // A function type inside a generic list can contain `->`.
+            self.angles = self.angles.saturating_sub(1);
+        }
+        self.suffix = self.suffix.advance(kind, spelling, self.angles);
+        self
+    }
+
+    pub(crate) fn header_brace(self, function: bool, text: &str, start: usize) -> bool {
+        self.suffix.header_brace(function, text, start)
+    }
+}
+
+/// Significant suffix at header depth zero. A bang can introduce a macro group,
+/// an effect row after a complete signature, or the never type after an arrow.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderSuffix {
+    Other,
+    Name,
+    MacroBang,
+    Minus,
+    For,
+    ForAngle,
+    LifetimeBinder,
+    Reference,
+    Dot,
+    Range,
+    RangeUsing,
+    ClauseBoundary,
+    Comma,
+    PredicateKeyword,
+    PredicateBang,
+    PredicateGroup,
+    EffectPrefix,
+    Using,
+    Contract,
+    ContractName,
+    ContractMacroBang,
+}
+
+impl HeaderSuffix {
+    fn in_contract(self) -> bool {
+        matches!(self, Self::Contract | Self::ContractName | Self::ContractMacroBang)
+    }
+
+    fn macro_bang(self) -> Self {
+        if self == Self::PredicateKeyword {
+            Self::PredicateBang
+        } else if self.in_contract() {
+            Self::ContractMacroBang
+        } else {
             Self::MacroBang
+        }
+    }
+
+    fn advance(self, kind: TokenKind, spelling: &str, angles: usize) -> Self {
+        // Match verify::follows_clause_keyword without rescanning a token tree.
+        // After a comma, only the colon after `requires!(...)` distinguishes a
+        // type macro from a negated contract. Both scanners feed the closer.
+        if self == Self::PredicateKeyword && kind == TokenKind::Bang {
+            return self.macro_bang();
+        }
+        if self == Self::PredicateBang
+            && matches!(kind, TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace)
+        {
+            return Self::PredicateGroup;
+        }
+        // Contracts follow all signature clauses. Even after a call or a macro
+        // group in a predicate, `using` can only name an expression here.
+        let name = kind == TokenKind::RawIdent
+            || (kind == TokenKind::Ident && !not_struct_head(spelling));
+        if self.in_contract()
+            || (self == Self::PredicateKeyword && !matches!(kind, TokenKind::Colon | TokenKind::Lt))
+            || self == Self::PredicateBang
+            || (self == Self::PredicateGroup && kind != TokenKind::Colon)
+        {
+            return if name {
+                Self::ContractName
+            } else if self == Self::ContractName && kind == TokenKind::Bang {
+                Self::ContractMacroBang
+            } else {
+                Self::Contract
+            };
+        }
+        // A clause can follow parameters, a type, a where predicate or another
+        // clause. Keep `-> using`, `-> m::using` and `-> &'a using` ordinary types.
+        // A contract word after `..` names the upper bound. After `..=` the
+        // `=` already leaves us in Other. Only `..` can end an open range.
+        let contract_boundary = matches!(self, Self::Name | Self::ClauseBoundary | Self::Comma);
+        let boundary = contract_boundary || self == Self::Range;
+        let lifetime = matches!(kind, TokenKind::Lifetime { .. } | TokenKind::RawLifetime);
+        if self == Self::For && kind == TokenKind::Lt {
+            Self::ForAngle
+        } else if self == Self::LifetimeBinder || (self == Self::ForAngle && lifetime) {
+            // The `>` in `impl for<'a> using` starts a bound, unlike `Vec<T>`.
+            if kind == TokenKind::Gt { Self::Other } else { Self::LifetimeBinder }
+        } else if kind == TokenKind::Ident && spelling == "for" {
+            Self::For
+        } else if kind == TokenKind::And {
+            Self::Reference
+        } else if kind == TokenKind::Dot {
+            if self == Self::Dot { Self::Range } else { Self::Dot }
+        } else if kind == TokenKind::Comma {
+            // Only a comma outside generics can end a where predicate.
+            if angles == 0 { Self::Comma } else { Self::Other }
+        } else if contract_boundary && kind == TokenKind::Ident && HeaderTail::is_contract(spelling) {
+            if self == Self::Comma { Self::PredicateKeyword } else { Self::Contract }
+        } else if matches!(self, Self::Name | Self::ClauseBoundary)
+            && kind == TokenKind::Ident && spelling == "is"
+        {
+            // The first name in a refinement is a pattern, even `is using`.
+            Self::Other
+        } else if boundary && kind == TokenKind::Ident && spelling == "using" {
+            if self == Self::Range { Self::RangeUsing } else { Self::Using }
+        } else if name {
+            Self::Name
+        } else if kind == TokenKind::Bang && matches!(self, Self::Name | Self::Using | Self::RangeUsing) {
+            Self::MacroBang
+        } else if kind == TokenKind::Slash || (kind == TokenKind::Bang && boundary) {
+            Self::EffectPrefix
+        } else if kind == TokenKind::Minus {
+            Self::Minus
+        } else if (kind == TokenKind::Gt && self != Self::Minus)
+            || (lifetime && self != Self::Reference)
+            || (kind == TokenKind::Ident && matches!(spelling, "true" | "false" | "type"))
+            || matches!(kind, TokenKind::Bang | TokenKind::Literal { .. }
+                | TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace)
+        {
+            Self::ClauseBoundary
         } else {
             Self::Other
         }
     }
+
+    fn header_brace(self, function: bool, text: &str, start: usize) -> bool {
+        match self {
+            Self::MacroBang | Self::ContractMacroBang | Self::PredicateBang => true,
+            Self::EffectPrefix | Self::Using => function,
+            Self::RangeUsing => function && range_using_brace(text, start),
+            Self::Other | Self::Name | Self::Minus | Self::For | Self::ForAngle | Self::LifetimeBinder
+            | Self::Reference | Self::Dot | Self::Range | Self::ClauseBoundary
+            | Self::Comma | Self::PredicateKeyword | Self::PredicateGroup
+            | Self::Contract | Self::ContractName => false,
+        }
+    }
+}
+
+/// Match the parser's `verify::at_using_clause_at`. In `..using {}`, the name
+/// can finish the range and the empty group can be the entire function body.
+fn range_using_brace(text: &str, start: usize) -> bool {
+    let mut at = start.saturating_add(1);
+    let Some((first, lo, hi)) = next_non_trivia(text, &mut at) else { return false };
+    if first == TokenKind::CloseBrace {
+        let Some((after, lo, hi)) = next_non_trivia(text, &mut at) else { return false };
+        return matches!(after, TokenKind::OpenBrace | TokenKind::Semi)
+            || (after == TokenKind::Ident && text.get(lo..hi).is_some_and(|word| {
+                word == "where" || HeaderTail::is_contract(word)
+            }))
+            || (matches!(after, TokenKind::Slash | TokenKind::Bang)
+                && matches!(next_non_trivia(text, &mut at), Some((TokenKind::OpenBrace
+                    | TokenKind::Ident | TokenKind::RawIdent, _, _))));
+    }
+    // A nonempty capability group begins with `mut` or `name:`, never `path::`.
+    if !matches!(first, TokenKind::Ident | TokenKind::RawIdent) {
+        return false;
+    }
+    if text.get(lo..hi) == Some("mut") {
+        return true;
+    }
+    matches!(next_non_trivia(text, &mut at), Some((TokenKind::Colon, _, end))
+        if text.as_bytes().get(end) != Some(&b':'))
 }
 
 /// The item being skipped: nothing inside it is read.
@@ -356,7 +529,7 @@ struct Skip {
     kind: NestedKind,
     start: u32,
     block: u32,
-    /// Ends at the `}` of its first top-level non-macro brace (else only at a `;`).
+    /// Ends at the `}` of its first top-level body brace (else only at a `;`).
     body: bool,
     tail: HeaderTail,
     depth: u32,
@@ -856,7 +1029,7 @@ fn outer_brace_span(text: &str) -> Option<(usize, usize)> {
     let mut angle = 0u32;
     let mut prev_arrow = false;
     let mut prev_const = false;
-    let mut tail = HeaderTail::Other;
+    let mut tail = HeaderTail::START;
     let mut open: Option<usize> = None;
     for tok in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
         let Ok(len) = usize::try_from(tok.len) else {
@@ -883,7 +1056,7 @@ fn outer_brace_span(text: &str) -> Option<(usize, usize)> {
             Group(D::CloseParen | D::CloseBracket) => group = group.saturating_sub(1),
             Group(D::OpenBrace) => {
                 if brace == 0 && group == 0 && angle == 0 && !prev_const
-                    && tail != HeaderTail::MacroBang
+                    && !tail.header_brace(false, text, at)
                 {
                     open = Some(at);
                     brace = 1;
@@ -2416,6 +2589,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                 if matches!(kind, TokenKind::Gt | TokenKind::Comma) {
                     s.closed = None;
                     s.in_body = false;
+                    s.tail = s.tail.advance(kind, spelling);
                     continue;
                 }
                 let done = *s;
@@ -2433,15 +2607,17 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                 if s.depth == 0 {
                     s.in_body = s.body
                         && kind == TokenKind::OpenBrace
-                        && s.tail != HeaderTail::MacroBang;
-                    s.tail = HeaderTail::Other;
+                        && !s.tail.header_brace(s.kind == NestedKind::Fn, text, start);
                 }
                 s.depth += 1;
                 continue;
             } else if is_close && s.depth > 0 {
                 s.depth -= 1;
-                if s.depth == 0 && s.in_body && kind == TokenKind::CloseBrace {
-                    s.closed = Some(offset(at));
+                if s.depth == 0 {
+                    s.tail = s.tail.advance(kind, spelling);
+                    if s.in_body && kind == TokenKind::CloseBrace {
+                        s.closed = Some(offset(at));
+                    }
                 }
                 continue;
             } else if is_close {
@@ -2633,7 +2809,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                         start: stmt_start.unwrap_or(offset(start)),
                         block: block.unwrap_or(0),
                         body: true,
-                        tail: HeaderTail::Other,
+                        tail: HeaderTail::START,
                         depth: 1,
                         in_body: true,
                         closed: None,
@@ -3248,7 +3424,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                     start: stmt_start.unwrap_or(offset(start)),
                     block,
                     body: true,
-                    tail: HeaderTail::Other,
+                    tail: HeaderTail::START,
                     depth: 0,
                     in_body: false,
                     closed: None,
@@ -3334,7 +3510,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                         start: begin,
                         block,
                         body: has_body(kind),
-                        tail: HeaderTail::Other,
+                        tail: HeaderTail::START,
                         depth: 0,
                         in_body: false,
                         closed: None,
@@ -5242,6 +5418,70 @@ mod tests {
                 assert_eq!(out.end, super::NestedEnd::Unbalanced);
                 assert!(out.surface_by_text);
             }
+        }
+    }
+
+    #[test]
+    fn nested_functions_keep_braced_clauses_and_contextual_names() {
+        let heap = blaze_own::testing::heap();
+        let text = "fn outer() {
+            fn inner() / {panic} {}
+            fn inner() using {} {}
+            fn inner() / {panic} using (a: A) {}
+            fn inner() / {panic} requires(true) {}
+            fn inner() -> Vec<T> using /* gap */ {} / {panic} { make() }
+            fn inner() / {panic} using {} { struct Local; }
+            fn using() -> using { value }
+            fn f() -> m::using { value }
+            fn f() -> &'a using { value }
+            fn f() -> impl using { value }
+            fn f() -> impl for<'a> using { value }
+            struct using {}
+            struct After;
+        }";
+        let out = with alloc = heap.alloc() { super::scan(text) };
+        assert_eq!(out.end, super::NestedEnd::Whole);
+        let items = out.items.iter().map(|item| item.range.of(text));
+        let expected = text.lines().map(str::trim).skip(1).take_while(|line| *line != "}");
+        assert!(items.eq(expected));
+    }
+
+    #[test]
+    fn nested_function_clauses_end_at_the_body() {
+        let heap = blaze_own::testing::heap();
+        for function in [
+            "fn f(using: bool) requires using {}",
+            "fn f<T, requires>(flag: bool) using {} requires !flag {}",
+            "fn f(flag: bool) -> Pair<{ 1 }, requires> using {} requires !flag { value }",
+            "comptime fn f(flag: bool) -> type using {} requires !flag { u32 }",
+            "fn f() -> impl Copy + 'static using {} { 0u8 }",
+            "fn f<T>() where T: Copy, requires!{}: Clone {}",
+            "fn f<T>() where T: Copy, recommends!{}: Clone using {} requires !flag {}",
+            "fn f<T>() where T: Copy, ensures /* gap */ !(T): Clone using {} {}",
+            "fn f<T>() where T: Copy, decreases![T]: Clone using {} {}",
+            "fn f<T>(using: bool) where T: Copy, requires !(true) && using {}",
+            "fn f() -> u32 is using { 1 }",
+            "fn f() -> bool is true using {} { true }",
+            "fn f() -> bool is false using {} requires !flag { false }",
+            "fn f() -> u32 is 1.. using {} { 1 }",
+            "fn f() -> u32 is 1..requires using {} { 1 }",
+            "fn f() -> u32 is 1..=ensures using {} { 1 }",
+            "fn f() ! {panic} {}",
+            "fn f(using: bool) recommends using {}",
+            "fn f(using: bool) ensures using {}",
+            "fn f(using: u32) decreases using {}",
+            "fn f(using: bool) requires check!{} ensures using {}",
+            "fn f() -> u32 is 1..using {}",
+            "fn f() -> u32 is 1..using { module::value() }",
+            "fn f() -> u32 is 1.. using { cap: Cap } { 1 }",
+        ] {
+            let text = std::format!("fn outer() {{ {function} struct Next; }}");
+            let out = with alloc = heap.alloc() { super::scan(&text) };
+            assert_eq!(out.end, super::NestedEnd::Whole, "{function}");
+            let mut items = out.items.iter().map(|item| (item.kind, item.range.of(&text)));
+            assert_eq!(items.next(), Some((super::NestedKind::Fn, function)), "{function}");
+            assert_eq!(items.next(), Some((super::NestedKind::Struct, "struct Next;")), "{function}");
+            assert_eq!(items.next(), None, "{function}");
         }
     }
 

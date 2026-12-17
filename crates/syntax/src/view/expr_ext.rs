@@ -20,6 +20,12 @@ use crate::{
 
 impl<'t> HasAttrs<'t> for ast::Expr<'t> {}
 
+impl<'t> ast::LetExpr<'t> {
+    pub fn is_token(self) -> Option<Token<'t>> {
+        support::token(self.syntax, SyntaxKind::IS_KW)
+    }
+}
+
 impl<'t> ast::Expr<'t> {
     pub fn is_block_like(self) -> bool {
         is_block_like(self.syntax().kind(), || self.precedence())
@@ -118,7 +124,7 @@ impl<'t> ast::PrefixExpr<'t> {
 }
 
 impl<'t> ast::BinExpr<'t> {
-    /// Whether the pipe target has a direct `_` argument, excluding nested calls.
+    /// Whether the pipe target has a direct positional or named `_` argument.
     pub fn has_placeholder(self) -> bool {
         pipe_has_placeholder(
             self.op_kind(),

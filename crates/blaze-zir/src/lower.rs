@@ -290,8 +290,7 @@ pub(crate) fn parse_entry_in<C: Compress, F: Feed>(
                 message: parser::Message::Owned(message.into()) });
         }
     }
-    let file = fill_file(ZirFile::empty(edition, ext), |file| {
-        file.verification = verification;
+    let file = fill_file(ZirFile::empty(edition, ext, verification), |file| {
         file.source_len = source_len;
         // Keep original spellings at the start of the pool for macro token ranges.
         file.strings.try_extend_from_slice(text.as_bytes()).map_err(ParseError::allocation)?;
@@ -363,14 +362,6 @@ fn lower_columns<C: Compress, F: Feed>(
     if file.token_ranges.iter().any(|range| text.get(range.as_range()).is_none()) {
         return Err(ParseError::BadExpansion("invalid token byte range"));
     }
-    let verification = if !file.verification.is_enabled()
-        && (file.rendered_expansion || entry == TopEntryPoint::MacroItems)
-    {
-        crate::detect_verification_enabled(text)
-    } else {
-        file.verification
-    };
-    file.verification = verification;
     let source = file.strings.get(..wide(file.source_len)).ok_or(INVALID_ROW)?;
     let line_starts = &mut file.line_starts;
     line_starts.try_reserve((source.len() / 32).max(16)).map_err(ParseError::allocation)?;

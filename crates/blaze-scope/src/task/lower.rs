@@ -39,7 +39,7 @@ use blaze_surface::builtin_attrs::{BUILTIN_ATTRS, PRELUDE_ATTR_MACROS, read_by_t
 use blaze_surface::tool_attrs::TOOLS;
 
 use crate::blocks::ModuleOrigin;
-use crate::guarded::{Guarded, GuardedString, GuardedVec, guard};
+use crate::guarded::{CfgAtoms, Guarded, GuardedString, GuardedVec, guard};
 
 use super::Variant;
 use super::attr_value::{AttrCall, AttrValueRefusal, attr_string, read_call};
@@ -258,10 +258,27 @@ impl fmt::Display for Target<'_> {
 /// other atom is false.
 #[derive(Clone, Debug)]
 pub struct Cfg<'s, 'a> {
-    atoms: GuardedVec<'a, (&'s str, Option<&'s str>)>,
+    atoms: CfgAtoms<'s, 'a>,
     cfg_version: bool,
     // The package policy survives syntax-edition changes in individual files and expansions.
     blaze_edition: Option<edition::BlazeEdition>,
+}
+
+/// Same identifier normalization as expansion. Never apply it to literal values.
+fn cfg_nfc<'a>(name: &str, alloc: Alloc<'a>) -> Option<GuardedString<'a>> {
+    if name.is_ascii() {
+        return None;
+    }
+    let mut parts = GuardedVec::from_iter_in(blaze_unicode::nfd_chars(name), alloc);
+    let chars = blaze_unicode::compose_nfd(parts.as_mut_slice());
+    if chars.iter().copied().eq(name.chars()) {
+        return None;
+    }
+    let mut text = GuardedString::with_capacity_in(name.len(), alloc);
+    for &ch in chars {
+        text.push(ch);
+    }
+    Some(text)
 }
 
 /// The most nested a predicate this reads may be (`all(any(not(..)))`): past it, unread.
@@ -327,14 +344,14 @@ impl<'s, 'a> Cfg<'s, 'a> {
     }
 
     /// The configuration that sets `atoms` and nothing else: blaze-unit-graph's `Unit::cfg`,
-    /// each atom borrowed (`feature = ".."` and `debug_assertions` among them).
+    /// borrowing values and already-normalized keys from the input.
     pub fn from_atoms(atoms: &[(&'s str, Option<&'s str>)], alloc: Alloc<'a>) -> Cfg<'s, 'a> {
         Cfg::from_owned(GuardedVec::from_slice_in(atoms, alloc))
     }
 
-    /// The atoms it sets, sorted, each once: what [`Cfg::from_atoms`] makes it again from.
-    pub fn atoms(&self) -> &[(&'s str, Option<&'s str>)] {
-        &self.atoms
+    /// Sorted, distinct atoms with NFC keys and verbatim literal values.
+    pub fn atoms(&self) -> &[(&str, Option<&str>)] {
+        self.atoms.as_slice()
     }
 
     /// Enables RFC 2523 `#[cfg(version("..."))]` predicates when `#![feature(cfg_version)]` is
@@ -355,18 +372,16 @@ impl<'s, 'a> Cfg<'s, 'a> {
     }
 
     /// The one constructor: `atoms` sorted and each kept once.
-    fn from_owned(mut atoms: GuardedVec<'a, (&'s str, Option<&'s str>)>) -> Cfg<'s, 'a> {
-        atoms.sort_unstable();
-        atoms.dedup();
-        Cfg { atoms, cfg_version: false, blaze_edition: None }
+    fn from_owned(atoms: GuardedVec<'a, (&'s str, Option<&'s str>)>) -> Cfg<'s, 'a> {
+        Cfg { atoms: CfgAtoms::new(atoms, cfg_nfc), cfg_version: false, blaze_edition: None }
     }
 
     /// What the configuration is, as a key's part: the sorted atoms, so equal atoms give equal
     /// digests whichever constructor made them.
     pub fn digest(&self) -> ContentId {
         let mut hasher = Hasher::new(CFG_DOMAIN);
-        hasher.update(&self.atoms.len().widen_to::<u64>().to_le_bytes());
-        for (name, value) in self.atoms.iter() {
+        hasher.update(&self.atoms().len().widen_to::<u64>().to_le_bytes());
+        for &(name, value) in self.atoms() {
             hasher.part(name.as_bytes());
             match value {
                 None => hasher.update(&[0]),
@@ -385,19 +400,29 @@ impl<'s, 'a> Cfg<'s, 'a> {
                 _ => {}
             }
         }
-        self.has_by(prefix, name, |candidate| candidate.cmp(&None))
+        self.has_by(prefix, unraw(name), |candidate| candidate.cmp(&None))
     }
 
-    /// Whether the key `prefix` `key` is set to `value`.
-    fn has_pair(&self, prefix: &str, key: &str, value: &str) -> bool {
-        self.has_by(prefix, key, |candidate| candidate.cmp(&Some(value)))
+    /// An expansion or a replay asks about an atom, even for a raw boolean name.
+    pub(crate) fn has_atom(&self, name: &str, value: Option<&str>) -> bool {
+        self.has_by("", name, |candidate| candidate.cmp(&value))
     }
 
     /// Search in atom order, comparing the value only when the prefixed name matches.
     fn has_by(&self, prefix: &str, name: &str, cmp_value: impl Fn(Option<&str>) -> Ordering) -> bool {
-        self.atoms
-            .binary_search_by(|(n, v)| n.bytes().cmp(prefix.bytes().chain(name.bytes())).then_with(|| cmp_value(*v)))
-            .is_ok()
+        let atoms = self.atoms();
+        let exact = atoms.binary_search_by(|&(n, v)| {
+            n.bytes().cmp(prefix.bytes().chain(name.bytes())).then_with(|| cmp_value(v))
+        }).is_ok();
+        if exact || name.is_ascii() {
+            return exact;
+        }
+        // Workers share this cfg. Stream both decompositions without touching its allocator.
+        // ASCII keys can also match a non-ASCII query (e.g. Kelvin sign normalizes to K).
+        atoms.iter().any(|&(key, value)| {
+            key.strip_prefix(prefix).is_some_and(|suffix| blaze_unicode::eq_canonical(suffix, name))
+                && cmp_value(value) == Ordering::Equal
+        })
     }
 
     /// The predicate's value, `None` when it does not read as one (a token or form this does
@@ -437,7 +462,7 @@ impl<'s, 'a> Cfg<'s, 'a> {
         let empty = Frame { op: Op::All, target: false, value: true, count: 0 };
         let mut frames = [empty; MOST_CFG_DEPTH];
         let mut depth = 0usize;
-        let mut lex = CLex { text, at: 0, peeked: None, bad: false };
+        let mut lex = CLex { text, peeked: None, bad: false };
         'pred: loop {
             let Some(CTok::Ident(name)) = lex.next() else { return CfgEval::Unread };
             let target = depth.checked_sub(1).and_then(|i| frames.get(i)).map_or(false, |f| f.target);
@@ -481,6 +506,7 @@ impl<'s, 'a> Cfg<'s, 'a> {
                 }
                 Some(CTok::Eq) => {
                     lex.next();
+                    let name = unraw(name);
                     let Some(CTok::Str { body: value, token }) = lex.next() else { return CfgEval::Unread };
                     if token.contains(['\\', '\r']) {
                         // Validate even if the search never reaches a matching key.
@@ -492,7 +518,7 @@ impl<'s, 'a> Cfg<'s, 'a> {
                             Some(candidate) => cmp_str_to_decoded(candidate, token),
                         })
                     } else {
-                        self.has_pair(prefix, name, value)
+                        self.has_by(prefix, name, |candidate| candidate.cmp(&Some(value)))
                     }
                 }
                 Some(CTok::Close | CTok::Comma | CTok::Ident(_) | CTok::Str { .. }) | None => self.has_name(prefix, name),
@@ -500,6 +526,10 @@ impl<'s, 'a> Cfg<'s, 'a> {
             // A predicate is read: fold it into the lists it ends.
             loop {
                 if depth == 0 {
+                    // The cfg argument list admits exactly one final comma.
+                    if lex.peek() == Some(CTok::Comma) {
+                        lex.next();
+                    }
                     return if lex.next().is_none() && !lex.bad { CfgEval::Val(value) } else { CfgEval::Unread };
                 }
                 let Some(frame) = frames.get_mut(depth - 1) else { return CfgEval::Unread };
@@ -527,7 +557,7 @@ impl<'s, 'a> Cfg<'s, 'a> {
     }
 
     /// Normalize the native test marker before both tool checks and test discovery.
-    /// Read the original content since a comment can end the contiguous path in `head`.
+    /// Read the original content to check the tail after the marker.
     pub(crate) fn native_attr<'t>(&self, content: &'t str) -> &'t str {
         let content = unraw(skip_attr_trivia(content));
         if self.blaze_edition.is_some_and(|edition| edition.forces_native_entry_and_test()) {
@@ -748,10 +778,8 @@ impl<'s, 'a> Cfg<'s, 'a> {
                     }
                 }
                 _ => {
-                    // Single split of the attribute path covers `blaze::*` flags and tool-namespace
-                    // classification without scanning for `"::"` five times per attribute.
-                    let split = name.split_once("::").map(|(first, rest)| (first.trim(), rest.trim()));
-                    if let Some(("blaze", rest)) = split {
+                    let namespace = tool_segment(name);
+                    if namespace == Some("blaze") && let Some([_, rest]) = attr_segments::<2>(name) {
                         // `#![blaze::arbitrary_ints]`, `#[blaze::drop_with]`, `#[blaze::provide]`,
                         // `#[blaze::immovable]` (also handles spaced expansion text `blaze :: ...`).
                         match rest {
@@ -765,22 +793,17 @@ impl<'s, 'a> Cfg<'s, 'a> {
                     // An attribute macro: a path no tool owns, or a name neither built in nor
                     // written after a derive (there it is the derive's helper, inert). The
                     // first one, outermost, takes the item (the Reference's order).
-                    // The tool's segment trimmed (`split.0`): an expansion's text spaces
-                    // its tokens (`rustfmt :: skip`, alloy-sol-macro's `BYTECODE` static), and a
-                    // tool's attribute is inert however its path is spaced (task/tool_attr_spaced.rs).
+                    // A tool's attribute is inert however its path is spaced (task/tool_attr_spaced.rs).
                     // A tool here is one of `TOOLS`; a tool the crate root registers is known to
                     // the lowering alone (`LowerCx::tools`), which takes the first of `takers`
                     // whose first segment is none of the crate's tools (`Lower::attrs`). An item's
                     // own `register_tool` registers nothing (the Reference, `attributes.tool`:
                     // a crate-level attribute).
-                    let builtin_contract = matches!(
-                        name.trim().trim_start_matches("::"),
-                        "core::contracts::requires"
-                            | "core::contracts::ensures"
-                            | "std::contracts::requires"
-                            | "std::contracts::ensures"
+                    let builtin_contract = namespace.is_some() && matches!(
+                        attr_segments::<3>(name),
+                        Some(["core" | "std", "contracts", "requires" | "ensures"])
                     );
-                    let tool = split.map(|(first, _)| TOOLS.contains(&first));
+                    let tool = namespace.map(|first| TOOLS.contains(&first));
                     let builtin = tool.is_none() && is_builtin_attr(name);
                     let candidate = !builtin_contract
                         && match tool {
@@ -829,12 +852,15 @@ fn cells_answer(path: &str) -> Option<&str> {
     }
 }
 
-/// An attribute path's first segment, trimmed, when it has two or more: the segment a tool
-/// would be (an expansion's text spaces its tokens, `rustfmt :: skip`: e0425-1). The one place
-/// the lowering splits an attribute path for a tool: the taker test in `Cfg::attr` and
-/// [`cells_answer`] both read it.
+/// The first segment of a qualified attribute. An absolute path starts at the
+/// extern prelude, so its root cannot name a registered tool.
 fn tool_segment(path: &str) -> Option<&str> {
-    path.split_once("::").map(|(first, _)| first.trim())
+    if path.starts_with("::") {
+        return Some("");
+    }
+    let mut tokens = PLex { text: path };
+    let Some(Ok(PTok::Ident(first))) = tokens.next() else { return None };
+    (tokens.next() == Some(Ok(PTok::Colons))).then_some(first)
 }
 
 /// Compare in UTF-8 lexical order against a validated literal without storing its decoded bytes.
@@ -870,7 +896,6 @@ enum CTok<'a> {
 /// A `cfg` predicate's tokens, one at a time; a byte it does not know ends them and sets `bad`.
 struct CLex<'a> {
     text: &'a str,
-    at: usize,
     peeked: Option<Option<CTok<'a>>>,
     bad: bool,
 }
@@ -893,97 +918,49 @@ impl<'a> CLex<'a> {
     }
 
     fn lex(&mut self) -> Option<CTok<'a>> {
-        let text = self.text;
-        let bytes = text.as_bytes();
         if self.bad {
             return None;
         }
-        while let Some(&c) = bytes.get(self.at) {
-            match c {
-                b' ' | b'\t' | b'\n' | b'\r' => self.at += 1,
-                // A comment is whitespace (the Reference, "Comments": "Non-doc comments are
-                // interpreted as a form of whitespace"); block comments nest.
-                b'/' if bytes.get(self.at + 1) == Some(&b'/') => {
-                    while bytes.get(self.at).map_or(false, |&ch| ch != b'\n') {
-                        self.at += 1;
+        let Some(text) = skip_trivia(self.text) else {
+            self.bad = true;
+            return None;
+        };
+        let bytes = text.as_bytes();
+        let &first = bytes.first()?;
+        // A malformed token must never look like a clean end of input.
+        self.bad = true;
+        let (token, end) = match first {
+            b'(' => (CTok::Open, 1),
+            b')' => (CTok::Close, 1),
+            b',' => (CTok::Comma, 1),
+            b'=' => (CTok::Eq, 1),
+            b'"' => {
+                let mut end = 1;
+                while let Some(&byte) = bytes.get(end) {
+                    if byte == b'"' {
+                        break;
                     }
+                    end += if byte == b'\\' { 2 } else { 1 };
                 }
-                b'/' if bytes.get(self.at + 1) == Some(&b'*') => {
-                    let Some(end) = skip_block_comment(bytes, self.at) else {
-                        self.bad = true;
-                        return None;
-                    };
-                    self.at = end;
-                }
-                b'(' | b')' | b',' | b'=' => {
-                    self.at += 1;
-                    return Some(match c {
-                        b'(' => CTok::Open,
-                        b')' => CTok::Close,
-                        b',' => CTok::Comma,
-                        _ => CTok::Eq,
-                    });
-                }
-                b'"' => {
-                    let tok_start = self.at;
-                    let start = self.at + 1;
-                    let mut end = start;
-                    while let Some(&byte) = bytes.get(end) {
-                        if byte == b'"' {
-                            break;
-                        }
-                        end += if byte == b'\\' { 2 } else { 1 };
-                    }
-                    if end >= bytes.len() {
-                        self.bad = true;
-                        return None;
-                    }
-                    self.at = end + 1;
-                    let Some(token) = text.get(tok_start..self.at) else {
-                        self.bad = true;
-                        return None;
-                    };
-                    let Some(body) = text.get(start..end) else {
-                        self.bad = true;
-                        return None;
-                    };
-                    return Some(CTok::Str { body, token });
-                }
-                b'r' if raw_str_open(bytes, self.at).is_some() => {
-                    let tok_start = self.at;
-                    let Some((body_start, hashes)) = raw_str_open(bytes, tok_start) else {
-                        self.bad = true;
-                        return None;
-                    };
-                    let Some((body_end, tok_end)) = raw_str_close(bytes, body_start, hashes) else {
-                        self.bad = true;
-                        return None;
-                    };
-                    let (Some(body), Some(token)) = (text.get(body_start..body_end), text.get(tok_start..tok_end)) else {
-                        self.bad = true;
-                        return None;
-                    };
-                    self.at = tok_end;
-                    return Some(CTok::Str { body, token });
-                }
-                _ if c == b'_' || c.is_ascii_alphanumeric() => {
-                    let start = self.at;
-                    while bytes.get(self.at).map_or(false, |&ch| ch == b'_' || ch.is_ascii_alphanumeric()) {
-                        self.at += 1;
-                    }
-                    let Some(ident) = text.get(start..self.at) else {
-                        self.bad = true;
-                        return None;
-                    };
-                    return Some(CTok::Ident(ident));
-                }
-                _ => {
-                    self.bad = true;
-                    return None;
+                let body = text.get(1..end)?;
+                let token = text.get(..=end)?;
+                (CTok::Str { body, token }, token.len())
+            }
+            _ => {
+                if let Some((start, hashes)) = raw_str_open(bytes, 0).filter(|_| first == b'r') {
+                    let (end, next) = raw_str_close(bytes, start, hashes)?;
+                    let body = text.get(start..end)?;
+                    let token = text.get(..next)?;
+                    (CTok::Str { body, token }, next)
+                } else {
+                    let (ident, _) = ident_prefix(text)?;
+                    (CTok::Ident(ident), ident.len())
                 }
             }
-        }
-        None
+        };
+        self.text = text.get(end..)?;
+        self.bad = false;
+        Some(token)
     }
 }
 
@@ -1376,64 +1353,72 @@ pub fn strip_attr(raw: &str) -> &str {
     s.trim()
 }
 
-/// Skips Rust Pattern_White_Space, `// ...` line comments, and nested `/* ... */` block
-/// comments from attribute text (the Reference, "Comments": comments are whitespace).
-pub(crate) fn skip_attr_trivia(mut text: &str) -> &str {
+/// The attribute scanner consumes an unterminated block comment to EOF. The cfg
+/// and path lexers must instead reject the input.
+pub(crate) fn skip_attr_trivia(text: &str) -> &str {
+    skip_trivia(text).unwrap_or("")
+}
+
+fn pattern_whitespace(c: char) -> bool {
+    matches!(c, '\t'..='\r' | ' ' | '\u{85}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}')
+}
+
+fn skip_trivia(mut text: &str) -> Option<&str> {
     loop {
-        text = text.trim_start_matches(|c| matches!(c, '\t'..='\r' | ' ' | '\u{85}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}'));
-        if !text.starts_with('/') {
-            return text;
+        text = text.trim_start_matches(pattern_whitespace);
+        if text.starts_with("/*") {
+            text = text.get(skip_block_comment(text.as_bytes(), 0)?..)?;
+        } else if text.starts_with("//") {
+            text = text.get(skip_attr_token_or_comment(text.as_bytes(), 0)?..)?;
+        } else {
+            return Some(text);
         }
-        let Some(end) = skip_attr_token_or_comment(text.as_bytes(), 0) else { return text };
-        let Some(rest) = text.get(end..) else { return text };
-        text = rest;
     }
 }
 
-/// The path an attribute's content starts with.
+/// Read the complete path, retaining its original spelling and any intervening trivia.
+/// A missing segment after `::` must never turn a qualified path into a bare built-in.
 pub fn head(content: &str) -> &str {
     let content = skip_attr_trivia(content);
-    // An expansion's text holds spaces between its tokens (`:: core :: prelude :: v1 ::
-    // derive (..)`): a space continues the path only beside a `::`.
-    let b = content.as_bytes();
-    let path_byte = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b':';
-    let (mut i, mut end) = (0, 0);
-    while let Some(&byte) = b.get(i) {
-        if path_byte(byte) {
-            i += 1;
-            end = i;
-            continue;
-        }
-        if !byte.is_ascii_whitespace() {
-            break;
-        }
-        let mut j = i;
-        while b.get(j).map_or(false, |ch| ch.is_ascii_whitespace()) {
-            j += 1;
-        }
-        let Some(&next) = b.get(j) else { break };
-        let after_colons = end > 0 && b.get(end - 1) == Some(&b':');
-        if !(path_byte(next) && (after_colons || next == b':')) {
-            break;
-        }
-        i = j;
+    let mut segment = content.strip_prefix("::").map(skip_attr_trivia).unwrap_or(content);
+    loop {
+        let Some((_, rest)) = path_ident(segment) else { return "" };
+        let tail = skip_attr_trivia(rest);
+        let Some(next) = tail.strip_prefix("::") else {
+            if tail.starts_with(':') {
+                return "";
+            }
+            return content.get(..content.len() - rest.len()).unwrap_or("");
+        };
+        segment = skip_attr_trivia(next);
     }
-    content.get(..end).unwrap_or("")
 }
 
-/// A built-in attribute named by its path in a standard library's prelude
-/// (`::core::prelude::v1::derive`, `std::prelude::rust_2021::test`): the Reference, "Attributes",
-/// "Built-in attributes index", and "Preludes", "Standard library prelude": the built-in
-/// attributes are items of `core::prelude::v1` and each edition's module beside it, so that path
-/// names the same attribute as its bare name. Any other path is returned as it is.
+/// Match exactly N path segments while leaving the original head intact for span lookup.
+fn attr_segments<const N: usize>(path: &str) -> Option<[&str; N]> {
+    let mut tokens = PLex { text: path.strip_prefix("::").unwrap_or(path) };
+    let mut segments = [""; N];
+    for (index, segment) in segments.iter_mut().enumerate() {
+        if index != 0 && tokens.next() != Some(Ok(PTok::Colons)) {
+            return None;
+        }
+        let Some(Ok(PTok::Ident(name))) = tokens.next() else { return None };
+        *segment = name;
+    }
+    tokens.next().is_none().then_some(segments)
+}
+
+/// Only attribute macros re-exported by the prelude (e.g. `::core::prelude::v1::derive`)
+/// have a qualified spelling. Built-in attributes such as `no_core` require a bare name.
 pub fn prelude_attr(path: &str) -> &str {
-    let mut segments = path.split("::").map(str::trim);
-    let lead = segments.next();
-    let lead = if lead == Some("") { segments.next() } else { lead };
-    let (Some(krate), Some("prelude"), Some(_), Some(last), None) = (lead, segments.next(), segments.next(), segments.next(), segments.next()) else {
+    let Some([krate, "prelude", _, last]) = attr_segments::<4>(path) else {
         return path;
     };
-    if matches!(krate, "core" | "std" | "alloc") { last } else { path }
+    if matches!(krate, "core" | "std" | "alloc") && PRELUDE_ATTR_MACROS.binary_search(&last).is_ok() {
+        last
+    } else {
+        path
+    }
 }
 
 /// What is inside an attribute's outer parentheses, or nothing.
@@ -1568,7 +1553,7 @@ impl<'t> SplitTop<'t> {
             scan.top_byte(b'}')?;
             inner.get(scan.at..)?
         } else {
-            signature_ident(row)?.1
+            ident_prefix(row)?.1
         };
         Some(skip_attr_trivia(tail))
     }
@@ -1648,14 +1633,15 @@ impl<'t> SplitTop<'t> {
     }
 }
 
-fn signature_ident(text: &str) -> Option<(&str, &str)> {
-    let text = unraw(text);
-    let first = text.chars().next()?;
+/// Keep the source spelling, including a raw prefix, until the caller classifies the token.
+fn ident_prefix(text: &str) -> Option<(&str, &str)> {
+    let name = unraw(text);
+    let first = name.chars().next()?;
     if first != '_' && !blaze_unicode::is_xid_start(first) {
         return None;
     }
-    let end = text.find(|c| !blaze_unicode::is_xid_continue(c)).unwrap_or(text.len());
-    text.split_at_checked(end)
+    let len = name.find(|c| !blaze_unicode::is_xid_continue(c)).unwrap_or(name.len());
+    text.split_at_checked(text.len() - name.len() + len)
 }
 
 /// A capability name, optionally mutable or raw, followed by a type or the
@@ -1664,10 +1650,10 @@ fn capability_name(param: &str, typed: bool) -> Option<&str> {
     let param = skip_attr_trivia(param);
     let param = param.strip_prefix("mut").filter(|s| !s.starts_with(blaze_unicode::is_xid_continue))
         .map(skip_attr_trivia).unwrap_or(param);
-    let (name, tail) = signature_ident(param)?;
+    let (name, tail) = ident_prefix(param)?;
     let tail = skip_attr_trivia(tail);
     if (!typed && tail.is_empty()) || (tail.starts_with(':') && !tail.starts_with("::")) {
-        Some(name)
+        Some(unraw(name))
     } else {
         None
     }
@@ -1810,78 +1796,52 @@ enum PTok<'t> {
     Star,
 }
 
+/// Keep the original slice for expansion mark lookup, including on `$crate`.
+fn path_ident(text: &str) -> Option<(&str, &str)> {
+    if let Some(tail) = text.strip_prefix("$crate") {
+        if tail.starts_with(blaze_unicode::is_xid_continue) {
+            return None;
+        }
+        return text.split_at_checked("$crate".len());
+    }
+    ident_prefix(text)
+}
+
 /// A path's tokens, one at a time: `None` at the end, `Some(Err(()))` at a byte it does not
 /// know.
 struct PLex<'t> {
     text: &'t str,
-    at: usize,
 }
 
 impl<'t> Iterator for PLex<'t> {
     type Item = Result<PTok<'t>, ()>;
 
-    fn next(&mut self) -> Option<Result<PTok<'t>, ()>> {
-        let text = self.text;
-        let bytes = text.as_bytes();
-        while let Some(&c) = bytes.get(self.at) {
-            let at = self.at;
-            match c {
-                b' ' | b'\t' | b'\n' | b'\r' => self.at += 1,
-                b'/' if bytes.get(at + 1) == Some(&b'/') => {
-                    while bytes.get(self.at).map_or(false, |&ch| ch != b'\n') {
-                        self.at += 1;
-                    }
-                }
-                b'/' if bytes.get(at + 1) == Some(&b'*') => {
-                    let Some(end) = skip_block_comment(bytes, at) else {
-                        self.at = bytes.len();
-                        return Some(Err(()));
-                    };
-                    self.at = end;
-                }
-                b':' if bytes.get(at + 1) == Some(&b':') => {
-                    self.at += 2;
-                    return Some(Ok(PTok::Colons));
-                }
-                b'{' => {
-                    self.at += 1;
-                    return Some(Ok(PTok::Open));
-                }
-                b'}' => {
-                    self.at += 1;
-                    return Some(Ok(PTok::Close));
-                }
-                b',' => {
-                    self.at += 1;
-                    return Some(Ok(PTok::Comma));
-                }
-                b'*' => {
-                    self.at += 1;
-                    return Some(Ok(PTok::Star));
-                }
-                _ if c == b'$' || c == b'_' || c.is_ascii_alphanumeric() || c >= 0x80 => {
-                    self.at += 1;
-                    if c == b'r' && bytes.get(self.at) == Some(&b'#') {
-                        self.at += 1;
-                    }
-                    while bytes.get(self.at).map_or(false, |&ch| ch == b'_' || ch.is_ascii_alphanumeric() || ch >= 0x80) {
-                        self.at += 1;
-                    }
-                    return Some(text.get(at..self.at).map(|ident| PTok::Ident(unraw(ident))).ok_or(()));
-                }
-                _ => {
-                    self.at = bytes.len();
-                    return Some(Err(()));
-                }
+    fn next(&mut self) -> Option<Self::Item> {
+        let Some(text) = skip_trivia(core::mem::take(&mut self.text)) else {
+            return Some(Err(()));
+        };
+        let (token, len) = match text.as_bytes() {
+            [] => return None,
+            [b':', b':', ..] => (PTok::Colons, 2),
+            [b'{', ..] => (PTok::Open, 1),
+            [b'}', ..] => (PTok::Close, 1),
+            [b',', ..] => (PTok::Comma, 1),
+            [b'*', ..] => (PTok::Star, 1),
+            [_, ..] => {
+                let Some((name, tail)) = path_ident(text) else { return Some(Err(())) };
+                self.text = tail;
+                return Some(Ok(PTok::Ident(unraw(name))));
             }
-        }
-        None
+        };
+        let Some(tail) = text.get(len..) else { return Some(Err(())) };
+        self.text = tail;
+        Some(Ok(token))
     }
 }
 
 fn path_tokens<'t, 'a>(text: &'t str) -> Option<Guarded<'a, Vec<PTok<'t>>>> using alloc: Alloc<'a> {
     let mut out = guard(Vec::new(), alloc);
-    for tok in (PLex { text, at: 0 }) {
+    for tok in (PLex { text }) {
         out.0.push(tok.ok()?);
     }
     Some(out)
@@ -1918,24 +1878,29 @@ pub fn to_path_head(abs: bool, segments: &[&str], first_mark: Option<blaze_expan
         (Some("crate"), Root::Crate(k)) if k == krate => (PathKind::Crate, 1),
         (_, Root::Here) => (PathKind::DollarCrate(krate), 1),
         (_, Root::Crate(k)) => (PathKind::DollarCrate(k), 1),
-        (Some("self"), Root::NotARoot) => (PathKind::SelfMod, 1),
-        (Some("super"), Root::NotARoot) => {
-            // The borrowed path walker can step through remaining `super` segments.
-            // Only consume the steps actually represented by the head.
+        (Some("self" | "super"), Root::NotARoot) => {
+            let parents = after_optional_self(segments);
+            let prefix = segments.len() - parents.len();
+            // The borrowed walker handles parent steps beyond the head's capacity.
             let mut steps = 0u8;
-            while steps < u8::MAX && segments.get(usize::from(steps)) == Some(&"super") {
+            while steps < u8::MAX && parents.get(usize::from(steps)) == Some(&"super") {
                 steps += 1;
             }
-            (PathKind::Super(steps), usize::from(steps))
+            let kind = if steps == 0 { PathKind::SelfMod } else { PathKind::Super(steps) };
+            (kind, prefix + usize::from(steps))
         }
         (Some(_) | None, Root::NotARoot) => (PathKind::Plain, 0),
     }
 }
 
+fn after_optional_self<'a, 't>(segments: &'a [&'t str]) -> &'a [&'t str] {
+    segments.strip_prefix(&["self"]).unwrap_or(segments)
+}
+
 // A declaration record's resolver takes all parent steps from its head. Refuse
 // an unrepresentable path before writing a suffix it would treat as a name.
 fn fits_path_head(segments: &[&str]) -> bool {
-    match segments.get(..=usize::from(u8::MAX)) {
+    match after_optional_self(segments).get(..=usize::from(u8::MAX)) {
         Some(prefix) => !prefix.iter().all(|&name| name == "super"),
         None => true,
     }
@@ -2000,7 +1965,7 @@ fn parse_path_marked_with<'t, 'a>(
     scratch: Alloc<'_>,
     alloc: Alloc<'a>,
 ) -> Option<Path<'a, &'t str>> {
-    let mut tokens = (PLex { text, at: 0 }).peekable();
+    let mut tokens = (PLex { text }).peekable();
     let mut abs = false;
     let mut segments = GuardedVec::new_in(scratch);
     if tokens.peek() == Some(&Ok(PTok::Colons)) {
@@ -4786,10 +4751,52 @@ mod tests {
     }
 
     #[test]
+    fn attribute_paths_ignore_trivia_and_preserve_source_spelling() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let cfg = Cfg::from_atoms(&[], alloc);
+        let mut stack = super::GuardedVec::new_in(alloc);
+        for path in ["core::prelude::v1::test", "core/**/::prelude::v1::test", "core/* :: */::prelude::v1::test"] {
+            assert_eq!(super::head(path), path);
+            assert_eq!(super::prelude_attr(path), "test");
+            let mut attrs = super::Attrs::new_in(alloc);
+            cfg.attr(&mut attrs, path, &mut stack);
+            assert!(!attrs.cfg_ok);
+        }
+        for path in ["blaze::provide", "blaze\u{200e}::provide", "blaze/* :: */::/**/provide"] {
+            let mut attrs = super::Attrs::new_in(alloc);
+            cfg.attr(&mut attrs, path, &mut stack);
+            assert!(attrs.provide);
+            assert_eq!(attrs.attr_macro, None);
+            assert_eq!(attrs.checks.as_slice(), &[path]);
+        }
+    }
+
+    #[test]
+    fn unicode_identifiers_and_pattern_whitespace_are_token_boundaries() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for path in [
+            "prelude_importé::marker", "no_coreé::marker", "no_std\u{200e}::μ", "no_implicit_prelude/**/::x",
+            "core::prelude::v1::no_core", "std::prelude::rust_2021::prelude_import",
+        ] {
+            assert_eq!(super::prelude_attr(super::head(path)), path);
+        }
+        assert_eq!(super::head("\u{200f}no_core\u{2028}"), "no_core");
+        let cfg = Cfg::from_atoms(&[("β", None), ("é", Some("x"))], alloc);
+        assert_eq!(cfg.eval("all\u{85}(β\u{b},é=\u{2029}r\"x\")"), Some(true));
+        assert_eq!(cfg.eval("r#true"), Some(false));
+        let leaves = use_leaves("a\u{2028}::T", alloc);
+        assert!(leaves.as_ref().is_some_and(|items| matches!(items.as_slice(), [leaf] if leaf.segments.as_slice() == ["a", "T"])));
+        let glob = use_leaves("a::\u{c}*", alloc);
+        assert!(glob.as_ref().is_some_and(|items| matches!(items.as_slice(), [leaf] if leaf.segments.as_slice() == ["a"])));
+    }
+
+    #[test]
     fn parent_steps_are_never_discarded() {
         let alloc = blaze_own::testing::heap().alloc();
         let krate = super::CrateItemKey(super::ContentId([1; 32]));
         let supers = ["super"; 256];
+        assert_eq!(super::to_path_head(false, &["self", "super", "X"], None, krate), (super::PathKind::Super(1), 2));
+        assert_eq!(super::to_path_head(false, &["self", "X"], None, krate), (super::PathKind::SelfMod, 1));
         let (kind, taken) = super::to_path_head(false, &supers, None, krate);
         assert_eq!(kind, super::PathKind::Super(255));
         assert_eq!(&supers[taken..], &["super"]);
@@ -4803,6 +4810,10 @@ mod tests {
         assert_eq!(super::parse_path(limit, krate, alloc).map(|path| path.kind), Some(super::PathKind::Super(255)));
         assert!(use_leaves(&path, alloc).is_none());
         assert!(super::parse_path(&path, krate, alloc).is_none());
+        let mut prefixed = super::GuardedString::new_in(alloc);
+        prefixed.push_str("self::");
+        prefixed.push_str(&path);
+        assert!(use_leaves(&prefixed, alloc).is_none());
     }
 
     #[test]
@@ -4833,6 +4844,61 @@ mod tests {
             assert!(attrs.macro_export);
             assert_eq!(attrs.local_inner, local);
         }
+    }
+
+    #[test]
+    fn cfg_argument_list_accepts_one_trailing_comma() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let cfg = Cfg::from_atoms(&[], alloc);
+        for raw in ["#[cfg(true,)]", "#[cfg(all(), /* end */)]"] {
+            let mut attrs = super::Attrs::new_in(alloc);
+            cfg.attr(&mut attrs, super::strip_attr(raw), &mut super::GuardedVec::new_in(alloc));
+            assert!(attrs.cfg_ok);
+            assert_eq!(attrs.cfg_unread, 0);
+        }
+        assert_eq!(cfg.eval("true,"), Some(true));
+        assert_eq!(cfg.eval("all(),"), Some(true));
+        assert_eq!(cfg.eval("false,"), Some(false));
+        assert_eq!(cfg.eval("true,,"), None);
+        assert_eq!(cfg.eval("true, false"), None);
+        assert_eq!(cfg.eval("true, /*"), None);
+    }
+
+    #[test]
+    fn cfg_normalizes_identifier_keys_but_preserves_literal_values() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let composed = Cfg::from_atoms(&[("é", None), ("é", Some("é")), ("z", None)], alloc);
+        let decomposed = Cfg::from_atoms(&[("e\u{301}", None), ("e\u{301}", Some("é")), ("z", None)], alloc);
+        let both = Cfg::from_atoms(&[("é", None), ("e\u{301}", None), ("é", Some("é")), ("z", None)], alloc);
+        let cloned = Cfg::from_atoms(&[("e\u{301}", Some("e\u{301}"))], alloc).clone();
+        assert_eq!(cloned.atoms(), &[("é", Some("e\u{301}"))]);
+        for cfg in [&composed, &decomposed, &both] {
+            assert_eq!(cfg.digest(), composed.digest());
+            assert_eq!(cfg.atoms(), &[("z", None), ("é", None), ("é", Some("é"))]);
+            assert!(cfg.has_atom("é", None));
+            assert_eq!(cfg.eval("é"), Some(true));
+            assert_eq!(cfg.eval("r#e\u{301}"), Some(true));
+            assert_eq!(cfg.eval("e\u{301} = \"é\""), Some(true));
+            assert_eq!(cfg.eval("é = \"e\u{301}\""), Some(false));
+        }
+    }
+
+    #[test]
+    fn cfg_unicode_lookups_leave_the_coordinator_allocator_untouched() {
+        let counting = blaze_own::Erased::new(blaze_own::testing::Counting::new(std::alloc::System));
+        let long = "é".repeat(300);
+        let query = "e\u{301}".repeat(300);
+        let atoms = [("K", None), ("target_café", Some("yes")), ("target_os", None), (long.as_str(), None)];
+        let cfg = Cfg::from_atoms(&atoms, counting.handle());
+        let built = counting.inner().allocations();
+        assert!(built > 0);
+        assert_eq!(cfg.eval("target(cafe\u{301} = \"yes\")"), Some(true));
+        assert_eq!(cfg.eval("target(cafe\u{301} = \"no\")"), Some(false));
+        assert_eq!(cfg.eval("cafe\u{301} = \"yes\""), Some(false));
+        assert!(cfg.has_atom("\u{212a}", None));
+        assert!(cfg.has_atom(&long, None));
+        assert!(cfg.has_atom(&query, None));
+        assert_eq!(counting.inner().allocations(), built);
     }
 
     #[test]

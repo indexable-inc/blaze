@@ -73,14 +73,15 @@ pub const LINKS_FORM: u32 = 3;
 pub const IMPORTS_MAGIC: [u8; 4] = *b"BZMI";
 /// 1: the first form (D116 piece (e), 2026-11-17).
 /// 2: `MacroShapes` bit 3 marks Macros 2.0 (`pub macro`) definitions.
-pub const IMPORTS_FORM: u32 = 2;
+/// 3: resolved row digests distinguish a declaration's visibility from an import.
+pub const IMPORTS_FORM: u32 = 3;
 
 /// The domain of one `ModuleLinks` row's digest.
 pub const LINK_DOMAIN: &str = "blaze v2 module link 1";
 /// The domain of a table's glob links' digest.
 pub const GLOB_LINKS_DOMAIN: &str = "blaze v2 module glob links 1";
 /// The domain of one `Imports` row's digest.
-pub const IMPORT_DOMAIN: &str = "blaze v2 module import 1";
+pub const IMPORT_DOMAIN: &str = "blaze v2 module import 2";
 /// The domain of an `Imports` record's TRAITS column digest.
 pub const TRAITS_DOMAIN: &str = "blaze v2 module traits 1";
 
@@ -405,30 +406,32 @@ impl<'n> LinksBuilder<'n> {
             row[112..].copy_from_slice(&ContentId::of(LINK_DOMAIN, &scratch).0);
             rows.extend_from_slice(&row);
         }
-        // Glob links: each coded with its digest, then sorted by it.
-        let mut globs: ScratchVec<'o, [u8; GLOB_ROW + KEY]> = ScratchVec::with_capacity_in(self.globs.len(), alloc);
+        // Assign tail offsets only after canonicalizing the set of logical links.
+        let mut globs: ScratchVec<'o, ([u8; KEY], &GlobRow)> = ScratchVec::with_capacity_in(self.globs.len(), alloc);
         for g in self.globs.iter() {
-            let list = self.segment_list(g.to, &mut tail, &mut interned.0, &mut spans)?;
-            let mut row = [0u8; GLOB_ROW + KEY];
+            let mut row = [0u8; GLOB_ROW];
             code_link(&mut row, g.to, g.vis, g.expansion);
-            row[32..36].copy_from_slice(&list.0.to_le_bytes());
-            row[36..40].copy_from_slice(&list.1.to_le_bytes());
             scratch.clear();
             scratch.extend_from_slice(&row[16..24]);
             scratch.extend_from_slice(&row[48..112]);
             self.path_part(&mut scratch, g.to)?;
-            row[GLOB_ROW..].copy_from_slice(&ContentId::of(LINK_DOMAIN, &scratch).0);
-            globs.push(row);
+            globs.push((ContentId::of(LINK_DOMAIN, &scratch).0, g));
         }
         // Two equal digests are one link written twice (`use a::*;` twice): one fact, one row.
-        globs.sort_unstable_by(|a, b| a[GLOB_ROW..].cmp(&b[GLOB_ROW..]));
-        globs.dedup_by(|a, b| a[GLOB_ROW..] == b[GLOB_ROW..]);
+        globs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        globs.dedup_by(|a, b| a.0 == b.0);
         let globs_digest = if globs.is_empty() {
             ContentId([0; KEY])
         } else {
             scratch.clear();
-            for g in globs.iter() {
-                scratch.extend_from_slice(&g[GLOB_ROW..]);
+            for (digest, g) in globs.iter() {
+                scratch.extend_from_slice(digest);
+                let list = self.segment_list(g.to, &mut tail, &mut interned.0, &mut spans)?;
+                let mut row = [0u8; GLOB_ROW];
+                code_link(&mut row, g.to, g.vis, g.expansion);
+                row[32..36].copy_from_slice(&list.0.to_le_bytes());
+                row[36..40].copy_from_slice(&list.1.to_le_bytes());
+                rows.extend_from_slice(&row);
             }
             ContentId::of(GLOB_LINKS_DOMAIN, &scratch)
         };
@@ -443,9 +446,6 @@ impl<'n> LinksBuilder<'n> {
         out.extend_from_slice(&[0u8; 11]);
         out.extend_from_slice(&globs_digest.0);
         out.extend_from_slice(&rows);
-        for g in globs.iter() {
-            out.extend_from_slice(&g[..GLOB_ROW]);
-        }
         out.extend_from_slice(&tail);
         Ok(out)
     }
@@ -932,10 +932,10 @@ impl<'a> ImportsBuilder<'a> {
             row[20..24].copy_from_slice(&index.to_le_bytes());
             row[32..64].copy_from_slice(&def.key.0.0);
             row[64..96].copy_from_slice(&key.0);
-            // The digest covers what a reader takes: not the `use`'s index, so a `use` moved
-            // within the module moves nobody.
+            // Moving a use preserves its meaning. DECLARED_VIS changes the row's role.
             scratch.clear();
             scratch.extend_from_slice(&row[16..20]);
+            scratch.push(u8::from(index == DECLARED_VIS));
             scratch.extend_from_slice(&row[32..96]);
             row[96..].copy_from_slice(&ContentId::of(IMPORT_DOMAIN, &scratch).0);
             out.extend_from_slice(&row);
@@ -1074,7 +1074,7 @@ pub fn imports_part(bytes: &[u8], cell: [u8; CELL]) -> Result<CellSeen, TableRef
 #[cfg(test)]
 mod tests {
     use super::{
-        Alloc, BuildError, CELL, CellSeen, ContentId, Def, DefKind, DropWith, ImportsBuilder,
+        Alloc, BuildError, CELL, CellSeen, ContentId, DECLARED_VIS, Def, DefKind, DropWith, ImportsBuilder,
         ImportsView, ItemKey, KEY, LinksBuilder, LinksView, Namespace, Origin, PathKind, TRAITS_CELL,
         Table, TargetView, Unresolved, Visibility, imports_part, links_part, refused,
     };
@@ -1134,6 +1134,40 @@ mod tests {
             b.def(cell(3), Namespace::Types, "Three", def, Visibility::Public, Origin::Declared, 0);
             assert!(matches!(b.write(alloc), Err(BuildError::Twice { .. })));
         }
+    }
+
+    #[test]
+    fn glob_order_and_repetition_preserve_the_entire_record() -> Result<(), BuildError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut a = LinearGuard::new(LinksBuilder::new(module(1), Table::Outline), |table| table.drop_with(alloc));
+            let mut b = LinearGuard::new(LinksBuilder::new(module(1), Table::Outline), |table| table.drop_with(alloc));
+            for name in ["alpha", "beta"] {
+                a.glob_path(PathKind::SelfMod, ["shared", name], Visibility::Public, 0);
+            }
+            for name in ["beta", "alpha", "beta"] {
+                b.glob_path(PathKind::SelfMod, ["shared", name], Visibility::Public, 0);
+            }
+            assert_eq!(&*a.write(alloc)?, &*b.write(alloc)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn import_digest_depends_only_on_the_role_of_the_index() -> Result<(), BuildError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let part = |index| -> Result<_, BuildError> {
+            let mut b = ImportsBuilder::new_in(module(1), alloc);
+            b.resolved(cell(5), Namespace::Types, Def { key: module(7), kind: DefKind::Trait }, Visibility::Public, index);
+            Ok(imports_part(&b.write(alloc)?, cell(5)))
+        };
+        let first = part(0)?;
+        assert!(matches!(first, Ok(CellSeen::Is(_))));
+        assert_eq!(first, part(17)?);
+        let declared = part(DECLARED_VIS)?;
+        assert!(matches!(declared, Ok(CellSeen::Is(_))));
+        assert_ne!(first, declared);
+        Ok(())
     }
 
     /// Expected line: `test module_links::tests::an_imports_cell_and_its_traits_column ... ok`.

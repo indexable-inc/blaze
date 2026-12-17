@@ -213,14 +213,22 @@ fn at_union_bar<S: Sink>(p: &Parser<'_, S>, offset: usize) -> bool {
         && !p.nth_at(offset, PIPE_GT) && p.union_bar_gate(offset)
 }
 
+fn at_in_region<S: Sink>(p: &Parser<'_, S>) -> bool {
+    p.at(IN_KW) && p.nth_at(1, IDENT)
+}
+
+fn in_region_type<S: Sink>(p: &mut Parser<'_, S>, base: Marker) -> CompletedMarker {
+    p.bump(IN_KW);
+    name(p);
+    base.complete(p, IN_REGION_TYPE)
+}
+
 fn type_with_bounds_cond<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) -> bool {
     match p.with_depth(|p| {
         let m = p.start();
         let parsed = type_with_bounds_cond_here(p, allow_bounds);
-        if p.at(IN_KW) && p.nth_at(1, IDENT) {
-            p.bump(IN_KW);
-            name(p);
-            m.complete(p, IN_REGION_TYPE);
+        if at_in_region(p) {
+            in_region_type(p, m);
             true
         } else {
             m.abandon(p);
@@ -257,7 +265,7 @@ fn type_with_bounds_cond_here<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool
         let segment = name.complete(p, NAME_REF).precede(p).complete(p, PATH_SEGMENT);
         let path = segment.precede(p).complete(p, PATH);
         let ty = path.precede(p).complete(p, PATH_TYPE);
-        finish_path_type(p, ty, allow_bounds);
+        path_with_bounds(p, ty, allow_bounds);
     } else if kind == UNSAFE_KW && p.nth_at(1, L_ANGLE) {
         unsafe_binder_type(p);
     } else if matches!(kind, FN_KW | UNSAFE_KW | EXTERN_KW)
@@ -730,7 +738,7 @@ fn path_or_macro_type<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) {
     };
 
     let path = r.complete(p, kind);
-    finish_path_type(p, path, allow_bounds);
+    path_with_bounds(p, path, allow_bounds);
 }
 
 /// Parse the bare `is PAT`, `is in CONST_EXPR` or `is where EXPR` suffix.
@@ -761,23 +769,33 @@ fn opt_pattern_type<S: Sink>(
     m.complete(p, PATTERN_TYPE)
 }
 
-/// Finish a path or macro type, including one parsed while looking for an associated binding.
-pub(super) fn finish_path_type<S: Sink>(
+fn path_with_bounds<S: Sink>(
     p: &mut Parser<'_, S>,
     path: CompletedMarker,
     allow_bounds: bool,
 ) -> CompletedMarker {
     let ty = opt_pattern_type(p, path);
-    let first = if allow_bounds && ty.kind() != PATTERN_TYPE {
+    if allow_bounds && ty.kind() != PATTERN_TYPE {
         opt_type_bounds_as_dyn_trait_type(p, ty)
     } else {
         ty
-    };
+    }
+}
 
-    // Ordinary types already have an enclosing union parser, which disables unions here.
+/// A generic argument parsed while looking for an associated binding bypasses
+/// `type_or_union`. Finish the first member before looking for a union bar.
+pub(super) fn finish_path_type<S: Sink>(
+    p: &mut Parser<'_, S>,
+    path: CompletedMarker,
+) -> CompletedMarker {
+    let mut first = path_with_bounds(p, path, true);
+    if at_in_region(p) {
+        let m = first.precede(p);
+        first = in_region_type(p, m);
+    }
     if p.unions() && at_union_bar(p, 0) {
         let m = first.precede(p);
-        union_members(p, allow_bounds);
+        union_members(p, true);
         m.complete(p, UNION_TYPE)
     } else {
         first

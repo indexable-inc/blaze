@@ -1147,7 +1147,8 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         values: Option<&'c mut dyn ValueNames>,
         alloc: Alloc<'a>,
     ) -> Machine<'t, 'c, 'a, 'a> {
-        Machine::new_with_scratch(text, mode, edition, extensions, cfg, values, alloc, alloc)
+        let verification = super::verification(text, cfg);
+        Machine::new_with_scratch(text, mode, edition, extensions, verification, cfg, values, alloc, alloc)
     }
 
     pub(crate) fn new_with_scratch(
@@ -1155,6 +1156,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         mode: Mode,
         edition: Edition,
         extensions: parser::Extensions,
+        verification: parser::VerificationEnabled,
         cfg: &'c mut dyn Cfg,
         values: Option<&'c mut dyn ValueNames>,
         alloc: Alloc<'a>,
@@ -1170,7 +1172,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         set_word(&mut out.head, head::MODE, mode_code);
         set_word(&mut out.head, head::EDITION, u32::from(edition.byte()));
         set_word(&mut out.head, head::FLAGS, 0);
-        set_word(&mut out.head, head::VERIFICATION, u32::from(super::verification(text, cfg).is_enabled()));
+        set_word(&mut out.head, head::VERIFICATION, u32::from(verification.is_enabled()));
         set_word(&mut out.head, head::CFG_OUT, 0);
         set_word(&mut out.head, head::ITEM_LEN, idx(text.len()));
         for word in [head::GENERICS, head::WHERE, head::ATTRS, head::PARAMS, head::FIELDS, head::BOUNDS, head::ITEMS] {
@@ -4988,16 +4990,18 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     fn self_param(&mut self, f: &Frame, r: Range) {
         let attrs = self.put_rows(f, ROW_ATTR);
         let amp = self.has_tok_before_view(f, AMP);
+        // Body lowering may skip the type subtree, but retains the annotation's colon.
+        let typed = self.has_tok(f, COLON);
         let mutable = self.has_tok_before_view(f, MUT_KW) || (amp && self.has_tok_before_view(f, UNIQ_KW));
         let lifetime = self.first(f, V::Lifetime).map(|v| NameIdx(v.id));
         let name = self.first(f, V::Name);
         let ty = self.first(f, V::Type).map(|v| TypeId(v.id));
         let view = self.extract_view(f);
         self.done(f);
-        let self_kind = match (amp, ty) {
+        let self_kind = match (amp, typed) {
             (true, _) => SelfKind::Ref(if mutable { Mutbl::Mut } else { Mutbl::Not }),
-            (false, Some(_)) => SelfKind::Typed,
-            (false, None) => SelfKind::Value,
+            (false, true) => SelfKind::Typed,
+            (false, false) => SelfKind::Value,
         };
         let name = match name {
             Some(n) => NameIdx(n.id),
@@ -6292,13 +6296,7 @@ mod verification_tests {
         let arm = super::Arm::decode(row).map_err(|_| "arm")?;
         assert!(matches!(v.expr(arm.guard.ok_or("guard")?), Ok(Expr::Match { .. })));
         assert!(matches!(v.expr(arm.body), Ok(Expr::Match { .. })));
-        let Expr::Call { args, .. } = v.expr(scrutinee).map_err(|_| "stage")? else {
-            return Err("expected stage call");
-        };
-        let &[arg] = v.ids(args).map_err(|_| "arguments")? else { return Err("expected one argument") };
-        let range = v.expr_range(ExprId(arg)).map_err(|_| "input range")?;
-        assert_eq!(v.text_at(range).map_err(|_| "input text")?, "once()");
-        Ok(())
+        crate::body::feed::match_tests::assert_hoisted_pipe(&v, scrutinee, ("once", "g"))
     }
 
     #[test]
