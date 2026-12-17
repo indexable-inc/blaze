@@ -183,7 +183,7 @@ impl Report {
             && self.causes.is_empty()
             && self.log.is_none()
             && self.headline.is_plain()
-            && self.at.as_ref().is_none_or(Text::is_plain)
+            && self.at.as_ref().map_or(true, Text::is_plain)
     }
 
     pub fn at(mut self, at: Text) -> Report {

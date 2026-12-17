@@ -287,7 +287,7 @@ const fn chunk(
     key: &[u32; 8],
     flags: u32,
 ) -> Output {
-    let blocks = if len == 0 { 1 } else { len.div_ceil(BLOCK) };
+    let blocks = if len == 0 { 1 } else { len / BLOCK + if len % BLOCK == 0 { 0 } else { 1 } };
     let mut cv = *key;
     let mut b = 0;
     loop {
@@ -321,7 +321,7 @@ const fn parent(left: &[u32; 8], right: &[u32; 8], key: &[u32; 8], flags: u32) -
 
 const fn hash(input: Input<'_>, key: &[u32; 8], flags: u32) -> [u8; 32] {
     let len = input.len();
-    let chunks = if len == 0 { 1 } else { len.div_ceil(CHUNK) };
+    let chunks = if len == 0 { 1 } else { len / CHUNK + if len % CHUNK == 0 { 0 } else { 1 } };
     let mut reader = Reader { input, part: 0, at: 0 };
     let mut stack = [[0u32; 8]; 54];
     let mut depth = 0;

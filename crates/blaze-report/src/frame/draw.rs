@@ -416,7 +416,7 @@ fn group(
             let from = if line == mark.first { mark.start.min(line_end) } else { first_text };
             let to = if line == mark.last { mark.end.min(line_end) } else { line_end };
             // All points at the end of a line share one synthetic cell.
-            if from == line_end && cells.last().is_none_or(|cell| cell.byte != line_end) {
+            if from == line_end && cells.last().map_or(true, |cell| cell.byte != line_end) {
                 cells.push(Cell {
                     byte: line_end, col: line_width, width: 1, show: Show::Spaces(1),
                     class: Class::Plain, diff: Diff::Same, ink: Ink::None,

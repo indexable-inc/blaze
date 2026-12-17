@@ -227,7 +227,7 @@ fn round_trip(tape: &Tape, plant: impl Planted<TarPlant>) -> Result<(), Broken<T
         let path = path.to_str().unwrap_or("").trim_end_matches('/').to_owned();
         let mut bytes = StdVec::new();
         std::io::Read::read_to_end(&mut entry, &mut bytes).map_err(reference)?;
-        if want.get(n).is_none_or(|w| w.path != path || w.bytes != bytes) {
+        if want.get(n).map_or(true, |w| w.path != path || w.bytes != bytes) {
             return Err(Broken::Oracle(TripBroken::ReferenceDiffers { entry: n, path }));
         }
         n += 1;
@@ -283,7 +283,8 @@ fn raw(kind: u8, name: &[u8], link: &[u8], data: &[u8]) -> StdVec<u8> {
     h[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
     let mut out = h.to_vec();
     out.extend_from_slice(data);
-    out.resize(out.len().div_ceil(512) * 512, 0);
+    let blocks = out.len() / 512 + if out.len() % 512 == 0 { 0 } else { 1 };
+    out.resize(blocks * 512, 0);
     out
 }
 
@@ -613,7 +614,7 @@ fn escape(tape: &Tape, plant: impl Planted<TarPlant>) -> Result<(), Broken<Escap
         let link = got[..i].iter().find(|l| {
             l.what.starts_with("symlink")
                 && e.path.starts_with(&l.path[..])
-                && e.path.as_bytes().get(l.path.len()).is_none_or(|&b| b == b'/')
+                && e.path.as_bytes().get(l.path.len()).map_or(true, |&b| b == b'/')
         });
         if let Some(link) = link {
             return Err(Broken::Oracle(EscapeBroken::ThroughLinkTaken { path: e.path.clone(), link: link.path.clone() }));
@@ -720,7 +721,9 @@ fn headers(archive: &[u8]) -> StdVec<(u8, u64)> {
         }
         let size = crate::read::number(&block[124..136], Field::Size).expect("our writer's size field");
         out.push((block[156], size));
-        at += 512 + (size as usize).div_ceil(512) * 512;
+        let len = size as usize;
+        let blocks = len / 512 + if len % 512 == 0 { 0 } else { 1 };
+        at += 512 + blocks * 512;
     }
     out
 }

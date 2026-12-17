@@ -129,6 +129,19 @@
         "crates/blaze-fmt/src/vertical.rs",
         "crates/blaze-fmt/src/visitor.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H282",
+      "severity": "P1",
+      "summary": "Replace seven standard library calls unsupported by Stage-0 mblaze.",
+      "mechanism": "Use map_or(true, ...) for optional values, round half lengths up by quotient and remainder, compute the integer square root with Newton iteration, and clamp diagnostic offsets before walking outward to UTF-8 boundaries.",
+      "files": [
+        "crates/blaze-fmt/src/expr.rs",
+        "crates/blaze-fmt/src/format_report_formatter.rs",
+        "crates/blaze-fmt/src/getopts.rs",
+        "crates/blaze-fmt/src/rustfmt_diff.rs"
+      ]
     }
   ],
   "open": [
@@ -144,7 +157,7 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Self-contained rustfmt-compatible formatter crate over rust-analyzer syntax trees."
+    "notes": "Self-contained rustfmt-compatible formatter crate over rust-analyzer syntax trees. H282 reviewed workspace API parity against origin/main and replaced seven unsupported Stage-0 calls. Static review only."
   },
   "conclusions": [
     "Workspace member discovery/dedup in command.rs is expected O(M) and order-preserving (#3881).",

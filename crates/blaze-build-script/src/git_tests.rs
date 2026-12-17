@@ -237,7 +237,7 @@ fn idx(entries: &[(Oid, u64)], large: bool, pack_sum: [u8; 20]) -> std::vec::Vec
     for (id, _) in &sorted {
         out.extend_from_slice(&id.0);
     }
-    out.extend(std::iter::repeat_n(0u8, 4 * sorted.len()));
+    out.extend(std::iter::repeat(0u8).take(4 * sorted.len()));
     for (at, (_, offset)) in sorted.iter().enumerate() {
         let small = if large { 0x8000_0000 | at as u32 } else { *offset as u32 };
         out.extend_from_slice(&small.to_be_bytes());
@@ -753,7 +753,7 @@ fn index(version: u32, entries: &[(&str, &[u8], i64)]) -> std::vec::Vec<u8> {
         } else {
             out.extend_from_slice(path.as_bytes());
             let length = out.len() - start;
-            out.extend(std::iter::repeat_n(0u8, (length + 8) / 8 * 8 - length));
+            out.extend(std::iter::repeat(0u8).take((length + 8) / 8 * 8 - length));
         }
         previous = path;
     }
@@ -925,8 +925,8 @@ fn gitlink_replacements_and_child_changes_cannot_answer_clean() {
 #[test]
 fn hostile_index_v4_entry_ending_at_the_checksum() {
     let mut bytes = b"DIRC\0\0\0\x04\0\0\0\x01".to_vec();
-    bytes.extend(std::iter::repeat_n(0u8, 62));
-    bytes.extend(std::iter::repeat_n(0x80u8, 20));
+    bytes.extend_from_slice(&[0u8; 62]);
+    bytes.extend_from_slice(&[0x80u8; 20]);
     let alloc = Alloc::global();
     assert!(matches!(with alloc = alloc { parse_index(&bytes) }, Err(Refused::IndexMalformed { .. })));
 }

@@ -63,10 +63,11 @@ impl fmt::Display for LebError {
 
 impl core::error::Error for LebError {}
 
-/// Lossless `const fn` conversion of a LEB128 byte length (`1..=10`) to `usize`.
+/// Bytes needed for a LEB128 value with `bits` significant bits.
 #[inline]
-const fn leb_len(n: u32) -> usize {
-    match n {
+const fn leb_len(bits: u32) -> usize {
+    let bytes = bits / 7 + if bits % 7 == 0 { 0 } else { 1 };
+    match bytes {
         1 => 1,
         2 => 2,
         3 => 3,
@@ -83,13 +84,13 @@ const fn leb_len(n: u32) -> usize {
 /// How many bytes `value` takes unsigned.
 #[inline]
 pub const fn len_u64(value: u64) -> usize {
-    leb_len((u64::BITS - (value | 1).leading_zeros()).div_ceil(7))
+    leb_len(u64::BITS - (value | 1).leading_zeros())
 }
 
 /// How many bytes `value` takes signed: its bits past its sign, and the sign.
 #[inline]
 pub const fn len_i64(value: i64) -> usize {
-    leb_len((u64::BITS + 1 - (value ^ (value >> 63)).leading_zeros()).div_ceil(7))
+    leb_len(u64::BITS + 1 - (value ^ (value >> 63)).leading_zeros())
 }
 
 /// Spreads the low 56 bits of `value` 7 to a byte, each byte's top bit clear.
@@ -127,14 +128,14 @@ const fn encode(value: u64, len: usize, signed: bool) -> [u8; MAX_LEN] {
     let ninth = (value.to_le_bytes()[7] & 0x7f) | if len == MAX_LEN { 0x80 } else { 0 };
     let tenth = match signed {
         true => {
-            if value.cast_signed() < 0 {
+            if (value as i64) < 0 {
                 0x7f
             } else {
                 0
             }
         }
         false => {
-            if value.cast_signed() < 0 {
+            if (value as i64) < 0 {
                 1
             } else {
                 0
@@ -232,7 +233,7 @@ fn push_i64<B: Bytes>(out: &mut B, value: i64) {
         return;
     }
     let len = len_i64(value);
-    append(out, &encode(value.cast_unsigned(), len, true), len);
+    append(out, &encode(value as u64, len, true), len);
 }
 
 /// DEPRECATED (the `alloc` feature): appends `value` unsigned to a vector on the global heap.
@@ -286,7 +287,7 @@ pub fn put_u64(place: &mut [u8], value: u64) -> usize {
 #[inline]
 pub fn put_i64(place: &mut [u8], value: i64) -> usize {
     let len = len_i64(value);
-    let encoded = encode(value.cast_unsigned(), len, true);
+    let encoded = encode(value as u64, len, true);
     assert!(place.len() >= len, "LEB128 buffer shorter than encoded length");
     if let (Some(dst), Some(src)) = (place.get_mut(..len), encoded.get(..len)) {
         dst.copy_from_slice(src);
@@ -350,10 +351,10 @@ fn decode_u64(rest: &[u8]) -> Result<(u64, usize), LebError> {
         None => return Err(LebError::Truncated),
         Some(_) => {}
     }
-    let Some(word) = rest.first_chunk::<8>() else {
+    let Some(word) = crate::derive_record::read_le_array::<8>(rest, 0) else {
         return decode_short(rest).map(|(value, len, _)| (value, len));
     };
-    let word = u64::from_le_bytes(*word);
+    let word = u64::from_le_bytes(word);
     let ends = !word & STOPS;
     if ends != 0 {
         let stop = ends.trailing_zeros();
@@ -391,28 +392,28 @@ fn decode_i64(rest: &[u8]) -> Result<(i64, usize), LebError> {
         None => return Err(LebError::Truncated),
         Some(_) => {}
     }
-    let Some(word) = rest.first_chunk::<8>() else {
+    let Some(word) = crate::derive_record::read_le_array::<8>(rest, 0) else {
         let (value, len, bits) = decode_short(rest)?;
-        return Ok(((value << (64 - bits)).cast_signed() >> (64 - bits), len));
+        return Ok((((value << (64 - bits)) as i64) >> (64 - bits), len));
     };
-    let word = u64::from_le_bytes(*word);
+    let word = u64::from_le_bytes(word);
     let ends = !word & STOPS;
     if ends != 0 {
         let stop = ends.trailing_zeros();
         let len = stop / 8 + 1;
         let unused = 64 - 7 * len;
         let value = compact(word & (u64::MAX >> (63 - stop)));
-        return Ok(((value << unused).cast_signed() >> unused, usize::from(len.to_le_bytes()[0])));
+        return Ok((((value << unused) as i64) >> unused, usize::from(len.to_le_bytes()[0])));
     }
     let low = compact(word);
     let ninth = *rest.get(8).ok_or(LebError::Truncated)?;
     if ninth < 0x80 {
-        return Ok((((low | (u64::from(ninth) << 56)) << 1).cast_signed() >> 1, 9));
+        return Ok(((((low | (u64::from(ninth) << 56)) << 1) as i64) >> 1, 9));
     }
     match *rest.get(9).ok_or(LebError::Truncated)? {
         tenth @ (0 | 0x7f) => {
             let high = (u64::from(ninth & 0x7f) << 56) | (u64::from(tenth & 1) << 63);
-            Ok(((low | high).cast_signed(), 10))
+            Ok(((low | high) as i64, 10))
         }
         _ => Err(LebError::Overflow),
     }
@@ -456,8 +457,8 @@ pub fn read_i32(bytes: &[u8], at: &mut usize) -> Result<i32, LebError> {
 #[inline]
 pub fn skip(bytes: &[u8], at: &mut usize) -> Result<(), LebError> {
     let rest = bytes.get(*at..).ok_or(LebError::Truncated)?;
-    let len = match rest.first_chunk::<8>() {
-        Some(word) => match !u64::from_le_bytes(*word) & STOPS {
+    let len = match crate::derive_record::read_le_array::<8>(rest, 0) {
+        Some(word) => match !u64::from_le_bytes(word) & STOPS {
             0 => match rest.get(8..MAX_LEN.min(rest.len())).unwrap_or(&[]) {
                 [ninth, ..] if *ninth < 0x80 => 9,
                 // Bit 63 alone (unsigned) or its sign extension (signed).

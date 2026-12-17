@@ -1215,7 +1215,7 @@ fn open_slice_full<'b>(
     elem_size: usize,
     elem_align: usize,
 ) -> Result<(&'b [u8], usize), DeriveRecordError> {
-    if elem_size == 0 || !elem_align.is_power_of_two() || !elem_size.is_multiple_of(elem_align) {
+    if elem_size == 0 || !elem_align.is_power_of_two() || elem_size % elem_align != 0 {
         return Err(DeriveRecordError::InvalidRowLayout {
             field,
             wire_size: elem_size,
@@ -1227,7 +1227,7 @@ fn open_slice_full<'b>(
         .map_err(|_| DeriveRecordError::InvalidRange { field, offset: offset_u64, len: count_u64 })?;
     let count = usize::try_from(count_u64)
         .map_err(|_| DeriveRecordError::InvalidRange { field, offset: offset_u64, len: count_u64 })?;
-    if !offset.is_multiple_of(elem_align) {
+    if offset % elem_align != 0 {
         return Err(DeriveRecordError::MisalignedSlice { field, offset, align: elem_align });
     }
     let expected_offset = align_up(*payload_cursor, elem_align, field)?;
@@ -1264,7 +1264,7 @@ fn open_slice_o1<'b>(
     elem_size: usize,
     elem_align: usize,
 ) -> Result<(&'b [u8], usize), DeriveRecordError> {
-    if elem_size == 0 || !elem_align.is_power_of_two() || !elem_size.is_multiple_of(elem_align) {
+    if elem_size == 0 || !elem_align.is_power_of_two() || elem_size % elem_align != 0 {
         return Err(DeriveRecordError::InvalidRowLayout {
             field,
             wire_size: elem_size,
@@ -1276,7 +1276,7 @@ fn open_slice_o1<'b>(
         .map_err(|_| DeriveRecordError::InvalidRange { field, offset: offset_u64, len: count_u64 })?;
     let count = usize::try_from(count_u64)
         .map_err(|_| DeriveRecordError::InvalidRange { field, offset: offset_u64, len: count_u64 })?;
-    if !offset.is_multiple_of(elem_align) {
+    if offset % elem_align != 0 {
         return Err(DeriveRecordError::MisalignedSlice { field, offset, align: elem_align });
     }
     if offset < header_len {
@@ -1454,7 +1454,7 @@ fn plan_rows<R: PodRow>(
     rows: &[R],
     payload_cursor: &mut usize,
 ) -> Result<EncodePlan, DeriveRecordError> {
-    if R::WIRE_SIZE == 0 || !R::ALIGN.is_power_of_two() || !R::WIRE_SIZE.is_multiple_of(R::ALIGN) {
+    if R::WIRE_SIZE == 0 || !R::ALIGN.is_power_of_two() || R::WIRE_SIZE % R::ALIGN != 0 {
         return Err(DeriveRecordError::InvalidRowLayout {
             field,
             wire_size: R::WIRE_SIZE,

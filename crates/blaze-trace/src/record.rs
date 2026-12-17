@@ -226,7 +226,7 @@ pub fn refused_sites() -> u64 {
 #[inline(never)]
 fn register(site: &'static Site) -> u32 {
     let pointer = ptr::from_ref(site).cast_mut();
-    let mut id = 1 + (pointer.addr() / align_of::<Site>()) % (MOST_SITES - 1);
+    let mut id = 1 + (pointer as usize / align_of::<Site>()) % (MOST_SITES - 1);
     for _ in 1..MOST_SITES {
         let row = &PROFILE.sites[id];
         let occupant = match row.compare_exchange(ptr::null_mut(), pointer, Ordering::AcqRel, Ordering::Acquire) {

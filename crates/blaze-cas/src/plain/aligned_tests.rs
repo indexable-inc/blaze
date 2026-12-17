@@ -245,10 +245,8 @@ fn every_record_is_aligned_after_a_crash_at_every_cut() {
     assert_eq!(bad, 0, "a recovery read a record misaligned, refused or with other bytes");
     assert!(cuts > 4, "the commit was cut at too few points ({cuts}) to cover the flip");
     println!("aligned: {cuts} cuts (process death and power cut, through the commit); every record that read back was in place and aligned");
-    // The planted layout is caught at the first place that can see it: in a debug build that is the
-    // store's own assertion where an entry is encoded (format.rs `Entry::encode_into`: an offset that is
-    // not a multiple of 16), before any recovery; in a release build the recoveries below see it
-    // (a misaligned read is counted, a refused get panics with its error).
+    // Entry::encode_array marks a misaligned offset invalid. Recovery can count a
+    // misaligned read or refuse the get, in which case the read helper panics.
     match std::panic::catch_unwind(|| broken(Plant::Unpadded)) {
         Ok((bad, _)) => {
             assert!(bad > 0, "the planted unpadded layout went unseen");
@@ -256,10 +254,10 @@ fn every_record_is_aligned_after_a_crash_at_every_cut() {
         }
         Err(payload) => {
             let message = payload.downcast_ref::<&str>().copied().or_else(|| payload.downcast_ref::<String>().map(String::as_str));
-            if !message.is_some_and(|text| text.contains("self.at.is_multiple_of(ALIGN)") || text.starts_with("aligned: the get of key ")) {
+            if !message.is_some_and(|text| text.starts_with("aligned: the get of key ")) {
                 std::panic::resume_unwind(payload);
             }
-            println!("aligned, planted Unpadded: caught by the encoder or a refused get");
+            println!("aligned, planted Unpadded: caught by a refused get");
         }
     }
 }

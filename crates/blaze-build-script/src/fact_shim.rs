@@ -845,7 +845,7 @@ mod tests {
     /// cargo pkg-config pkgconf rustc sw_vers".
     #[test]
     fn every_shim_program_is_a_facts_row() {
-        assert!(PROGRAMS.is_sorted());
+        assert!(PROGRAMS.windows(2).all(|w| w[0] <= w[1]));
         for program in PROGRAMS {
             let asked = question(program, &["--version"]).or(question(program, &["-productVersion"]));
             assert!(asked.is_some(), "{program}: no form of it is a pinned fact");

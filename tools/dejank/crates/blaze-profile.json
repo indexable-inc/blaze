@@ -17,13 +17,23 @@
         "crates/blaze-profile/src/tests.rs",
         "crates/blaze-profile/src/wire.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H282",
+      "severity": "P1",
+      "summary": "Preserve Pareto ceiling division on Stage-0",
+      "mechanism": "Round the scaled remainder up only when division leaves a nonzero remainder, avoiding an overflowing bias.",
+      "files": [
+        "crates/blaze-profile/src/heat.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Wave-2 P0/P1 audit landed cleanly in H29 (#3895); ledger synced in H61 (#3906)."
+    "notes": "Wave-2 P0/P1 audit landed cleanly in H29 (#3895); ledger synced in H61 (#3906). H282 static review found no workspace signature mismatches against local origin/main. Replaced the listed Stage-0 calls. No builds or tests ran."
   },
   "conclusions": [
     "Wire decoding validates cumulative u32 slab offsets and ref/generation bounds before allocation, GC verifies exact ownership counts before mutation, and shared generation subtrees are traversed in linear time (#3895).",

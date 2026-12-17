@@ -1066,7 +1066,7 @@ fn disallowed_probe_source(bytes: &[u8]) -> Option<ProbeWhy> using alloc: Alloc<
             if let Some(after_dot) = s.strip_prefix('.') {
                 for kw in ["include", "incbin"] {
                     if let Some(rest) = after_dot.strip_prefix(kw) {
-                        let boundary = rest.bytes().next().is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_');
+                        let boundary = rest.bytes().next().map_or(true, |b| !b.is_ascii_alphanumeric() && b != b'_');
                         if boundary {
                             return Some(ProbeWhy::PackageInput);
                         }
@@ -1079,7 +1079,7 @@ fn disallowed_probe_source(bytes: &[u8]) -> Option<ProbeWhy> using alloc: Alloc<
             let dir = after_hash.trim_start_matches([' ', '\t', '\r', '\x0b', '\x0c']);
             for kw in ["include_next", "include", "import", "embed"] {
                 if let Some(rest) = dir.strip_prefix(kw) {
-                    let boundary = rest.bytes().next().is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_');
+                    let boundary = rest.bytes().next().map_or(true, |b| !b.is_ascii_alphanumeric() && b != b'_');
                     if boundary {
                         return Some(ProbeWhy::PackageInput);
                     }
@@ -1088,12 +1088,12 @@ fn disallowed_probe_source(bytes: &[u8]) -> Option<ProbeWhy> using alloc: Alloc<
             // Allow only `#pragma message` (used by `cc`'s `detect_compiler_family.c`); refuse
             // every other `#pragma` (such as `#pragma GCC dependency` or `#pragma include_alias`).
             if let Some(rest) = dir.strip_prefix("pragma")
-                .filter(|rest| rest.bytes().next().is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_'))
+                .filter(|rest| rest.bytes().next().map_or(true, |b| !b.is_ascii_alphanumeric() && b != b'_'))
             {
                 let after = rest.trim_start_matches([' ', '\t', '\r', '\x0b', '\x0c']);
                 let is_message = after
                     .strip_prefix("message")
-                    .is_some_and(|tail| tail.bytes().next().is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_'));
+                    .is_some_and(|tail| tail.bytes().next().map_or(true, |b| !b.is_ascii_alphanumeric() && b != b'_'));
                 if !is_message {
                     return Some(ProbeWhy::PackageInput);
                 }

@@ -1288,7 +1288,11 @@ pub fn decode_file_record(bytes: &[u8]) -> Option<FileRef> {
     if rest.len() != 40 {
         return None;
     }
-    Some(FileRef { sha256: *rest.first_chunk::<32>()?, len: u64::from_le_bytes(*rest.last_chunk::<8>()?) })
+    let mut sha256 = [0; 32];
+    let mut len = [0; 8];
+    sha256.copy_from_slice(&rest[..32]);
+    len.copy_from_slice(&rest[32..]);
+    Some(FileRef { sha256, len: u64::from_le_bytes(len) })
 }
 
 /// Decodes a `BCOB1` record and verifies its backing blob exists in `area` in one step.
@@ -1339,7 +1343,7 @@ pub fn write_archive(members: &[(&str, &[u8])], out: &mut blaze_own::cap::Vec<u8
         let size = padded.checked_add(bytes.len()).ok_or(StoreFailed)?;
         // The decimal size occupies ten bytes. The BSD name length is
         // smaller than that size and has thirteen bytes after its prefix.
-        if size as u64 > 9_999_999_999 || header_end.checked_add(size).is_none_or(|end| end >= isize::MAX as usize) {
+        if size as u64 > 9_999_999_999 || header_end.checked_add(size).ok_or(StoreFailed)? >= isize::MAX as usize {
             return Err(StoreFailed);
         }
         let mut head = [b' '; 60];

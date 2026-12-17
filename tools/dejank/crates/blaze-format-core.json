@@ -57,6 +57,25 @@
         "crates/blaze-format-core/src/lib.rs",
         "crates/blaze-format-core/src/verified_tests.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H282",
+      "severity": "P1",
+      "summary": "Port record decoding and alignment arithmetic to Stage-0",
+      "mechanism": "Use checked slices for cursor, row and LEB reads, preserve signed bit patterns with integer conversions and compute alignment and rounded counts with integer arithmetic. Use pointer casts for byte offsets and map_or for optional bounds.",
+      "files": [
+        "crates/blaze-format-core/src/cursor.rs",
+        "crates/blaze-format-core/src/declared.rs",
+        "crates/blaze-format-core/src/derive_record.rs",
+        "crates/blaze-format-core/src/leb.rs",
+        "crates/blaze-format-core/src/lib.rs",
+        "crates/blaze-format-core/src/raw.rs",
+        "crates/blaze-format-core/src/rows.rs",
+        "crates/blaze-format-core/src/schema.rs",
+        "crates/blaze-format-core/src/verified_tests.rs",
+        "crates/blaze-format-core/src/writer.rs"
+      ]
     }
   ],
   "open": [
@@ -72,7 +91,7 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Wave-2 P0/P1 audit (#3895) and cross-crate format tuple hardening (#3906) complete."
+    "notes": "Wave-2 P0/P1 audit (#3895) and cross-crate format tuple hardening (#3906) complete. H282 covers source-only Stage-0 compatibility changes. Source review found no workspace API mismatch."
   },
   "conclusions": [
     "ZST slice validation is O(1), standalone ZST records reserve a valid position byte, and Rel/Slice DAG verification uses a 64-slot #![no_std] pool with interval-cached UTF-8 checking (#3878, #3895, #3906).",

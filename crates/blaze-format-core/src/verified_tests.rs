@@ -747,7 +747,7 @@ mod reference {
         /// The root the header names: nodes 0, first 8, title 12.
         pub(super) fn root(&self) -> Read<RootModel> {
             let at = self.int(48, 8)? as usize;
-            if at < HEADER_LEN || at.checked_add(20).is_none_or(|end| end > self.buffer.len()) || at % 4 != 0 {
+            if at < HEADER_LEN || at.checked_add(20).map_or(true, |end| end > self.buffer.len()) || at % 4 != 0 {
                 return Err(format!("a root at {at}"));
             }
             let (nodes, count) = self.slice(at, 4, 4, 4)?;

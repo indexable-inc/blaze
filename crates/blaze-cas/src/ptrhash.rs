@@ -28,7 +28,7 @@ pub struct PtrHashRef<'a> {
 }
 
 fn sizes(n: u32) -> Option<(usize, usize, usize)> {
-    let buckets = (u64::from(n) * 4).div_ceil(13) as usize;
+    let buckets = ceil_ratio!(u64::from(n) * 4, 13) as usize;
     let slots = (n as usize).checked_add((n as usize / 50).max(usize::from(n > 0)))?;
     Some((buckets, slots, remap_width(n as usize)))
 }
@@ -231,8 +231,8 @@ impl<'a> PtrHashRef<'a> {
     }
 
     pub(crate) fn from_verified_bytes(bytes: &'a [u8]) -> Option<Self> {
-        let count = u32::from_le_bytes(*bytes.first_chunk::<4>()?);
-        let raw_seed = u32::from_le_bytes(*bytes.get(4..)?.first_chunk::<4>()?);
+        let count = u32::from_le_bytes(*crate::prefix::<4>(bytes)?);
+        let raw_seed = u32::from_le_bytes(*crate::prefix::<4>(bytes.get(4..)?)?);
         let seed = raw_seed.checked_sub(MIXER_TAG)?;
         let (buckets, slots, width) = sizes(count)?;
         let n = count as usize;

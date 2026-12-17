@@ -71,7 +71,7 @@ fn records(mut bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
             + field(bytes, 48) as usize
             + rows
             + field(bytes, 52) as usize;
-        let end = raw_end.next_multiple_of(16);
+        let end = round_up!(raw_end, 16);
         assert_eq!(
             field(bytes, 60),
             crc32c::extend(crc32c::crc32c(&bytes[..60]), &bytes[RECORD_HEADER..raw_end])
@@ -203,7 +203,7 @@ fn ribbon_maps_alongside_the_head_and_uses_less_space_than_a_twelve_bit_filter()
     assert_eq!(field(filter, 40), count);
     assert_eq!(field(filter, 56), 0);
     assert!(commit.next().is_none());
-    let bloom_bytes = (count as usize * 12).div_ceil(8);
+    let bloom_bytes = ceil_ratio!(count as usize * 12, 8);
     assert!(bytes.len() * 4 <= bloom_bytes * 3, "the framed commit filter must save at least 25%");
     store.seal_foreground().expect("seal");
     assert!(!store.driver().exists(&legacy), "seal must use Ribbon");

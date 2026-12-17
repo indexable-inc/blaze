@@ -970,15 +970,21 @@ impl<'b> FileEntry<'b> {
     }
 }
 
+fn split_field<const N: usize>(bytes: &[u8]) -> Option<(&[u8; N], &[u8])> {
+    let Ok(field) = bytes.get(..N)?.try_into() else { return None };
+    Some((field, bytes.get(N..)?))
+}
+
 impl<'b> PackView<'b> {
     /// `bytes` as a record: its length, its digest, every row's ranges and its order checked.
     /// The builder checks Unicode case and normalization collisions with scratch storage.
     /// This allocation-free reader checks bytewise paths and verifies compressed contents on read.
     pub fn open(bytes: &'b [u8]) -> Result<PackView<'b>, PackRefused> {
         let view = PackView::form(bytes)?;
-        let (body, footer) = bytes.split_last_chunk::<FOOTER>()
+        let footer_at = bytes.len().checked_sub(FOOTER)
             .ok_or(PackRefused::Form { why: "no footer" })?;
-        if Blake3::of(body).0 != *footer {
+        let (body, footer) = bytes.split_at(footer_at);
+        if Blake3::of(body).0.as_slice() != footer {
             return Err(PackRefused::Digest);
         }
         let view = view.rows_checked()?;
@@ -1080,18 +1086,18 @@ impl<'b> PackView<'b> {
         }
         let short = || form("no header");
         let fields = bytes.get(8..HEADER).ok_or_else(short)?;
-        let (tag, fields) = fields.split_first_chunk::<4>().ok_or_else(short)?;
+        let (tag, fields) = split_field::<4>(fields).ok_or_else(short)?;
         let kind = match *tag {
             [1, 0, 0, 0] => Kind::Crate,
             [2, 0, 0, 0] => Kind::Git,
             [3, 0, 0, 0] => Kind::Tree,
             _ => return Err(form("an unknown kind")),
         };
-        let (count, fields) = fields.split_first_chunk::<4>().ok_or_else(short)?;
-        let (paths, fields) = fields.split_first_chunk::<8>().ok_or_else(short)?;
-        let (data, fields) = fields.split_first_chunk::<8>().ok_or_else(short)?;
-        let (source, fields) = fields.split_first_chunk::<32>().ok_or_else(short)?;
-        let tree = fields.first_chunk::<32>().ok_or_else(short)?;
+        let (count, fields) = split_field::<4>(fields).ok_or_else(short)?;
+        let (paths, fields) = split_field::<8>(fields).ok_or_else(short)?;
+        let (data, fields) = split_field::<8>(fields).ok_or_else(short)?;
+        let (source, fields) = split_field::<32>(fields).ok_or_else(short)?;
+        let (tree, _) = split_field::<32>(fields).ok_or_else(short)?;
         let n = u64::from(u32::from_le_bytes(*count));
         let paths = u64::from_le_bytes(*paths);
         let data = u64::from_le_bytes(*data);
@@ -1125,7 +1131,7 @@ impl<'b> PackView<'b> {
             let row = self.row(at)?;
             let codec = row.codec;
             if u64::from(row.path_at) + u64::from(row.path_len) > paths
-                || row.data_at.checked_add(row.stored_len).is_none_or(|end| end > self.data_len)
+                || row.data_at.checked_add(row.stored_len).map_or(true, |end| end > self.data_len)
             {
                 return Err(form("a row outside its record"));
             }
@@ -1174,14 +1180,14 @@ impl<'b> PackView<'b> {
         let short = || PackRefused::Form { why: "a row outside its record" };
         let offset = at.checked_mul(ROW).and_then(|n| self.rows_at.checked_add(n)).ok_or_else(short)?;
         let r = self.bytes.get(offset..).ok_or_else(short)?;
-        let (path_at, r) = r.split_first_chunk::<4>().ok_or_else(short)?;
-        let (path_len, r) = r.split_first_chunk::<2>().ok_or_else(short)?;
+        let (path_at, r) = split_field::<4>(r).ok_or_else(short)?;
+        let (path_len, r) = split_field::<2>(r).ok_or_else(short)?;
         let (&mode, r) = r.split_first().ok_or_else(short)?;
         let (&codec, r) = r.split_first().ok_or_else(short)?;
-        let (data_at, r) = r.split_first_chunk::<8>().ok_or_else(short)?;
-        let (stored_len, r) = r.split_first_chunk::<8>().ok_or_else(short)?;
-        let (raw_len, r) = r.split_first_chunk::<8>().ok_or_else(short)?;
-        let blake3 = *r.first_chunk::<32>().ok_or_else(short)?;
+        let (data_at, r) = split_field::<8>(r).ok_or_else(short)?;
+        let (stored_len, r) = split_field::<8>(r).ok_or_else(short)?;
+        let (raw_len, r) = split_field::<8>(r).ok_or_else(short)?;
+        let (&blake3, _) = split_field::<32>(r).ok_or_else(short)?;
         Ok(Row {
             path_at: u32::from_le_bytes(*path_at),
             path_len: u16::from_le_bytes(*path_len),

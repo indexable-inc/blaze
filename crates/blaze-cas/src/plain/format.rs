@@ -167,7 +167,7 @@ const SEGMENT_ROW: usize = 88;
 
 /// `at` rounded up to [`ALIGN`], or `u64::MAX` if the aligned end cannot fit.
 pub const fn aligned(at: u64) -> u64 {
-    at.div_ceil(ALIGN).saturating_mul(ALIGN)
+    ceil_ratio!(at, ALIGN).saturating_mul(ALIGN)
 }
 
 /// The CRC-32C an entry holds: of its key, its tag (u16, little-endian) and its payload, so an
@@ -288,7 +288,7 @@ impl Slot {
     }
 
     fn valid_range(self) -> bool {
-        self.generation != 0 && self.manifest_at.is_multiple_of(ALIGN) && self.manifest_len != 0
+        self.generation != 0 && self.manifest_at % ALIGN == 0 && self.manifest_len != 0
             && self.manifest_at.checked_add(u64::from(self.manifest_len))
                 .is_some_and(|end| end <= u64::MAX - (ALIGN - 1))
     }
@@ -699,7 +699,7 @@ const MAX_STRIPE_CHUNKS: u64 = 4096;
 /// split `digest_len` (`>= PAR_HASH_THRESHOLD`) into at least two subtrees for `finalize_subtrees`.
 fn choose_stripe_chunks(digest_len: u64, workers: usize) -> u64 {
     let chunk_u64 = blaze_ids::b3::CHUNK_LEN.widen_to::<u64>();
-    let total_chunks = digest_len.div_ceil(chunk_u64);
+    let total_chunks = ceil_ratio!(digest_len, chunk_u64);
     let target_stripes = workers.saturating_mul(4).max(2).widen_to::<u64>();
     let raw = total_chunks / target_stripes;
     let mut stripe = if raw <= MIN_STRIPE_CHUNKS {
@@ -772,7 +772,7 @@ fn hash_segment_stripes<P: Par, A: core::alloc::Allocator + Copy>(
     let stripe_chunks = choose_stripe_chunks(digest_len, par.workers());
     let stripe_bytes = stripe_chunks * chunk_u64;
     // fits: one stripe per 64 KiB or more of the segment's bytes.
-    let stripe_count = digest_len.div_ceil(stripe_bytes).narrow_or_stop::<usize>();
+    let stripe_count = ceil_ratio!(digest_len, stripe_bytes).narrow_or_stop::<usize>();
     let key = blaze_ids::b3::context_key(SEGMENT_DIGEST);
     let cvs = par.map_range(stripe_count, 1, alloc, |stripe, _hi| {
         let stripe = stripe.widen_to::<u64>();
@@ -780,7 +780,7 @@ fn hash_segment_stripes<P: Par, A: core::alloc::Allocator + Copy>(
         let hi = lo.saturating_add(stripe_bytes).min(digest_len);
         hash(&key, stripe * stripe_chunks, lo, hi)
     });
-    let (full, tail) = if digest_len.is_multiple_of(stripe_bytes) {
+    let (full, tail) = if digest_len % stripe_bytes == 0 {
         (cvs.as_slice(), None)
     } else {
         match cvs.as_slice().split_last() {
@@ -943,7 +943,7 @@ pub fn seal_segment<A: core::alloc::Allocator + Clone>(namespace: Namespace, rec
             return Err(StoreError::TooLong { tag: record.tag, key: record.key, len: payload.len() as u64 });
         };
         let end = at.checked_add(u64::from(len)).ok_or_else(|| too_large(u64::MAX))?;
-        at = end.div_ceil(ALIGN).checked_mul(ALIGN).ok_or_else(|| too_large(u64::MAX))?;
+        at = ceil_ratio!(end, ALIGN).checked_mul(ALIGN).ok_or_else(|| too_large(u64::MAX))?;
         let total = at.checked_add(tail).ok_or_else(|| too_large(u64::MAX))?;
         if total > SEGMENT_MOST {
             return Err(too_large(total));
@@ -1044,7 +1044,7 @@ pub fn check_segment_par<P: Par, A: core::alloc::Allocator + Copy>(
     let index_at = u64_at(foot, 8);
     let header_len = HEADER.widen_to::<u64>();
     let end = index_at.checked_add(u64::from(count) * ENTRY.widen_to::<u64>()).and_then(|it| it.checked_add(FOOTER.widen_to::<u64>()));
-    if index_at < header_len || !index_at.is_multiple_of(ALIGN) || end != Some(len_u64) {
+    if index_at < header_len || index_at % ALIGN != 0 || end != Some(len_u64) {
         return Err(layout("its index does not start aligned after the header and end at the footer", index_at));
     }
     let prefix = &bytes[..len - 32];
@@ -1062,7 +1062,7 @@ pub fn check_segment_par<P: Par, A: core::alloc::Allocator + Copy>(
             let at = index_at + offset.widen_to::<u64>();
             let row = &run[offset..offset + ENTRY];
             let entry = Entry::decode(row).map_err(|what| layout(what, at))?;
-            if entry.at < header_len || !entry.at.is_multiple_of(ALIGN) || entry.at.saturating_add(u64::from(entry.len)) > index_at {
+            if entry.at < header_len || entry.at % ALIGN != 0 || entry.at.saturating_add(u64::from(entry.len)) > index_at {
                 return Err(layout("an entry places its payload outside the payloads", at));
             }
             if i > 0 {
@@ -1094,7 +1094,7 @@ pub fn check_segment_par<P: Par, A: core::alloc::Allocator + Copy>(
         // Stop at the first repeat so even forged lengths cost O(file size).
         let units = (index_at - header_len) / ALIGN;
         let mut occupied = Vec::new_in(alloc);
-        let words = units.div_ceil(64).narrow_or_stop::<usize>();
+        let words = ceil_ratio!(units, 64).narrow_or_stop::<usize>();
         occupied.try_reserve_exact(words).map_err(|_| StoreError::Other {
             what: "could not allocate the segment payload overlap bitmap",
         })?;
@@ -1102,7 +1102,7 @@ pub fn check_segment_par<P: Par, A: core::alloc::Allocator + Copy>(
         for (i, row) in run.chunks_exact(ENTRY).enumerate() {
             let entry = Entry::read(row);
             let first = (entry.at - header_len) / ALIGN;
-            for unit in first..first + u64::from(entry.len).div_ceil(ALIGN) {
+            for unit in first..first + ceil_ratio!(u64::from(entry.len), ALIGN) {
                 let word = &mut occupied[(unit / 64).narrow_or_stop::<usize>()];
                 let bit = 1u64 << (unit % 64);
                 if *word & bit != 0 {
@@ -1127,7 +1127,7 @@ pub fn describe(head: &[u8], foot: &[u8], len: u64) -> Option<Described> {
     let count = footer_count(foot)?;
     let index_at = u64_at(foot, 8);
     let end = index_at.checked_add(u64::from(count) * ENTRY as u64)?.checked_add(FOOTER as u64)?;
-    (index_at >= HEADER as u64 && index_at.is_multiple_of(ALIGN) && end == len && len <= SEGMENT_MOST).then(|| Described {
+    (index_at >= HEADER as u64 && index_at % ALIGN == 0 && end == len && len <= SEGMENT_MOST).then(|| Described {
         namespace: Namespace(u64_at(head, 8)),
         count,
         index_at,
@@ -1224,7 +1224,7 @@ pub(crate) fn shape(len: u64, index_at: u64, count: u32, most: u64) -> Result<()
     if index_at < HEADER as u64 {
         return Err(RowRefused::NotItsEnd { index_at, count, end, len });
     }
-    if !index_at.is_multiple_of(ALIGN) {
+    if index_at % ALIGN != 0 {
         return Err(RowRefused::Unaligned { index_at, align: ALIGN });
     }
     if end != Some(len) {
@@ -1646,7 +1646,7 @@ impl Manifest {
         let roots_bytes: usize = self
             .roots
             .iter()
-            .map(|root| (51usize.saturating_add(root.name.len())).next_multiple_of(8))
+            .map(|root| round_up!(51usize.saturating_add(root.name.len()), 8))
             .fold(0usize, usize::saturating_add);
         let exact_cap = MANIFEST_HEADER
             .saturating_add(SEGMENT_ROW.saturating_mul(self.segments.len()))
@@ -1897,7 +1897,7 @@ impl Manifest {
             let name = core::str::from_utf8(name).map_err(|error| bad("a root's name is not UTF-8", at + 51 + error.valid_up_to()))?.to_owned();
             roots.push(Root { name, key, generation, expires_ns, fifo });
             let end = at + 51 + len;
-            at = end.div_ceil(8) * 8;
+            at = ceil_ratio!(end, 8) * 8;
             let Some(padding) = bytes.get(end..at) else { return Err(short()) };
             if padding.iter().any(|&byte| byte != 0) {
                 return Err(bad("a root has non-zero padding", end));
@@ -1938,7 +1938,7 @@ pub(crate) struct Edits<K> {
 }
 
 fn take<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
-    let (head, tail) = input.split_first_chunk::<N>()?;
+    let (head, tail) = crate::split_prefix::<N>(input)?;
     *input = tail;
     Some(*head)
 }
@@ -2022,7 +2022,7 @@ impl<K: Eq> Edits<K> {
             for (i, row) in self.inserted.into_iter().zip(added) {
                 base[i] = row;
             }
-        } else if self.inserted.first().is_none_or(|&i| i >= base.len() - self.removed.len()) {
+        } else if self.inserted.first().map_or(true, |&i| i >= base.len() - self.removed.len()) {
             // Retiring rows, dropping expired roots, and renewing a lease all
             // keep the order of survivors and append any new rows at the end.
             if !self.removed.is_empty() {
@@ -2360,7 +2360,7 @@ pub struct Entry {
 impl Entry {
     /// An unrepresentable offset sets the reserved bits so decoding rejects the entry.
     pub fn encode_array(&self) -> [u8; ENTRY] {
-        let place = if self.at.is_multiple_of(ALIGN) && self.at < OFFSET_MOST {
+        let place = if self.at % ALIGN == 0 && self.at < OFFSET_MOST {
             (self.at / ALIGN) | (u64::from(self.tag.0) << 40)
         } else {
             u64::MAX

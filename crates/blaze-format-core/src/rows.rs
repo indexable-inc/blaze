@@ -49,8 +49,8 @@ pub const fn most_probes(n: usize) -> u32 {
 /// only where the words tie.
 #[inline]
 pub fn prefix(key: &[u8]) -> u64 {
-    if let Some(head) = key.first_chunk::<8>() {
-        return u64::from_be_bytes(*head);
+    if let Some(head) = crate::derive_record::read_le_array::<8>(key, 0) {
+        return u64::from_be_bytes(head);
     }
     let mut word = [0u8; 8];
     word[..key.len()].copy_from_slice(key);
@@ -65,12 +65,12 @@ pub fn prefix(key: &[u8]) -> u64 {
 pub fn prefix_in(bytes: &[u8], start: usize, len: usize) -> u64 {
     let Some(tail) = bytes.get(start..) else { return 0 };
     let Some(key) = tail.get(..len) else { return 0 };
-    if let Some(head) = key.first_chunk::<8>() {
-        return u64::from_be_bytes(*head);
+    if let Some(head) = crate::derive_record::read_le_array::<8>(key, 0) {
+        return u64::from_be_bytes(head);
     }
     // `len` is below 8 here: the shift is below 64, and at 0 the mask keeps nothing.
-    match tail.first_chunk::<8>() {
-        Some(eight) => u64::from_be_bytes(*eight) & !(u64::MAX >> (8 * len)),
+    match crate::derive_record::read_le_array::<8>(tail, 0) {
+        Some(eight) => u64::from_be_bytes(eight) & !(u64::MAX >> (8 * len)),
         None => prefix(key),
     }
 }
@@ -105,8 +105,8 @@ pub fn interpolated_offset(distance: u64, span: u64, n: u32) -> u64 {
 /// a multiple of `width` and `key_at + key.len() <= width`, which the record's one check
 /// established. Two rows of one key: either is found. Invalid layouts return `Err(0)`.
 pub fn find_row(rows: &[u8], width: usize, key_at: usize, key: &[u8]) -> Result<usize, usize> {
-    if width == 0 || !rows.len().is_multiple_of(width)
-        || key_at.checked_add(key.len()).is_none_or(|end| end > width)
+    if width == 0 || rows.len() % width != 0
+        || key_at.checked_add(key.len()).map_or(true, |end| end > width)
     {
         return Err(0);
     }

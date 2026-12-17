@@ -246,7 +246,7 @@ fn verify_oracle(
         match reach_of(got_root.tag) {
             TagReach::Indexes => {
                 for idx_chunk in got_root.bytes.chunks_exact(32) {
-                    let Some(&raw) = idx_chunk.first_chunk::<32>() else { continue };
+                    let Some(&raw) = crate::prefix::<32>(idx_chunk) else { continue };
                     let idx_key = Key(ContentId(raw));
                     let Some(got_idx) = reader.get(&idx_key) else {
                         return Err(broke(IssueBroken::DanglingIndex { step, root: name, index: idx_key.0 }));
@@ -255,7 +255,7 @@ fn verify_oracle(
                         return Err(broke(IssueBroken::BadIndexTag { step, root: name, index: idx_key.0, tag: got_idx.tag }));
                     }
                     for rec_chunk in got_idx.bytes.chunks_exact(32) {
-                        let Some(&rec_raw) = rec_chunk.first_chunk::<32>() else { continue };
+                        let Some(&rec_raw) = crate::prefix::<32>(rec_chunk) else { continue };
                         let rec_key = Key(ContentId(rec_raw));
                         let Some(got_rec) = reader.get(&rec_key) else {
                             return Err(broke(IssueBroken::DanglingRecord { step, root: name, key: rec_key.0 }));
@@ -270,7 +270,7 @@ fn verify_oracle(
             }
             TagReach::RootKeys => {
                 for rec_chunk in got_root.bytes.chunks_exact(32) {
-                    let Some(&rec_raw) = rec_chunk.first_chunk::<32>() else { continue };
+                    let Some(&rec_raw) = crate::prefix::<32>(rec_chunk) else { continue };
                     let rec_key = Key(ContentId(rec_raw));
                     let Some(got_rec) = reader.get(&rec_key) else {
                         return Err(broke(IssueBroken::DanglingRecord { step, root: name, key: rec_key.0 }));

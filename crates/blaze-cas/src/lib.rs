@@ -16,6 +16,37 @@
 // errors-must-be-handled.md: the proof crate; a new discard is an error here.
 #![deny(blaze::discarded_error)]
 
+// Round unsigned sizes up without overflowing the numerator, including in const layouts.
+macro_rules! ceil_ratio {
+    ($size:expr, $unit:expr) => {{
+        let size = $size;
+        let unit = $unit;
+        size / unit + if size % unit == 0 { 0 } else { 1 }
+    }};
+}
+
+macro_rules! round_up {
+    ($size:expr, $unit:expr) => {{
+        let size = $size;
+        let unit = $unit;
+        let remainder = size % unit;
+        if remainder == 0 { size } else { size + (unit - remainder) }
+    }};
+}
+
+fn prefix<const N: usize>(bytes: &[u8]) -> Option<&[u8; N]> {
+    Some(blaze_own::pod::must_from_bytes(bytes.get(..N)?))
+}
+
+fn split_prefix<const N: usize>(bytes: &[u8]) -> Option<(&[u8; N], &[u8])> {
+    Some((prefix(bytes)?, &bytes[N..]))
+}
+
+fn byte_rows<const N: usize>(bytes: &[u8]) -> (&[[u8; N]], &[u8]) {
+    let (rows, tail) = bytes.split_at(bytes.len() - bytes.len() % N);
+    (blaze_own::pod::must_cast_slice(rows), tail)
+}
+
 pub mod elias_fano;
 pub mod iblt;
 pub mod lthash;
@@ -52,7 +83,7 @@ fn splitmix64(mut x: u64) -> u64 {
 /// An odd multiply alone preserves bit-63 flips, which cancel in pairwise sums.
 #[inline]
 fn index_words(key: &[u8; 32], seed: u64) -> [u64; 3] {
-    let lanes = key.as_chunks::<8>().0;
+    let lanes: &[[u8; 8]; 4] = blaze_own::pod::cast_ref(key);
     let lane = |bytes, multiplier, shift: u32| {
         let x = u64::from_le_bytes(bytes);
         let product = (x ^ (x >> 32)).wrapping_mul(multiplier);

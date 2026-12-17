@@ -1042,7 +1042,7 @@ impl<'a> Walk<'_, 'a> {
         let at = self.index.entries.partition_point(|entry| {
             let path = entry.path.as_bytes();
             match path.strip_prefix(d) {
-                Some(rest) => rest.first().is_none_or(|&byte| byte < b'/'),
+                Some(rest) => rest.first().map_or(true, |&byte| byte < b'/'),
                 None => path < d,
             }
         });

@@ -419,7 +419,11 @@ impl<A: Allocator + Copy> Catalog<A> {
         old_root_pba: PageRef,
     ) -> Result<(PageRef, [u8; 32]), DbError> {
         pager.require_active()?;
-        self.save_active(pager, old_root_pba).inspect_err(|err| pager.mark_rollback_only(*err))
+        let result = self.save_active(pager, old_root_pba);
+        if let Err(err) = result {
+            pager.mark_rollback_only(err);
+        }
+        result
     }
 
     fn save_active<D: BlockDriver>(
@@ -581,7 +585,7 @@ fn decode_catalog_stream<A: Allocator + Copy>(
     for _ in 0..t_count {
         let name = read_str(bytes, &mut cursor, alloc)?;
         let root_pba = read_tree_root(bytes, &mut cursor, catalog_txg)?;
-        let next_rowid = read_u64_le(bytes, cursor)?.cast_signed();
+        let next_rowid = read_u64_le(bytes, cursor)? as i64;
         cursor += 8;
         let has_pk = *bytes
             .get(cursor)

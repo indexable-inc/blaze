@@ -274,13 +274,14 @@ fn render_diagnostic<M: Display, P: Display>(
                 clamped_start < line_byte_end && clamped_end > line_byte_start
             };
             if overlaps {
-                let local_start =
-                    line.floor_char_boundary(clamped_start.saturating_sub(line_byte_start));
-                let local_end = line.ceil_char_boundary(
-                    clamped_end
-                        .saturating_sub(line_byte_start)
-                        .max(local_start),
-                );
+                let mut local_start = clamped_start.saturating_sub(line_byte_start).min(line.len());
+                while !line.is_char_boundary(local_start) {
+                    local_start -= 1;
+                }
+                let mut local_end = clamped_end.saturating_sub(line_byte_start).min(line.len());
+                while !line.is_char_boundary(local_end) {
+                    local_end += 1;
+                }
                 let lead = line.get(..local_start).map_or(0, display_width);
                 let width = line.get(local_start..local_end).map_or(1, display_width).max(1);
 

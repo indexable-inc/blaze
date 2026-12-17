@@ -42,13 +42,23 @@
       "files": [
         "crates/blaze-codemod/src/lib.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H282",
+      "severity": "P1",
+      "summary": "Preserve missing-token handling on Stage-0",
+      "mechanism": "Use negated is_some_and checks for delimiter validation and match the optional token kind explicitly for import aliases.",
+      "files": [
+        "crates/blaze-codemod/src/lib.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Clean single-file #![no_std] zero-unsafe sans-IO lexical codemod engine over blaze-lex."
+    "notes": "Clean single-file #![no_std] zero-unsafe sans-IO lexical codemod engine over blaze-lex. H282 static review found no workspace signature mismatches against local origin/main. Replaced the listed Stage-0 calls. No builds or tests ran."
   },
   "conclusions": [
     "Span edit application is single-pass O(L + K log K) with explicit overlap errors (#3881).",

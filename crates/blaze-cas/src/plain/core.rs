@@ -1146,7 +1146,7 @@ pub(crate) fn machine_in<B: Allocator>(needles: &MachineNeedles<B>, bytes: &[u8]
     for (i, needle) in needles.iter().enumerate() {
         let Some(&lead) = needle.first() else { continue };
         let found = bytes.iter().enumerate().filter(|(_, b)| **b == lead).map(|(at, _)| at).find(|&at| bytes[at..].starts_with(needle));
-        if let Some(at) = found.filter(|&at| first.is_none_or(|(was, _)| (at as u64) < was)) {
+        if let Some(at) = found.filter(|&at| first.map_or(true, |(was, _)| (at as u64) < was)) {
             first = Some((at as u64, i as u32));
         }
     }
@@ -4833,7 +4833,7 @@ impl<A: Allocator + Clone> Plain<A> {
 
     fn probe_staged(&self, space: Option<Namespace>, key: &Key) -> Option<(usize, Entry)> {
         self.staged_segments.iter().rev()
-            .filter(|item| space.is_none_or(|ns| item.seg.namespace == ns))
+            .filter(|item| space.map_or(true, |ns| item.seg.namespace == ns))
             .find_map(|item| self.probe(item.map_idx, key))
     }
 
@@ -5161,7 +5161,7 @@ impl<A: Allocator + Clone> Plain<A> {
             None
         };
         if count >= PAR_TWO_VALUES_MIN_KEYS && par.workers() > 1 {
-            let grain = count.div_ceil(par.workers().saturating_mul(2)).max(16);
+            let grain = ceil_ratio!(count, par.workers().saturating_mul(2)).max(16);
             par.for_each_mut_chunks(out.as_mut_slice(), grain, |start, chunk| {
                 for (offset, slot) in chunk.iter_mut().enumerate() {
                     if let Some(key) = keys.get(start.saturating_add(offset)) {
@@ -5514,7 +5514,7 @@ impl<A: Allocator + Clone> Plain<A> {
             0
         };
         if items.len() >= PAR_TWO_VALUES_MIN_KEYS && par.workers() > 1 {
-            let grain = items.len().div_ceil(par.workers().saturating_mul(2)).max(16);
+            let grain = ceil_ratio!(items.len(), par.workers().saturating_mul(2)).max(16);
             par.for_each_mut_chunks(bad.as_mut_slice(), grain, |start, chunk| {
                 for (offset, flag) in chunk.iter_mut().enumerate() {
                     if let Some(&item) = items.get(start.saturating_add(offset)) {
@@ -6425,7 +6425,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     }
                     let Some(map) = self.maps.get(at) else { continue };
                     for chunk in map.payload(&entry).chunks_exact(32) {
-                        if let Some(&raw) = chunk.first_chunk::<32>() {
+                        if let Some(&raw) = crate::prefix::<32>(chunk) {
                             prior_followed.insert(raw, ());
                         }
                     }
@@ -6436,7 +6436,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 let Some(got) = self.get_mapped_in(&[Namespace::LOCAL], root) else { continue };
                 if reach_of(got.tag) == TagReach::Indexes && follow_indexes {
                     for chunk in got.bytes.chunks_exact(32) {
-                        if let Some(&raw) = chunk.first_chunk::<32>() {
+                        if let Some(&raw) = crate::prefix::<32>(chunk) {
                             sets_indexes.insert(raw, ());
                             if !prior_followed.contains_key(&raw) {
                                 r2.push((Namespace::LOCAL, raw));
@@ -6475,14 +6475,14 @@ impl<A: Allocator + Clone> Plain<A> {
                 let payload = map.payload(&entry);
                 if reach_of(entry.tag) == TagReach::Indexes && follow_indexes {
                     for chunk in payload.chunks_exact(32) {
-                        if let Some(&raw) = chunk.first_chunk::<32>() {
+                        if let Some(&raw) = crate::prefix::<32>(chunk) {
                             prior_followed.insert(raw, ());
                             prior_direct.insert(raw, ());
                         }
                     }
                 } else {
                     for chunk in payload.chunks_exact(32) {
-                        if let Some(&raw) = chunk.first_chunk::<32>() {
+                        if let Some(&raw) = crate::prefix::<32>(chunk) {
                             prior_direct.insert(raw, ());
                         }
                     }
@@ -6493,7 +6493,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 let Some(got) = self.get_mapped_in(&[Namespace::LOCAL], root) else { continue };
                 if reach_of(got.tag) == TagReach::Indexes && follow_indexes {
                     for chunk in got.bytes.chunks_exact(32) {
-                        if let Some(&raw) = chunk.first_chunk::<32>() {
+                        if let Some(&raw) = crate::prefix::<32>(chunk) {
                             sets_indexes.insert(raw, ());
                         }
                     }
@@ -6510,7 +6510,7 @@ impl<A: Allocator + Clone> Plain<A> {
                         .and_then(|(at, entry)| self.maps.get(at).map(|map| (map, entry)))
                     {
                         for key_chunk in map.payload(&entry).chunks_exact(32) {
-                            if let Some(&key_raw) = key_chunk.first_chunk::<32>() {
+                            if let Some(&key_raw) = crate::prefix::<32>(key_chunk) {
                                 prior_diff_keys.insert(key_raw, ());
                             }
                         }
@@ -6531,7 +6531,7 @@ impl<A: Allocator + Clone> Plain<A> {
                             continue;
                         }
                         for key_chunk in held.bytes.chunks_exact(32) {
-                            if let Some(&key_raw) = key_chunk.first_chunk::<32>() {
+                            if let Some(&key_raw) = crate::prefix::<32>(key_chunk) {
                                 if !prior_diff_keys.contains_key(&key_raw) && !prior_direct.contains_key(&key_raw) {
                                     r3.extend(self.cfg.reads.iter().map(|&space| (space, key_raw)));
                                 }
@@ -6540,7 +6540,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     }
                 } else {
                     for key_chunk in got.bytes.chunks_exact(32) {
-                        if let Some(&key_raw) = key_chunk.first_chunk::<32>() {
+                        if let Some(&key_raw) = crate::prefix::<32>(key_chunk) {
                             if !prior_direct.contains_key(&key_raw) && !prior_diff_keys.contains_key(&key_raw) {
                                 r3.extend(self.cfg.reads.iter().map(|&space| (space, key_raw)));
                             }
@@ -6667,7 +6667,7 @@ impl<A: Allocator + Clone> Plain<A> {
                         .and_then(|(at, entry)| self.maps.get(at).map(|map| (map, entry)))
                     {
                         for key_chunk in idx_map.payload(&idx_entry).chunks_exact(32) {
-                            if let Some(&key_raw) = key_chunk.first_chunk::<32>() {
+                            if let Some(&key_raw) = crate::prefix::<32>(key_chunk) {
                                 uncovered.remove(&key_raw);
                             }
                         }
@@ -6683,7 +6683,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     let Some(map) = self.maps.get(at) else { continue };
                     let payload = map.payload(&entry);
                     for chunk in payload.chunks_exact(32) {
-                        if let Some(&raw) = chunk.first_chunk::<32>() {
+                        if let Some(&raw) = crate::prefix::<32>(chunk) {
                             uncovered.remove(&raw);
                         }
                     }
@@ -6704,7 +6704,7 @@ impl<A: Allocator + Clone> Plain<A> {
                         continue;
                     }
                     for chunk in payload.chunks_exact(32) {
-                        if let Some(raw) = chunk.first_chunk::<32>().copied()
+                        if let Some(raw) = crate::prefix::<32>(chunk).copied()
                             .filter(|&raw| self.find_in(&[Namespace::LOCAL], &Key(ContentId(raw))).is_none())
                         {
                             if r5.len() >= Self::PRIOR_DIFF_MAX_INDEXES {
@@ -7101,7 +7101,7 @@ impl<A: Allocator + Clone> Plain<A> {
             }
         };
         if count >= PAR_TWO_VALUES_MIN_KEYS && par.workers() > 1 {
-            let grain = count.div_ceil(par.workers().saturating_mul(2)).max(16);
+            let grain = ceil_ratio!(count, par.workers().saturating_mul(2)).max(16);
             par.for_each_mut_chunks(statuses.as_mut_slice(), grain, |start, chunk| {
                 for (offset, status) in chunk.iter_mut().enumerate() {
                     *status = check_one(entry_at(start.saturating_add(offset)));
@@ -7426,8 +7426,8 @@ impl<A: Allocator + Clone> Plain<A> {
                         let rows = &commit.entries[commit.indexed..commit.indexed + fit];
                         if fit >= 512 && par.workers() > 1 {
                             bytes.resize(fit * ENTRY, 0);
-                            let (slots, _) = bytes.as_chunks_mut::<ENTRY>();
-                            par.for_each_mut_chunks(slots, fit.div_ceil(par.workers()), |at, chunk| {
+                            let slots: &mut [[u8; ENTRY]] = blaze_own::pod::must_cast_slice_mut(&mut bytes);
+                            par.for_each_mut_chunks(slots, ceil_ratio!(fit, par.workers()), |at, chunk| {
                                 for (dst, entry) in chunk.iter_mut().zip(&rows[at..]) {
                                     *dst = entry.encode_array();
                                 }
@@ -7506,7 +7506,7 @@ impl<A: Allocator + Clone> Plain<A> {
             spans.into_iter().map(copy_span).for_each(add_piece);
         }
         // The planner has already rejected conflicts and sorted each temperature by key.
-        debug_assert!(entries.is_sorted_by(|a, b| a.key < b.key));
+        debug_assert!(entries.windows(2).all(|pair| pair[0].key < pair[1].key));
         let mut run = effect_bytes!(entries.len().saturating_mul(ENTRY));
         for entry in entries {
             entry.encode_into(&mut run);
@@ -8590,7 +8590,7 @@ impl<A: Allocator + Clone> Plain<A> {
                                 *val = slot_idx | SIZED_BIT;
                                 let len = chunk
                                     .get(40..44)
-                                    .and_then(|b| b.first_chunk::<4>().copied())
+                                    .and_then(|b| crate::prefix::<4>(b).copied())
                                     .map_or(0, u32::from_le_bytes);
                                 let bytes = aligned(u64::from(len)).saturating_add(entry_overhead);
                                 if let Some(slot) = order.get_mut(slot_idx.widen_to::<usize>()) {
@@ -8741,7 +8741,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 queue.push_back((group, group.hits));
             }
             while !small.is_empty() || !main.is_empty() {
-                let small_limit = (small.len() + main.len()).div_ceil(10);
+                let small_limit = ceil_ratio!(small.len() + main.len(), 10);
                 let probation = small.len() > small_limit || main.is_empty();
                 let queue = if probation { &mut small } else { &mut main };
                 let Some((group, hits)) = queue.pop_front() else { break };
@@ -8922,7 +8922,7 @@ impl<A: Allocator + Clone> Plain<A> {
     fn merge_len(&self, seg: &Segment) -> u64 {
         if seg.count == 1 && self.extent_stream(seg) {
             let body = seg.index_at - HEADER.widen_to::<u64>();
-            return seg.file_len() - body + body.div_ceil(STORE_EXTENT_ALIGNMENT) * STORE_EXTENT_ALIGNMENT;
+            return seg.file_len() - body + ceil_ratio!(body, STORE_EXTENT_ALIGNMENT) * STORE_EXTENT_ALIGNMENT;
         }
         seg.file_len()
     }
@@ -9132,7 +9132,7 @@ impl<A: Allocator + Clone> Plain<A> {
     /// A [`Liveness::Reached`] sweep slice may take `seg`: held here, neither published nor lost, and
     /// kept whole by no live lease.
     fn sweepable(&self, seg: &Segment, leased_since: Option<u64>) -> bool {
-        self.mergeable(seg) && leased_since.is_none_or(|since| seg.generation < since)
+        self.mergeable(seg) && leased_since.map_or(true, |since| seg.generation < since)
     }
 
     /// Live leases cover a single suffix of generations. Compute it once per scan.
@@ -9265,7 +9265,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 let count = payload.len() / 32;
                 let mut indexes = blaze_own::Vec::with_capacity_in(count, &self.alloc);
                 for chunk in payload.chunks_exact(32) {
-                    let Some(&raw) = chunk.first_chunk::<32>() else { break };
+                    let Some(&raw) = crate::prefix::<32>(chunk) else { break };
                     let Some((tag, bytes)) = lookup(Key(ContentId(raw))) else { break };
                     if reach_of(tag) != TagReach::IndexKeys || bytes.len() % 32 != 0 {
                         break;
@@ -9319,7 +9319,7 @@ impl<A: Allocator + Clone> Plain<A> {
                         let off = local.saturating_sub(1).saturating_mul(32);
                         idx_bytes
                             .get(off..off.saturating_add(32))
-                            .and_then(|slice| slice.first_chunk::<32>().copied())
+                            .and_then(|slice| crate::prefix::<32>(slice).copied())
                             .unwrap_or([0u8; 32])
                     }
                 },
@@ -9333,7 +9333,7 @@ impl<A: Allocator + Clone> Plain<A> {
             for &(idx_raw, idx_bytes) in index_payloads {
                 builder.insert(&idx_raw);
                 for key_chunk in idx_bytes.chunks_exact(32) {
-                    if let Some(&key_raw) = key_chunk.first_chunk::<32>() {
+                    if let Some(&key_raw) = crate::prefix::<32>(key_chunk) {
                         builder.insert(&key_raw);
                     }
                 }
@@ -9515,12 +9515,12 @@ impl<A: Allocator + Clone> Plain<A> {
             let whole = match self.find_in(&[Namespace::LOCAL], &Key(root.key)) {
                 None => false,
                 Some((at, entry)) => {
-                    let (named, tail) = self.maps[at].payload(&entry).as_chunks::<32>();
+                    let (named, tail) = crate::byte_rows::<32>(self.maps[at].payload(&entry));
                     match reach_of(entry.tag) {
                         TagReach::RootKeys => tail.is_empty() && named.iter().all(held),
                         TagReach::Indexes => tail.is_empty() && named.iter().all(|index| match self.find_in(&[Namespace::LOCAL], &Key(ContentId(*index))) {
                             Some((at, entry)) if reach_of(entry.tag) == TagReach::IndexKeys => {
-                                let (keys, tail) = self.maps[at].payload(&entry).as_chunks::<32>();
+                                let (keys, tail) = crate::byte_rows::<32>(self.maps[at].payload(&entry));
                                 tail.is_empty() && keys.iter().all(held)
                             }
                             Some(_) | None => false,
@@ -9717,7 +9717,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     .and_then(|(at, entry)| self.maps.get(at).map(|map| (map, entry)))
                 {
                     for chunk in map.payload(&entry).chunks_exact(32) {
-                        if let Some(&raw) = chunk.first_chunk::<32>() {
+                        if let Some(&raw) = crate::prefix::<32>(chunk) {
                             prior_direct.insert(raw, ());
                         }
                     }
@@ -9728,7 +9728,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     let Some(got) = self.get_mapped_in(&[Namespace::LOCAL], root) else { continue };
                     if reach_of(got.tag) == TagReach::Indexes {
                         for chunk in got.bytes.chunks_exact(32) {
-                            if let Some(&raw) = chunk.first_chunk::<32>() {
+                            if let Some(&raw) = crate::prefix::<32>(chunk) {
                                 sets_indexes.insert(raw, ());
                             }
                         }
@@ -9745,7 +9745,7 @@ impl<A: Allocator + Clone> Plain<A> {
                         {
                             visited_indexes.insert(*raw, ());
                             for key_chunk in idx_map.payload(&idx_entry).chunks_exact(32) {
-                                if let Some(&key_raw) = key_chunk.first_chunk::<32>() {
+                                if let Some(&key_raw) = crate::prefix::<32>(key_chunk) {
                                     prior_diff_keys.insert(key_raw, ());
                                 }
                             }
@@ -10113,7 +10113,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 let index = self.find_in(&[Namespace::LOCAL], &Key(root.key))
                     .filter(|(_, entry)| reach_of(entry.tag) == TagReach::Indexes);
                 if let Some((at, entry)) = index {
-                    let (chunks, _) = self.maps[at].payload(&entry).as_chunks::<32>();
+                    let (chunks, _) = crate::byte_rows::<32>(self.maps[at].payload(&entry));
                     keys.extend(chunks.iter().map(|&key| (Namespace::LOCAL, key)));
                 }
             }
@@ -10810,7 +10810,7 @@ impl<A: Allocator + Clone> Plain<A> {
         let flip = self.flip_parked.take().expect("a flip's head read");
         let sparse = self.chain.is_some_and(|chain| chain.chain_len < DELTA_CHAIN_MAX)
             && self.dropped.is_empty()
-            && self.folding.as_ref().is_none_or(|s| s.evict.is_none() && s.mode == SliceMode::Lossless)
+            && self.folding.as_ref().map_or(true, |s| s.evict.is_none() && s.mode == SliceMode::Lossless)
             && !matches!(flip.change, Change::Compact { .. });
         let mut manifest = if sparse { Manifest::default() } else { self.manifest.clone() };
         manifest.generation = self.manifest.generation;
@@ -11868,7 +11868,7 @@ impl<A: Allocator + Clone> Plain<A> {
             }
             delta.retain_roots(&mut m, |it| it.live_at(now_ns));
             let count = m.roots.len() + projection.as_ref().map_or(0, |view| view.hidden_roots);
-            let ghosts_most = count.saturating_sub(count.div_ceil(10)).max(1);
+            let ghosts_most = count.saturating_sub(ceil_ratio!(count, 10)).max(1);
             let ghosts_old = m.root_ghosts.len().saturating_sub(ghosts_most);
             drop(m.root_ghosts.drain(..ghosts_old));
             m.leases.retain(is_lease_live);
@@ -12678,7 +12678,7 @@ impl<A: Allocator + Clone> Plain<A> {
                         return self.commit_refused(CommitScope::All, StoreError::NotAnIndex { root: ck.0, key: ck.0, tag }, roots, segs, effects);
                     }
                     for chunk in got.bytes.chunks_exact(32) {
-                        if let Some(&raw) = chunk.first_chunk::<32>() {
+                        if let Some(&raw) = crate::prefix::<32>(chunk) {
                             merged.push(Key(ContentId(raw)));
                         }
                     }
@@ -14627,7 +14627,7 @@ fn sorted_keys<A: Allocator>(keys: &[Key], alloc: A) -> Vec<u8, A> {
     if strictly_sorted {
         return bytes;
     }
-    let (chunks, _) = bytes.as_chunks_mut::<32>();
+    let chunks: &mut [[u8; 32]] = blaze_own::pod::must_cast_slice_mut(&mut bytes);
     chunks.sort_unstable();
     let mut kept = 0usize;
     for i in 0..chunks.len() {

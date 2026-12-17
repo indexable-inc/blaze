@@ -69,13 +69,51 @@
         "crates/blaze-cas/src/plain/tests.rs",
         "crates/blaze-cas/src/rans.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H282",
+      "severity": "P1",
+      "summary": "Replace unsupported Stage-0 APIs in CAS storage and indexing",
+      "mechanism": "Use checked slice prefixes and typed byte rows for fixed-width reads and writes, quotient and remainder for rounding, integer Newton steps for floor square roots, pointer casts for addresses, map_or for optional bounds, adjacent pairs for strict ordering and fetch_update for atomic counters. Only accept refused reads as expected recovery panics in the alignment oracle.",
+      "files": [
+        "crates/blaze-cas/src/elias_fano.rs",
+        "crates/blaze-cas/src/frontier_tests.rs",
+        "crates/blaze-cas/src/iblt.rs",
+        "crates/blaze-cas/src/lib.rs",
+        "crates/blaze-cas/src/plain/aligned_tests.rs",
+        "crates/blaze-cas/src/plain/arena.rs",
+        "crates/blaze-cas/src/plain/arena_tests.rs",
+        "crates/blaze-cas/src/plain/bottom.rs",
+        "crates/blaze-cas/src/plain/concurrent_compact_tests.rs",
+        "crates/blaze-cas/src/plain/core.rs",
+        "crates/blaze-cas/src/plain/driven.rs",
+        "crates/blaze-cas/src/plain/driven/extent_write.rs",
+        "crates/blaze-cas/src/plain/enospc_gc_tests.rs",
+        "crates/blaze-cas/src/plain/extent.rs",
+        "crates/blaze-cas/src/plain/extent_frames.rs",
+        "crates/blaze-cas/src/plain/extent_tests.rs",
+        "crates/blaze-cas/src/plain/format.rs",
+        "crates/blaze-cas/src/plain/handle.rs",
+        "crates/blaze-cas/src/plain/lent.rs",
+        "crates/blaze-cas/src/plain/par.rs",
+        "crates/blaze-cas/src/plain/sidecar.rs",
+        "crates/blaze-cas/src/plain/sidecar_tests.rs",
+        "crates/blaze-cas/src/plain/snapshot.rs",
+        "crates/blaze-cas/src/plain/tests.rs",
+        "crates/blaze-cas/src/plain/verified.rs",
+        "crates/blaze-cas/src/ptrhash.rs",
+        "crates/blaze-cas/src/rans.rs",
+        "crates/blaze-cas/src/re_pgm.rs",
+        "crates/blaze-cas/src/ribbon.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Wave-2 P0/P1 audit (#3895) and cross-crate format tuple invariant audit (#3906) complete."
+    "notes": "Wave-2 P0/P1 audit (#3895) and cross-crate format tuple invariant audit (#3906) complete. H282 covers source-only Stage-0 compatibility changes. Source review found no workspace API mismatch."
   },
   "conclusions": [
     "Plain store At::Held UAF (#3859) and Wave-1 snapshot/format/BLPSDIR2/probe fixes (#3878) are closed.",

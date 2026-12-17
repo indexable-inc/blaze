@@ -77,16 +77,16 @@ impl Layout {
     }
 
     fn low_bytes(self) -> usize {
-        self.low_bits.div_ceil(8)
+        ceil_ratio!(self.low_bits, 8)
     }
 
     fn bytes(self) -> usize {
-        self.low_bytes() + self.high_bits.div_ceil(8)
+        self.low_bytes() + ceil_ratio!(self.high_bits, 8)
     }
 }
 
 fn uniform_stride(span: u64, n: usize) -> Option<u64> {
-    if span == 0 || n < 3 || !span.is_multiple_of((n - 1) as u64) {
+    if span == 0 || n < 3 || span % (n - 1) as u64 != 0 {
         return None;
     }
     Some(span / (n - 1) as u64)
@@ -103,7 +103,7 @@ fn block_layout<T: Copy + Into<u64>>(block: &[T]) -> (u64, u64, Layout) {
 }
 
 fn directory_end(n: usize) -> Result<usize, Error> {
-    n.div_ceil(BLOCK).checked_mul(DIRECTORY)
+    ceil_ratio!(n, BLOCK).checked_mul(DIRECTORY)
         .and_then(|size| size.checked_add(HEADER)).ok_or(Error::TooLarge)
 }
 
@@ -125,7 +125,7 @@ fn low_at(bytes: &[u8], width: usize, index: usize) -> u64 {
     }
     let bit = width * index;
     let start = bit / 8;
-    let size = (bit % 8 + width).div_ceil(8);
+    let size = ceil_ratio!(bit % 8 + width, 8);
     // A field crossing a word boundary needs at most nine bytes. A u128
     // also keeps the width=63 case free of shifts by the word size.
     let mut word = [0; 16];
@@ -135,7 +135,7 @@ fn low_at(bytes: &[u8], width: usize, index: usize) -> u64 {
 
 fn write_low(bytes: &mut [u8], width: usize, index: usize, value: u64) {
     let bit = width * index;
-    let size = (bit % 8 + width).div_ceil(8);
+    let size = ceil_ratio!(bit % 8 + width, 8);
     if width == 0 {
         return;
     }
@@ -311,7 +311,7 @@ impl<'a> EliasFanoView<'a> {
         }
         let mut cursor = 0usize;
         let mut previous = 0;
-        for b in 0..len.div_ceil(BLOCK) {
+        for b in 0..ceil_ratio!(len, BLOCK) {
             let entry = HEADER + b * DIRECTORY;
             let base = read_u64(&bytes[entry..entry + 8]);
             let last = read_u64(&bytes[entry + 8..entry + 16]);
@@ -366,7 +366,7 @@ impl<'a> EliasFanoView<'a> {
         let base = read_u64(&self.bytes[entry..entry + 8]);
         let span = self.maximum(b) - base;
         let count = (self.len - b * BLOCK).min(BLOCK);
-        let payload = HEADER + self.len.div_ceil(BLOCK) * DIRECTORY;
+        let payload = HEADER + ceil_ratio!(self.len, BLOCK) * DIRECTORY;
         let offset = read_u64(&self.bytes[entry + 16..entry + DIRECTORY]);
         let layout = Layout::new(span, count, offset & UNIFORM != 0);
         let start = payload + (offset & !UNIFORM) as usize;
@@ -386,7 +386,7 @@ impl<'a> EliasFanoView<'a> {
     /// O(log blocks) search of block maxima, followed by at most eight rank probes
     /// in one fixed-size block and a final select.
     pub fn next_geq(self, target: u64) -> Option<(usize, u64)> {
-        let blocks = self.len.div_ceil(BLOCK);
+        let blocks = ceil_ratio!(self.len, BLOCK);
         let mut left = 0;
         let mut right = blocks;
         while left < right {
@@ -453,7 +453,7 @@ mod tests {
             elias_fano_oracle(&values[..n], EliasFanoView::new(encoded.as_bytes()).unwrap());
             values.fill(u64::MAX);
             let constant = EliasFano::encode(&values[..n], &alloc).unwrap();
-            assert_eq!(constant.as_bytes().len(), HEADER + n.div_ceil(BLOCK) * DIRECTORY);
+            assert_eq!(constant.as_bytes().len(), HEADER + ceil_ratio!(n, BLOCK) * DIRECTORY);
             elias_fano_oracle(&values[..n], EliasFanoView::new(constant.as_bytes()).unwrap());
         }
         // Equal values cross block boundaries; lower_bound must choose the first.

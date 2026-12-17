@@ -367,7 +367,7 @@ impl Verified {
         // Reject rotted offsets that overlap the header, violate alignment, overflow, or run past
         // the index BEFORE slicing payload bytes (prevents OOB panic or hashing header bytes).
         let valid_span = entry.at >= HEADER as u64
-            && entry.at.is_multiple_of(ALIGN)
+            && entry.at % ALIGN == 0
             && entry.at.checked_add(u64::from(entry.len)).is_some_and(|end| end <= self.seg.index_at);
         if !valid_span {
             out.push(Corrupt {

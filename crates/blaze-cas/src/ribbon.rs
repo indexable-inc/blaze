@@ -39,11 +39,11 @@ fn band(key: &[u8; 32], starts: usize) -> (usize, u128) {
 // The wider band reduces the chance that a nonmember's equation is in the
 // span of the member equations, which would make it pass every plane.
 fn blocks(starts: usize) -> usize {
-    if starts == 0 { 0 } else { starts.div_ceil(64) + 2 - usize::from(starts % 64 == 1) }
+    if starts == 0 { 0 } else { ceil_ratio!(starts, 64) + 2 - usize::from(starts % 64 == 1) }
 }
 
 fn band_starts(n: usize) -> Option<usize> {
-    n.checked_add(n.div_ceil(50))
+    n.checked_add(ceil_ratio!(n, 50))
 }
 
 fn layout(count: usize, width: Width) -> Option<(u32, usize, usize)> {
@@ -182,7 +182,7 @@ fn parity(planes: &[u8], width: usize, slot: usize, row: u128, bit: usize) -> Op
     let mut rest = row >> (64 - shift);
     let mut matched = 0;
     loop {
-        let word = u64::from_le_bytes(*planes.get(at..)?.first_chunk::<8>()?);
+        let word = u64::from_le_bytes(*crate::prefix::<8>(planes.get(at..)?)?);
         matched ^= word & mask;
         if rest == 0 {
             break;
@@ -196,7 +196,7 @@ fn parity(planes: &[u8], width: usize, slot: usize, row: u128, bit: usize) -> Op
 
 impl<'a> RibbonFilterRef<'a> {
     pub fn from_bytes(bytes: &'a [u8]) -> Option<Self> {
-        let starts = u32::from_le_bytes(*bytes.first_chunk::<4>()?) as usize;
+        let starts = u32::from_le_bytes(*crate::prefix::<4>(bytes)?) as usize;
         let width = usize::from(bytes.get(4)?.checked_sub(BAND_TAG)?);
         let planes = &bytes[HEADER..];
         if !matches!(width, 8 | 10) || planes.len() != blocks(starts).checked_mul(width * 8)? {

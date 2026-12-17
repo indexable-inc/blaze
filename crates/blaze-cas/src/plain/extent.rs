@@ -147,7 +147,7 @@ fn prefix_key(prefix: &[u8; PREFIX]) -> Key {
 /// trailing zeroes in the record length and CRC so canonical packing keeps them.
 pub(super) fn record_len(payload_len: u64, multi: bool) -> Option<u32> {
     let len = EXTENT_ENVELOPE_HEAD_LEN.widen_to::<u64>().checked_add(payload_len)?;
-    let len = if multi { len.div_ceil(STORE_EXTENT_ALIGNMENT).checked_mul(STORE_EXTENT_ALIGNMENT)? } else { len };
+    let len = if multi { ceil_ratio!(len, STORE_EXTENT_ALIGNMENT).checked_mul(STORE_EXTENT_ALIGNMENT)? } else { len };
     let Ok(len) = u32::try_from(len) else { return None };
     Some(len)
 }
@@ -211,7 +211,7 @@ pub(super) fn checked_record(seg: &Segment, entry: Entry, record: &[u8]) -> Opti
     if entry.tag != EXTENT_TAG || entry.len.widen_to::<usize>() != record.len()
         || entry.at < start || end > seg.index_at || seg.index_at > SEGMENT_MOST || seg.count == 0
         || (seg.count == 1 && (entry.at != start || format::aligned(end) != seg.index_at))
-        || (seg.count > 1 && !(seg.index_at - start).is_multiple_of(STORE_EXTENT_ALIGNMENT))
+        || (seg.count > 1 && (seg.index_at - start) % STORE_EXTENT_ALIGNMENT != 0)
     {
         return None;
     }

@@ -41,7 +41,8 @@ pub(crate) fn bits(x: u32) -> u32 {
 
 /// The bytes `count` values of `width` bits pack into.
 pub(crate) fn packed_bytes(count: usize, width: u32) -> usize {
-    (count * usize::try_from(width).expect("bit width fits in usize")).div_ceil(8)
+    let bits = count * usize::try_from(width).expect("bit width fits in usize");
+    bits / 8 + usize::from(bits % 8 != 0)
 }
 
 /// Appends `values`, each minus `base`, `width` bits apiece, low bits first: exactly
@@ -107,7 +108,8 @@ pub(crate) fn hash(parts: &[&[u8]]) -> u64 {
 
 /// The words of a filter over `n` keys: ten bits a key, a power of two, at least one.
 pub(crate) fn filter_words(n: usize) -> usize {
-    let words = (n / 32) * 5 + ((n % 32) * 5).div_ceil(32);
+    let tail = (n % 32) * 5;
+    let words = (n / 32) * 5 + tail / 32 + usize::from(tail % 32 != 0);
     words.max(1).next_power_of_two()
 }
 

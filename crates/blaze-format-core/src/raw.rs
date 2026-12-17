@@ -32,13 +32,13 @@ unsafe impl<T, O: Offset> AnyBits for Slice<T, O> {}
 // SAFETY: `#[repr(transparent)]` over a `Slice<u8, O>`, which any bits are.
 unsafe impl<O: Offset> AnyBits for Text<O> {}
 
-fn offset_in(bytes: &[u8], buffer: &[u8]) -> u64 {
-    bytes.as_ptr().addr().wrapping_sub(buffer.as_ptr().addr()) as u64
+pub(crate) fn offset_in(bytes: &[u8], buffer: &[u8]) -> u64 {
+    (bytes.as_ptr() as usize).wrapping_sub(buffer.as_ptr() as usize) as u64
 }
 
 fn fits<T>(bytes: &[u8], len: usize, buffer: &[u8]) -> Result<(), FormatError> {
     let size = size_of::<T>().checked_mul(len);
-    match size == Some(bytes.len()) && bytes.as_ptr().cast::<T>().is_aligned() {
+    match size == Some(bytes.len()) && bytes.as_ptr() as usize % core::mem::align_of::<T>() == 0 {
         true => Ok(()),
         false => Err(FormatError::Invalid {
             at: offset_in(bytes, buffer),
@@ -147,13 +147,13 @@ fn try_block_storage<A: core::alloc::Allocator>(
     len: usize,
     blocks: &mut blaze_own::Vec<crate::writer::Block, A>,
 ) -> Result<usize, blaze_own::AllocFailure> {
-    let count = len.div_ceil(crate::ALIGN);
+    let count = len / crate::ALIGN + if len % crate::ALIGN == 0 { 0 } else { 1 };
     blocks.clear();
     blocks.try_reserve_exact(count)?;
     Ok(count)
 }
 
-/// Copies `bytes` into `count = bytes.len().div_ceil(ALIGN)` aligned blocks with a single bulk
+/// Copies `bytes` into the fewest aligned blocks with a single bulk
 /// copy and zeros only the trailing `< ALIGN` padding bytes of the final block (avoiding a
 /// redundant full-buffer zero-fill and per-block loop).
 pub(crate) fn try_copy_into_blocks<A: core::alloc::Allocator>(
@@ -301,7 +301,7 @@ mod tests {
         for len in [0, 1, 15, 16, 17, 255] {
             let aligned = crate::AlignedIn::try_copy_from(&bytes[..len], alloc).unwrap();
             assert_eq!(&*aligned, &bytes[..len]);
-            assert!(aligned.as_ptr().addr().is_multiple_of(crate::ALIGN) || len == 0);
+            assert!(aligned.as_ptr() as usize % crate::ALIGN == 0 || len == 0);
         }
     }
 }

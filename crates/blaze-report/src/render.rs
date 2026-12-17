@@ -453,7 +453,7 @@ fn styled(out: &mut String, caps: Caps, style: &str, write: impl FnOnce(&mut Str
 }
 
 fn spaces(out: &mut String, count: usize) {
-    out.extend(core::iter::repeat_n(' ', count));
+    out.extend(core::iter::repeat(' ').take(count));
 }
 
 /// A text cut at its spaces for wrapping: each atom a word or a styled span, the spaces

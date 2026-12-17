@@ -67,7 +67,7 @@ impl Par for Serial {
             return Vec::new_in(alloc);
         }
         let step = grain.max(1);
-        let chunks = count.div_ceil(step);
+        let chunks = ceil_ratio!(count, step);
         let mut out = Vec::with_capacity_in(chunks, alloc);
         let mut lo = 0usize;
         while lo < count {
@@ -172,7 +172,7 @@ impl Par for ShuffledPar<'_> {
             return Vec::new_in(alloc);
         }
         let step = grain.max(1);
-        let chunks = count.div_ceil(step);
+        let chunks = ceil_ratio!(count, step);
         let mut order: Vec<usize, A> = Vec::with_capacity_in(chunks, alloc);
         for idx in 0..chunks {
             order.push(idx);
@@ -209,7 +209,7 @@ impl Par for ShuffledPar<'_> {
             return;
         }
         let step = grain.max(1);
-        let chunks = items.len().div_ceil(step);
+        let chunks = ceil_ratio!(items.len(), step);
         let mut list: Vec<(usize, &mut [T]), blaze_mem::Kept> = Vec::with_capacity_in(chunks, SHUFFLE_TEST_ALLOC);
         for (idx, chunk) in items.chunks_mut(step).enumerate() {
             list.push((idx.saturating_mul(step), chunk));

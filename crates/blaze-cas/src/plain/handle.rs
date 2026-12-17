@@ -275,7 +275,7 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
                     // box. The pin acquired the published entry, which stays allocated for
                     // &self. Its Mapping retains the immutable bytes and live is atomic.
                     let mapped: &Mapped = unsafe { &*(mapped as *const Mapped) };
-                    let row = run.get(i.checked_mul(ENTRY)?..)?.first_chunk::<ENTRY>()?;
+                    let row = crate::prefix::<ENTRY>(run.get(i.checked_mul(ENTRY)?..)?)?;
                     return Some((mapped, Entry::read(row)));
                 }
             }
@@ -287,7 +287,7 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
     /// through [`Store::put`] gets one on its first put; a pool that names its workers (a
     /// simulation's) asks for them here.
     pub fn lane(&self) -> Result<LaneId, StoreError> {
-        let id = self.next_lane.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+        let id = self.next_lane.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
             (id < LANES_MOST).then(|| id + 1)
         }).map_err(|_| StoreError::Other { what: "more threads put into one plain store than its lane cap, LANES_MOST" })?;
         let mut open = Vec::with_capacity_in(self.writes.len(), Global);

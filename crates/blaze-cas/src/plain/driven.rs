@@ -217,7 +217,7 @@ impl Source for LocalDir {
                 let index_at = described.index_at;
                 let hit = format::find_ranged(segment, described.count, &key.key, |at, out| read_file(index_at + at, out))?;
                 if let Some((_, entry)) = hit {
-                    if entry.at < HEADER.widen_to::<u64>() || entry.at.checked_add(u64::from(entry.len)).is_none_or(|end| end > index_at) {
+                    if entry.at < HEADER.widen_to::<u64>() || entry.at.checked_add(u64::from(entry.len)).map_or(true, |end| end > index_at) {
                         return Err(StoreError::Layout { segment, what: "a local source's record is outside the payload area", at: entry.at });
                     }
                     if entry.tag != key.tag {
@@ -508,7 +508,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         // Several opens can share the process's PID and nonce. Reserve once
         // per driver before submitting the initial read and map requests.
         static NEXT_OWNER: blaze_own::CachePadded<AtomicU32> = blaze_own::CachePadded::new(AtomicU32::new(0));
-        let previous = NEXT_OWNER.try_update(Relaxed, Relaxed, |n| n.checked_add(1))
+        let previous = NEXT_OWNER.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1))
             .map_err(|_| StoreError::Other { what: "private segment owner space exhausted" })?;
         self.core.set_stage_owner(previous + 1);
         let it = &mut self;

@@ -732,7 +732,7 @@ impl<A: Allocator> Snapshot<A> {
             None => {
                 let mut newest = None;
                 for row in self.listed.iter().filter(|row| row.seg.namespace == Namespace::LOCAL && row.seg.count != 0) {
-                    if newest.as_ref().is_none_or(|(at, _)| row.manifest_row > *at) {
+                    if newest.as_ref().map_or(true, |(at, _)| row.manifest_row > *at) {
                         if let Some(record) = row.probe(name, self.sidecar_mapped.as_ref(), self.plant)? {
                             newest = Some((row.manifest_row, record));
                         }

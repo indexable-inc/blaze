@@ -575,12 +575,12 @@ fn expr_uses_only_tables<A: Allocator>(
             expr_uses_only_tables(operand, allowed) && expr_uses_only_tables(pattern, allowed)
         }
         ExprKind::Case { operand, arms, otherwise } => {
-            operand.as_deref().is_none_or(|e| expr_uses_only_tables(e, allowed))
+            operand.as_deref().map_or(true, |e| expr_uses_only_tables(e, allowed))
                 && arms.iter().all(|a| {
                     expr_uses_only_tables(&a.when, allowed)
                         && expr_uses_only_tables(&a.then, allowed)
                 })
-                && otherwise.as_deref().is_none_or(|e| expr_uses_only_tables(e, allowed))
+                && otherwise.as_deref().map_or(true, |e| expr_uses_only_tables(e, allowed))
         }
         ExprKind::Call { args, .. } => match args {
             CallArgs::Star => false,

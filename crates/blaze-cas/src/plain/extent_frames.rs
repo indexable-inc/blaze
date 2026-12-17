@@ -96,7 +96,7 @@ fn location(row: &[u8; ROW]) -> Option<ExtentLoc> {
     let segment_digest = ContentId(row[..32].try_into().expect("digest"));
     let payload_at = u64::from(u32::from_le_bytes(row[32..36].try_into().expect("offset")));
     let payload_len = u64::from(u32::from_le_bytes(row[36..40].try_into().expect("length")));
-    if payload_at < STORE_EXTENT_ALIGNMENT || !payload_at.is_multiple_of(STORE_EXTENT_ALIGNMENT)
+    if payload_at < STORE_EXTENT_ALIGNMENT || payload_at % STORE_EXTENT_ALIGNMENT != 0
         || payload_at + payload_len > SEGMENT_MOST - (ENTRY + FOOTER).widen_to::<u64>()
     {
         return None;
@@ -130,11 +130,11 @@ struct Frame<'a> {
 
 impl<'a> Frame<'a> {
     fn take(input: &mut &'a [u8]) -> Option<Self> {
-        let (prefix, rest) = input.split_first_chunk::<PREFIX>()?;
+        let (prefix, rest) = crate::split_prefix::<PREFIX>(input)?;
         let Ok(edge) = ExtentEntry::decode(&prefix[EDGE..]) else { return None };
         let Ok(len) = usize::try_from(edge.extent.len) else { return None };
         let (body, next) = (rest.get(..len)?, rest.get(len..)?);
-        let (rows, extra) = body.as_chunks::<ROW>();
+        let (rows, extra) = crate::byte_rows::<ROW>(body);
         if !extra.is_empty() {
             return None;
         }
@@ -151,7 +151,7 @@ impl<'a> Frame<'a> {
         }
         let edge = view.entry(0)?;
         if edge.startup || edge.extent.kind != ExtentKind::Metadata || edge.extent.alignment != 1
-            || !edge.extent.matches_bytes(self.rows.as_flattened())
+            || !edge.extent.matches_bytes(blaze_own::pod::as_bytes_slice(self.rows))
         {
             return None;
         }
