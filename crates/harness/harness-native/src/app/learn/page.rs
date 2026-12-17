@@ -9,15 +9,15 @@ use crate::proto::{H, Value};
 
 /// The page to load: `$HARNESS_WEB_URL` as `config` read it (the dev server, while designing), else the build in
 /// crates/harness/web/dist.
-fn page_url(config: &crate::config::Config) -> String {
+fn page_url(config: &crate::config::Config) -> Result<String, String> {
     if let Some(url) = config.get(crate::config::Var::WebUrl) {
-        return url.to_owned();
+        return Ok(url.to_owned());
     }
     // Resolved: Chromium resolves `..` in the url it loads, and a UI view stays on the url it was opened at.
     let built = concat!(env!("CARGO_MANIFEST_DIR"), "/../web/dist/index.html");
     match std::fs::canonicalize(built) {
-        Ok(p) => super::super::browser::file_url(&p.to_string_lossy()),
-        Err(e) => panic!("the app's page {built} is not built ({e}): cd crates/harness/web && bun install && bun run build"),
+        Ok(p) => Ok(super::super::browser::file_url(&p.to_string_lossy())),
+        Err(e) => Err(format!("cannot resolve the app's page {built} ({e}): cd crates/harness/web && bun install && bun run build")),
     }
 }
 
@@ -26,11 +26,20 @@ fn screen(l: &Learn) -> Value {
     let day = today();
     let p = &l.saved.progress;
     let a = l.a;
+    let home = || {
+        let rows: Vec<Value> = l
+            .saved
+            .courses
+            .iter()
+            .take(3)
+            .map(|c| value!(in a; {"id": c.id.as_str(), "title": c.title.as_str(), "due": p.due(c, day).len(), "mastery": p.mastery(c)}))
+            .collect();
+        value!(in a; {"kind": "start", "note": l.note, "continue": rows})
+    };
     let screen = match (&l.screen, &l.run) {
         (Screen::Making { kicker, title, sub }, _) => value!(in a; {"kind": "making", "kicker": kicker, "title": title, "sub": sub}),
         (Screen::Step, Some(run)) => step(l, run),
-        (Screen::Course { course }, _) if l.course(course).is_some() => {
-            let c = l.course(course).expect("checked above");
+        (Screen::Course { course }, _) => l.course(course).map_or_else(home, |c| {
             let next = p.next_lesson(c).map(|x| x.id.as_str());
             let lessons: Vec<Value> = c
                 .lessons
@@ -48,21 +57,12 @@ fn screen(l: &Learn) -> Value {
                 .collect();
             value!(in a; {"kind": "course", "id": c.id.as_str(), "title": c.title.as_str(), "goal": c.goal.as_str(), "mastery": p.mastery(c),
                    "due": p.due(c, day).len(), "lessons": lessons})
-        }
+        }),
         (Screen::Done { kicker, title, score, next: _, course }, _) => {
             let next = l.course(course).and_then(|c| p.next_lesson(c)).map_or(String::new(), |x| x.title.as_str().to_owned());
             value!(in a; {"kind": "done", "kicker": kicker, "title": title, "score": score, "next": next})
         }
-        _ => {
-            let rows: Vec<Value> = l
-                .saved
-                .courses
-                .iter()
-                .take(3)
-                .map(|c| value!(in a; {"id": c.id.as_str(), "title": c.title.as_str(), "due": p.due(c, day).len(), "mastery": p.mastery(c)}))
-                .collect();
-            value!(in a; {"kind": "start", "note": l.note, "continue": rows})
-        }
+        (Screen::Home, _) | (Screen::Step, None) => home(),
     };
     value!(in a; {"t": "state", "screen": screen})
 }
@@ -146,7 +146,18 @@ impl App {
     /// Each frame Learn is in front: the page's view opened, given the keys while the pane has them, sent the screen
     /// when it changed, and what it said done.
     pub(in crate::app) fn learn_page(&mut self, pane_focused: bool) {
-        let url = page_url(self.config());
+        let url = match page_url(self.config()) {
+            Ok(url) => url,
+            Err(why) => {
+                let mut l = self.learn.borrow_mut();
+                l.page_view.set(0);
+                if l.page_sent != why {
+                    eprintln!("harness-native: learn: {why}");
+                    l.page_sent = why;
+                }
+                return;
+            }
+        };
         let Some(view) = self.ui_view("learn", &url) else {
             // Refused or closed by the host: said once, in the log and on the pane's plate (browser.rs).
             let why = self.ui_failed("learn").map(str::to_owned);
@@ -203,6 +214,12 @@ impl App {
             Up::Order { order } => {
                 // The new order as moves: each place in turn takes the item the page put there.
                 let now = self.learn.borrow().run.as_ref().and_then(|r| r.view().map(|v| v.order.to_vec())).unwrap_or_default();
+                // Reject malformed orders before applying even the first move.
+                let mut seen = vec![false; now.len()];
+                if order.len() != now.len() || order.iter().any(|&i| i >= seen.len() || core::mem::replace(&mut seen[i], true)) {
+                    eprintln!("harness-native: learn: the page's order {order:?} is not a permutation of {now:?}");
+                    return;
+                }
                 let mut now = now;
                 for (to, want) in order.iter().enumerate() {
                     let Some(from) = now.iter().position(|x| x == want) else {
@@ -227,7 +244,7 @@ impl App {
                 let course = match (&l.screen, &l.run) {
                     (Screen::Step, Some(run)) => Some(run.course_id().to_owned()),
                     (Screen::Done { course, .. }, _) => Some(course.clone()),
-                    _ => None,
+                    (Screen::Home | Screen::Course { .. } | Screen::Making { .. }, _) | (Screen::Step, None) => None,
                 };
                 me.learn_leave(&mut l);
                 if let Some(course) = course.filter(|c| l.course(c).is_some()) {

@@ -12,9 +12,6 @@
 //! (`harness_native_api::module!`'s `install(world)` takes none, so a system closure has no frame to make it in).
 use std::collections::HashMap;
 
-use blaze_own::FixedString;
-use blaze_text::Writes;
-
 use harness_native_api::{Clock, moving, reduced, settle};
 use harness_native_flecs::prelude::*;
 use harness_native_ui_layout_api::{
@@ -29,12 +26,8 @@ use harness_native_ui_motion_api::{
 use harness_native_ui_node_api::{Hidden, Laid};
 use harness_native_ui_spring_api::{Spring, Tune};
 
-/// The token prefab `ui.spring.<name>`'s `Motion`. The path is written on the stack: `name` is one of this file's own
-/// spring names (`transition`, `matched`, `layout`, ...), so one past the buffer is a bug here, and panics naming it.
-fn token(w: WorldRef<'_>, name: &str) -> Option<Motion> {
-    let mut path = FixedString::<64>::new();
-    path.str("ui::spring::").str(name);
-    let path = path.text().unwrap_or_else(|_| panic!("harness-native-ui-motion: spring name {name:?} is past the 64-byte token path"));
+/// The spring token prefab's `Motion`. Callers supply the full static path.
+fn token(w: WorldRef<'_>, path: &str) -> Option<Motion> {
     w.try_lookup(path).and_then(|t| t.try_cloned::<&Motion>())
 }
 
@@ -236,7 +229,7 @@ pub fn install(world: WorldRef<'_>) {
             e.set(reveal);
         }
         let Some(sh) = e.try_cloned::<&Shown>() else {
-            match (e.try_cloned::<&Motion>(), token(w, "transition")) {
+            match (e.try_cloned::<&Motion>(), token(w, "ui::spring::transition")) {
                 (None, None) => {
                     if leaving {
                         e.destruct();
@@ -322,7 +315,7 @@ pub fn install(world: WorldRef<'_>) {
             };
             (st.gx, st.gy, st.gw, st.gh) = (to.x, to.y, to.w, to.h);
             let land = rescaled(&mut st, room, now) || still_motion;
-            still |= chase(&mut st, to, tune_of(w, o, "matched"), jump, land, dt);
+            still |= chase(&mut st, to, tune_of(w, o, "ui::spring::matched"), jump, land, dt);
             st.owner = owner;
             holder.set(st);
             let d = Drawn { x: st.x.x - sx, y: st.y.x - sy, w: st.w.x.max(0.0), h: st.h.x.max(0.0) };
@@ -338,7 +331,7 @@ pub fn install(world: WorldRef<'_>) {
     // Implicit animation: an Animate node's Size, Padding and Fill ease to whatever was last written to them.
     world.system_named::<&Animate>("Animate").each_iter(|it, row, _| {
         let (e, w, dt) = (it.entity(row), it.world(), it.delta_time());
-        let tune = tune_of(w, e, "layout");
+        let tune = tune_of(w, e, "ui::spring::layout");
         let mut still = false;
         if let Some(cur) = e.try_cloned::<&Size>() {
             let tw = e.try_cloned::<&SizeTween>().map(|t| (t.from, t.to, t.shown, t.t));
@@ -390,7 +383,7 @@ pub fn install(world: WorldRef<'_>) {
             moving(&w);
             return;
         }
-        let tune = if p.omega > 0.0 { Some(Tune { omega: p.omega, zeta: if p.zeta > 0.0 { p.zeta } else { 1.0 } }) } else { tune_of(w, e, "pose") };
+        let tune = if p.omega > 0.0 { Some(Tune { omega: p.omega, zeta: if p.zeta > 0.0 { p.zeta } else { 1.0 } }) } else { tune_of(w, e, "ui::spring::pose") };
         let Some(tune) = tune else {
             e.set(Posing::at(*p, s.hold));
             return;
@@ -462,8 +455,8 @@ pub fn install(world: WorldRef<'_>) {
         let show = any && (holding || grip.near != 0 || grip.drag != 0 || grip.page != 0);
         let target = f32::from(u8::from(show));
         let spring = |name: &str, fallback: Tune| token(w, name).map_or(fallback, |m| Tune { omega: m.omega, zeta: m.zeta });
-        let shown_tune = spring(if target > st.shown.x { "scroller_show" } else { "scroller_hide" }, Tune { omega: 30.0, zeta: 1.0 });
-        let wide_tune = spring("scroller_wide", Tune { omega: 30.0, zeta: 1.0 });
+        let shown_tune = spring(if target > st.shown.x { "ui::spring::scroller_show" } else { "ui::spring::scroller_hide" }, Tune { omega: 30.0, zeta: 1.0 });
+        let wide_tune = spring("ui::spring::scroller_wide", Tune { omega: 30.0, zeta: 1.0 });
         let mut going = settle(&mut st.shown, target, shown_tune, dt);
         if !going {
             st.shown = Spring::at(target);

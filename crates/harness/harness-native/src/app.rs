@@ -98,6 +98,15 @@ struct Spawned {
     effort: Option<String>,
 }
 
+// The slot holds only whole values. A poisoned lock still contains either a complete selection or none.
+fn spawn_slot(slot: &Mutex<Option<Spawned>>) -> std::sync::MutexGuard<'_, Option<Spawned>> {
+    slot.lock().unwrap_or_else(|err| {
+        eprintln!("harness-native: recovering pending session selection: {err}");
+        slot.clear_poison();
+        err.into_inner()
+    })
+}
+
 /// The agent kinds cmd+N may start (Claude and Codex in the chat pane, Cursor in its terminal).
 const CHAT_KINDS: [&str; 3] = ["claude", "codex", "cursor"];
 
@@ -387,7 +396,7 @@ fn clip_text(s: &str, n: usize) -> String {
 fn tilde(home: &str, p: &str) -> String {
     match p.strip_prefix(home) {
         Some(rest) if !home.is_empty() => format!("~{rest}"),
-        _ => p.to_owned(),
+        Some(_) | None => p.to_owned(),
     }
 }
 
@@ -567,7 +576,7 @@ impl App {
         let stats_asked = match config.get(crate::config::Var::Stats) {
             Some("1") => Some(true),
             Some("0") => Some(false),
-            _ => None,
+            Some(_) | None => None,
         };
         let home_dir = config.home().to_owned();
         let steps_all =
@@ -800,12 +809,12 @@ impl App {
                             Some(n) if n < 0 && ["ts", "started_ms", "created_ms", "ended_ms", "start_ms", "end_ms"].contains(&k) => {
                                 *x = Value::Int(blaze_data::Int::from_i64(now + n));
                             }
-                            _ => rel(x, now),
+                            Some(_) | None => rel(x, now),
                         }
                     }
                 }
                 Value::List(a) => a.iter_mut().for_each(|x| rel(x, now)),
-                _ => {}
+                Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) => {}
             }
         }
         let a = self.shared;
@@ -865,7 +874,7 @@ impl App {
         let head = match (status, code) {
             ("pending" | "skipped" | "lost" | "killed", _) => Some(status.to_owned()),
             (_, Some(c)) if c != 0 => Some(format!("exit {c}")),
-            _ => None,
+            (_, Some(_) | None) => None,
         };
         match (head, took) {
             (Some(h), Some(t)) if status != "pending" && status != "skipped" => {
@@ -954,9 +963,9 @@ impl App {
         }
         let w = self.world.world_ref();
         // Once the daemon's first list is in: the object selected when the app last ran, if it is still there.
-        if up && let Some(last) = self.restore.take() {
+        if up {
             // The app opens on Learn, its home: what was selected last is a press away in the sidebar.
-            if let Some(e) = last.and_then(|sid| self.entity_of(sid)).filter(|_| !self.home) {
+            if let Some(e) = self.restore.take().flatten().and_then(|sid| self.entity_of(sid)).filter(|_| !self.home) {
                 model::select(w, Some(e));
             }
         }
@@ -975,14 +984,14 @@ impl App {
         }
         // A spawn's or a deep link's session, once the list has it (and after the restore, which it overrides).
         let mut refused = None;
-        let pending = self.spawned.lock().unwrap().clone().filter(|_| self.restore.is_none());
+        let pending = spawn_slot(&self.spawned).clone().filter(|_| self.restore.is_none());
         if let Some(p) = pending {
             if let Some(e) = self.entity_of(p.sid) {
                 // Its chat shows what it was started on from the frame it is selected in, not what its agent says once
                 // it is up (chat.rs `chat_started_on`).
                 self.chat_started_on(p.sid, p.model.as_deref(), p.effort.as_deref());
                 model::select(w, Some(e));
-                *self.spawned.lock().unwrap() = None;
+                *spawn_slot(&self.spawned) = None;
                 if let Some(text) = self.first_message.take() {
                     crate::audio::cue("send");
                     self.link.chat_send(p.sid, &text, Vec::new());
@@ -1189,7 +1198,7 @@ impl App {
                         Some(d) => (d.detail.clone(), format!("{} \u{b7} {folder} \u{b7} started {when} ago", d.tip())),
                         None => (String::new(), format!("{folder} \u{b7} started {when} ago")),
                     },
-                    _ => (String::new(), format!("{folder} \u{b7} ended {when} ago")),
+                    (_, None) => (String::new(), format!("{folder} \u{b7} ended {when} ago")),
                 };
                 let why = why + &number;
                 let mark = done_mark(status, code.filter(|_| !stopped), depth);
@@ -1226,9 +1235,16 @@ impl App {
                     let agent = matches!(kind, "claude" | "codex" | "cursor");
                     if agent {
                         let dot = view::prefab(w, "hn.chat_status.running")
-                            .and_then(|p| p.try_cloned::<&harness_native_ui_text_api::Icon>())
-                            .unwrap_or_else(|| panic!("the scene's hn.chat_status.running has no Icon (scene/widgets/chat_status.flecs)"));
-                        crate::look::show_glyph(i.entity(), if busy || failed { dot.glyph.as_str() } else { "" });
+                            .and_then(|p| p.try_cloned::<&harness_native_ui_text_api::Icon>());
+                        let glyph = match &dot {
+                            Some(icon) if busy || failed => icon.glyph.as_str(),
+                            Some(_) => "",
+                            None => {
+                                eprintln!("harness-native: hn.chat_status.running has no Icon (scene/widgets/chat_status.flecs)");
+                                ""
+                            }
+                        };
+                        crate::look::show_glyph(i.entity(), glyph);
                     } else {
                         crate::look::kind_mark(w, i.entity(), kind);
                     }
@@ -1284,7 +1300,7 @@ impl App {
                         (format!("{id}  {cmd}"), join(vec![self.run_cwd(e), self.run_state(e)]))
                     }
                     (None, model::PaneKind::Archive) => (name, self.archive_subtitle()),
-                    _ => {
+                    (None, model::PaneKind::Term | model::PaneKind::Run | model::PaneKind::Chat) => {
                         // The program-set title (OSC 0/2) never names anything (agents' titles are spinner frames and
                         // "Claude Code"): only a shell's shows, in place of its directory.
                         let place =
@@ -1309,9 +1325,7 @@ impl App {
             let on = self.back_target().is_some();
             b.icon(if on { archive::BACK_ICON } else { "" });
             let box_w = if on { crate::look::width(w, "indent") } else { 0.0 };
-            if let Some(mut sz) = b.entity().try_cloned::<&Size>()
-                && sz.w.value != box_w
-            {
+            if let Some(mut sz) = b.entity().try_cloned::<&Size>().filter(|sz| sz.w.value != box_w) {
                 sz.w = Sizing::fixed(box_w);
                 b.set(sz);
             }
@@ -1686,9 +1700,7 @@ impl App {
         let w = self.world.world_ref();
         let want = self.palette.as_ref().map(|p| (p.mode, p.at, p.query.text.clone()));
         // The overlay on screen is no longer wanted (closed, or the other mode opened): it goes out on its springs.
-        if let Some((id, mode)) = self.ids.palette
-            && want.as_ref().is_none_or(|(m, ..)| *m != mode)
-        {
+        if let Some((id, _)) = self.ids.palette.filter(|(_, mode)| want.as_ref().is_none_or(|(m, ..)| m != mode)) {
             leave_overlay(View::of(w.entity_from_id(id)));
             self.ids.palette = None;
         }
@@ -1870,7 +1882,7 @@ impl App {
             let s = |k: &str| v.as_ref().and_then(|v| v.get(k)).and_then(|x| x.as_str()).map(str::to_owned);
             match (v.is_some(), FIRST_CHOICE.iter().find(|(k, ..)| *k == kind)) {
                 (false, Some(&(_, model, effort))) => Choice { model: Some(model.to_owned()), effort: Some(effort.to_owned()) },
-                _ => Choice { model: s("model"), effort: s("effort") },
+                (true, Some(_)) | (_, None) => Choice { model: s("model"), effort: s("effort") },
             }
         })
     }
@@ -1913,13 +1925,15 @@ impl App {
     /// How long a turn takes, by the turns already finished in every chat: their middle length (ms), once there are at
     /// least three. An estimate and no more: the work bar says "about".
     fn turn_estimate(&self) -> Option<u64> {
+        use model::chat::Item;
         let chats = self.chats.borrow();
         let mut took: Vec<u64> = chats // alloc: the finished turns' lengths, a frame while one runs
             .values()
             .flat_map(|t| t.items.iter())
             .filter_map(|i| match i {
-                model::chat::Item::TurnEnd { duration_ms: Some(ms), .. } if *ms > 0 => Some(*ms),
-                _ => None,
+                Item::TurnEnd { duration_ms, .. } => duration_ms.filter(|ms| *ms > 0),
+                Item::User { .. } | Item::Text { .. } | Item::Thinking { .. } | Item::Tool { .. }
+                | Item::Note { .. } | Item::Error { .. } => None,
             })
             .collect();
         if took.len() < 3 {
@@ -1951,8 +1965,11 @@ impl App {
             Some((done, total, started)) => {
                 let gone = started.map_or(0, |s| model::now_ms().saturating_sub(s));
                 // As if the whole took `whole` ms and `at` of it had gone.
-                let whole = if done > 0 { gone * total / done } else { 0 };
-                Some((gone.max(1), whole.max(gone + 1))).filter(|_| done > 0 && done < total)
+                let whole = (u128::from(gone) * u128::from(total)).checked_div(u128::from(done));
+                whole.filter(|_| done < total).map(|ms| {
+                    let estimate = u64::try_from(ms).unwrap_or(u64::MAX);
+                    (gone.max(1), estimate.max(gone.saturating_add(1)))
+                })
             }
             None => run.zip(self.turn_estimate()).filter(|(run, est)| run < est),
         };
@@ -2030,7 +2047,7 @@ impl App {
             (Some(m), Some(Some(x)), Some(e)) if !x.efforts.iter().any(|f| *f == e.as_str()) => {
                 Some(format!("{m} no longer takes effort {e}, the effort last used. Pick a model."))
             }
-            _ => None,
+            (None, _, _) | (Some(_), None | Some(Some(_)), _) => None,
         };
         self.spawning(&kind);
         match why {
@@ -2145,10 +2162,12 @@ impl App {
                     let failed = status == "killed"
                         || e.try_cloned::<&model::ExitCode>().is_some_and(|code| code.code != 0)
                         || chats.get(&object.id).is_some_and(|t| {
+                            use model::chat::Item;
                             t.items.iter().rev().find_map(|item| match item {
-                                model::chat::Item::TurnEnd { ok, .. } => Some(!ok),
-                                model::chat::Item::Error { .. } => Some(true),
-                                _ => None,
+                                Item::TurnEnd { ok, .. } => Some(!ok),
+                                Item::Error { .. } => Some(true),
+                                Item::User { .. } | Item::Text { .. } | Item::Thinking { .. }
+                                | Item::Tool { .. } | Item::Note { .. } => None,
                             }).unwrap_or(false)
                         });
                     snapshot.push((object.id, status == "running" && e.has(model::Busy::id()), failed));
@@ -2390,9 +2409,10 @@ impl App {
 
     /// The Kips in view all rest: how long until one of them blinks or fidgets (the window, idle, wakes then).
     pub fn kip_nap(&self) -> Option<f64> {
+        use harness_native_render::kips::Wake;
         match self.paint.borrow().kip_wake {
-            harness_native_render::kips::Wake::Rest(s) if s.is_finite() => Some(s.max(0.05)),
-            _ => None,
+            Wake::Rest(s) if s.is_finite() => Some(s.max(0.05)),
+            Wake::Rest(_) | Wake::None | Wake::Lively | Wake::Calm(_) => None,
         }
     }
 
@@ -2576,11 +2596,10 @@ impl App {
             }
             // A Map's card: the host covers it with its map. One in a windowed overlay keeps its empty plate (a map is a
             // view of the main window's).
-            if p.window == 0
-                && e.has(maps::MapPlaces::id())
-                && let Some(card) = maps::card(e, &p, [laid.x, laid.y, laid.w * p.scale, laid.h * p.scale], dark)
-            {
-                self.maps.push(card);
+            if p.window == 0 && e.has(maps::MapPlaces::id()) {
+                if let Some(card) = maps::card(e, &p, [laid.x, laid.y, laid.w * p.scale, laid.h * p.scale], dark) {
+                    self.maps.push(card);
+                }
             }
             // A terminal's cells and a Kip's picture are drawn on the main window's pixel grid and passes only.
             if p.window != 0 && (is_term || e.has(harness_native_ui_text_api::Kip::id())) {
@@ -2770,7 +2789,7 @@ impl App {
         let slot = self.spawned.clone();
         let asked = (model.clone(), effort.clone());
         self.link.spawn(kind, cwd, model, effort, cols, rows, move |sid| {
-            *slot.lock().unwrap() = Some(Spawned { sid, model: asked.0, effort: asked.1 });
+            *spawn_slot(&slot) = Some(Spawned { sid, model: asked.0, effort: asked.1 });
         });
     }
 
@@ -2809,7 +2828,7 @@ impl App {
 
     /// Select the object of daemon session `sid` once the list has it (the shot's `HARNESS_NATIVE_SHOT_SELECT`).
     pub fn select_session(&mut self, sid: u64) {
-        *self.spawned.lock().unwrap() = Some(Spawned { sid, model: None, effort: None });
+        *spawn_slot(&self.spawned) = Some(Spawned { sid, model: None, effort: None });
     }
 
     /// Select run `r{n}` (or its stage `k`) once the runs show it (the shot's `HARNESS_NATIVE_SHOT_SELECT=r12[.0]`).
@@ -2872,7 +2891,8 @@ fn step_share(t: &model::chat::Transcript<crate::proto::H>) -> Option<(u64, u64,
     use model::chat::Item;
     let block = t.items.iter().rev().find_map(|i| match i {
         Item::Tool { block, result: None, .. } => Some(block),
-        _ => None,
+        Item::Tool { result: Some(_), .. } | Item::User { .. } | Item::Text { .. } | Item::Thinking { .. }
+        | Item::Note { .. } | Item::Error { .. } | Item::TurnEnd { .. } => None,
     })?;
     let e = t.details.get(block)?.effects.iter().rev().find(|e| e.status == "running")?;
     let (done, total) = share_in(&e.doing)?;
@@ -2950,7 +2970,8 @@ fn doing_of(t: &model::chat::Transcript<crate::proto::H>) -> Option<Doing> {
             }
         }
         Item::Text { done: false, .. } => Doing { what: "Writing", detail: String::new() },
-        _ => Doing { what: "Thinking", detail: String::new() },
+        Item::Thinking { done: true, .. } | Item::Text { done: true, .. } | Item::Tool { result: Some(_), .. }
+        | Item::User { .. } | Item::Note { .. } | Item::Error { .. } | Item::TurnEnd { .. } => Doing { what: "Thinking", detail: String::new() },
     })
 }
 

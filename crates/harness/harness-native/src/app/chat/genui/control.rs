@@ -111,6 +111,11 @@ impl Spec {
 
     fn parse(v: &Value) -> Option<Self> {
         let text = |k: &str| at(v, k).as_str().map(str::to_owned);
+        let min = at(v, "min").as_f64().unwrap_or(f64::NEG_INFINITY);
+        let max = at(v, "max").as_f64().unwrap_or(f64::INFINITY);
+        if min.is_nan() || max.is_nan() || min > max {
+            return None;
+        }
         Some(Spec {
             cell: text("cell")?,
             node: at(v, "node").as_u64()?,
@@ -118,8 +123,8 @@ impl Spec {
             change: text("change"),
             submit: text("submit"),
             recommendation: text("recommendation"),
-            min: at(v, "min").as_f64().unwrap_or(f64::NEG_INFINITY),
-            max: at(v, "max").as_f64().unwrap_or(f64::INFINITY),
+            min,
+            max,
             step: at(v, "step").as_f64().unwrap_or(0.0),
         })
     }
@@ -383,14 +388,16 @@ pub(super) fn check(node: &Value) -> Option<String> {
     }
     let number = |name: &str| match at(p, name) {
         Value::Null => Ok(None),
-        v @ (Value::Int(_) | Value::Float(_)) => Ok(v.as_f64()),
-        _ => Err(bad(name, "a number")),
+        Value::Int(_) | Value::Float(_) => self::number(node, name).map(Some).ok_or_else(|| bad(name, "a finite number")),
+        Value::Bool(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => Err(bad(name, "a number")),
     };
     match kind {
         "Button" => match at(p, "tone") {
             Value::Null => None,
             Value::Text(t) if matches!(t.as_str(), "" | "accent" | "error" | "success" | "warning" | "muted") => None,
-            _ => bad("tone", "accent, error, success, warning or muted"),
+            Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => {
+                bad("tone", "accent, error, success, warning or muted")
+            }
         },
         "Toggle" | "Checkbox" => {
             let key = if kind == "Toggle" { "value" } else { "checked" };
@@ -406,10 +413,10 @@ pub(super) fn check(node: &Value) -> Option<String> {
             }
             let [_, min, max, step] = got;
             let (min, max) = if kind == "Slider" { (min.or(Some(0.0)), max.or(Some(100.0))) } else { (min, max) };
-            if let (Some(lo), Some(hi)) = (min, max)
-                && !(lo < hi)
-            {
-                return Some(format!("<{kind}> min {lo} is not below max {hi}"));
+            if let (Some(lo), Some(hi)) = (min, max) {
+                if !(lo < hi) {
+                    return Some(format!("<{kind}> min {lo} is not below max {hi}"));
+                }
             }
             step.is_some_and(|s| s <= 0.0).then(|| bad("step", "a number above 0")).flatten()
         }
@@ -439,7 +446,7 @@ pub(super) fn prefab(kind: &str, node: &Value) -> Option<&'static str> {
             Some("success") => "hn.GenButtonSuccess",
             Some("warning") => "hn.GenButtonWarning",
             Some("muted") => "hn.GenButtonMuted",
-            _ => return None,
+            Some(_) | None => return None,
         },
         "Toggle" if *at(p, "value") == true => "hn.GenToggleOn",
         "Checkbox" if *at(p, "checked") == true => "hn.GenCheckboxOn",
@@ -634,10 +641,10 @@ pub(super) fn control(v: View<'_>, node: &Value, kind: &str, within: &Within, b:
             // Its onClick hears its `value` (null when it has none).
             let h = handler(node, "onClick");
             let mut events: Vec<(String, Value)> = h.iter().map(|h| (h.clone(), prop(node, "value").clone())).collect();
-            if let Within::Trigger(t) = within
-                && prop(node, "disabled") != &Value::Bool(true)
-            {
-                events.extend(t.iter().cloned());
+            if let Within::Trigger(t) = within {
+                if prop(node, "disabled") != &Value::Bool(true) {
+                    events.extend(t.iter().cloned());
+                }
             }
             arm(v, (!events.is_empty()).then(|| sends(cell, &events, a)).as_deref());
             inert(v, events.is_empty());
@@ -904,16 +911,17 @@ fn field(bx: View<'_>, edged: View<'_>, spec: &Spec, value: String, placeholder:
                 let x = if room > 0.0 { keep_in_view(from.x, at, room, len) } else { 0.0 };
                 scroll_quietly(e, ScrollState { x, y: 0.0 });
             }
-            _ if e.has(ScrollState::id()) => _ = e.remove(ScrollState::id()),
-            _ => {}
+            (None, _) | (Some(_), None) => {
+                if e.has(ScrollState::id()) {
+                    _ = e.remove(ScrollState::id());
+                }
+            }
         }
     }
     let world = bx.entity().world();
     let rest = view::prefab(world, prefab).and_then(|p| p.try_cloned::<&Edge>());
     let want = if edit.is_some() { edge_of(world, "hn.GenCheckboxOn", "box") } else { rest };
-    if let Some(e) = want
-        && edged.entity().try_cloned::<&Edge>() != Some(e)
-    {
+    if let Some(e) = want.filter(|e| edged.entity().try_cloned::<&Edge>() != Some(*e)) {
         edged.set(e);
     }
     let takes = spec.change.is_some() || spec.submit.is_some();
@@ -983,7 +991,7 @@ fn text_node<'w>(w: WorldRef<'w>, spec: &Spec) -> Option<View<'w>> {
     let body = View::of(e).part("body")?;
     match spec.k {
         Kind::Number => body.part("box")?.part("text"),
-        _ => body.part("text"),
+        Kind::Input | Kind::Question | Kind::Area | Kind::Slider | Kind::Select | Kind::Split | Kind::Toast | Kind::Scrub => body.part("text"),
     }
 }
 
@@ -1016,7 +1024,7 @@ impl App {
                             handler: handler.as_str().unwrap_or("").to_owned(),
                             value: value.clone(),
                         }),
-                        _ => {
+                        None | Some(_) => {
                             eprintln!("harness-native: genui: a press's events hold one that is not [cell, handler, value]: {payload}");
                             return;
                         }
@@ -1045,7 +1053,7 @@ impl App {
                             handler: handler.as_str().unwrap_or("").to_owned(),
                             value: value.clone(),
                         }),
-                        _ => {
+                        None | Some(_) => {
                             eprintln!("harness-native: genui: a press's events hold one that is not [cell, handler, value]: {payload}");
                             return;
                         }
@@ -1085,9 +1093,7 @@ impl App {
                             k.at = v;
                         }
                         // A video seeks to where it was let go.
-                        if spec.k == Kind::Scrub
-                            && let Some(v) = at
-                        {
+                        if let Some(v) = at.filter(|_| spec.k == Kind::Scrub) {
                             live.surf.scrubbed(spec.node, v);
                         }
                         drop(live);
@@ -1098,7 +1104,9 @@ impl App {
                     Kind::Input | Kind::Question | Kind::Area | Kind::Number => self.field_press(spec),
                 }
             }
-            _ => eprintln!("harness-native: genui: a press's action is not an event: {payload}"),
+            Err(_) | Ok(Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_)) => {
+                eprintln!("harness-native: genui: a press's action is not an event: {payload}")
+            }
         }
         self.poke();
     }
@@ -1109,7 +1117,7 @@ impl App {
         match spec.k {
             Kind::Split => {}
             Kind::Scrub => return self.scrub_at(spec),
-            _ => return self.slider_at(spec),
+            Kind::Input | Kind::Question | Kind::Area | Kind::Number | Kind::Slider | Kind::Select | Kind::Toast => return self.slider_at(spec),
         }
         let e = self.world.world_ref().entity_from_id(spec.node);
         if !e.is_alive() {
@@ -1171,10 +1179,7 @@ impl App {
         let unit = Unit::of_clicks(clicks);
         let at = self.field_index(&spec);
         let now = self.time;
-        if let Some(f) = self.genui.borrow_mut().field.as_mut().filter(|f| f.spec.node == spec.node)
-            && f.draft.marked.is_none()
-            && let Some(i) = at
-        {
+        if let (Some(f), Some(i)) = (self.genui.borrow_mut().field.as_mut().filter(|f| f.spec.node == spec.node && f.draft.marked.is_none()), at) {
             f.drag = Some((unit, f.draft.press(i, unit)));
             f.since = now;
         }
@@ -1189,9 +1194,7 @@ impl App {
         let Some((spec, (unit, span))) = held else { return false };
         let at = self.field_index(&spec);
         let now = self.time;
-        if let Some(f) = self.genui.borrow_mut().field.as_mut()
-            && let Some(i) = at
-        {
+        if let (Some(f), Some(i)) = (self.genui.borrow_mut().field.as_mut(), at) {
             f.draft.drag_to(i, unit, span);
             f.since = now;
         }
@@ -1264,16 +1267,15 @@ impl App {
             // frame's input pass moves focus to what it pressed, after this step): a field pressed took the keys at the
             // press (`genui_pointer_down`), before focus reaches it.
             let settled = !went_down;
-            if settled && let Some(f) = live.field.take_if(|f| focused.as_ref().is_none_or(|s| s.node != f.spec.node)) {
-                out.extend(retire_field(&mut live, f, a));
-            }
-            if settled
-                && live.field.is_none()
-                && let Some(s) = &focused
-            {
-                drop(live);
-                self.genui_begin(s);
-                live = self.genui.borrow_mut();
+            if settled {
+                if let Some(f) = live.field.take_if(|f| focused.as_ref().is_none_or(|s| s.node != f.spec.node)) {
+                    out.extend(retire_field(&mut live, f, a));
+                }
+                if let Some(s) = focused.as_ref().filter(|_| live.field.is_none()) {
+                    drop(live);
+                    self.genui_begin(s);
+                    live = self.genui.borrow_mut();
+                }
             }
             if let Some(f) = live.field.as_mut().filter(|f| f.spec.k != Kind::Number) {
                 if f.draft.text != f.sent && now - f.last >= TYPE_EVERY {
@@ -1297,17 +1299,16 @@ impl App {
                     }
                     busy = true;
                 }
-                _ if !down => {
-                    if let Some(s) = live.slide.take().filter(|s| s.sent != Some(s.value)) {
-                        out.extend(Out::new(&s.spec, s.spec.change.as_ref(), num_value(s.value)));
+                (None, _) | (Some(_), None) => {
+                    if !down {
+                        if let Some(s) = live.slide.take().filter(|s| s.sent != Some(s.value)) {
+                            out.extend(Out::new(&s.spec, s.spec.change.as_ref(), num_value(s.value)));
+                        }
                     }
                 }
-                _ => {}
             }
             // A press off an open select (and off its list) closes it.
-            if went_down
-                && let Some(sel) = live.open
-            {
+            if let Some(sel) = live.open.filter(|_| went_down) {
                 let inside = hovered.is_some_and(|h| {
                     core::iter::successors(Some(w.entity_from_id(h)), |n| n.parent()).take(8).any(|n| *n.id() == sel)
                 });

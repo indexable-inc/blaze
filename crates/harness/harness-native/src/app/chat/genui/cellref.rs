@@ -26,7 +26,7 @@ pub(super) fn element(v: View<'_>, node: &Value, depth: usize, b: &mut Budget<'_
         Value::Text(s) => s.as_str().to_owned(),
         Value::Int(n) => n.to_string(),
         Value::Float(f) => format!("{f:?}"),
-        _ => String::new(),
+        Value::Null | Value::Bool(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => String::new(),
     };
     let title = match words(node, "title") {
         t if !t.is_empty() => t,
@@ -45,7 +45,7 @@ pub(super) fn element(v: View<'_>, node: &Value, depth: usize, b: &mut Budget<'_
     let badge = match found.map(|d| d.status.as_str()) {
         Some("running") => Some(("running", "accent")),
         Some("error") => Some(("failed", "error")),
-        _ => None,
+        Some(_) | None => None,
     };
     let mut head = vec![blaze_data::value!(in a; {"type": "Text", "props": {"text": title, "tone": "muted"}, "children": []})];
     if let Some((text, tone)) = badge {

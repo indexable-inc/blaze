@@ -69,35 +69,35 @@ const SOURCES: &[(&str, &str)] = files![
 
 /// Every vendored drawing, read once into its owner's allocator, in [`SOURCES`]' order.
 pub struct Drawings<'a> {
-    arts: Vec<Art<'a>, Alloc<'a>>,
+    arts: Vec<Result<Art<'a>, String>, Alloc<'a>>,
 }
 
 impl<'a> Drawings<'a> {
-    /// The whole set, read into `alloc`.
-    ///
-    /// # Panics
-    /// A file the reader refuses is a bug in the set: it panics naming the file and why (the tests hold that none does).
+    /// Read each file independently so one malformed icon only fails its own lookup.
     #[must_use]
     pub fn new(alloc: Alloc<'a>) -> Self {
         let mut arts = Vec::with_capacity_in(SOURCES.len(), alloc);
         for &(name, svg) in SOURCES {
-            arts.push(parse(svg, alloc).unwrap_or_else(|e| panic!("icons/files/{name}.svg: {e}")));
+            arts.push(parse(svg, alloc).map_err(|e| format!("icons/files/{name}.svg: {e}")));
         }
         Self { arts }
     }
 
-    /// Drawing `name` in an appearance: its `_dark` variant when `dark` and it has one, else itself. None for a name the
-    /// set does not have.
+    /// The drawing if available. Use [`Self::lookup`] to distinguish malformed files from missing names.
     #[must_use]
     pub fn get(&self, name: &str, dark: bool) -> Option<&Art<'a>> {
-        let at = |n: &str| SOURCES.iter().position(|(k, _)| *k == n);
-        let own = at(name)?;
-        if dark {
-            if let Some(d) = SOURCES.iter().position(|(k, _)| k.strip_suffix("_dark") == Some(name)) {
-                return Some(&self.arts[d]);
-            }
-        }
-        Some(&self.arts[own])
+        self.lookup(name, dark).unwrap_or(None)
+    }
+
+    /// Select the dark variant when available. A malformed file retains its name and parse error.
+    pub fn lookup(&self, name: &str, dark: bool) -> Result<Option<&Art<'a>>, &str> {
+        let Some(own) = SOURCES.iter().position(|(k, _)| *k == name) else { return Ok(None) };
+        let index = if dark {
+            SOURCES.iter().position(|(k, _)| k.strip_suffix("_dark") == Some(name)).unwrap_or(own)
+        } else {
+            own
+        };
+        self.arts[index].as_ref().map(Some).map_err(String::as_str)
     }
 }
 
@@ -209,7 +209,11 @@ pub fn parse<'a>(svg: &str, alloc: Alloc<'a>) -> Result<Art<'a>, String> {
             "rect" => {
                 let (rx, ry) = (attr("rx").map(|_| num("rx")).transpose()?, attr("ry").map(|_| num("ry")).transpose()?);
                 let mut segs = Vec::new_in(alloc);
-                rect(num("x")?, num("y")?, num("width")?, num("height")?, rx.or(ry).unwrap_or(0.0), ry.or(rx).unwrap_or(0.0), &mut segs);
+                let (w, h) = (num("width")?, num("height")?);
+                if !w.is_finite() || !h.is_finite() || w < 0.0 || h < 0.0 {
+                    return Err(format!("<rect> invalid dimensions {w} by {h}"));
+                }
+                rect(num("x")?, num("y")?, w, h, rx.or(ry).unwrap_or(0.0), ry.or(rx).unwrap_or(0.0), &mut segs);
                 segs
             }
             "circle" | "ellipse" => {
@@ -268,11 +272,11 @@ const KNOWN: &[&str] = &[
 fn tag_end(s: &str) -> Option<usize> {
     let mut quote = None;
     for (i, c) in s.char_indices() {
-        match (quote, c) {
-            (None, '"' | '\'') => quote = Some(c),
-            (Some(q), c) if c == q => quote = None,
-            (None, '>') => return Some(i),
-            _ => {}
+        match quote {
+            Some(q) if c == q => quote = None,
+            None if matches!(c, '"' | '\'') => quote = Some(c),
+            None if c == '>' => return Some(i),
+            Some(_) | None => {}
         }
     }
     None
@@ -319,7 +323,7 @@ fn colour(v: &str) -> Result<Option<[f32; 4]>, String> {
                 let b = h.as_bytes();
                 [digit(b[0])?, digit(b[1])?, digit(b[2])?, 1.0]
             }
-            _ => return Err(format!("colour {v:?}: the drawing reader reads #rgb, #rrggbb, none, white and black")),
+            Some(_) | None => return Err(format!("colour {v:?}: the drawing reader reads #rgb, #rrggbb, none, white and black")),
         },
     }))
 }

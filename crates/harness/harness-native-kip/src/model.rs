@@ -88,36 +88,43 @@ enum Shape {
     Box([i32; 3], [i32; 3]),
 }
 
+// Bound both decoding work and mesh size. Even if every cell is isolated,
+// 65,536 cells × 6 faces × 6 vertices × 32 bytes is 72 MiB of vertex data.
+const MAX_CELL_VISITS: i64 = 65_536;
+
 impl Shape {
-    /// Every cell it takes.
-    fn cells(&self) -> Vec<[i32; 3]> {
-        let mut out = Vec::new();
-        match *self {
+    /// Charge the full bounding box before iterating, including cuts, paints and rejected corners.
+    fn cells(self, remaining: &mut i64) -> Option<impl Iterator<Item = [i32; 3]>> {
+        let axes = [0usize, 1, 2].map(|i| match self {
             Shape::Ellipsoid(c, r) => {
-                let lo = |i: usize| (c[i] - r[i] - 1.0).floor() as i32;
-                let hi = |i: usize| (c[i] + r[i] + 1.0).ceil() as i32;
-                for x in lo(0)..=hi(0) {
-                    for y in lo(1)..=hi(1) {
-                        for z in lo(2)..=hi(2) {
-                            let d = |v: i32, i: usize| (v as f32 + 0.5 - c[i]) / r[i].max(1e-3);
-                            if d(x, 0).powi(2) + d(y, 1).powi(2) + d(z, 2).powi(2) <= 1.0 + 1e-4 {
-                                out.push([x, y, z]);
-                            }
-                        }
-                    }
-                }
+                let lo = (c[i] - r[i] - 1.0).floor() as i32;
+                let hi = (c[i] + r[i] + 1.0).ceil() as i32;
+                lo..=hi
             }
-            Shape::Box(a, b) => {
-                for x in a[0].min(b[0])..=a[0].max(b[0]) {
-                    for y in a[1].min(b[1])..=a[1].max(b[1]) {
-                        for z in a[2].min(b[2])..=a[2].max(b[2]) {
-                            out.push([x, y, z]);
-                        }
-                    }
-                }
+            Shape::Box(a, b) => a[i].min(b[i])..=a[i].max(b[i]),
+        });
+        let mut visits = 1i64;
+        for axis in &axes {
+            let span = i64::from(*axis.end()) - i64::from(*axis.start()) + 1;
+            // Charge at least one per axis even for an empty inner range.
+            visits = visits.checked_mul(span.max(1))?;
+            if visits > *remaining {
+                return None;
             }
         }
-        out
+        *remaining -= visits;
+        let [xs, ys, zs] = axes;
+        let candidates = xs.flat_map(move |x| {
+            let zs = zs.clone();
+            ys.clone().flat_map(move |y| zs.clone().map(move |z| [x, y, z]))
+        });
+        Some(candidates.filter(move |p| match self {
+            Shape::Box(..) => true,
+            Shape::Ellipsoid(c, r) => {
+                let d = |i: usize| (p[i] as f32 + 0.5 - c[i]) / r[i].max(1e-3);
+                d(0).powi(2) + d(1).powi(2) + d(2).powi(2) <= 1.0 + 1e-4
+            }
+        }))
     }
 }
 
@@ -160,6 +167,7 @@ pub enum VoxelsWhat<'a> {
     NotALine { word: &'a str },
     /// The first word past the most a line has.
     TooManyWords { word: &'a str },
+    TooManyCellVisits,
     NoCells,
 }
 
@@ -190,6 +198,7 @@ impl Show for VoxelsError<'_> {
             VoxelsWhat::OutsidePart { op } => out.byte(b'`').str(op).str("` belongs to a part"),
             VoxelsWhat::NotALine { word } => out.byte(b'`').str(word).str("` is not a line of a voxels file (ink, part, rest, fill, paint, cut, cell)"),
             VoxelsWhat::TooManyWords { word } => out.byte(b'`').str(word).str("`: a line has at most ").int(MAX_WORDS).str(" words"),
+            VoxelsWhat::TooManyCellVisits => out.str("the character exceeds ").int(MAX_CELL_VISITS).str(" candidate cells across all shapes"),
             VoxelsWhat::NoCells => out.str("the character has no cells"),
         };
     }
@@ -204,6 +213,7 @@ impl Model {
         let mut inks: Vec<(String, [f32; 3])> = Vec::new();
         let mut parts: Vec<Part> = Vec::new();
         let mut header = false;
+        let mut remaining = MAX_CELL_VISITS;
         for (n, raw) in text.lines().enumerate() {
             let line = raw.split("//").next().unwrap_or("").trim();
             if line.is_empty() {
@@ -295,7 +305,8 @@ impl Model {
                         (_, None) => return Err(at(VoxelsWhat::NeedsInk { op })),
                     };
                     let part = parts.last_mut().ok_or_else(|| at(VoxelsWhat::OutsidePart { op }))?;
-                    for c in shape.cells() {
+                    let cells = shape.cells(&mut remaining).ok_or_else(|| at(VoxelsWhat::TooManyCellVisits))?;
+                    for c in cells {
                         match (op, ink) {
                             ("cut", _) => {
                                 part.cells.remove(&c);

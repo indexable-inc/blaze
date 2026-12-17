@@ -66,6 +66,7 @@ pub fn encode<T: ToValue<A> + ?Sized, A: Allocator + Clone>(v: &T, alloc: A) -> 
 
 /// `value` as deterministic CBOR appended to `out`, the walk's stack and each map's key order in `scratch`.
 pub fn write_value<A: Allocator, B: Allocator, S: Allocator + Clone>(value: &Value<A>, out: &mut Vec<u8, B>, scratch: S) {
+    let start = out.len();
     for visit in Walk::new_in(value, Order::LengthFirst, scratch) {
         match visit {
             Visit::Leaf(Value::Null) => write::null(out),
@@ -77,9 +78,13 @@ pub fn write_value<A: Allocator, B: Allocator, S: Allocator + Clone>(value: &Val
             },
             Visit::Leaf(Value::Text(text)) => write::text(out, text.as_str()),
             Visit::Leaf(Value::Bytes(bytes)) => write::bytes(out, bytes.as_slice()),
-            Visit::Leaf(Value::List(_) | Value::Map(_)) => unreachable!("a walk visits containers as starts"),
-            Visit::StartList(list) => write::array(out, wide(list.len())),
-            Visit::StartMap(map) => write::map(out, wide(map.len())),
+            // A container must have a start and children. Never leave a partial item if the walk violates this.
+            Visit::Leaf(Value::List(_) | Value::Map(_)) => {
+                out.truncate(start);
+                return;
+            }
+            Visit::StartList(list) => write::array(out, list.len() as u64),
+            Visit::StartMap(map) => write::map(out, map.len() as u64),
             Visit::Key(_, key) => write::text(out, key),
             Visit::Item(_) | Visit::EndList(_) | Visit::EndMap(_) => {}
         }
@@ -120,13 +125,6 @@ fn reduce(f: f64) -> Option<Int> {
         return (n as f64 == f).then(|| Int::from_i64(n));
     }
     None
-}
-
-fn wide(n: usize) -> u64 {
-    match u64::try_from(n) {
-        Ok(n) => n,
-        Err(_) => unreachable!("harness's targets have a 64-bit `usize`"),
-    }
 }
 
 #[cfg(test)]

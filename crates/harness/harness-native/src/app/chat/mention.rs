@@ -494,7 +494,7 @@ impl App {
                     with alloc = alloc { read_preview(real, lines, cols, entries) }
                 }))
             }
-            _ => None,
+            (None, _) | (Some(_), None) => None,
         };
         let (box_w, box_h) = (look.image_w, look.image_h);
         let head = p.map(|_| ("head", "hn.ChatMentionHead", None));
@@ -506,7 +506,7 @@ impl App {
         });
         let more = match &preview {
             Some(Preview::Peeked(Peeked::Folder { more, .. })) if *more > 0 => Some(("more", "hn.PeekMeta", None)),
-            _ => None,
+            Some(Preview::Image { .. } | Preview::Peeked(Peeked::Folder { .. } | Peeked::Text(_) | Peeked::Note(_))) | None => None,
         };
         view::for_each_of(pane, head.into_iter().chain(body).chain(more), |v, pv, _| match pv {
             None if v.entity().name() == "head" => _ = v.text(p.map_or("", |p| p.path.as_str())),

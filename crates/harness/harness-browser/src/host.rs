@@ -231,6 +231,7 @@ impl Show for ToAppError {
 pub enum PaintError {
     Format { view: u64, format: Text },
     NoSurface { view: u64 },
+    NoRing { view: u64 },
     Gpu { view: u64, doing: &'static str, error: GpuError },
     Port { view: u64, error: harness_mach::Error },
     Ring { view: u64, generation: u32, w: u32, h: u32, error: ToAppError },
@@ -242,6 +243,7 @@ impl Show for PaintError {
         match self {
             Self::Format { view, format } => out.str("view ").int(*view).str(" painted in ").str(format).str("; the ring takes only BGRA_8888"),
             Self::NoSurface { view } => out.str("view ").int(*view).str("'s paint carried no IOSurface"),
+            Self::NoRing { view } => out.str("view ").int(*view).str(" has no ring for its frame"),
             Self::Gpu { view, doing, error } => out.str("view ").int(*view).str("'s ").str(doing).str(": ").show(error),
             Self::Port { view, error } => out.str("view ").int(*view).str("'s ring surfaces as ports: ").show(error),
             Self::Ring { view, generation, w, h, error } => out
@@ -1406,7 +1408,7 @@ const FULL_RETRY_MS: i64 = 16;
 /// Send slot `slot`'s new picture, the `f.seq`th, and record it in the ring's core: what to do next.
 fn send_frame(link: &mut Link<'_>, view: u64, f: &mut Frames, slot: u8) -> Result<After, PaintError> {
     let seq = f.seq;
-    let ring = f.ring.as_mut().expect("a frame is sent only with a ring");
+    let ring = f.ring.as_mut().ok_or(PaintError::NoRing { view })?;
     let generation = ring.state.generation();
     match link.send(&AppDown::Frame { view, generation, slot, seq }, &[]) {
         Ok(()) => Ok(ring.state.sent(slot, seq, true)),
@@ -1431,9 +1433,10 @@ fn paint_view(gpu: &Gpu, link: &mut Link<'_>, view: u64, f: &mut Frames, import:
         f.ring = Some(ring);
     }
     // No slot the app cannot sample: this paint is dropped, and the latch that frees one asks for it again.
-    let Some(slot) = f.ring.as_mut().expect("made above").state.claim() else { return Ok(After::Nothing) };
+    let ring = f.ring.as_mut().ok_or(PaintError::NoRing { view })?;
+    let Some(slot) = ring.state.claim() else { return Ok(After::Nothing) };
     let src = import().map_err(gpu_err("paint"))?;
-    let ring = f.ring.as_ref().expect("made above");
+    let ring = f.ring.as_ref().ok_or(PaintError::NoRing { view })?;
     let dst = &ring.slots[slot as usize].tex;
     let main = Blit { src: &src, from: (0, 0), size: (w, h), dst, to: (0, 0) };
     match f.popup_copy(dst) {
@@ -1447,12 +1450,12 @@ fn paint_view(gpu: &Gpu, link: &mut Link<'_>, view: u64, f: &mut Frames, import:
 
 fn paint_popup(gpu: &Gpu, link: &mut Link<'_>, view: u64, f: &mut Frames, import: impl FnOnce() -> Result<Tex, GpuError>, w: u32, h: u32) -> Result<After, PaintError> {
     let gpu_err = |doing: &'static str| move |error: GpuError| PaintError::Gpu { view, doing, error };
-    if f.popup.tex.as_ref().is_none_or(|t| (t.width() as u32, t.height() as u32) != (w, h)) {
-        f.popup.tex = Some(gpu.private(w, h).map_err(gpu_err("popup texture"))?);
-    }
     {
+        let dst = match f.popup.tex.as_ref() {
+            Some(t) if (t.width() as u32, t.height() as u32) == (w, h) => t,
+            Some(_) | None => &*f.popup.tex.insert(gpu.private(w, h).map_err(gpu_err("popup texture"))?),
+        };
         let src = import().map_err(gpu_err("popup paint"))?;
-        let dst = f.popup.tex.as_ref().expect("made above");
         gpu.blit(&[Blit { src: &src, from: (0, 0), size: (w, h), dst, to: (0, 0) }]).map_err(gpu_err("popup blit"))?;
     }
     // Put it over the newest picture, into a writable slot (never the newest: slots.rs); with no picture yet, the
@@ -1460,7 +1463,7 @@ fn paint_popup(gpu: &Gpu, link: &mut Link<'_>, view: u64, f: &mut Frames, import
     let Some(ring) = f.ring.as_mut() else { return Ok(After::Nothing) };
     let Some(newest) = ring.state.newest() else { return Ok(After::Nothing) };
     let Some(slot) = ring.state.claim() else { return Ok(After::Nothing) };
-    let ring = f.ring.as_ref().expect("checked above");
+    let ring = f.ring.as_ref().ok_or(PaintError::NoRing { view })?;
     let dst = &ring.slots[slot as usize].tex;
     let under = Blit { src: &ring.slots[newest as usize].tex, from: (0, 0), size: (ring.w, ring.h), dst, to: (0, 0) };
     match f.popup_copy(dst) {

@@ -332,9 +332,17 @@ impl<A: Allocator + Clone> DefaultIn<A> for Effect<A> {
 
 impl<A: Allocator + Clone> Event<A> {
     /// This event as its [`crate::frame::T_EVENT`] frame's bytes in `alloc`: what a chat attach sends and its log holds.
+    /// Replace an oversized event with a bounded error at the same timestamp so later records remain readable.
     #[must_use]
     pub fn frame<B: Allocator + Clone>(&self, alloc: B) -> Vec<u8, B> {
-        let payload = crate::cbor::encode(self, alloc.clone());
+        let mut payload = crate::cbor::encode(self, alloc.clone());
+        if payload.len() > crate::frame::MAX_FRAME {
+            let text = text_in(alloc.clone(), |out| {
+                out.str("chat event of ").int(payload.len()).str(" bytes exceeds the frame limit")
+            });
+            let error = Event { ts: self.ts, body: Body::Error { text } };
+            payload = crate::cbor::encode(&error, alloc.clone());
+        }
         crate::frame::frame(crate::frame::T_EVENT, &payload, alloc)
     }
 }

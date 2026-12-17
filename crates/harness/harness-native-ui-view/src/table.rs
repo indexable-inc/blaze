@@ -358,17 +358,18 @@ pub fn table<'a>(t: View<'a>, data: &Table, opts: Opts<'_>, measure: &mut dyn Fn
     let head_pf = format!("{look}Head");
     let head_style = style_of(w, &head_pf, "text");
     // Each kind's style, once.
-    let kinds = [Kind::Text, Kind::Markdown, Kind::Code, Kind::Number, Kind::Bool, Kind::Url, Kind::Dim];
-    let styles: Vec<(Kind, String, TextStyle)> = kinds
-        .iter()
-        .map(|&k| {
-            let pf = cell_prefab(look, k);
-            let st = style_of(w, &pf, "text");
-            (k, pf, st)
-        })
-        .collect();
-    let of = |k: Kind| styles.iter().find(|s| s.0 == k).expect("every kind has a style");
-    let em = of(Kind::Text).2.size.max(1.0);
+    let [text, markdown, code, number, mark, url, dim] = [Kind::Text, Kind::Markdown, Kind::Code, Kind::Number, Kind::Bool, Kind::Url, Kind::Dim]
+        .map(|k| style_of(w, &cell_prefab(look, k), "text"));
+    let of = |k: Kind| match k {
+        Kind::Text => &text,
+        Kind::Markdown => &markdown,
+        Kind::Code => &code,
+        Kind::Number => &number,
+        Kind::Bool => &mark,
+        Kind::Url => &url,
+        Kind::Dim => &dim,
+    };
+    let em = text.size.max(1.0);
     let gap = head_row.entity().try_cloned::<&Flex>().map_or(0.0, |f| f.gap);
     let pad = head_row.entity().try_cloned::<&harness_native_ui_layout_api::Padding>().map_or(0.0, |p| p.l + p.r);
     // What shows across: the sideways scroll's width as last laid (none before the first layout).
@@ -379,7 +380,7 @@ pub fn table<'a>(t: View<'a>, data: &Table, opts: Opts<'_>, measure: &mut dyn Fn
             let widest = (0..shown.min(MEASURED_ROWS))
                 .map(|r| {
                     let cell = data.cell(r, c);
-                    measure(&cell.shown(), &of(cell.kind).2, cell.kind == Kind::Markdown)
+                    measure(&cell.shown(), of(cell.kind), cell.kind == Kind::Markdown)
                 })
                 .fold(0.0, f32::max);
             (head, widest)

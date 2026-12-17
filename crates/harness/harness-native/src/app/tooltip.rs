@@ -44,7 +44,7 @@ impl Dwell {
         let unchanged = match (&self.source, source) {
             (Some((old, text)), Some((id, words))) => *old == id && text == words,
             (None, None) => true,
-            _ => false,
+            (Some(_), None) | (None, Some(_)) => false,
         };
         if !unchanged {
             self.reset(false);
@@ -81,16 +81,20 @@ fn source(w: WorldRef<'_>) -> Option<EntityView<'_>> {
         .find(|n| n.has(Tooltip::id()))
 }
 
-fn fill(card: View<'_>, text: &str) {
+fn fill(card: View<'_>, text: &str) -> bool {
+    let (Some(heading), Some(support)) = (card.part("title"), card.part("detail")) else {
+        eprintln!("harness-native: hn.HoverHelp is missing its title or detail");
+        return false;
+    };
     let text = text.trim();
     let (title, detail) = text.split_once('\n').unwrap_or((text, ""));
-    card.part("title").expect("hn.HoverHelp.title").text(title.trim());
-    let support = card.part("detail").expect("hn.HoverHelp.detail");
+    heading.text(title.trim());
     if detail.trim().is_empty() {
         support.entity().destruct();
     } else {
         support.text(detail.trim());
     }
+    true
 }
 
 impl App {
@@ -158,7 +162,12 @@ impl App {
             x: self.pointer.x, y: self.pointer.y, w: 0.0, h: 0.0,
         });
         let card = View::root(w, "hn.HoverHelp").anchored(anchor.id());
-        fill(card, words);
+        if !fill(card, words) {
+            card.entity().destruct();
+            anchor.entity().destruct();
+            self.hover_help.dwell.reset(true);
+            return false;
+        }
         self.hover_help.shown = Some((anchor.id(), card.id()));
         true
     }

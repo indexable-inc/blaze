@@ -2,7 +2,7 @@
 //! back to (`CTFontCreateForString`, the system's cascade), measures them (metrics, `CTFontGetAdvancesForGlyphs` with
 //! Apple's tracking in it), hands over their tables to shape from (`CTFontCopyTable`), and CoreGraphics rasterises
 //! glyphs and formula outlines for the atlas. Shaping, breaking, bidi, carets and hits are den's own (text/shaper.rs).
-use super::font::FontSource;
+use super::font::{FontSource, RasterTarget};
 use crate::math::PathSeg;
 use objc2_core_foundation::{
     CFArray, CFData, CFDictionary, CFNumber, CFRange, CFRetained, CFString, CFType,
@@ -93,25 +93,11 @@ impl FontSource for Font {
 
     fn system(size: f32, bold: bool) -> Self {
         let kind = if bold { CTFontUIFontType::EmphasizedSystem } else { CTFontUIFontType::System };
-        // SAFETY: valid UI font type and size; None language means the current one.
-        Self(
-            unsafe { CTFont::new_ui_font_for_language(kind, CGFloat::from(size), None) }
-                .expect("system UI font"),
-        )
+        Self::ui(kind, size, if bold { "Helvetica-Bold" } else { "Helvetica" })
     }
 
     fn fixed(size: f32) -> Self {
-        // SAFETY: a valid UI font type and size; None is the current language.
-        Self(
-            unsafe {
-                CTFont::new_ui_font_for_language(
-                    CTFontUIFontType::UserFixedPitch,
-                    CGFloat::from(size),
-                    None,
-                )
-            }
-            .expect("fixed-pitch font"),
-        )
+        Self::ui(CTFontUIFontType::UserFixedPitch, size, "Menlo-Regular")
     }
 
     fn from_data(bytes: &[u8], size: f32) -> Option<Self> {
@@ -393,25 +379,28 @@ impl FontSource for Font {
         unsafe { self.0.symbolic_traits() }.contains(CTFontSymbolicTraits::TraitColorGlyphs)
     }
 
-    fn draw(
-        &self,
-        glyph: u16,
-        buf: &mut [u8],
-        w: usize,
-        h: usize,
-        x0: i32,
-        y0: i32,
-        scale: f64,
-        subx: f64,
-    ) {
+    fn draw(&self, glyph: u16, target: RasterTarget<'_>) {
+        let RasterTarget { buf, w, h, x0, y0, scale: [sx, sy], offset: [tx, ty] } = target;
         let Some(ctx) = context(buf, w, h, if self.colour() { 4 } else { 1 }) else { return };
-        CGContext::translate_ctm(Some(&ctx), -f64::from(x0), -f64::from(y0));
-        CGContext::scale_ctm(Some(&ctx), scale, scale);
-        self.draw_glyph(&ctx, glyph, subx / scale);
+        CGContext::translate_ctm(Some(&ctx), tx - f64::from(x0), ty - f64::from(y0));
+        CGContext::scale_ctm(Some(&ctx), sx, sy);
+        self.draw_glyph(&ctx, glyph);
     }
 }
 
 impl Font {
+    fn ui(kind: CTFontUIFontType, size: f32, alternate: &str) -> Self {
+        let size = if size.is_finite() && size > 0.0 { CGFloat::from(size) } else { 0.0 };
+        // SAFETY: zero requests the default size. None selects the current language.
+        if let Some(font) = unsafe { CTFont::new_ui_font_for_language(kind, size, None) } {
+            return Self(font);
+        }
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "CoreText UI font unavailable, requesting {alternate}");
+        // SAFETY: valid PostScript name and size, null matrix means identity.
+        Self(unsafe { CTFont::with_name(&CFString::from_str(alternate), size, core::ptr::null()) })
+    }
+
     /// The line gap the font asks for below its descent, points.
     pub fn leading(&self) -> f32 {
         // SAFETY: a plain metric getter.
@@ -476,30 +465,9 @@ impl Font {
         Self(unsafe { self.0.copy_with_attributes(CGFloat::from(size), core::ptr::null(), None) })
     }
 
-    /// `glyph` drawn into `buf` (as [`FontSource::draw`]) with its outline scaled `sx` by `sy` pixels a point and its
-    /// origin at (`tx`, `ty`) pixels, the bitmap's bottom-left pixel being (`x0`, `y0`): a glyph stretched or moved into
-    /// a terminal cell.
-    pub fn draw_placed(
-        &self,
-        glyph: u16,
-        buf: &mut [u8],
-        w: usize,
-        h: usize,
-        x0: i32,
-        y0: i32,
-        sx: f64,
-        sy: f64,
-        tx: f64,
-        ty: f64,
-    ) {
-        let Some(ctx) = context(buf, w, h, if self.colour() { 4 } else { 1 }) else { return };
-        CGContext::translate_ctm(Some(&ctx), tx - f64::from(x0), ty - f64::from(y0));
-        CGContext::scale_ctm(Some(&ctx), sx, sy);
-        self.draw_glyph(&ctx, glyph, 0.0);
-    }
-
-    fn draw_glyph(&self, ctx: &Bitmap<'_>, mut glyph: u16, x: f64) {
-        let mut at = CGPoint { x, y: 0.0 };
+    fn draw_glyph(&self, ctx: &Bitmap<'_>, glyph: u16) {
+        let mut glyph = glyph;
+        let mut at = CGPoint { x: 0.0, y: 0.0 };
         // SAFETY: one glyph and one position remain live for the synchronous draw.
         // The context holds exclusive access to its checked bitmap.
         unsafe { self.0.draw_glyphs(NonNull::from(&mut glyph), NonNull::from(&mut at), 1, ctx) };
@@ -570,15 +538,14 @@ fn context(buf: &mut [u8], w: usize, h: usize, px: usize) -> Option<Bitmap<'_>> 
     Some(Bitmap { ctx, _pixels: core::marker::PhantomData })
 }
 
-/// [`super::font::fill_outline`] with CoreGraphics: a filled outline even-odd, each piece (from one move to the next) on its
-/// own as RaTeX's renderer fills them, or stroked `stroke` ems wide.
-pub fn fill_outline(segs: &[PathSeg], fill: bool, stroke: f32, buf: &mut [u8], w: usize, h: usize, x0: i32, y0: i32, s: f64, subx: f64) {
+/// Fill each piece even-odd or stroke it at the given width in ems. Scale is pixels per em.
+pub fn fill_outline(segs: &[PathSeg], fill: bool, stroke: f32, target: RasterTarget<'_>) {
+    let RasterTarget { buf, w, h, x0, y0, scale: [sx, sy], offset: [tx, ty] } = target;
     let Some(ctx) = context(buf, w, h, 1) else { return };
     CGContext::set_gray_fill_color(Some(&ctx), 1.0, 1.0);
     CGContext::set_gray_stroke_color(Some(&ctx), 1.0, 1.0);
-    CGContext::translate_ctm(Some(&ctx), -f64::from(x0), -f64::from(y0));
-    CGContext::translate_ctm(Some(&ctx), subx, 0.0);
-    CGContext::scale_ctm(Some(&ctx), s, -s);
+    CGContext::translate_ctm(Some(&ctx), tx - f64::from(x0), ty - f64::from(y0));
+    CGContext::scale_ctm(Some(&ctx), sx, -sy);
     let pt = |p: [f32; 2]| (f64::from(p[0]), f64::from(p[1]));
     let mut open = false;
     let finish = |ctx: &CGContext, open: &mut bool| {

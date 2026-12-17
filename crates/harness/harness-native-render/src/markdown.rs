@@ -184,8 +184,8 @@ fn math_at(chars: &[char], i: usize) -> Option<(core::ops::Range<usize>, usize, 
         ('\\', Some('(')) => (2, close_of(chars, i + 2, &['\\', ')']), false),
         ('\\', Some('[')) => (2, close_of(chars, i + 2, &['\\', ']']), true),
         ('$', Some('$')) => (2, close_of(chars, i + 2, &['$', '$']), true),
-        ('$', _) => (1, dollar_close(chars, i), false),
-        _ => return None,
+        ('$', Some(_) | None) => (1, dollar_close(chars, i), false),
+        (_, Some(_) | None) => return None,
     };
     let c = close?;
     let tex = i + open..c;
@@ -764,13 +764,13 @@ pub struct Table {
 pub fn cells(line: &str) -> Vec<String> {
     let t = line.trim();
     let chars: Vec<char> = t.chars().collect();
-    let mut out = vec![String::new()];
+    let mut out = Vec::new();
+    let mut cur = String::new();
     let mut ended = false;
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
         ended = false;
-        let cur = out.last_mut().expect("one cell at least");
         match c {
             '\\' => {
                 cur.push(c);
@@ -799,7 +799,9 @@ pub fn cells(line: &str) -> Vec<String> {
                 }
             }
             '|' => {
-                out.push(String::new());
+                if i != 0 {
+                    out.push(core::mem::take(&mut cur));
+                }
                 ended = true;
                 i += 1;
             }
@@ -809,11 +811,8 @@ pub fn cells(line: &str) -> Vec<String> {
             }
         }
     }
-    if t.starts_with('|') {
-        out.remove(0);
-    }
-    if ended && !out.is_empty() {
-        out.pop();
+    if !ended {
+        out.push(cur);
     }
     out.into_iter().map(|c| c.trim().to_owned()).collect()
 }

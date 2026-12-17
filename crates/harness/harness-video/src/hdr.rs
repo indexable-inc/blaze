@@ -260,9 +260,10 @@ impl P010 {
     }
 
     /// The brightest pixel of every frame so far, nits (after the clip).
+    /// Returns NaN if the pass was interrupted or its shared buffer is unavailable.
     pub fn peak_nits(&self) -> f32 {
-        let top = self.top.lock().expect("interrupted P010 pass");
-        let word = peak_word(&top).expect("lost shared P010 peak buffer");
+        let Ok(top) = self.top.lock() else { return f32::NAN };
+        let Some(word) = peak_word(&top) else { return f32::NAN };
         // SAFETY: aligned word initialized in new, kept live and excluded from every
         // GPU dispatch by the guard until this read completes.
         f32::from_bits(unsafe { word.read() })

@@ -1,4 +1,5 @@
 //! [`World`] (owning host world backed by `blaze-ecs`) and [`WorldRef`] (lightweight `Copy` handle).
+use crate::checked::record_error;
 use crate::engine::{ResolvedId, WorldCore};
 use crate::flecs::{self, FlecsTrait, TraitKind};
 use crate::query::{QueryBuilder, QueryTuple};
@@ -58,7 +59,10 @@ impl<'a> WorldRef<'a> {
     /// Fetch or create the entity at hierarchical `path` (`a::b::c` or `a.b.c`), creating missing parents.
     #[must_use]
     pub fn entity_named(self, path: &str) -> EntityView<'a> {
-        assert!(!path.as_bytes().contains(&0), "an entity path without NUL");
+        if path.as_bytes().contains(&0) {
+            record_error(-1, "entity path contains NUL");
+            return EntityView::new(self.core, EcsEntity::NULL);
+        }
         let id = self.core.borrow_mut().ensure_named_path(path);
         EntityView::new(self.core, id)
     }
@@ -67,6 +71,9 @@ impl<'a> WorldRef<'a> {
     #[must_use]
     pub fn prefab(self, path: &str) -> EntityView<'a> {
         let e = self.entity_named(path);
+        if e.id.is_null() {
+            return e;
+        }
         e.add(flecs::Prefab::ID);
         e.add(flecs::OrderedChildren::ID);
         e
@@ -76,6 +83,9 @@ impl<'a> WorldRef<'a> {
     #[must_use]
     pub fn module(self, path: &str) -> EntityView<'a> {
         let e = self.entity_named(path);
+        if e.id.is_null() {
+            return e;
+        }
         e.add(flecs::Module::ID);
         e.add(flecs::OrderedChildren::ID);
         e
@@ -88,7 +98,10 @@ impl<'a> WorldRef<'a> {
         props: &'static [PropDef],
         apply: TemplateApplyFn,
     ) -> EntityView<'a> {
-        assert!(!path.as_bytes().contains(&0), "a template path without NUL");
+        if path.as_bytes().contains(&0) {
+            record_error(-1, "template path contains NUL");
+            return EntityView::new(self.core, EcsEntity::NULL);
+        }
         let id = self.core.borrow_mut().define_template(path, props, apply);
         EntityView::new(self.core, id)
     }
@@ -285,30 +298,33 @@ impl ComponentView<'_> {
             TraitKind::DontFragment => b.dont_fragment,
             TraitKind::Sparse => {
                 let mark = core_mut.comps[self.comp_idx].mark_sparse;
-                mark(core_mut.ecs_mut(), alloc);
+                if let Err(error) = mark(core_mut.ecs_mut(), alloc) {
+                    record_error(-1, &format!("register sparse component: {error}"));
+                    return self;
+                }
                 b.sparse
             }
             TraitKind::CanToggle => {
                 let mark = core_mut.comps[self.comp_idx].mark_toggleable;
-                mark(core_mut.ecs_mut(), alloc);
+                if let Err(error) = mark(core_mut.ecs_mut(), alloc) {
+                    record_error(-1, &format!("register toggleable component: {error}"));
+                    return self;
+                }
                 b.can_toggle
             }
-            TraitKind::Inherit => {
+            TraitKind::Inherit | TraitKind::DontInherit | TraitKind::Copy => {
+                let policy = if matches!(F::TRAIT, TraitKind::Inherit) {
+                    OnInstantiate::Inherit
+                } else if matches!(F::TRAIT, TraitKind::DontInherit) {
+                    OnInstantiate::DontInherit
+                } else {
+                    OnInstantiate::Copy
+                };
                 let set_inst = core_mut.comps[self.comp_idx].set_on_instantiate;
-                set_inst(core_mut.ecs_mut(), OnInstantiate::Inherit, alloc);
-                core_mut.comps[self.comp_idx].on_instantiate = OnInstantiate::Inherit;
-                return self;
-            }
-            TraitKind::DontInherit => {
-                let set_inst = core_mut.comps[self.comp_idx].set_on_instantiate;
-                set_inst(core_mut.ecs_mut(), OnInstantiate::DontInherit, alloc);
-                core_mut.comps[self.comp_idx].on_instantiate = OnInstantiate::DontInherit;
-                return self;
-            }
-            TraitKind::Copy => {
-                let set_inst = core_mut.comps[self.comp_idx].set_on_instantiate;
-                set_inst(core_mut.ecs_mut(), OnInstantiate::Copy, alloc);
-                core_mut.comps[self.comp_idx].on_instantiate = OnInstantiate::Copy;
+                match set_inst(core_mut.ecs_mut(), policy, alloc) {
+                    Ok(_) => core_mut.comps[self.comp_idx].on_instantiate = policy,
+                    Err(error) => record_error(-1, &format!("register OnInstantiate policy: {error}")),
+                }
                 return self;
             }
             TraitKind::Reflexive
@@ -321,7 +337,9 @@ impl ComponentView<'_> {
             | TraitKind::Inheritable => return self,
         };
         with alloc = alloc {
-            core_mut.ecs_mut().add_tag(self.entity, tag).expect("register component trait");
+            if let Err(error) = core_mut.ecs_mut().add_tag(self.entity, tag) {
+                record_error(-1, &format!("register component trait: {error}"));
+            }
         }
         self
     }
@@ -347,8 +365,12 @@ impl ComponentView<'_> {
         if let Some(scope) = parent.into_id(&mut core_mut).as_entity() {
             let alloc = core_mut.alloc;
             with alloc = alloc {
-                core_mut.ecs_mut().set_one_of(self.entity, scope).expect("register OneOf scope");
+                if let Err(error) = core_mut.ecs_mut().set_one_of(self.entity, scope) {
+                    record_error(-1, &format!("register OneOf scope: {error}"));
+                }
             }
+        } else {
+            record_error(-1, "OneOf scope is not an entity");
         }
         self
     }
@@ -356,13 +378,15 @@ impl ComponentView<'_> {
     /// Make this component a child of `parent` while keeping its bare name resolvable as an alias.
     pub fn child_of_aliased(self, parent: impl IntoId) -> Self {
         let mut core_mut = self.core.borrow_mut();
-        let p = parent
-            .into_id(&mut core_mut)
-            .as_entity()
-            .expect("child_of_aliased a parent that is not alive");
-        assert!(core_mut.is_alive(p), "child_of_aliased a parent that is not alive");
+        let Some(p) = parent.into_id(&mut core_mut).as_entity().filter(|&p| core_mut.is_alive(p)) else {
+            record_error(-1, "child_of_aliased requires a live parent");
+            return self;
+        };
         let name = core_mut.comps[self.comp_idx].name;
-        core_mut.reparent(self.entity, p).expect("reparent aliased component");
+        if let Err(error) = core_mut.reparent(self.entity, p) {
+            record_error(-1, &format!("reparent aliased component: {error}"));
+            return self;
+        }
         core_mut.aliases.insert(name.to_owned(), self.entity);
         self
     }
@@ -377,12 +401,8 @@ impl ComponentView<'_> {
 
     /// `OneOf` self: targets of this relationship must be children of this component entity.
     pub fn one_of_self(self) -> Self {
-        let mut core_mut = self.core.borrow_mut();
-        let alloc = core_mut.alloc;
-        with alloc = alloc {
-            core_mut.ecs_mut().set_one_of(self.entity, self.entity).expect("register OneOf self");
-        }
-        self
+        let scope = self.id();
+        self.one_of(scope)
     }
 
     /// `(OnDelete, action)` cleanup policy.
@@ -396,7 +416,9 @@ impl ComponentView<'_> {
         let policy = WorldCore::apply_cleanup(action);
         let alloc = core_mut.alloc;
         with alloc = alloc {
-            core_mut.ecs_mut().set_on_delete_target(self.entity, policy).expect("register OnDeleteTarget policy");
+            if let Err(error) = core_mut.ecs_mut().set_on_delete_target(self.entity, policy) {
+                record_error(-1, &format!("register OnDeleteTarget policy: {error}"));
+            }
         }
         self
     }
@@ -407,7 +429,10 @@ impl ComponentView<'_> {
         let host_tag = core_mut.host_owned_tag;
         let alloc = core_mut.alloc;
         with alloc = alloc {
-            core_mut.ecs_mut().remove_tag(self.entity, host_tag).expect("remove HostOwned tag");
+            if let Err(error) = core_mut.ecs_mut().remove_tag(self.entity, host_tag) {
+                record_error(-1, &format!("remove HostOwned tag: {error}"));
+                return self;
+            }
         }
         core_mut.comps[self.comp_idx].host_owned = false;
         self

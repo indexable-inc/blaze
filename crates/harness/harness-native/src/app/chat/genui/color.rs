@@ -141,9 +141,7 @@ pub(super) fn element(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
         }
         // The panel's last colour, sent once the rate allows.
         let now = b.now;
-        if let Some(p) = c.panel.as_mut().filter(|p| p.node == id)
-            && p.sent.as_deref() != Some(p.latest.as_str())
-        {
+        if let Some(p) = c.panel.as_mut().filter(|p| p.node == id && p.sent.as_deref() != Some(p.latest.as_str())) {
             if now - p.last >= PANEL_EVERY {
                 if let Some(h) = &p.change {
                     live.pending.push((p.cell.clone(), h.clone(), Value::Text(crate::proto::text(&p.latest, a))));
@@ -163,8 +161,10 @@ pub(super) fn element(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
     let ring = MatchedGeometry { id: format!("hn.gen.color.{id}").as_str().into(), jump: 0.0 };
     let action = |value: &str, well: bool| {
         let mut act = blaze_data::value!(in a; {"k": "color", "cell": b.cell, "node": id, "change": change, "value": value});
-        if well && let Some(m) = act.as_map_mut() {
-            m.insert(crate::proto::text("well", a), Value::Bool(true));
+        if well {
+            if let Some(m) = act.as_map_mut() {
+                m.insert(crate::proto::text("well", a), Value::Bool(true));
+            }
         }
         format!("ui:{}", crate::proto::compact(&act, a))
     };

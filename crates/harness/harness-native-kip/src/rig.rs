@@ -181,11 +181,11 @@ pub struct Rig {
 impl Rig {
     #[must_use]
     pub fn new(model: Model) -> Self {
-        // A model has at most MAX_PARTS parts (`Model::parse` refuses more); `take` keeps that a fact of this code too.
+        // The parser enforces MAX_PARTS. Bound manually constructed models to the same shader table.
         let mut roles = FixedVec::new();
-        for p in model.parts.iter().take(MAX_PARTS) {
+        for p in &model.parts {
             if roles.push(Role::ALL.into_iter().find(|r| r.name() == p.name)).is_err() {
-                unreachable!("take(MAX_PARTS) leaves room");
+                break;
             }
         }
         let mut of = [None; 10];
@@ -216,14 +216,16 @@ impl Rig {
     /// origin, before its root motion's lift, turn and squash, which [`Self::root`] adds).
     #[must_use]
     pub fn compose(&self, pose: &Pose) -> FixedVec<Affine, MAX_PARTS> {
-        let mut out = FixedVec::new();
-        for (i, p) in self.model.parts.iter().enumerate().take(MAX_PARTS) {
-            let j = self.roles[i].map_or(Joint::default(), |r| *pose.joint(r));
+        let mut out = FixedVec::<Affine, MAX_PARTS>::new();
+        for (i, p) in self.model.parts.iter().enumerate() {
+            // Public models may have been edited since binding. Unbound parts stay at rest,
+            // and a missing or forward parent attaches to the root.
+            let j = self.roles.get(i).copied().flatten().map_or(Joint::default(), |r| *pose.joint(r));
             let at = [p.at[0] + j.t[0], p.at[1] + j.t[1], p.at[2] + j.t[2]];
             let local = mul(&translate(at), &mul(&rot(p.rest), &mul(&rot(j.r), &scale(j.s))));
-            let parent = p.parent.map_or(IDENTITY, |q| out[q]);
+            let parent = p.parent.and_then(|q| out.get(q)).copied().unwrap_or(IDENTITY);
             if out.push(mul(&parent, &local)).is_err() {
-                unreachable!("take(MAX_PARTS) leaves room");
+                break;
             }
         }
         out

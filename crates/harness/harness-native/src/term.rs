@@ -952,8 +952,12 @@ impl Keys {
         };
         // `max_len` is the most `encode` writes (blaze-vt's bound), so the buffer is never full.
         let mut out = vec![0u8; gkey::max_len(&event)];
-        let n = gkey::encode(&event, &opts, &mut out).expect("blaze-vt exceeded key::max_len").len();
-        out.truncate(n);
+        let Ok(bytes) = gkey::encode(&event, &opts, &mut out) else {
+            eprintln!("harness-native: dropping key event, blaze-vt exceeded key::max_len");
+            return Vec::new();
+        };
+        let len = bytes.len();
+        out.truncate(len);
         out
     }
 
@@ -1205,7 +1209,10 @@ pub(crate) fn mouse(
     let event = vt::MouseEvent { action, button, mods: mods.vt(), pos };
     let mut last = reported.map(|(x, y)| vt::Cell { x, y });
     let mut out = [0; vt::MAX_LEN];
-    let bytes = vt::encode(&event, &opts, Some(&mut last), &mut out).expect("blaze-vt exceeded mouse::MAX_LEN");
+    let Ok(bytes) = vt::encode(&event, &opts, Some(&mut last), &mut out) else {
+        eprintln!("harness-native: dropping mouse event, blaze-vt exceeded mouse::MAX_LEN");
+        return Vec::new();
+    };
     *reported = last.map(|cell| (cell.x, cell.y));
     bytes.to_vec()
 }

@@ -49,18 +49,30 @@ create table if not exists streams(
 update streams set compacted_ms = null, archive_path = null where stream = 'chat' and compacted_ms is not null;
 ";
 
-fn conn() -> MutexGuard<'static, Connection> {
+fn conn() -> rusqlite::Result<MutexGuard<'static, Connection>> {
     static DB: OnceLock<Mutex<Connection>> = OnceLock::new();
-    DB.get_or_init(|| {
-        std::fs::create_dir_all(paths::home()).ok();
-        let c = Connection::open(path()).expect("open harness.db");
-        c.pragma_update(None, "journal_mode", "wal").expect("wal");
-        c.pragma_update(None, "synchronous", "normal").ok();
-        c.busy_timeout(core::time::Duration::from_secs(5)).ok();
-        c.execute_batch(SCHEMA).expect("harness.db schema");
-        Mutex::new(c)
-    })
-    .lock()
+    // Serialize first opens without caching a transient failure. Drop the
+    // initialization guard before waiting for the connection lock.
+    static OPEN: Mutex<()> = Mutex::new(());
+    let db = if let Some(db) = DB.get() {
+        db
+    } else {
+        let _opening = OPEN.lock();
+        if let Some(db) = DB.get() {
+            db
+        } else {
+            if let Err(e) = std::fs::create_dir_all(paths::home()) {
+                eprintln!("harness.db creating state directory: {e}");
+            }
+            let c = Connection::open(path())?;
+            c.busy_timeout(core::time::Duration::from_secs(5))?;
+            c.pragma_update(None, "journal_mode", "wal")?;
+            c.pragma_update(None, "synchronous", "normal")?;
+            c.execute_batch(SCHEMA)?;
+            DB.get_or_init(|| Mutex::new(c))
+        }
+    };
+    Ok(db.lock())
 }
 
 fn log<T>(what: &str, r: rusqlite::Result<T>) -> Option<T> { r.map_err(|e| eprintln!("harness.db {what}: {e}")).ok() }
@@ -101,7 +113,18 @@ impl Default for Obj<'_> {
     }
 }
 
+fn encode_json(v: &Value, a: H) -> rusqlite::Result<String> {
+    json::try_line(v, a).map_err(|e| {
+        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("cannot encode value as JSON: {e}"),
+        )))
+    })
+}
+
 fn put_obj(c: &Connection, o: &Obj, a: H) -> rusqlite::Result<usize> {
+    let args_json = encode_json(&o.args, a)?;
+    let meta_json = encode_json(&o.meta, a)?;
     c.execute(
         "insert into objects(id, kind, name, parent, cwd, args, created_ms, ended_ms, status, exit_code, signal, meta)
          values(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
@@ -109,8 +132,8 @@ fn put_obj(c: &Connection, o: &Obj, a: H) -> rusqlite::Result<usize> {
            ended_ms = excluded.ended_ms,
            status = excluded.status, exit_code = excluded.exit_code, signal = excluded.signal, meta = excluded.meta",
         params![
-            o.id, o.kind, o.name, o.parent, o.cwd, json::line(&o.args, a), o.created_ms, o.ended_ms, o.status, o.exit_code,
-            o.signal, json::line(&o.meta, a)
+            o.id, o.kind, o.name, o.parent, o.cwd, args_json, o.created_ms, o.ended_ms, o.status, o.exit_code,
+            o.signal, meta_json
         ],
     )
 }
@@ -126,7 +149,7 @@ fn put_stream(c: &Connection, object: &str, stream: &str, path: &Path) -> rusqli
 
 /// Upsert a run (`rN`, kind proc) and its stages (`rN.K`, kind stage) from runs::status output.
 pub fn upsert_run(m: &Value, dir: &Path, a: H) {
-    let mut c = conn();
+    let Some(mut c) = log("upsert_run open", conn()) else { return };
     let jm = J::of(m);
     let id = jm.k("id").str().unwrap_or_default().to_string();
     let r = (|| {
@@ -167,7 +190,7 @@ pub fn upsert_run(m: &Value, dir: &Path, a: H) {
 
 /// Streams of `root` and its children, for compaction: (object, stream, path).
 pub fn tree_streams(root: &str) -> rusqlite::Result<Vec<(String, String, PathBuf)>> {
-    let c = conn();
+    let c = conn()?;
     let mut st = c.prepare(
         "select s.object, s.stream, s.path from streams s join objects o on o.id = s.object
          where (o.id = ?1 or (o.parent = ?1 and o.kind = 'stage')) and s.stream not in ('messages', 'chat') order by o.created_ms, s.object, s.stream",
@@ -177,7 +200,7 @@ pub fn tree_streams(root: &str) -> rusqlite::Result<Vec<(String, String, PathBuf
 }
 
 pub fn set_compacted(root: &str, archive: &Path, ms: u64) -> rusqlite::Result<()> {
-    conn().execute(
+    conn()?.execute(
         "update streams set compacted_ms = ?3, archive_path = ?2, bytes = coalesce(bytes, 0)
          where stream not in ('messages', 'chat') and object in (select id from objects where id = ?1 or (parent = ?1 and kind = 'stage'))",
         params![root, archive.display().to_string(), ms as i64],
@@ -187,8 +210,8 @@ pub fn set_compacted(root: &str, archive: &Path, ms: u64) -> rusqlite::Result<()
 
 /// Top-level objects that are finished but whose streams aren't compacted yet.
 pub fn uncompacted_roots() -> Vec<String> {
-    let c = conn();
     let r = (|| {
+        let c = conn()?;
         let mut st = c.prepare(
             "select distinct coalesce(case when o.kind = 'stage' then o.parent end, o.id) from streams s
              join objects o on o.id = s.object
@@ -202,7 +225,8 @@ pub fn uncompacted_roots() -> Vec<String> {
 }
 
 pub fn is_compacted(root: &str) -> bool {
-    let r = conn()
+    let Some(c) = log("is_compacted open", conn()) else { return false };
+    let r = c
         .query_row(
             "select count(*) > 0 and count(*) = count(s.compacted_ms) from streams s join objects o on o.id = s.object
              where (o.id = ?1 or (o.parent = ?1 and o.kind = 'stage')) and s.stream not in ('messages', 'chat')",
@@ -210,6 +234,7 @@ pub fn is_compacted(root: &str) -> bool {
             |r| r.get::<_, bool>(0),
         )
         .optional();
+    drop(c);
     log("is_compacted", r).flatten().unwrap_or(false)
 }
 
@@ -217,7 +242,7 @@ pub fn is_compacted(root: &str) -> bool {
 
 /// Highest PTY session number ever handed out (`s<N>`), so ids stay unique across restarts.
 pub fn max_session_id() -> Result<u64> {
-    let r = conn().query_row(
+    let r = conn()?.query_row(
         "select coalesce(max(cast(substr(id, 2) as integer)), 0) from objects where id like 's%' and kind not in ('proc', 'stage', 'repl')",
         [],
         |r| r.get::<_, i64>(0),
@@ -240,7 +265,7 @@ pub struct SessionRow<'a> {
 
 /// Reserve `name` among running objects; errors with the holder's id if taken.
 pub fn check_name(name: &str) -> Result<()> {
-    let holder = conn()
+    let holder = conn()?
         .query_row("select id from objects where name = ?1 and status = 'running'", [name], |r| r.get::<_, String>(0))
         .optional()?;
     if let Some(h) = holder {
@@ -251,7 +276,7 @@ pub fn check_name(name: &str) -> Result<()> {
 
 pub fn session_start(s: &SessionRow, a: H) {
     let id = format!("s{}", s.id);
-    let mut c = conn();
+    let Some(mut c) = log("session_start open", conn()) else { return };
     let r = (|| {
         let tx = c.transaction()?;
         put_obj(&tx, &Obj {
@@ -268,7 +293,7 @@ pub fn session_start(s: &SessionRow, a: H) {
 /// A PTY session ended: `status` is `exited` or `killed` (by a signal).
 pub fn session_end(id: u64, code: i32, status: &str, ended_ms: u64) {
     let oid = format!("s{id}");
-    let c = conn();
+    let Some(c) = log("session_end open", conn()) else { return };
     log(
         "session_end",
         c.execute(
@@ -287,8 +312,8 @@ pub fn session_end(id: u64, code: i32, status: &str, ended_ms: u64) {
 /// At startup nothing is running yet: sessions the last daemon left open died with it, last heard from when their pty
 /// stream was last written (else now).
 pub fn mark_lost_sessions() {
-    let c = conn();
     let r = (|| {
+        let c = conn()?;
         let mut st = c.prepare("select id from objects where status = 'running' and kind not in ('proc', 'stage', 'repl')")?;
         let ids = st.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         for id in ids {
@@ -341,8 +366,8 @@ fn session_row(r: &rusqlite::Row<'_>, a: H) -> rusqlite::Result<SessionInfo> {
 
 /// Sessions as `list` rows (for `list` with all: true), in `a`.
 pub fn sessions(a: H) -> List<SessionInfo> {
-    let c = conn();
     let r = (|| {
+        let c = conn()?;
         let mut st = c.prepare(&format!("{SESSION_COLS} order by created_ms"))?;
         let rows = st.query_map([], |r| session_row(r, a))?;
         let mut out = List::new_in(a);
@@ -356,14 +381,14 @@ pub fn sessions(a: H) -> List<SessionInfo> {
 
 /// Session `sN` as the index knows it (one that ended before this daemon started), in the shape of [`sessions`]' rows.
 pub fn session(id: u64, a: H) -> Option<SessionInfo> {
-    let r = conn().query_row(&format!("{SESSION_COLS} and id = ?1"), [format!("s{id}")], |r| session_row(r, a)).optional();
+    let r = log("session open", conn())?.query_row(&format!("{SESSION_COLS} and id = ?1"), [format!("s{id}")], |r| session_row(r, a)).optional();
     log("session", r).flatten()
 }
 
 /// Chat sessions whose log the index has not marked as harness schema `schema`'s (chat::migrate_logs).
 pub fn chats_unmarked(schema: u32) -> Vec<String> {
-    let c = conn();
     let r = (|| {
+        let c = conn()?;
         let mut st = c.prepare(
             "select id from objects where kind not in ('proc', 'stage', 'repl') and json_extract(meta, '$.mode') = 'chat'
                and coalesce(json_extract(meta, '$.chat_log'), 0) <> ?1",
@@ -376,13 +401,13 @@ pub fn chats_unmarked(schema: u32) -> Vec<String> {
 
 /// Forget one stream of an object (its file is the caller's).
 pub fn drop_stream(object: &str, stream: &str) {
-    log("drop_stream", conn().execute("delete from streams where object = ?1 and stream = ?2", params![object, stream]));
+    log("drop_stream", conn().and_then(|c| c.execute("delete from streams where object = ?1 and stream = ?2", params![object, stream])));
 }
 
 /// Chat sessions whose index row has no title yet (chat::backfill_titles).
 pub fn chats_without_title() -> Vec<String> {
-    let c = conn();
     let r = (|| {
+        let c = conn()?;
         let mut st = c.prepare(
             "select id from objects where kind not in ('proc', 'stage', 'repl') and json_extract(meta, '$.mode') = 'chat'
                and json_extract(meta, '$.title') is null",
@@ -395,8 +420,8 @@ pub fn chats_without_title() -> Vec<String> {
 
 /// Agent sessions with a transcript to mirror into their `messages` stream: (object id, kind, meta).
 pub fn agent_sessions(only_running: bool, a: H) -> Vec<(String, String, Value)> {
-    let c = conn();
     let r = (|| {
+        let c = conn()?;
         let mut st = c.prepare(
             "select id, kind, meta from objects where kind in ('claude', 'codex') and (?1 = 0 or status = 'running' or ended_ms > ?2)",
         )?;
@@ -410,19 +435,20 @@ pub fn agent_sessions(only_running: bool, a: H) -> Vec<(String, String, Value)> 
 }
 
 pub fn set_meta(id: &str, key: &str, v: &Value, a: H) {
-    log("set_meta", set_meta_in(&conn(), id, key, v, a));
+    log("set_meta", conn().and_then(|c| set_meta_in(&c, id, key, v, a)));
 }
 
 fn set_meta_in(c: &Connection, id: &str, key: &str, v: &Value, a: H) -> rusqlite::Result<usize> {
+    let val_json = encode_json(v, a)?;
     c.execute(
         "update objects set meta = json_set(coalesce(meta, '{}'), '$.' || ?2, json(?3)) where id = ?1",
-        params![id, key, json::line(v, a)],
+        params![id, key, val_json],
     )
 }
 
 /// (kind, meta) of one object.
 pub fn object_kind_meta(id: &str, a: H) -> Option<(String, Value)> {
-    let r = conn()
+    let r = log("object_kind_meta open", conn())?
         .query_row("select kind, meta from objects where id = ?1", [id], |r| {
             let meta: Option<String> = r.get(1)?;
             Ok((r.get::<_, String>(0)?, meta.and_then(|m| json::read(&m, a).ok()).unwrap_or(Value::Null)))
@@ -433,7 +459,7 @@ pub fn object_kind_meta(id: &str, a: H) -> Option<(String, Value)> {
 
 /// The most recent object ever named `name`.
 pub fn object_by_name(name: &str) -> Option<String> {
-    let r = conn()
+    let r = log("object_by_name open", conn())?
         .query_row("select id from objects where name = ?1 order by created_ms desc limit 1", [name], |r| r.get::<_, String>(0))
         .optional();
     log("object_by_name", r).flatten()
@@ -441,7 +467,7 @@ pub fn object_by_name(name: &str) -> Option<String> {
 
 /// The session a REPL's cells were posted under (its newest cell's parent `s<n>`), if any.
 pub fn repl_owner(repl: &str) -> Option<u64> {
-    let r = conn()
+    let r = log("repl_owner open", conn())?
         .query_row(
             "select parent from objects where kind = 'repl' and id like ?1 escape '\\' and parent is not null order by created_ms desc limit 1",
             [format!("{}.%", repl.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"))],
@@ -453,7 +479,8 @@ pub fn repl_owner(repl: &str) -> Option<u64> {
 
 /// One object's index row as JSON (null when unknown).
 pub fn object(id: &str, a: H) -> Value {
-    let r = conn()
+    let Some(c) = log("object open", conn()) else { return Value::Null };
+    let r = c
         .query_row(
             "select id, kind, name, parent, cwd, status, exit_code, signal, created_ms, ended_ms from objects where id = ?1",
             [id],
@@ -478,11 +505,12 @@ pub fn object(id: &str, a: H) -> Value {
             },
         )
         .optional();
+    drop(c);
     log("object", r).flatten().unwrap_or(Value::Null)
 }
 
 pub fn index_stream(object: &str, stream: &str, path: &Path) {
-    log("index_stream", put_stream(&conn(), object, stream, path));
+    log("index_stream", conn().and_then(|c| put_stream(&c, object, stream, path)));
 }
 
 // ---------------------------------------------------------------- REPL cells
@@ -497,7 +525,8 @@ pub fn repl_task(task: &proto::Map, a: H) -> Result<()> {
         task.get("id").and_then(Value::as_str).unwrap_or("t?")
     );
     let parent = task.get("session").and_then(Value::as_u64).map(|s| format!("s{s}"));
-    put_obj(&conn(), &Obj {
+    let c = conn()?;
+    put_obj(&c, &Obj {
         id: &id, kind: "repl", parent: parent.as_deref(), cwd: task.get("cwd").and_then(Value::as_str),
         args: value!(in a; [task.get("code")]),
         created_ms: task.get("started_ms").and_then(Value::as_i64),

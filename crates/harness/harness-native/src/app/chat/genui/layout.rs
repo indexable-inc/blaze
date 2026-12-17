@@ -122,11 +122,12 @@ fn grid(v: View<'_>, node: &Value, kids: &[&Value], depth: usize, b: &mut Budget
             children(c, kid.as_slice(), depth + 1, b);
             // A card in a cell fills the cell: the row is as tall as its tallest cell, and every card in it ends on the
             // same line (a card that kept its own height left a ragged row).
-            if kid.is_some_and(|k| *at(k, "type") == "Card")
-                && let Some(card) = c.part("g0")
-                && let Some(mut size) = card.entity().try_cloned::<&Size>()
-                && size.h != Sizing::GROW
-            {
+            if !kid.is_some_and(|k| *at(k, "type") == "Card") {
+                return;
+            }
+            let Some(card) = c.part("g0") else { return };
+            let Some(mut size) = card.entity().try_cloned::<&Size>() else { return };
+            if size.h != Sizing::GROW {
                 size.h = Sizing::GROW;
                 card.set(size);
             }

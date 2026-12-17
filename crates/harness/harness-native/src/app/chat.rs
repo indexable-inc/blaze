@@ -431,7 +431,7 @@ impl Draft {
         if let Some(m) = Move::named(name) {
             let to = self.target(m).unwrap_or(match m {
                 Move::Up | Move::LineStart | Move::DocStart => 0,
-                _ => self.text.len(),
+                Move::Left | Move::Right | Move::Down | Move::WordLeft | Move::WordRight | Move::LineEnd | Move::DocEnd => self.text.len(),
             });
             self.go(m, to, select);
             return true;
@@ -1061,10 +1061,7 @@ fn item(t: &str) -> Option<(String, &str)> {
 
 /// Pretty JSON of a tool's input, its main string fields shown as they read (a command or code with real newlines).
 fn tool_input(v: &wire::Value, al: wire::Al) -> String {
-    if let Some(o) = v.as_map()
-        && o.len() == 1
-        && let Some((_, wire::Value::Text(s))) = o.iter().next()
-    {
+    if let Some((_, wire::Value::Text(s))) = v.as_map().filter(|o| o.len() == 1).and_then(|o| o.iter().next()) {
         return s.as_str().to_owned();
     }
     match blaze_json::to_string_in(v, blaze_json::WriteOptions::PRETTY, al) {
@@ -1146,7 +1143,7 @@ fn empty_value(v: &wire::Value) -> bool {
         wire::Value::Null => true,
         wire::Value::List(a) => a.iter().all(empty_value),
         wire::Value::Map(o) if o.contains_key("type") => false, // a genui element
-        _ => match field(v, "t") {
+        wire::Value::Map(_) | wire::Value::Bool(_) | wire::Value::Int(_) | wire::Value::Float(_) | wire::Value::Text(_) | wire::Value::Bytes(_) => match field(v, "t") {
             "table" | "record" | "list" => v.get("rows").and_then(wire::Value::as_list).is_none_or(<[wire::Value]>::is_empty),
             "text" => blank("v"),
             "error" => blank("stack") && blank("message"),
@@ -1279,14 +1276,14 @@ fn rows_nested(t: &Transcript, shows: Shows<'_>) -> (Vec<(String, Row)>, HashSet
         };
         let ended = rest.iter().filter_map(item).find_map(|n| match &t.items[n] {
             Item::TurnEnd { duration_ms, .. } => Some(*duration_ms),
-            _ => None,
+            Item::User { .. } | Item::Text { .. } | Item::Thinking { .. } | Item::Tool { .. } | Item::Note { .. } | Item::Error { .. } => None,
         });
         // Its answer: the last words it said; what always shows beside it: a view a cell drew (the view is the message),
         // a failure, a note.
         let answer = rest.iter().filter_map(item).filter(|&n| matches!(t.items[n], Item::Text { .. })).last();
         let draws = |n: usize| match &t.items[n] {
             Item::Tool { block, .. } => t.details.get(block).is_some_and(|d| !empty_value(&d.ui)),
-            _ => false,
+            Item::User { .. } | Item::Text { .. } | Item::Thinking { .. } | Item::Note { .. } | Item::Error { .. } | Item::TurnEnd { .. } => false,
         };
         let shown = |n: usize| {
             Some(n) == answer || draws(n) || matches!(t.items[n], Item::Error { .. } | Item::Note { .. } | Item::TurnEnd { .. })
@@ -1313,10 +1310,10 @@ fn rows_nested(t: &Transcript, shows: Shows<'_>) -> (Vec<(String, Row)>, HashSet
         let live = ended.is_none() && t.busy;
         // A finished turn's line stays folded away: its steps button on the message's row (hover-only) shows it, and
         // the steps under it; while the turn runs, its line says what it is doing.
-        if !live
-            && let Some((_, Row::User(_, _, steps))) = out[message..].iter_mut().find(|(_, r)| matches!(r, Row::User(..)))
-        {
-            *steps = Some((key.clone(), open));
+        if !live {
+            if let Some((_, Row::User(_, _, steps))) = out[message..].iter_mut().find(|(_, r)| matches!(r, Row::User(..))) {
+                *steps = Some((key.clone(), open));
+            }
         }
         // Opened, the line heads the steps under it. While the turn runs (and it is not opened) its line comes last,
         // under the newest words, where the next thing will appear: the item marks where the work is.
@@ -1388,7 +1385,7 @@ fn piece_rows(t: &Transcript, piece: &Piece, shows: Shows<'_>, headless: bool, o
                 let from = out.len();
                 let cell = match &t.items[n] {
                     Item::Tool { block, .. } => t.details.get(block).map(|d| (block, d)),
-                    _ => None,
+                    Item::User { .. } | Item::Text { .. } | Item::Thinking { .. } | Item::Note { .. } | Item::Error { .. } | Item::TurnEnd { .. } => None,
                 };
                 match cell {
                     Some((block, d)) => {
@@ -1528,7 +1525,7 @@ fn word_around(s: &str, i: usize) -> (usize, usize) {
         Some(c) => (i, i + c.len_utf8()),
         None => match s[..i].chars().next_back() {
             Some(c) if word(c) => word_around(s, i - c.len_utf8()),
-            _ => (i, i),
+            Some(_) | None => (i, i),
         },
     }
 }
@@ -1912,10 +1909,10 @@ impl App {
         // takes the app's theme, not the Ghostty theme's.
         let scheme = harness_native_ui_look_api::Scheme { dark: self.chat_dark() };
         for part in ["list", "foot"] {
-            if let Some(v) = pv.part(part)
-                && v.entity().try_cloned::<&harness_native_ui_look_api::Scheme>() != Some(scheme)
-            {
-                v.entity().set(scheme);
+            if let Some(v) = pv.part(part) {
+                if v.entity().try_cloned::<&harness_native_ui_look_api::Scheme>() != Some(scheme) {
+                    v.entity().set(scheme);
+                }
             }
         }
         self.watch_chats();
@@ -1926,7 +1923,10 @@ impl App {
         // The pictures shown (a sent message's, the draft's): each one's size read once.
         let pics = rows.iter().flat_map(|(_, r)| match r {
             Row::Pictures(images, _) => images.as_slice(),
-            _ => &[],
+            Row::User(..) | Row::RefCard(_) | Row::Prose(_) | Row::Heading(..) | Row::ListItem { .. }
+            | Row::Quote(_) | Row::Code { .. } | Row::Math(_) | Row::Tool { .. } | Row::Steps(_)
+            | Row::Out(_) | Row::Grid { .. } | Row::Table(_) | Row::Ui { .. } | Row::Thinking { .. }
+            | Row::Note(_) | Row::Error(_) => &[],
         });
         for p in pics.chain(st.images.iter()) {
             if !st.sizes.contains_key(p) {
@@ -1957,9 +1957,7 @@ impl App {
         let nest_by = view::prefab(w, "hn.ChatNest").and_then(|p| p.try_cloned::<&harness_native_ui_layout_api::Padding>()).map_or(0.0, |p| p.l);
         // The pull request and issue cards in view, filled after the stack (their rows' entities, their rows).
         let mut cards: Vec<(u64, usize)> = Vec::new();
-        if let Some(list) = pv.part("list")
-            && let Some(stack) = list.part("rows")
-        {
+        if let Some((list, stack)) = pv.part("list").and_then(|list| list.part("rows").map(|stack| (list, stack))) {
             let room = list.entity().try_cloned::<&Laid>().map_or(600.0, |l| l.h);
             let pad = stack.entity().try_cloned::<&harness_native_ui_layout_api::Padding>().unwrap_or_default();
             // The transcript's selection: the selection plate under the words it covers (harness-native-render select.rs).
@@ -1994,15 +1992,15 @@ impl App {
                 }
                 // A line's own guide (hn.ChatGuideOff, clear) shows as hn.ChatGuide's when the line is one of an opened
                 // run's calls, so the run's calls hang on one guide with what they opened.
-                if matches!(rows[i].1, Row::Tool { .. } | Row::Thinking { .. })
-                    && let Some(g) = row.part("guide").and_then(|g| g.part("line"))
-                {
-                    let look = if nested.contains(&rows[i].0) { "hn.ChatGuide" } else { "hn.ChatGuideOff" };
-                    let want = view::prefab(w, look).and_then(|p| View::of(p).part("line")).and_then(|l| l.entity().try_cloned::<&Fill>());
-                    if let Some(f) = want
-                        && g.entity().try_cloned::<&Fill>() != Some(f)
-                    {
-                        g.set(f);
+                if matches!(rows[i].1, Row::Tool { .. } | Row::Thinking { .. }) {
+                    if let Some(g) = row.part("guide").and_then(|g| g.part("line")) {
+                        let look = if nested.contains(&rows[i].0) { "hn.ChatGuide" } else { "hn.ChatGuideOff" };
+                        let want = view::prefab(w, look).and_then(|p| View::of(p).part("line")).and_then(|l| l.entity().try_cloned::<&Fill>());
+                        if let Some(f) = want {
+                            if g.entity().try_cloned::<&Fill>() != Some(f) {
+                                g.set(f);
+                            }
+                        }
                     }
                 }
                 let words = texts(&rows[i].1, self.inline_cx());
@@ -2018,7 +2016,7 @@ impl App {
                     match arrive {
                         Some(a) if e.try_cloned::<&GlyphsArrive>() != Some(a) => _ = e.set(a),
                         None if e.has(GlyphsArrive::id()) => _ = e.remove(GlyphsArrive::id()),
-                        _ => {}
+                        Some(_) | None => {}
                     }
                     let range = sel.and_then(|(lo, hi)| covered(lo, hi, i, k, units(&shown(&t.src, t.md, self.inline_cx()))));
                     match range.filter(|(a, b)| a < b) {
@@ -2139,10 +2137,12 @@ impl App {
             let o = w.entity_from_id(e);
             let listed = o.try_cloned::<&model::AgentModel>().unwrap_or_default();
             let can_send = !st.draft.text.trim().is_empty() || !st.images.is_empty();
-            self.fill_composer_bar(
-                bar, sid, t, model::kind_name(o), &mut st.effort, (listed.s.as_str(), listed.effort.as_str()), ended, true,
-                st.ctx_open, st.pick.is_some(), can_send, o.try_cloned::<&model::AgentContext>(),
-            );
+            let session = pick::PickSession {
+                sid, t, kind: model::kind_name(o), eff: &mut st.effort, listed: (listed.s.as_str(), listed.effort.as_str()), ended,
+            };
+            self.fill_composer_bar(bar, session, pick::ComposerControls {
+                editable: true, ctx_open: st.ctx_open, menu_open: st.pick.is_some(), can_send, summary: o.try_cloned::<&model::AgentContext>(),
+            });
         }
         // The model and effort menus hang off the bar's controls; hn.SideChat hosts them outside every clip.
         if let Some(bar) = (self.focused_pane() == Some(pv.id())).then(|| View::of(w.entity_from_id(self.ids.side_chat))) {
@@ -2151,7 +2151,8 @@ impl App {
             // say.
             let listed = o.try_cloned::<&model::AgentModel>().unwrap_or_default();
             let listed = (listed.s.as_str(), listed.effort.as_str());
-            self.fill_chat_pick(bar, sid, t, model::kind_name(o), st.pick, &mut st.pick_nav, &mut st.effort, listed, ended);
+            let session = pick::PickSession { sid, t, kind: model::kind_name(o), eff: &mut st.effort, listed, ended };
+            self.fill_chat_pick(bar, session, st.pick, &mut st.pick_nav);
         }
         if let Some(foot) = pv.part("foot") {
             self.fill_chat_activity(foot, e, t, ended);
@@ -2320,7 +2321,7 @@ impl App {
                 };
                 Some((format!("q{n}"), words))
             }
-            _ => None,
+            Item::Text { .. } | Item::Thinking { .. } | Item::Tool { .. } | Item::Note { .. } | Item::Error { .. } | Item::TurnEnd { .. } => None,
         });
         view::for_each(slot, "hn.ChatQueued", shown, |v, words, _| {
             if let Some(t) = v.part("bubble").and_then(|b| b.part("text")) {
@@ -2443,12 +2444,12 @@ impl App {
             let st = states.entry(sid).or_insert_with(|| ChatState::new(self.alloc));
             let reshown = back.contains(&sid);
             // A drag or a page on the overlay scroller moved the list: that is the origin now, off the bottom.
-            if let Some(s) = list.entity().try_cloned::<&ScrollState>().filter(|s| (s.y - st.y).abs() > 0.01)
-                && list.entity().try_cloned::<&ScrollerGrip>().is_some_and(|g| g.drag != 0 || g.page != 0)
-            {
-                st.y = s.y;
-                st.stick = false;
-                st.rev += 1;
+            if let Some(s) = list.entity().try_cloned::<&ScrollState>().filter(|s| (s.y - st.y).abs() > 0.01) {
+                if list.entity().try_cloned::<&ScrollerGrip>().is_some_and(|g| g.drag != 0 || g.page != 0) {
+                    st.y = s.y;
+                    st.stick = false;
+                    st.rev += 1;
+                }
             }
             let t = st.clock.elapsed().as_secs_f64();
             // A frame's step, capped so a pane first shown (or a stall) does not leap.
@@ -2828,10 +2829,10 @@ impl App {
             return;
         }
         // An open picker menu takes the arrows and Return (chat/pick.rs).
-        if let Some((_, _, sid)) = self.focused_chat()
-            && self.chat_pick_nav(sid, op)
-        {
-            return;
+        if let Some((_, _, sid)) = self.focused_chat() {
+            if self.chat_pick_nav(sid, op) {
+                return;
+            }
         }
         // Escape closes the picker's menu, what a cell floats over the transcript (a popover, a menu, a dialog), and an
         // aside's card, before it interrupts.
@@ -2979,10 +2980,10 @@ impl App {
             eprintln!("harness-native: chat:unattach:{rest} names no session and picture");
             return;
         };
-        if let Some(st) = self.chat.borrow_mut().get_mut(&sid)
-            && i < st.images.len()
-        {
-            st.images.remove(i);
+        if let Some(st) = self.chat.borrow_mut().get_mut(&sid) {
+            if i < st.images.len() {
+                st.images.remove(i);
+            }
         }
         self.poke();
     }
@@ -2995,18 +2996,18 @@ impl App {
             return true;
         }
         // An open searchable menu (the models') has the keys: what is typed filters it.
-        if let Some((_, _, sid)) = self.focused_chat()
-            && self.chat_pick_type(sid, harness_native_ui_view::search::Edit::Type(text))
-        {
-            return true;
+        if let Some((_, _, sid)) = self.focused_chat() {
+            if self.chat_pick_type(sid, harness_native_ui_view::search::Edit::Type(text)) {
+                return true;
+            }
         }
         // A pasteboard's line ends (CRLF from Windows text, a lone CR from old Mac text) as the input's newlines.
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         let typed: String = text.chars().filter(|c| *c == '\n' || *c == '\t' || (!c.is_control() && !('\u{F700}'..='\u{F8FF}').contains(c))).collect();
-        if let Some((_, _, sid)) = self.focused_chat()
-            && let Some(st) = self.chat.borrow_mut().get_mut(&sid)
-        {
-            st.reading = false;
+        if let Some((_, _, sid)) = self.focused_chat() {
+            if let Some(st) = self.chat.borrow_mut().get_mut(&sid) {
+                st.reading = false;
+            }
         }
         self.with_draft(|d| {
             d.marked = None;
@@ -3065,10 +3066,10 @@ impl App {
         if let Some(c) = self.learn_copy() {
             return Some(c);
         }
-        if !self.focused_chat().is_some_and(|(_, _, sid)| self.external_session(sid).is_some())
-            && let Some((text, node)) = self.genui_copy()
-        {
-            return Some((!text.is_empty()).then_some((text, Copied::Field(node))));
+        if !self.focused_chat().is_some_and(|(_, _, sid)| self.external_session(sid).is_some()) {
+            if let Some((text, node)) = self.genui_copy() {
+                return Some((!text.is_empty()).then_some((text, Copied::Field(node))));
+            }
         }
         let (_, _, sid) = self.focused_chat()?;
         let states = self.chat.borrow();
@@ -3092,10 +3093,10 @@ impl App {
             let t = rows.iter().find(|(k, _)| k == key).and_then(|(_, row)| row_table(row))?;
             (r < t.rows.len()).then(|| (t.row_markdown(r), Copied::TableRow(key.to_owned(), r)))
         };
-        if let Some((key, r)) = self.hovered_table_row()
-            && let Some(copied) = at(&key, r)
-        {
-            return Some(Some(copied));
+        if let Some((key, r)) = self.hovered_table_row() {
+            if let Some(copied) = at(&key, r) {
+                return Some(Some(copied));
+            }
         }
         Some(rows.iter().find_map(|(k, _)| st.rows_open.get(k).and_then(|&r| at(k, r))))
     }
@@ -3515,7 +3516,7 @@ fn along_lines(d: &mut Draft, lay: &Layout, m: Move) -> Option<usize> {
             let space = d.text[..b].chars().next_back().is_some_and(char::is_whitespace);
             if space { line.end - 1 } else { line.end }
         }
-        _ => line.end,
+        Move::LineEnd | Move::Left | Move::Right | Move::WordLeft | Move::WordRight | Move::DocStart | Move::DocEnd => line.end,
     };
     Some(byte_of(&d.text, u))
 }
@@ -3732,7 +3733,8 @@ fn turn_chip(t: &Transcript, now: u64, home: &str) -> Chip {
                 from = t.step_since.or(from);
                 break;
             }
-            _ => {}
+            Item::User { .. } | Item::Note { .. } | Item::Error { .. } | Item::TurnEnd { .. }
+            | Item::Tool { result: Some(_), .. } | Item::Thinking { done: true, .. } | Item::Text { done: true, .. } => {}
         }
     }
     let took = from.map(|s| ran_for(now.saturating_sub(s))).unwrap_or_default();
@@ -3740,7 +3742,7 @@ fn turn_chip(t: &Transcript, now: u64, home: &str) -> Chip {
     // Its item, large, over its words: the kind of the step it is on (the newest listed; thinking between steps).
     let kind = steps.iter().rev().find_map(|l| match l {
         PopLine::Step(kind, _) => Some(*kind),
-        _ => None,
+        PopLine::Head(_) | PopLine::Meta(_) | PopLine::Text(_) | PopLine::Said(_) | PopLine::Item(_) => None,
     });
     // Words only: what it is on and for how long, then its steps. No picture of the step over them.
     let _ = kind;
@@ -3782,7 +3784,7 @@ impl StepWords {
             Some(i) if !what.is_empty() => {
                 StepWords { verb: words[..i].trim().trim_end_matches(':').to_owned(), what, path: !exec && target.contains('/') }
             }
-            _ => StepWords { verb: words.trim().to_owned(), what: String::new(), path: false },
+            Some(_) | None => StepWords { verb: words.trim().to_owned(), what: String::new(), path: false },
         }
     }
 }
@@ -3844,7 +3846,7 @@ fn agent_pop(name: &str, state: &str, t: Option<&Transcript>, model: &str, effor
     let doing = (state == "running").then(|| turn_chip_words(t)).flatten();
     let said = t.items.iter().rev().find_map(|i| match i {
         Item::Text { text, .. } if !text.trim().is_empty() => Some(text.as_str()),
-        _ => None,
+        Item::User { .. } | Item::Text { .. } | Item::Thinking { .. } | Item::Tool { .. } | Item::Note { .. } | Item::Error { .. } | Item::TurnEnd { .. } => None,
     });
     match (doing, said) {
         (Some(d), _) => out.push(PopLine::Text(d)),
@@ -3865,7 +3867,9 @@ fn said_lines(md: &str, fx: InlineCx<'_>) -> Vec<PopLine> {
             Row::Prose(s) | Row::Quote(s) => Some(s),
             Row::Heading(_, s) => Some(format!("**{s}**")),
             Row::ListItem { mark, text, .. } => Some(format!("{mark} {text}")),
-            _ => None,
+            Row::User(..) | Row::Pictures(..) | Row::RefCard(_) | Row::Code { .. } | Row::Math(_)
+            | Row::Tool { .. } | Row::Steps(_) | Row::Out(_) | Row::Grid { .. } | Row::Table(_)
+            | Row::Ui { .. } | Row::Thinking { .. } | Row::Note(_) | Row::Error(_) => None,
         })
         .take(POP_LINES)
         .map(PopLine::Said)
@@ -3885,7 +3889,8 @@ fn turn_chip_words(t: &Transcript) -> Option<String> {
         }),
         Item::Thinking { done: false, .. } => Some("Thinking".to_owned()),
         Item::Text { done: false, text, .. } => Some(clip_lines(text.trim(), POP_LINES, POP_CHARS)).filter(|s| !s.is_empty()).or(Some("Writing".to_owned())),
-        _ => None,
+        Item::User { .. } | Item::Note { .. } | Item::Error { .. } | Item::TurnEnd { .. }
+        | Item::Tool { result: Some(_), .. } | Item::Thinking { done: true, .. } | Item::Text { done: true, .. } => None,
     }).map(|s| if s.contains('\n') { s } else { format!("Now: {s}") })
 }
 
@@ -4124,7 +4129,10 @@ fn row_table(r: &Row) -> Option<view::table::Table> {
     match r {
         Row::Table(t) => Some((**t).clone()),
         Row::Grid { v, .. } => Some(grid_table(v)),
-        _ => None,
+        Row::User(..) | Row::Pictures(..) | Row::RefCard(_) | Row::Prose(_) | Row::Heading(..)
+        | Row::ListItem { .. } | Row::Quote(_) | Row::Code { .. } | Row::Math(_) | Row::Tool { .. }
+        | Row::Steps(_) | Row::Out(_) | Row::Ui { .. } | Row::Thinking { .. } | Row::Note(_)
+        | Row::Error(_) => None,
     }
 }
 
@@ -4267,9 +4275,10 @@ fn room(p: View<'_>, part: &str, gone: bool) {
         p.set(harness_native_ui_layout_api::Padding::default());
         return;
     }
-    let look = view::prefab(e.world(), "hn.ChatLineLook")
-        .and_then(|l| View::of(l).part(part))
-        .unwrap_or_else(|| panic!("the scene's hn.ChatLineLook has no {part}"));
+    let Some(look) = view::prefab(e.world(), "hn.ChatLineLook").and_then(|l| View::of(l).part(part)) else {
+        eprintln!("harness-native: the scene's hn.ChatLineLook has no {part}");
+        return;
+    };
     match look.entity().try_cloned::<&Size>() {
         Some(z) => {
             p.set(z);
@@ -4300,15 +4309,24 @@ fn status_on(v: View<'_>, name: Option<&str>) -> String {
         }
         return String::new();
     };
-    let s = view::prefab(e.world(), &format!("hn.chat_status.{name}"))
-        .unwrap_or_else(|| panic!("the scene has no hn.chat_status.{name} (scene/widgets/chat_status.flecs)"));
+    let Some(s) = view::prefab(e.world(), &format!("hn.chat_status.{name}")) else {
+        eprintln!("harness-native: the scene has no hn.chat_status.{name} (scene/widgets/chat_status.flecs)");
+        return status_on(v, None);
+    };
+    let Some(fill) = s.try_cloned::<&Fill>() else {
+        eprintln!("harness-native: hn.chat_status.{name} has no Fill");
+        return status_on(v, None);
+    };
     // Its glyph, or its drawing (a Vector in its Stroke: the draw pass paints an Icon first, so the Icon goes).
     match (s.try_cloned::<&Icon>(), s.try_cloned::<&Vector>()) {
         (_, Some(vec)) => {
             if e.has(Icon::id()) {
                 e.remove(Icon::id());
             }
-            let stroke = s.try_cloned::<&Stroke>().unwrap_or_else(|| panic!("hn.chat_status.{name} has a Vector but no Stroke"));
+            let Some(stroke) = s.try_cloned::<&Stroke>() else {
+                eprintln!("harness-native: hn.chat_status.{name} has a Vector but no Stroke");
+                return status_on(v, None);
+            };
             if e.try_cloned::<&Stroke>() != Some(stroke) {
                 v.set(stroke);
             }
@@ -4322,9 +4340,11 @@ fn status_on(v: View<'_>, name: Option<&str>) -> String {
             }
             v.icon(glyph.glyph.as_str());
         }
-        (None, None) => panic!("hn.chat_status.{name} has neither an Icon nor a Vector"),
+        (None, None) => {
+            eprintln!("harness-native: hn.chat_status.{name} has neither an Icon nor a Vector");
+            return status_on(v, None);
+        }
     }
-    let fill = s.try_cloned::<&Fill>().unwrap_or_else(|| panic!("hn.chat_status.{name} has no Fill"));
     if e.try_cloned::<&Fill>() != Some(fill) {
         v.set(fill);
     }
@@ -4335,7 +4355,7 @@ fn status_on(v: View<'_>, name: Option<&str>) -> String {
         (None, true) => {
             e.remove(Breath::id());
         }
-        _ => {}
+        (Some(_), true) | (None, false) => {}
     }
     s.try_cloned::<&Tooltip>().map(|t| t.text.as_str().to_owned()).unwrap_or_default()
 }

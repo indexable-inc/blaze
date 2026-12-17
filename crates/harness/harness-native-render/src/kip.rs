@@ -54,9 +54,10 @@ pub struct Mascots {
 }
 
 fn bytes<T: Pod>(v: &T) -> (NonNull<core::ffi::c_void>, usize) {
-    let b = bytemuck::bytes_of(v);
-    assert!(!b.is_empty() && b.len() <= 4096, "Metal inline uniform size");
-    (NonNull::new(b.as_ptr().cast_mut().cast()).expect("live bytes"), b.len())
+    const {
+        assert!(core::mem::size_of::<T>() > 0 && core::mem::size_of::<T>() <= 4096, "Metal inline uniform size");
+    }
+    (NonNull::from(v).cast(), core::mem::size_of::<T>())
 }
 
 impl Mascots {
@@ -103,14 +104,16 @@ impl Mascots {
         let dd = MTLDepthStencilDescriptor::new();
         dd.setDepthCompareFunction(MTLCompareFunction::Less);
         dd.setDepthWriteEnabled(true);
-        let depth = dev.newDepthStencilStateWithDescriptor(&dd).expect("mascot depth state");
+        let depth = dev.newDepthStencilStateWithDescriptor(&dd)
+            .ok_or(ShaderError { shader: SHADER, why: ShaderWhy::Resource("mascot depth state") })?;
 
         let sd = MTLSamplerDescriptor::new();
         sd.setMinFilter(MTLSamplerMinMagFilter::Linear);
         sd.setMagFilter(MTLSamplerMinMagFilter::Linear);
         sd.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
         sd.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
-        let sampler = dev.newSamplerStateWithDescriptor(&sd).expect("mascot sampler");
+        let sampler = dev.newSamplerStateWithDescriptor(&sd)
+            .ok_or(ShaderError { shader: SHADER, why: ShaderWhy::Resource("mascot sampler") })?;
         let memoryless = dev.supportsFamily(MTLGPUFamily::Apple1);
         Ok(Self { dev: dev.clone(), mesh, composite, depth, sampler, memoryless, meshes: HashMap::new(), pictures: HashMap::new(), serial: 0 })
     }

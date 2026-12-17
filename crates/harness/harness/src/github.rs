@@ -59,17 +59,17 @@ pub struct Alias {
 /// (a repo not `owner/name`), each with its error.
 #[must_use]
 pub fn query(refs: &[GhRef]) -> (String, Vec<Option<Alias>>, Vec<(usize, String)>) {
-    let mut repos: BTreeMap<&str, (usize, Vec<String>)> = BTreeMap::new();
+    let mut repos: BTreeMap<(&str, &str), (usize, Vec<String>)> = BTreeMap::new();
     let mut aliases = Vec::with_capacity(refs.len());
     let mut bad = Vec::new();
     for (j, r) in refs.iter().enumerate() {
-        let Some(_) = owner_name(&r.repo) else {
+        let Some(repo) = owner_name(&r.repo) else {
             bad.push((j, format!("{}#{}: not a GitHub repository (owner/name)", r.repo, r.n)));
             aliases.push(None);
             continue;
         };
         let next = repos.len();
-        let (k, fields) = repos.entry(r.repo.as_str()).or_insert_with(|| (next, Vec::new()));
+        let (k, fields) = repos.entry(repo).or_insert_with(|| (next, Vec::new()));
         let (field, frag) = match r.kind {
             GhKind::Pr => ("pullRequest", "Pr"),
             GhKind::Issue => ("issue", "Is"),
@@ -77,11 +77,10 @@ pub fn query(refs: &[GhRef]) -> (String, Vec<Option<Alias>>, Vec<(usize, String)
         fields.push(format!("i{j}: {field}(number: {}) {{ ...{frag} }}", r.n));
         aliases.push(Some(Alias { repo: format!("r{k}"), item: format!("i{j}") }));
     }
-    let mut by_k: Vec<(&usize, &str, &Vec<String>)> = repos.iter().map(|(repo, (k, f))| (k, *repo, f)).collect();
-    by_k.sort_by_key(|(k, ..)| **k);
+    let mut by_k: Vec<_> = repos.into_iter().collect();
+    by_k.sort_by_key(|(_, (k, _))| *k);
     let mut doc = String::from("query {\n");
-    for (k, repo, fields) in by_k {
-        let (o, n) = owner_name(repo).expect("checked above");
+    for ((o, n), (k, fields)) in by_k {
         doc.push_str(&format!("  r{k}: repository(owner: \"{o}\", name: \"{n}\") {{\n"));
         for f in fields {
             doc.push_str(&format!("    {f}\n"));
@@ -157,13 +156,13 @@ fn item(r: &GhRef, n: &Value, a: H) -> GhItem {
         (GhKind::Issue, Some("OPEN")) => Some(GhState::Open),
         (GhKind::Issue, Some("CLOSED")) if j.k("stateReason").is("NOT_PLANNED") => Some(GhState::NotPlanned),
         (GhKind::Issue, Some("CLOSED")) => Some(GhState::Closed),
-        _ => None,
+        (GhKind::Pr | GhKind::Issue, Some(_) | None) => None,
     };
     let ci = match j.k("commits").k("nodes").i(0).k("commit").k("statusCheckRollup").k("state").str() {
         Some("SUCCESS") => Some(GhCi::Success),
         Some("FAILURE" | "ERROR") => Some(GhCi::Failure),
         Some("PENDING" | "EXPECTED") => Some(GhCi::Pending),
-        _ => None,
+        Some(_) | None => None,
     };
     let mut it = GhItem::of(r, a);
     it.state = state;
@@ -269,7 +268,7 @@ fn fetch(refs: &[GhRef], a: H) -> Vec<GhItem> {
     // gh prints GitHub's answer on stdout even when it holds errors (and then exits 1): read that first.
     match json::read_bytes(&run.stdout, a) {
         Ok(v) if v.get("data").is_some() || v.get("errors").is_some() => parse(refs, &aliases, &bad, &v, a),
-        _ => {
+        Ok(_) | Err(_) => {
             let err = String::from_utf8_lossy(&run.stderr);
             let line = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("no output");
             fail_all(&format!("gh api graphql failed (exit {}): {line}", run.code.map_or("signal".to_owned(), |c| c.to_string())))
@@ -321,7 +320,7 @@ pub fn parse_checks(r: &GhRef, answer: &Value, a: H) -> GhChecks {
                     ("COMPLETED", Some("NEUTRAL" | "SKIPPED" | "STALE")) => GhCheckState::Skipped,
                     ("COMPLETED", _) => GhCheckState::Failed,
                     ("IN_PROGRESS", _) => GhCheckState::Running,
-                    _ => GhCheckState::Queued,
+                    (_, Some(_) | None) => GhCheckState::Queued,
                 };
                 let step = (state == GhCheckState::Running)
                     .then(|| n.k("steps").k("nodes").items().find(|st| st.k("status").is("IN_PROGRESS")).map(|st| s(st, "name")))
@@ -389,10 +388,10 @@ static CHECKS: Mutex<BTreeMap<GhRef, (f64, GhChecks)>> = Mutex::new(BTreeMap::ne
 /// fetch was handed).
 pub fn checks(r: &GhRef, a: H) -> GhChecks {
     let t = now();
-    if let Some((at, c)) = CHECKS.lock().get(r)
-        && t - at < CHECKS_TTL
-    {
-        return c.clone();
+    if let Some((at, c)) = CHECKS.lock().get(r) {
+        if t - at < CHECKS_TTL {
+            return c.clone();
+        }
     }
     let got = fetch_checks(r, a);
     let mut kept = CHECKS.lock();
@@ -415,7 +414,7 @@ fn fetch_checks(r: &GhRef, a: H) -> GhChecks {
     };
     match json::read_bytes(&run.stdout, a) {
         Ok(v) if v.get("data").is_some() || v.get("errors").is_some() => parse_checks(r, &v, a),
-        _ => {
+        Ok(_) | Err(_) => {
             let err = String::from_utf8_lossy(&run.stderr);
             let line = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("no output");
             let code = run.code.map_or("signal".to_owned(), |c| c.to_string());
@@ -440,7 +439,11 @@ pub fn run_bounded(mut cmd: Command, input: &[u8], wait: Duration, what: &str) -
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { format!("{what}: not installed") } else { format!("{what}: {e}") })?;
-    let mut stdin = child.stdin.take().expect("piped");
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("{what}: no stdin pipe"));
+    };
     let input = input.to_vec(); // alloc: the request body, handed to the writer thread
     let writer = std::thread::spawn(move || {
         let _ = stdin.write_all(&input);

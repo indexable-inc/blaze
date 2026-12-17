@@ -83,11 +83,15 @@ impl core::error::Error for FrameError {}
 
 /// A frame's bytes in `alloc`: header and payload.
 ///
-/// # Panics
-/// As [`head`].
+/// For oversized payloads, emit only a header that [`check`] rejects. Use [`try_frame`] to handle the error locally.
 #[must_use]
 pub fn frame<A: Allocator>(t: u8, payload: &[u8], alloc: A) -> Vec<u8, A> {
-    try_frame(t, payload, alloc).expect("harness-proto: oversized frame")
+    let header = head(t, payload.len());
+    let body: &[u8] = if payload.len() > MAX_FRAME { &[] } else { payload };
+    let mut b = Vec::with_capacity_in(HEAD + body.len(), alloc);
+    b.extend_from_slice(&header);
+    b.extend_from_slice(body);
+    b
 }
 
 /// Encode a frame, checking the size before allocating.
@@ -95,28 +99,17 @@ pub fn frame<A: Allocator>(t: u8, payload: &[u8], alloc: A) -> Vec<u8, A> {
 /// # Errors
 /// [`FrameError::TooLong`] for a payload past [`MAX_FRAME`].
 pub fn try_frame<A: Allocator>(t: u8, payload: &[u8], alloc: A) -> Result<Vec<u8, A>, FrameError> {
-    let header = try_head(t, payload.len())?;
-    let mut b = Vec::with_capacity_in(HEAD + payload.len(), alloc);
-    b.extend_from_slice(&header);
-    b.extend_from_slice(payload);
-    Ok(b)
+    if payload.len() > MAX_FRAME {
+        return Err(FrameError::TooLong { len: payload.len() });
+    }
+    Ok(frame(t, payload, alloc))
 }
 
-/// A frame's header.
-///
-/// # Panics
-/// For a payload past [`MAX_FRAME`] (a bug in the writer: nothing harness writes is that large).
+/// A frame's header. Saturate lengths wider than the wire field so [`check`] rejects every oversized frame.
 #[must_use]
 pub fn head(t: u8, len: usize) -> [u8; HEAD] {
-    try_head(t, len).expect("harness-proto: oversized frame")
-}
-
-fn try_head(t: u8, len: usize) -> Result<[u8; HEAD], FrameError> {
-    if len > MAX_FRAME {
-        return Err(FrameError::TooLong { len });
-    }
-    let [a, b, c, d] = (len as u32).to_be_bytes();
-    Ok([t, a, b, c, d])
+    let [a, b, c, d] = u32::try_from(len).unwrap_or(u32::MAX).to_be_bytes();
+    [t, a, b, c, d]
 }
 
 /// A header's type and payload length, or why it is refused.

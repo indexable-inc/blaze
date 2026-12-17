@@ -110,8 +110,7 @@ impl FieldScroll {
     /// None while it has none laid out). A caret that moved out of view starts a glide to it; the glide or the physics
     /// advance and the area's `ScrollState` follows. Whether it still moves (the host keeps drawing frames).
     ///
-    /// # Panics
-    /// When `area` has no `CaretScroll` (`ui.field.GrowingTextArea` gives it one): the area names itself.
+    /// Without `CaretScroll`, wheel physics still run and caret following is disabled.
     pub fn step(&mut self, area: EntityView<'_>, caret: Option<[f32; 2]>, points_per_pixel: f64) -> bool {
         self.step_at(self.since_made(), area, caret, points_per_pixel)
     }
@@ -122,14 +121,9 @@ impl FieldScroll {
     }
 
     /// [`FieldScroll::step`] at `now` (nanoseconds on the host's monotonic clock).
-    ///
-    /// # Panics
-    /// When `area` has no `CaretScroll`, as [`FieldScroll::step`].
     pub fn step_at(&mut self, now: u64, area: EntityView<'_>, caret: Option<[f32; 2]>, points_per_pixel: f64) -> bool {
         let Some(l) = area.try_cloned::<&Laid>().filter(|l| l.h > 0.0) else { return false };
-        let look = area
-            .try_cloned::<&CaretScroll>()
-            .unwrap_or_else(|| panic!("text area {} has no CaretScroll (ui.field.GrowingTextArea sets it)", area.path()));
+        let look = area.try_cloned::<&CaretScroll>();
         let content = area.try_cloned::<&ScrollExtent>().map_or(l.h, |x| x.h);
         let max = (content - l.h).max(0.0);
         let now = seconds(now);
@@ -138,7 +132,7 @@ impl FieldScroll {
         self.last = Some(now);
         // The scroll the last layout placed the words at: the caret's window place less it is a place in the content.
         let shown = area.try_cloned::<&ScrollState>().unwrap_or_default();
-        let line = caret.map(|[top, foot]| [top - l.y + shown.y, foot - l.y + shown.y]);
+        let line = caret.filter(|_| look.is_some()).map(|[top, foot]| [top - l.y + shown.y, foot - l.y + shown.y]);
         let moved = match (line, self.caret) {
             (Some(a), Some(b)) => (a[0] - b[0]).abs() > 0.5 || (a[1] - b[1]).abs() > 0.5,
             (a, b) => a.is_some() != b.is_some(),
@@ -149,7 +143,7 @@ impl FieldScroll {
             self.y = shown.y;
             self.glide = None;
             self.rev += 1;
-        } else if let Some(line) = line.filter(|_| moved) {
+        } else if let Some((line, look)) = line.filter(|_| moved).zip(look) {
             let at = self.glide.map_or(self.y, |(_, goal)| goal);
             if let Some(goal) = caret_goal(line, at, l.h, content, look.margin) {
                 let spring = self.glide.map_or(Spring::at(self.y), |(s, _)| s);
@@ -157,8 +151,9 @@ impl FieldScroll {
             }
         }
         let mut origin = self.y;
-        let gliding = self.glide.is_some();
-        if let Some((mut s, goal)) = self.glide.take() {
+        let glide = self.glide.take().zip(look);
+        let gliding = glide.is_some();
+        if let Some(((mut s, goal), look)) = glide {
             let goal = goal.clamp(0.0, max);
             let going = settle(&mut s, goal, Tune { omega: look.omega, zeta: look.zeta }, dt);
             origin = if going { s.x } else { goal };

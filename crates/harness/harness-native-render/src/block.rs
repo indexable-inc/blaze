@@ -312,7 +312,7 @@ fn draw(c: &mut Canvas, name: &str, n: usize, lift: i32) {
             // The disc, its land read from where the world has turned to; darker toward the limb it turns away from.
             for (j, half) in DISC.iter().enumerate() {
                 for i in -half..*half {
-                    let u = ((i + 5) as usize + n) % 24;
+                    let u = ((i + 5) as usize + n % 24) % 24;
                     let land = LAND[j].as_bytes()[u] == b'#';
                     let rim = i == -half || i + 1 == *half;
                     let col: Rgb = match (land, rim) {
@@ -334,7 +334,7 @@ fn draw(c: &mut Canvas, name: &str, n: usize, lift: i32) {
             c.blit(&CUP, CUP_PAL, 3, y + 4);
             // Steam: two wisps rising, one a step behind the other.
             c.put(5, y + 2 - (n % 3) as i32, [222, 226, 234], 150);
-            c.put(8, y + 2 - ((n + 1) % 3) as i32, [222, 226, 234], 150);
+            c.put(8, y + 2 - ((n % 3 + 1) % 3) as i32, [222, 226, 234], 150);
         }
         "fail" => c.blit(&CROSS, CROSS_PAL, 4, y + 3),
         "wait" => {
@@ -447,7 +447,7 @@ impl Blocks {
         let step = (time.max(0.0) * FPS * 4.0) as u32 ^ ((p * 12.0) as u32) << 24;
         let texels = match self.last.get(&id) {
             Some((s, px)) if *s == step => px.clone(),
-            _ => {
+            Some(_) | None => {
                 let px: Rc<[u8]> = render(turn.from, turn.to, p, time).into();
                 self.last.insert(id, (step, px.clone())); // alloc: one picture a block in view
                 px

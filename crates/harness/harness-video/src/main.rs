@@ -136,6 +136,7 @@ enum VideoError<'a> {
     /// The renderer could not be made on the device: a shader, a brand mark or a Metal object.
     Renderer(RendererError),
     NoFrames,
+    MissingEncoder { out: &'a str },
     /// The mp4's encoder, at `out`.
     Encode { out: &'a str, error: encode::EncodeError },
     Hdr(hdr::HdrError),
@@ -197,6 +198,7 @@ impl Show for VideoError<'_> {
             VideoError::NoMetal => _ = out.str("no Metal device"),
             VideoError::Renderer(e) => _ = out.show(e),
             VideoError::NoFrames => _ = out.str("no frames to draw"),
+            VideoError::MissingEncoder { out: path } => _ = out.str(path).str(": missing movie encoder"),
             VideoError::Encode { out: path, error } => _ = out.str(path).str(": ").show(error),
             VideoError::Hdr(e) => _ = out.show(e),
             VideoError::Said(e) => _ = out.str("standard error: ").put_display(e),
@@ -411,10 +413,16 @@ impl Stage {
 #[cfg(target_os = "macos")]
 #[derive(Clone, Copy)]
 enum Want<'a> {
+    Audio(&'a str),
+    Frames(Frames<'a>),
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+enum Frames<'a> {
     Video(&'a str),
     Still(&'a str, f32),
     Sheet(&'a str, f32),
-    Audio(&'a str),
 }
 
 #[cfg(target_os = "macos")]
@@ -424,10 +432,10 @@ fn parse<'a>(args: &[&'a str]) -> Result<(&'a str, Want<'a>), VideoError<'a>> {
         Ok(_) | Err(_) => Err(VideoError::BadTime { arg }),
     };
     match *args {
-        [scene, out] if out.ends_with(".mp4") => Ok((scene, Want::Video(out))),
+        [scene, out] if out.ends_with(".mp4") => Ok((scene, Want::Frames(Frames::Video(out)))),
         [scene, out] if out.ends_with(".wav") => Ok((scene, Want::Audio(out))),
-        [scene, out, at] if out.ends_with(".png") => Ok((scene, Want::Still(out, seconds(at, true)?))),
-        [scene, out, every] if out.ends_with('/') => Ok((scene, Want::Sheet(out, seconds(every, false)?))),
+        [scene, out, at] if out.ends_with(".png") => Ok((scene, Want::Frames(Frames::Still(out, seconds(at, true)?)))),
+        [scene, out, every] if out.ends_with('/') => Ok((scene, Want::Frames(Frames::Sheet(out, seconds(every, false)?)))),
         _ => Err(VideoError::Usage),
     }
 }
@@ -630,15 +638,18 @@ fn video<'a>(cx: &Cx, args: &[&'a str], grants: Grants<'_>, alloc: Alloc<'static
     let mut stage = Stage::load(scene, alloc)?;
     let v = stage.video;
     const SR: u32 = 48_000;
-    if let Want::Audio(path) = want {
-        let sound = stage.sound(SR)?.ok_or(VideoError::NoSoundtrack { scene })?;
-        let wav = with alloc = alloc { harness_native_blaze::sound::wav_in(SR, &sound) };
-        let written = write_file(cx, fs, path, wav.as_slice(), alloc);
-        blaze_own::DropWith::drop_with(wav, alloc);
-        written?;
-        say(&|o| _ = o.str("harness-video: wrote ").str(path).str(" (").float(v.seconds).str(" s at ").int(SR).str(" Hz)"))?;
-        return Ok(());
-    }
+    let want = match want {
+        Want::Frames(frames) => frames,
+        Want::Audio(path) => {
+            let sound = stage.sound(SR)?.ok_or(VideoError::NoSoundtrack { scene })?;
+            let wav = with alloc = alloc { harness_native_blaze::sound::wav_in(SR, &sound) };
+            let written = write_file(cx, fs, path, wav.as_slice(), alloc);
+            blaze_own::DropWith::drop_with(wav, alloc);
+            written?;
+            say(&|o| _ = o.str("harness-video: wrote ").str(path).str(" (").float(v.seconds).str(" s at ").int(SR).str(" Hz)"))?;
+            return Ok(());
+        }
+    };
     let total = (v.seconds * v.fps).round() as u32;
     let end = total.checked_sub(1).ok_or(VideoError::NoFrames)?;
     let (pw, ph) = stage.pixels();
@@ -649,10 +660,9 @@ fn video<'a>(cx: &Cx, args: &[&'a str], grants: Grants<'_>, alloc: Alloc<'static
     // Which frames to write: every one, one, or one every so often. Every frame before the last wanted one is stepped,
     // so springs and transitions are where they would be in the video.
     let (first, step) = match want {
-        Want::Video(_) => (0, 1),
-        Want::Audio(_) => unreachable!("written above"),
-        Want::Still(_, at) => (((at * v.fps).round() as u32).min(end), total),
-        Want::Sheet(_, every) => (0, ((every * v.fps).round() as u32).max(1)),
+        Frames::Video(_) => (0, 1),
+        Frames::Still(_, at) => (((at * v.fps).round() as u32).min(end), total),
+        Frames::Sheet(_, every) => (0, ((every * v.fps).round() as u32).max(1)),
     };
     let count = (end - first) / step + 1;
     let last = first + (count - 1) * step;
@@ -690,9 +700,9 @@ fn video<'a>(cx: &Cx, args: &[&'a str], grants: Grants<'_>, alloc: Alloc<'static
                 let mut px = renderer.read(&tex);
                 opaque(&mut px);
                 match want {
-                    Want::Video(_) => unreachable!("encoded above"),
-                    Want::Still(path, _) => write_png(cx, fs, OwnString::from_str_in(path, alloc), &px, (pw, ph), alloc)?,
-                    Want::Sheet(dir, _) => {
+                    Frames::Video(out) => return Err(VideoError::MissingEncoder { out }),
+                    Frames::Still(path, _) => write_png(cx, fs, OwnString::from_str_in(path, alloc), &px, (pw, ph), alloc)?,
+                    Frames::Sheet(dir, _) => {
                         // Keep sub-millisecond samples distinct and avoid saturating long timelines.
                         let ms = f64::from(i) * 1000.0 / f64::from(v.fps);
                         let path = blaze_text::text_in(alloc, |o| {
@@ -707,32 +717,31 @@ fn video<'a>(cx: &Cx, args: &[&'a str], grants: Grants<'_>, alloc: Alloc<'static
                         });
                         write_png(cx, fs, path, &px, (pw, ph), alloc)?;
                     }
-                    Want::Audio(_) => unreachable!("written above"),
                 }
                 Ok(())
             })?;
         }
         if let Some((out, enc, hdr)) = movie {
             enc.finish(cx).map_err(|error| VideoError::Encode { out, error })?;
-            Ok(hdr.peak_nits())
+            let peak = hdr.peak_nits();
+            peak.is_finite().then_some(peak).ok_or(VideoError::Hdr(hdr::HdrError::NoPeakBuffer))
         } else {
             Ok(0.0)
         }
     };
     let peak = match want {
-        Want::Video(out) => publish_movie(cx, fs, out, alloc, |staged| render(Some((out, staged, clock))))?,
-        Want::Still(_, _) | Want::Sheet(_, _) | Want::Audio(_) => render(None)?,
+        Frames::Video(out) => publish_movie(cx, fs, out, alloc, |staged| render(Some((out, staged, clock))))?,
+        Frames::Still(_, _) | Frames::Sheet(_, _) => render(None)?,
     };
     say(&|o| {
         o.str("harness-video: wrote ");
         match want {
-            Want::Video(p) => {
+            Frames::Video(p) => {
                 o.str(p).str(" (").int(total).str(" frames, ").int(pw).byte(b'x').int(ph).str(" at ").float(v.fps);
                 o.str(" fps, HDR10, brightest pixel ").float_fixed(peak, 0).str(" nits)");
             }
-            Want::Still(p, _) => _ = o.str(p).str(" (at ").float(first as f32 / v.fps).str(" s)"),
-            Want::Sheet(d, _) => _ = o.str(d).str(" (").int(count).str(" frames)"),
-            Want::Audio(_) => unreachable!("written above"),
+            Frames::Still(p, _) => _ = o.str(p).str(" (at ").float(first as f32 / v.fps).str(" s)"),
+            Frames::Sheet(d, _) => _ = o.str(d).str(" (").int(count).str(" frames)"),
         }
     })?;
     Ok(())

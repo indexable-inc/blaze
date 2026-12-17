@@ -108,7 +108,7 @@ impl Draw {
 
     /// A picture: `texels` (`size[0]` by `size[1]`: straight RGBA8, or RGBA half floats for an HDR one) over `img.rect`.
     pub fn image(&mut self, img: ImageInst, texels: Rc<[u8]>) {
-        debug_assert_eq!(texels.len(), img.size[0] as usize * img.size[1] as usize * img.texel_bytes());
+        // Renderer::picture validates the dimensions and byte count before the Metal upload.
         self.images.push(img);
         self.texels.push(texels);
         self.push_seg(SegKind::Image, self.images.len() - 1);

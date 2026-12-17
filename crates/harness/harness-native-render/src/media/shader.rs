@@ -35,7 +35,7 @@ use objc2_metal::*;
 
 use super::video::{Frame, Videos};
 use super::{FORGET_SECS, Input, ShaderSpec, Status};
-use crate::gpu::{Dev, PIXEL_FORMAT, Tex};
+use crate::gpu::{Dev, PIXEL_FORMAT, ShaderError, ShaderWhy, Tex};
 
 /// The prelude's vertex and fragment entries (the kernel's binding layout). One place, so a rename is one edit.
 pub const ENTRIES: (&str, &str) = ("den_vs", "den_fs");
@@ -299,16 +299,17 @@ impl Element {
 }
 
 impl Shaders {
-    pub(crate) fn new(dev: &Dev) -> Self {
-        let queue = dev.newCommandQueue().expect("Media's command queue");
+    pub(crate) fn new(dev: &Dev) -> Result<Self, ShaderError> {
+        let missing = |name| ShaderError { shader: "media", why: ShaderWhy::Resource(name) };
+        let queue = dev.newCommandQueue().ok_or_else(|| missing("media command queue"))?;
         let sd = MTLSamplerDescriptor::new();
         sd.setMinFilter(MTLSamplerMinMagFilter::Linear);
         sd.setMagFilter(MTLSamplerMinMagFilter::Linear);
         sd.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
         sd.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
-        let sampler = dev.newSamplerStateWithDescriptor(&sd).expect("Media's sampler");
-        let blank = rgba8(dev, 1, 1, &[0; 4]).expect("Media's blank texture");
-        Self {
+        let sampler = dev.newSamplerStateWithDescriptor(&sd).ok_or_else(|| missing("media sampler"))?;
+        let blank = rgba8(dev, 1, 1, &[0; 4]).map_err(|_| missing("1x1 transparent texture"))?;
+        Ok(Self {
             dev: dev.clone(),
             queue,
             sampler,
@@ -316,7 +317,7 @@ impl Shaders {
             pipes: HashMap::new(),
             elements: HashMap::new(),
             photos: HashMap::new(),
-        }
+        })
     }
 
     /// Ask Metal for the pipeline of `msl` (compiled on Metal's threads; the handler leaves it, or why not, in `built`).
@@ -475,10 +476,9 @@ impl Shaders {
         el.fresh = false;
         let Some(pslot) = self.pipes.get_mut(&spec.msl_key) else { return };
         // The render in flight: finished, failed, or hung.
-        if let Some(f) = &el.flight {
+        if let Some(f) = el.flight.take() {
             let st = f.cmd.status();
             if st == MTLCommandBufferStatus::Completed {
-                let f = el.flight.take().expect("a flight");
                 if matches!(pslot.pipe, Pipe::Ready(_)) {
                     let ms = (f.cmd.GPUEndTime() - f.cmd.GPUStartTime()) * 1000.0;
                     el.pictures[f.picture].level = f.level;
@@ -491,13 +491,15 @@ impl Shaders {
                     }
                 }
             } else if st == MTLCommandBufferStatus::Error {
-                let f = el.flight.take().expect("a flight");
                 let why = f.cmd.error().map_or_else(|| "it faulted".to_owned(), |e| describe(&e));
                 if !matches!(pslot.pipe, Pipe::Failed(_)) {
                     pslot.pipe = Pipe::Failed(format!("the GPU stopped the shader: {why}"));
                 }
-            } else if f.since.elapsed() > HANG && !matches!(pslot.pipe, Pipe::Failed(_)) {
-                pslot.pipe = Pipe::Failed(format!("ran for more than {} s on the GPU", HANG.as_secs()));
+            } else {
+                if f.since.elapsed() > HANG && !matches!(pslot.pipe, Pipe::Failed(_)) {
+                    pslot.pipe = Pipe::Failed(format!("ran for more than {} s on the GPU", HANG.as_secs()));
+                }
+                el.flight = Some(f);
             }
         }
         if spec.resume && matches!(el.status, Status::Paused(_)) {

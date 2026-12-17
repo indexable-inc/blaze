@@ -68,14 +68,14 @@ pub struct Look {
 }
 
 impl Look {
-    /// `ui.selection`'s look. The scene is compiled in, so one without it (or a part of it) is a bug: this panics naming it.
+    /// Missing parts of `ui.selection` are reported and draw without the corresponding effect.
     #[must_use]
     pub fn of(w: WorldRef<'_>) -> Self {
-        let e = w.try_lookup(LOOK).unwrap_or_else(|| panic!("the scene has no {LOOK} (prims.flecs)"));
+        let e = w.try_lookup(LOOK);
         Self {
-            fill: e.try_cloned::<&Fill>().unwrap_or_else(|| panic!("{LOOK} has no Fill")),
-            shape: e.try_cloned::<&Shape>().unwrap_or_else(|| panic!("{LOOK} has no Shape")),
-            copy: e.try_cloned::<&CopyLook>().unwrap_or_else(|| panic!("{LOOK} has no CopyLook")),
+            fill: crate::paint::scene_component(e, LOOK),
+            shape: crate::paint::scene_component(e, LOOK),
+            copy: crate::paint::scene_component(e, LOOK),
             still: harness_native_api::reduced(w),
         }
     }

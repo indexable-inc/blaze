@@ -204,19 +204,15 @@ impl Kips {
     }
 
     /// Kip node `e` (its `Kip` `k`) at `rect` (posed) over `laid`, at `alpha`, the clock at `time`: stepped and drawn.
-    #[allow(clippy::too_many_arguments)]
     pub fn paint(
         &mut self,
         d: &mut Draw,
         e: EntityView<'_>,
         k: &Kip,
-        rect: [f32; 4],
         laid: [f32; 4],
-        alpha: f32,
-        dark: bool,
-        sc: f32,
-        time: f32,
+        paint: crate::paint::PicturePaint,
     ) -> Result<(), String> {
+        let crate::paint::PicturePaint { rect, alpha, dark, sc, time } = paint;
         let w = e.world();
         let Some(setup) = self.setup(w)? else {
             return Err(format!("{}: a Kip, but the scene has no {LOOK} (kip.flecs)", e.path()));

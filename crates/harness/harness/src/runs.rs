@@ -99,7 +99,7 @@ fn create_run_dir(st: &Store) -> Result<(String, PathBuf)> {
     }
 }
 
-pub fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64 }
+pub fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64 }
 
 fn run_dir(id: &str) -> Result<PathBuf> {
     if !id.starts_with('r') || id.len() < 2 || !id[1..].bytes().all(|b| b.is_ascii_digit()) {
@@ -175,7 +175,7 @@ fn split(cmd: &str) -> Option<Vec<(Op, Vec<String>)>> {
                         i += 1;
                     }
                     (b'`', _) => stack.push(Ctx::Bt),
-                    _ => {}
+                    (_, Some(_) | None) => {}
                 }
                 i += 1;
                 continue;
@@ -235,7 +235,7 @@ fn split(cmd: &str) -> Option<Vec<(Op, Vec<String>)>> {
                     }
                     (b'&', _) => return None, // background job
                     (b';', Some(b';' | b'&')) => return None, // case
-                    _ => (Some(Op::Seq), 1),
+                    (_, Some(_) | None) => (Some(Op::Seq), 1),
                 };
                 let text = &cmd[start..i];
                 if c == b'\n' && text.trim().is_empty() {
@@ -753,16 +753,19 @@ fn idx_of(path: &Path) -> Option<(PathBuf, u8)> {
 /// A stage's chunk index, in write order; None when it has none (a run from before the index).
 pub fn chunks(idx: &Path) -> Option<Vec<Chunk>> {
     let b = std::fs::read(idx).ok()?;
-    Some(
-        b.chunks_exact(IDX_REC)
-            .map(|r| Chunk {
-                ts_ms: u64::from_le_bytes(r[0..8].try_into().unwrap()),
-                offset: u64::from_le_bytes(r[8..16].try_into().unwrap()),
-                len: u32::from_le_bytes(r[16..20].try_into().unwrap()),
-                err: r[20] == 1,
+    b.chunks_exact(IDX_REC)
+        .map(|r| {
+            let (ts, r) = r.split_first_chunk()?;
+            let (offset, r) = r.split_first_chunk()?;
+            let (len, r) = r.split_first_chunk()?;
+            Some(Chunk {
+                ts_ms: u64::from_le_bytes(*ts),
+                offset: u64::from_le_bytes(*offset),
+                len: u32::from_le_bytes(*len),
+                err: *r.first()? == 1,
             })
-            .collect(),
-    )
+        })
+        .collect()
 }
 
 /// For a stage stream file: (offset, ts_ms) of each of its chunks, by offset (the archive's line timestamps).

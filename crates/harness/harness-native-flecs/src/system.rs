@@ -136,20 +136,28 @@ impl<'a, Q: QueryTuple + 'static> SystemBuilder<'a, Q> {
         self
     }
 
-    /// Run `f` for every matched entity.
+    /// Run `f` for every matched entity. Failed registration records a
+    /// checked error and returns the null entity ID.
     pub fn each_entity(self, mut f: impl FnMut(EntityView<'_>, Q::Out<'_>) + 'static) -> u64 {
         self.each_iter(move |it, row, v| f(it.entity(row), v))
     }
 
-    /// Run `f` for every matched row, with its [`TableIter`].
+    /// Run `f` for every matched row, with its [`TableIter`]. Failed
+    /// registration records a checked error and returns the null entity ID.
     pub fn each_iter(self, mut f: impl FnMut(&TableIter<'_, '_>, usize, Q::Out<'_>) + 'static) -> u64 {
         let mut core_mut = self.core.borrow_mut();
         let fetched = match Q::terms(&mut core_mut) {
             Some(t) if !self.filters.missing => t,
-            Some(_) | None => panic!("system {}: a component of its query is not registered", self.name),
+            Some(_) | None => {
+                crate::checked::record_error(-1, &format!("system {}: unregistered query component", self.name));
+                return EcsEntity::NULL.raw();
+            }
         };
         let filters = self.filters.terms;
         let sys_ent = core_mut.ensure_named_path(&self.name);
+        if sys_ent.is_null() {
+            return sys_ent.raw();
+        }
         let runner: Box<dyn FnMut(&RefCell<WorldCore>, f32)> = Box::new(move |core, dt| {
             let entities = core.borrow().query_entities(&fetched, &filters);
             if entities.is_empty() {
@@ -245,22 +253,27 @@ impl<'a, Q: QueryTuple + 'static> ObserverBuilder<'a, Q> {
         self
     }
 
+    /// Register the observer, returning the null entity ID and recording
+    /// a checked error if its query is invalid.
     pub fn each_entity(self, mut f: impl FnMut(EntityView<'_>, Q::Out<'_>) + 'static) -> u64 {
         self.each_iter(move |it, row, v| f(it.entity(row), v))
     }
 
+    /// As [`Self::each_entity`], with table and row information.
     pub fn each_iter(self, f: impl FnMut(&TableIter<'_, '_>, usize, Q::Out<'_>) + 'static) -> u64 {
         let mut core_mut = self.core.borrow_mut();
         let fetched = match Q::terms(&mut core_mut) {
             Some(t) if !self.filters.missing => t,
-            Some(_) | None => panic!("observer {}: a component of its query is not registered", self.name),
+            Some(_) | None => {
+                crate::checked::record_error(-1, &format!("observer {}: unregistered query component", self.name));
+                return EcsEntity::NULL.raw();
+            }
         };
         let filters = self.filters.terms;
-        assert!(
-            !fetched.is_empty() || !filters.is_empty(),
-            "observer {}: no terms",
-            self.name
-        );
+        if fetched.is_empty() && filters.is_empty() {
+            crate::checked::record_error(-1, &format!("observer {}: no terms", self.name));
+            return EcsEntity::NULL.raw();
+        }
         let mut trigger_ids: Vec<ResolvedId> = fetched.clone();
         for &ft in &filters {
             if let FilterTerm::With(id) = ft {
@@ -268,6 +281,9 @@ impl<'a, Q: QueryTuple + 'static> ObserverBuilder<'a, Q> {
             }
         }
         let obs_ent = core_mut.ensure_named_path(&self.name);
+        if obs_ent.is_null() {
+            return obs_ent.raw();
+        }
         let events = if self.events.is_empty() {
             vec![Event::OnSet]
         } else {

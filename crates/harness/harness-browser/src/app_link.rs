@@ -87,17 +87,14 @@ pub fn on_msg(m: Result<Msg<&[u8]>, Error>) {
             return host::tell_app(AppDown::Error { req: None, error });
         }
     };
-    if let AppUp::Hello { schema } = up {
-        return hello(schema, m, alloc);
-    }
-    if !m.ports.is_empty() {
+    if !m.ports.is_empty() && !matches!(up, AppUp::Hello { .. }) {
         let error = blaze_text::text_in(alloc, |out| {
             out.str("the app sent ").int(m.ports.len()).str(" port(s) with ").str(kind(&up)).str("; only hello carries a port")
         });
         return host::tell_app(AppDown::Error { req: None, error });
     }
     let req = request_of(&up);
-    if let Err(e) = handle(up, alloc) {
+    if let Err(e) = handle(up, m, alloc) {
         host::tell_app(AppDown::Error { req, error: blaze_text::text_in(alloc, |out| out.show(&e)) });
     }
 }
@@ -145,13 +142,24 @@ fn kind(up: &AppUp<Al>) -> &'static str {
 fn request_of(up: &AppUp<Al>) -> Option<u64> {
     match up {
         AppUp::Open { req, .. } | AppUp::Extensions { req } | AppUp::Action { req, .. } => Some(*req),
-        _ => None,
+        AppUp::Hello { .. }
+        | AppUp::Watch { .. }
+        | AppUp::Resize { .. }
+        | AppUp::Pointer { .. }
+        | AppUp::Key { .. }
+        | AppUp::Ime { .. }
+        | AppUp::Focus { .. }
+        | AppUp::Latched { .. }
+        | AppUp::Nav { .. }
+        | AppUp::Post { .. }
+        | AppUp::Close { .. }
+        | AppUp::Manage { .. } => None,
     }
 }
 
-fn handle(up: AppUp<Al>, alloc: Al) -> Result<(), LinkError> {
+fn handle(up: AppUp<Al>, m: Msg<&[u8]>, alloc: Al) -> Result<(), LinkError> {
     match up {
-        AppUp::Hello { .. } => unreachable!("on_msg handles hello"),
+        AppUp::Hello { schema } => hello(schema, m, alloc),
         AppUp::Watch { view, on } => {
             let bh = host::watch(view, on)?;
             bh.set_windowless_frame_rate(if on { host::FPS_WATCHED } else { host::FPS_IDLE });
@@ -281,7 +289,7 @@ fn pointer(bh: &BrowserHost, view: u64, ev: &Pointer) -> Result<(), LinkError> {
         PointerKind::Down => bh.send_mouse_click_event(Some(&me), button()?, 0, i32::from(ev.clicks.max(1))),
         PointerKind::Up => bh.send_mouse_click_event(Some(&me), button()?, 1, i32::from(ev.clicks.max(1))),
         // CEF's wheel deltas are positive up and left; the app's are positive as the page scrolls (down, right).
-        PointerKind::Wheel => bh.send_mouse_wheel_event(Some(&me), -(ev.dx.round() as i32), -(ev.dy.round() as i32)),
+        PointerKind::Wheel => bh.send_mouse_wheel_event(Some(&me), (ev.dx.round() as i32).saturating_neg(), (ev.dy.round() as i32).saturating_neg()),
     }
     Ok(())
 }

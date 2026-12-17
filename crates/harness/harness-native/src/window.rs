@@ -109,9 +109,6 @@ impl Drop for State {
 /// icon) brings the window back ([`untuck`]).
 fn tuck(st: &mut State, sid: u64) {
     let Some(mtm) = MainThreadMarker::new() else { return };
-    if let Some(old) = st.mini.take() {
-        old.close();
-    }
     let block = block2::RcBlock::new(move |_: core::ptr::NonNull<objc2_foundation::NSTimer>| callback(|| {
         let now = objc2_quartz_core::CACurrentMediaTime();
         with(|st| {
@@ -122,7 +119,13 @@ fn tuck(st: &mut State, sid: u64) {
     }));
     // SAFETY: the block runs on the main thread (a main-run-loop timer) and touches only main-thread state.
     let timer = unsafe { objc2_foundation::NSTimer::timerWithTimeInterval_repeats_block(1.0 / 12.0, true, &block) };
-    st.mini = Some(mini::Mini::show(mtm, &st.window, sid, timer.clone(), objc2_quartz_core::CACurrentMediaTime()));
+    let Some(mini) = mini::Mini::show(mtm, &st.window, sid, timer.clone(), objc2_quartz_core::CACurrentMediaTime()) else {
+        eprintln!("harness-native: HarnessMiniView initWithFrame: returned nil, leaving the window as it was");
+        return;
+    };
+    if let Some(old) = st.mini.replace(mini) {
+        old.close();
+    }
     // SAFETY: install on the main run loop only once the mini owns the timer.
     unsafe { NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes) };
     st.window.orderOut(None);
@@ -1321,18 +1324,17 @@ fn bench_clock(view: &Retained<HarnessView>, hz: f64) -> Retained<objc2_foundati
             let size = st.layer.drawableSize();
             let (w, h) = (size.width.max(1.0) as usize, size.height.max(1.0) as usize);
             let mut tex = tex.borrow_mut();
-            if tex.as_ref().is_none_or(|t| {
-                objc2_metal::MTLTexture::width(&**t) != w
-                    || objc2_metal::MTLTexture::height(&**t) != h
-            }) {
-                *tex = Some(st.renderer.offscreen(w, h));
-            }
+            let texture = match tex.as_ref() {
+                Some(t) if objc2_metal::MTLTexture::width(&**t) == w
+                    && objc2_metal::MTLTexture::height(&**t) == h => t.clone(),
+                Some(_) | None => tex.insert(st.renderer.offscreen(w, h)).clone(),
+            };
             // At the rate the link is asked for (the calm rate while only a dot breathes), as the link would call.
             let want = f64::from(st.link.preferredFrameRateRange().preferred).clamp(1.0, hz);
             (
                 st.link.isPaused()
                     || objc2_quartz_core::CACurrentMediaTime() - last.get() < 1.0 / want - 0.5 / hz,
-                tex.clone().unwrap(),
+                texture,
             )
         }) else {
             return;
@@ -2150,7 +2152,10 @@ fn asked(ask: Ask) {
 /// The app on `main`'s `grants`, holding the single-instance `listener` (when it has one) and showing session `select`
 /// first.
 pub fn run(listener: Option<std::os::unix::net::UnixListener>, select: Option<u64>, grants: crate::Grants) {
-    let mtm = MainThreadMarker::new().expect("harness-native runs on the main thread");
+    let Some(mtm) = MainThreadMarker::new() else {
+        eprintln!("harness-native: AppKit requires launching the window on the main thread");
+        return;
+    };
     if let Some(l) = listener {
         single::serve(l, asked);
     }

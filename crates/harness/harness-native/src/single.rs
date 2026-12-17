@@ -107,7 +107,7 @@ pub fn claim(harness_home: &str, ask: Ask) -> Result<Option<UnixListener>, Singl
 
 /// Hand each launch's ask to `on` (called on the listener's thread).
 pub fn serve(l: UnixListener, on: impl Fn(Ask) + Send + 'static) {
-    std::thread::Builder::new()
+    if let Err(e) = std::thread::Builder::new()
         .name("harness-single".into())
         .spawn(move || {
             for s in l.incoming().flatten() {
@@ -127,7 +127,9 @@ pub fn serve(l: UnixListener, on: impl Fn(Ask) + Send + 'static) {
                 }
             }
         })
-        .expect("single-instance thread");
+    {
+        eprintln!("harness-native: starting the single-instance listener: {e}");
+    }
 }
 
 /// The socket under `harness_home` goes with the app.

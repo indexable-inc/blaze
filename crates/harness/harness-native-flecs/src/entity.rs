@@ -1,4 +1,5 @@
 //! Entities: [`Entity`] (generational `u64` id) and [`EntityView`] (a lightweight borrowed view in a world).
+use crate::checked::record_error;
 use crate::engine::{ResolvedId, WorldCore};
 use crate::script::{Prop, SetPropsError};
 use crate::{Access, ComponentId, Get, IntoId, WorldRef};
@@ -108,20 +109,28 @@ impl<'a> EntityView<'a> {
         self.core.borrow().is_alive(self.id)
     }
 
-    fn writable(self, what: &str) {
-        assert!(self.is_alive(), "{what} on entity {} that is not alive", self.id.raw());
+    fn writable(self, what: &str) -> bool {
+        if self.is_alive() {
+            return true;
+        }
+        record_error(-1, &format!("{what} on entity {} that is not alive", self.id.raw()));
+        false
     }
 
     /// Set component `v` (added if missing) on this entity.
     pub fn set<T: ComponentId>(self, v: T) -> Self {
-        self.writable("set");
+        if !self.writable("set") {
+            return self;
+        }
         WorldCore::set_component(self.core, self.id, v);
         self
     }
 
     /// Set a data-bearing pair `(T, target)` with value `v` on this entity.
     pub fn set_pair<T: ComponentId>(self, target: impl IntoId, v: T) -> Self {
-        self.writable("set_pair");
+        if !self.writable("set_pair") {
+            return self;
+        }
         let target_ent = target.into_id(&mut self.core.borrow_mut()).as_entity();
         if let Some(t) = target_ent {
             WorldCore::set_component_pair(self.core, self.id, t, v);
@@ -131,7 +140,9 @@ impl<'a> EntityView<'a> {
 
     /// Add a tag, component (default value), or pair.
     pub fn add(self, id: impl IntoId) -> Self {
-        self.writable("add");
+        if !self.writable("add") {
+            return self;
+        }
         let resolved = id.into_id(&mut self.core.borrow_mut());
         WorldCore::add_id(self.core, self.id, resolved);
         self
@@ -144,7 +155,9 @@ impl<'a> EntityView<'a> {
 
     /// Remove a tag, component, or pair.
     pub fn remove(self, id: impl IntoId) -> Self {
-        self.writable("remove");
+        if !self.writable("remove") {
+            return self;
+        }
         let resolved = id.into_id(&mut self.core.borrow_mut());
         WorldCore::remove_id(self.core, self.id, resolved);
         self
@@ -178,7 +191,13 @@ impl<'a> EntityView<'a> {
 
     /// Apply props of native `template` on this entity (instantiating on first call, updating on later calls).
     pub fn set_props<'p>(self, template: Entity, props: &'p [(&'p str, Prop<'p>)]) -> Result<(), SetPropsError<'p>> {
-        self.writable("set_props");
+        if !self.writable("set_props") {
+            return Err(SetPropsError::Refused {
+                props,
+                refused: if props.len() >= 64 { u64::MAX } else { (1u64 << props.len()) - 1 },
+                more: props.len() > 64,
+            });
+        }
         WorldCore::set_props(self.core, self.id, EcsEntity::from_raw(template.0), props)
     }
 
@@ -186,12 +205,21 @@ impl<'a> EntityView<'a> {
     /// always adds `OrderedChildren`.
     #[must_use]
     pub fn child(self, name: &str) -> EntityView<'a> {
-        self.writable("child");
+        if !self.writable("child") {
+            return self;
+        }
+        if name.as_bytes().contains(&0) {
+            record_error(-1, "child name contains NUL");
+            return EntityView::new(self.core, EcsEntity::NULL);
+        }
         let is_prefab = self.has(crate::flecs::Prefab::ID);
         if let Some(existing) = self.lookup_child(name) {
             return existing;
         }
         let e = self.world().entity();
+        if e.id.is_null() {
+            return e;
+        }
         e.child_of(self);
         e.set_name(name);
         e.add(crate::flecs::OrderedChildren::ID);
@@ -205,9 +233,14 @@ impl<'a> EntityView<'a> {
     /// always adds `OrderedChildren`.
     #[must_use]
     pub fn anon_child(self) -> EntityView<'a> {
-        self.writable("anon_child");
+        if !self.writable("anon_child") {
+            return self;
+        }
         let is_prefab = self.has(crate::flecs::Prefab::ID);
         let e = self.world().entity();
+        if e.id.is_null() {
+            return e;
+        }
         e.child_of(self);
         e.add(crate::flecs::OrderedChildren::ID);
         if is_prefab {
@@ -259,13 +292,14 @@ impl<'a> EntityView<'a> {
 
     /// Attach `(ChildOf, parent)`.
     pub fn child_of(self, parent: impl IntoId) -> Self {
-        self.writable("child_of");
+        if !self.writable("child_of") {
+            return self;
+        }
         let p = parent.into_id(&mut self.core.borrow_mut()).as_entity();
-        let p = p.expect("child_of a parent that is not alive");
-        assert!(
-            self.core.borrow().is_alive(p),
-            "child_of a parent that is not alive"
-        );
+        let Some(p) = p.filter(|&p| self.core.borrow().is_alive(p)) else {
+            record_error(-1, "child_of requires a live parent");
+            return self;
+        };
         let child_of = self.core.borrow().ecs().child_of();
         WorldCore::add_id(self.core, self.id, ResolvedId::Pair(child_of, p));
         self
@@ -273,13 +307,14 @@ impl<'a> EntityView<'a> {
 
     /// Inherit from `prefab` (`(IsA, prefab)`), instantiating its `Copy` components, pairs, and named parts.
     pub fn is_a(self, prefab: impl IntoId) -> Self {
-        self.writable("is_a");
+        if !self.writable("is_a") {
+            return self;
+        }
         let p = prefab.into_id(&mut self.core.borrow_mut()).as_entity();
-        let p = p.expect("is_a a prefab that is not alive");
-        assert!(
-            self.core.borrow().is_alive(p),
-            "is_a a prefab that is not alive"
-        );
+        let Some(p) = p.filter(|&p| self.core.borrow().is_alive(p)) else {
+            record_error(-1, "is_a requires a live prefab");
+            return self;
+        };
         let is_a = self.core.borrow().ecs().is_a();
         WorldCore::add_id(self.core, self.id, ResolvedId::Pair(is_a, p));
         self
@@ -343,8 +378,13 @@ impl<'a> EntityView<'a> {
 
     /// Set the local name of this entity (scoped to its parent).
     pub fn set_name(self, name: &str) -> Self {
-        self.writable("set_name");
-        assert!(!name.as_bytes().contains(&0), "an entity name without NUL");
+        if !self.writable("set_name") {
+            return self;
+        }
+        if name.as_bytes().contains(&0) {
+            record_error(-1, "entity name contains NUL");
+            return self;
+        }
         self.core.borrow_mut().set_entity_name(self.id, name);
         self
     }

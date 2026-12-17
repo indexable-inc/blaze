@@ -30,19 +30,26 @@ use std::collections::{HashMap, HashSet};
 /// in `a`. A picture that cannot be read by now (the daemon checked it as the message came) is a text block saying so,
 /// naming it.
 fn image_block(path: &str, a: H) -> Value {
-    match std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| super::picture_type(&b).map(|t| (t, b)).ok_or_else(|| "not a PNG, JPEG, GIF or WebP picture".to_owned())) {
-        Ok((media, bytes)) => value!(in a; {"type": "image", "source": {"type": "base64", "media_type": media, "data": base64(&bytes)}}),
+    let image = std::fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| {
+        let media = super::picture_type(&bytes).ok_or_else(|| "not a PNG, JPEG, GIF or WebP picture".to_owned())?;
+        base64(&bytes).map(|data| (media, data))
+    });
+    match image {
+        Ok((media, data)) => value!(in a; {"type": "image", "source": {"type": "base64", "media_type": media, "data": data}}),
         Err(e) => value!(in a; {"type": "text", "text": format!("[the picture at {path} could not be sent: {e}]")}),
     }
 }
 
 /// `bytes` in standard padded base64, what an image block's `data` is.
-fn base64(bytes: &[u8]) -> String {
+fn base64(bytes: &[u8]) -> Result<String, String> {
     let engine = blaze_base64::STANDARD;
-    let mut text = vec![0u8; engine.encoded_len(bytes.len()).expect("a picture in memory has a base64 length")];
-    let n = engine.encode_into(bytes, &mut text).expect("the buffer is sized by `encoded_len`");
+    let len = engine.encoded_len(bytes.len()).ok_or("base64 length overflow")?;
+    let mut text = Vec::new();
+    text.try_reserve_exact(len).map_err(|e| format!("allocating the base64 buffer: {e}"))?;
+    text.resize(len, 0);
+    let n = engine.encode_into(bytes, &mut text).map_err(|e| format!("encoding base64: {e}"))?;
     text.truncate(n);
-    String::from_utf8(text).expect("base64 symbols are ASCII")
+    String::from_utf8(text).map_err(|e| format!("invalid base64 text: {e}"))
 }
 
 /// What `claude` needs, before the profile's flags, to speak stream-json on stdin and stdout.
@@ -171,11 +178,11 @@ impl Claude {
                 // what its own list resolves the launch's model to.
                 let wanted = self.launched.clone().unwrap_or_else(|| "default".to_owned());
                 let resolved = resp.k("models").items().find(|m| m.k("value").is(&wanted) || m.k("resolvedModel").is(&wanted));
-                if self.model.is_empty()
-                    && let Some(r) = resolved.and_then(|m| m.k("resolvedModel").str()).filter(|r| !r.is_empty())
-                {
-                    self.model = r.to_owned();
-                    out.push(self.session(a));
+                if self.model.is_empty() {
+                    if let Some(r) = resolved.and_then(|m| m.k("resolvedModel").str()).filter(|r| !r.is_empty()) {
+                        self.model = r.to_owned();
+                        out.push(self.session(a));
+                    }
                 }
                 out
             }
@@ -264,7 +271,8 @@ impl Claude {
         let u = v.k("message").k("usage");
         if v.k("parent_tool_use_id").is_null() && u.is_map() {
             let c = context::claude_call(u, None);
-            self.filled = Some((c.input + c.cache_read + c.cache_write + c.output, c));
+            let used = c.input.saturating_add(c.cache_read).saturating_add(c.cache_write).saturating_add(c.output);
+            self.filled = Some((used, c));
         }
         let mut out = Vec::new();
         for b in v.k("message").k("content").items() {
@@ -452,10 +460,10 @@ fn plan(info: J<'_>, a: H) -> Option<Body> {
     };
     let mut keyed: Vec<(&str, PlanWindow)> =
         info.k("unifiedWindows").entries().filter_map(|(k, w)| Some((k, window(k, w)?))).collect();
-    if keyed.is_empty()
-        && let Some(k) = info.k("rateLimitType").str()
-    {
-        keyed.extend(window(k, info).map(|w| (k, w)));
+    if keyed.is_empty() {
+        if let Some(k) = info.k("rateLimitType").str() {
+            keyed.extend(window(k, info).map(|w| (k, w)));
+        }
     }
     keyed.sort_by_key(|&(k, _)| (window_rank(k), k));
     let mut windows = List::with_capacity_in(keyed.len(), a);

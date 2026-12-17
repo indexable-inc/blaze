@@ -59,7 +59,7 @@ fn as_text(v: &Value, a: H) -> String {
             .collect::<Vec<_>>()
             .join("\n"),
         Value::Null => String::new(),
-        v => json::line(v, a),
+        Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::Map(_) => json::line(v, a),
     }
 }
 
@@ -100,7 +100,7 @@ fn claude_rows(o: &Value, tools: &mut HashMap<String, String>, a: H) -> Vec<Valu
                 }
             })
             .collect(),
-        Some(_) | None => vec![],
+        Some(Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::Map(_)) | None => vec![],
     }
 }
 
@@ -245,7 +245,8 @@ fn sync_one(oid: &str, kind: &str, meta: &Value, claimed: &[PathBuf], a: H) -> R
             src
         }
     };
-    let out = db::object_dir(oid).join("messages");
+    let dir = db::object_dir(oid);
+    let out = dir.join("messages");
     let len = std::fs::metadata(&src)?.len();
     if cursors.get(oid).is_some_and(|c| len == c.offset) {
         return Ok(());
@@ -254,7 +255,7 @@ fn sync_one(oid: &str, kind: &str, meta: &Value, claimed: &[PathBuf], a: H) -> R
     let previous = cursors.remove(oid).filter(|c| c.offset < len);
     let fresh = previous.is_none();
     let mut c = previous.unwrap_or_else(|| Cursor { src: src.clone(), offset: 0, tools: HashMap::new() });
-    std::fs::create_dir_all(out.parent().unwrap())?;
+    std::fs::create_dir_all(dir)?;
     let mut f = std::fs::File::open(&src)?;
     f.seek(SeekFrom::Start(c.offset))?;
     let mut r = std::io::BufReader::new(f);

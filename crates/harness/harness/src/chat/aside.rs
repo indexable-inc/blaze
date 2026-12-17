@@ -27,7 +27,22 @@ impl Turn {
             Body::TurnEnd { ok: true, text, .. } if !text.trim().is_empty() => Some(Ok(proto::owned(&text))),
             Body::TurnEnd { ok: true, stop, .. } => Some(Err(format!("its turn ended ({stop}) without a word"))),
             Body::TurnEnd { stop, .. } => Some(Err(self.error.take().unwrap_or_else(|| format!("its turn ended {stop}, saying no more")))),
-            _ => None,
+            Body::Session { .. }
+            | Body::Models { .. }
+            | Body::Choice { .. }
+            | Body::Context(_)
+            | Body::Plan { .. }
+            | Body::User { .. }
+            | Body::Busy { .. }
+            | Body::BlockStart { .. }
+            | Body::Delta { .. }
+            | Body::Block { .. }
+            | Body::ToolStart { .. }
+            | Body::ToolDelta { .. }
+            | Body::ToolCall { .. }
+            | Body::ToolResult { .. }
+            | Body::ToolDetail(_)
+            | Body::Note { .. } => None,
         }
     }
 

@@ -104,8 +104,8 @@ pub(super) fn finish(w: WorldRef<'_>, floats: Vec<(u64, Draw)>, sc: f32) -> Vec<
             ([p.x - rect[0], p.y - rect[1], p.w * p.scale, p.h * p.scale], p.alpha.clamp(0.0, 1.0), p.scale)
         });
         let radius = node.try_cloned::<&harness_native_ui_look_api::Shape>().map_or(0.0, |s| s.radius) * scale;
-        let help = view::prefab(w, "hn.HoverHelp").expect("the scene's hn.HoverHelp prefab");
-        let ignores_mouse = node.owns((flecs::IsA::ID, *help.id()));
+        let ignores_mouse = view::prefab(w, "hn.HoverHelp")
+            .is_some_and(|help| node.owns((flecs::IsA::ID, *help.id())));
         out.push(Float { id, rect, draw, glass, radius, plate, alpha, ignores_mouse });
     }
     out

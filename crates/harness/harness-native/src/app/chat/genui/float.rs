@@ -88,15 +88,13 @@ fn popover(v: View<'_>, node: &Value, menu: bool, kids: &[&Value], depth: usize,
             let on = [v.part("trigger"), v.part("float")].into_iter().flatten().any(pointer_on)
                 || v.part("trigger").zip(v.part("float")).is_some_and(|(t, f)| view::bridged(t.entity(), f.entity()));
             let was = live.hovering.insert(id, on).unwrap_or(said);
-            if was != on
-                && let Some(h) = &toggle
-            {
+            if let Some(h) = toggle.as_ref().filter(|_| was != on) {
                 live.pending.push((cell.to_owned(), h.clone(), Value::Bool(on)));
             }
             on
         }
         Some(live) if context => live.context.contains_key(&id),
-        _ => said,
+        Some(_) | None => said,
     };
     // Open, its plate floats while its trigger is in view: one scrolled out of its Scroll (or the transcript) leaves no
     // plate hanging over what is there now; it comes back with the trigger, still open.
@@ -134,7 +132,7 @@ fn popover(v: View<'_>, node: &Value, menu: bool, kids: &[&Value], depth: usize,
         (_, Some("top")) => Side { edge: Opens::Top, dx: 0.0, dy: gap, align: along },
         (_, Some("left")) => Side { edge: Opens::Left, dx: gap, dy: 0.0, align: along },
         (_, Some("right")) => Side { edge: Opens::Right, dx: gap, dy: 0.0, align: along },
-        _ => Side { edge: Opens::Bottom, dx: 0.0, dy: gap, align: along },
+        (false, Some(_) | None) => Side { edge: Opens::Bottom, dx: 0.0, dy: gap, align: along },
     };
     match (context, v.part("at")) {
         (true, Some(at)) => {
@@ -146,7 +144,7 @@ fn popover(v: View<'_>, node: &Value, menu: bool, kids: &[&Value], depth: usize,
             }
             f.anchored(at.id());
         }
-        _ => {
+        (true, None) | (false, Some(_) | None) => {
             f.anchored(trigger.id());
         }
     }
@@ -159,10 +157,7 @@ fn popover(v: View<'_>, node: &Value, menu: bool, kids: &[&Value], depth: usize,
         children(f, kids.get(1..).unwrap_or_default(), depth + 1, b);
     }
     // What a press off it or Escape closes (a hover popover closes as the pointer leaves).
-    if let Some(live) = b.live.as_deref_mut()
-        && !hover
-        && (toggle.is_some() || context)
-    {
+    if let Some(live) = b.live.as_deref_mut().filter(|_| !hover && (toggle.is_some() || context)) {
         let close = toggle.map(|h| (h, Value::Bool(false))).into_iter().collect();
         live.floats.insert(id, Float { cell: cell.to_owned(), close, modal: false });
     }
@@ -269,10 +264,8 @@ fn toast(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
     let tone = words(node, "tone");
     let world = v.entity().world();
     let ink = view::prefab(world, &format!("hn.GenTone.{}", if tone.is_empty() { "ink" } else { &tone })).and_then(|e| e.try_cloned::<&Fill>());
-    if let (Some(m), Some(f)) = (p.part("mark"), ink)
-        && m.entity().try_cloned::<&Fill>() != Some(f)
-    {
-        m.set(f);
+    if let Some(m) = p.part("mark") {
+        media::filled(m, ink);
     }
     arm(p, Some(&control::toast_action(cell, v.id(), dismiss, b.fx.shared())));
 }

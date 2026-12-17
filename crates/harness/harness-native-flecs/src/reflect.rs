@@ -477,7 +477,7 @@ unsafe fn patch_recipe_value<A: core::alloc::Allocator>(
                     (2, Some(ptr)) => ptr.cast::<u16>().write_unaligned(raw as u16),
                     (4, Some(ptr)) => ptr.cast::<u32>().write_unaligned(raw as u32),
                     (8, Some(ptr)) => ptr.cast::<i64>().write_unaligned(raw),
-                    _ => return false,
+                    (_, None | Some(_)) => return false,
                 }
                 true
             }

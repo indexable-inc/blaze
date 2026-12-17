@@ -573,7 +573,7 @@ impl App {
         }
         let (line, path) = match target.split_once(':') {
             Some((n, rest)) if rest.starts_with('/') && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => (n.parse::<u32>().ok(), rest),
-            _ => (None, target),
+            Some(_) | None => (None, target),
         };
         if target.starts_with("https://") || target.starts_with("http://") || target.starts_with("file://") {
             self.web_open(target);
@@ -687,7 +687,7 @@ impl App {
             let there = !b.closed.contains_key(&v) && (b.views.contains_key(&v) || !b.listed);
             match url {
                 Some(url) if !there => self.web_open(url),
-                _ => self.web_show(v),
+                Some(_) | None => self.web_show(v),
             }
             return;
         }
@@ -770,7 +770,7 @@ impl App {
                 self.poke();
                 None
             }
-            _ => {
+            Some(UiState::Want | UiState::Opening(_) | UiState::Failed(_)) | None => {
                 if new {
                     // Not linked yet: the next frame asks for the link (`browser_frame_start`), and a later call opens it.
                     self.poke();
@@ -784,7 +784,7 @@ impl App {
     pub(super) fn ui_failed(&self, key: &str) -> Option<&str> {
         match &self.browser.ui.get(key)?.state {
             UiState::Failed(why) => Some(why.as_str()),
-            _ => None,
+            UiState::Want | UiState::Opening(_) | UiState::Open(_) => None,
         }
     }
 
@@ -1057,7 +1057,7 @@ impl App {
                 Some(Opening::Ui(key)) => match b.ui.get_mut(&key) {
                     Some(u) if u.state == UiState::Opening(req) => u.state = UiState::Open(view),
                     // Asked for at a url it no longer has (or no longer asked for at all): a newer open stands in for it.
-                    _ => b.up(&AppUp::Close { view }),
+                    Some(_) | None => b.up(&AppUp::Close { view }),
                 },
                 None => {}
             },
@@ -1101,7 +1101,7 @@ impl App {
                             u.state = UiState::Failed(error);
                         }
                     }
-                    _ => b.note = Some(error),
+                    Some((_, Opening::Pane | Opening::Popup)) | None => b.note = Some(error),
                 }
             }
         }
@@ -1255,10 +1255,10 @@ impl App {
             } else {
                 bar.entity().try_cloned::<&Size>().map(|s| Size { h: Sizing::fixed(0.0), ..s })
             };
-            if let Some(want) = want
-                && bar.entity().try_cloned::<&Size>() != Some(want)
-            {
-                bar.set(want);
+            if let Some(want) = want {
+                if bar.entity().try_cloned::<&Size>() != Some(want) {
+                    bar.set(want);
+                }
             }
             for (part, glyph) in
                 [("back", BACK_ICON), ("forward", FORWARD_ICON), ("reload", RELOAD_ICON), ("ext", EXT_ICON), ("close", CLOSE_ICON)]
@@ -1362,10 +1362,10 @@ impl App {
             let pane = Some(n) == pane_page;
             if d.surface_keys.contains(&mb::key(view)) || (pane && open) {
                 shown.insert(view);
-                if (pane || self.browser.is_ui(view))
-                    && let Some(l) = View::of(e).part("pic").and_then(|p| p.entity().try_cloned::<&Laid>())
-                {
-                    boxes.push((view, l));
+                if pane || self.browser.is_ui(view) {
+                    if let Some(l) = View::of(e).part("pic").and_then(|p| p.entity().try_cloned::<&Laid>()) {
+                        boxes.push((view, l));
+                    }
                 }
             }
         }
@@ -1452,7 +1452,7 @@ impl App {
             Button::Left => 0,
             Button::Middle => 1,
             Button::Right => 2,
-            _ => return false,
+            Button::None | Button::WheelUp | Button::WheelDown => return false,
         };
         if let Some((node, view, l)) = self.browser_under() {
             self.browser.url = None;
@@ -1487,7 +1487,7 @@ impl App {
         let button = match b {
             Button::Middle => 1,
             Button::Right => 2,
-            _ => 0,
+            Button::Left | Button::None | Button::WheelUp | Button::WheelDown => 0,
         };
         if let Some(l) = self.browser_box(node) {
             let clicks = self.press.0.clamp(1, 255) as u8;

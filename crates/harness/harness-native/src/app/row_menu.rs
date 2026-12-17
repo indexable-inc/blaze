@@ -61,7 +61,7 @@ impl Item {
         match self {
             Self::Rename => Some("Rename"),
             Self::Close => Some("Archive"),
-            _ => None,
+            Self::Pin | Self::Unpin | Self::Kill | Self::Unarchive => None,
         }
     }
 }
@@ -102,15 +102,14 @@ impl App {
             return false;
         }
         let opens = b == Button::Right || (b == Button::Left && m.ctrl);
-        if opens
-            && self.palette.is_none()
-            && let Some(e) = self.object_at(x, y).filter(|&e| self.is_object(e))
-        {
-            let z = self.zoom();
-            self.chat_pick_close();
-            self.row_menu = Some(RowMenu { obj: e, at: [x / z, y / z], nav: Nav::default(), rows: Vec::new() });
-            self.poke();
-            return true;
+        if opens && self.palette.is_none() {
+            if let Some(e) = self.object_at(x, y).filter(|&e| self.is_object(e)) {
+                let z = self.zoom();
+                self.chat_pick_close();
+                self.row_menu = Some(RowMenu { obj: e, at: [x / z, y / z], nav: Nav::default(), rows: Vec::new() });
+                self.poke();
+                return true;
+            }
         }
         self.row_menu_close()
     }
@@ -165,7 +164,7 @@ impl App {
             Some("escape") => {
                 self.row_menu_close();
             }
-            _ => {}
+            Some(_) | None => {}
         }
         true
     }

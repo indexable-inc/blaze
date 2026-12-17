@@ -239,7 +239,7 @@ impl TermMouse {
         match b {
             Button::Middle => 1,
             Button::Right => 2,
-            _ => 0,
+            Button::Left | Button::None | Button::WheelUp | Button::WheelDown => 0,
         }
     }
 }

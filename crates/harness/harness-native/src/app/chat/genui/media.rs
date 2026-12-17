@@ -53,10 +53,10 @@ pub(super) fn photo_size(src: &str) -> Result<(u32, u32), String> {
     }
     let stamp = (meta.modified().ok(), meta.len());
     SIZES.with(|c| {
-        if let Some((m, l, r)) = c.borrow().get(src)
-            && (*m, *l) == stamp
-        {
-            return r.clone();
+        if let Some((m, l, r)) = c.borrow().get(src) {
+            if (*m, *l) == stamp {
+                return r.clone();
+            }
         }
         let r = harness_native_render::photo::size(std::path::Path::new(src));
         let mut c = c.borrow_mut();
@@ -81,9 +81,7 @@ pub(super) fn fill_of(world: WorldRef<'_>, name: &str) -> Option<Fill> {
 }
 
 pub(super) fn filled(v: View<'_>, f: Option<Fill>) {
-    if let Some(f) = f
-        && v.entity().try_cloned::<&Fill>() != Some(f)
-    {
+    if let Some(f) = f.filter(|&f| v.entity().try_cloned::<&Fill>() != Some(f)) {
         v.set(f);
     }
 }
@@ -97,7 +95,9 @@ pub(super) fn element(v: View<'_>, node: &Value, kind: &str, kids: &[&Value], de
         "Loading" => {
             let label = match prop(node, "label") {
                 Value::Null => "Loading".to_owned(),
-                _ => words(node, "label"),
+                Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => {
+                    words(node, "label")
+                }
             };
             if let Some(l) = v.part("label") {
                 l.text(&label);
@@ -109,9 +109,8 @@ pub(super) fn element(v: View<'_>, node: &Value, kind: &str, kids: &[&Value], de
                 }
             }
             // The arc turns about the middle of its 16-unit box, once a second.
-            if let Some(arc) = v.part("spinner").and_then(|s| s.part("arc"))
-                && let Some(mut vec) = arc.entity().try_cloned::<&Vector>()
-            {
+            let arc = v.part("spinner").and_then(|s| s.part("arc"));
+            if let Some((arc, mut vec)) = arc.and_then(|arc| arc.entity().try_cloned::<&Vector>().map(|vec| (arc, vec))) {
                 let turn = core::f32::consts::TAU * b.now.rem_euclid(1.0);
                 let (s, c) = turn.sin_cos();
                 let (cx, cy) = (vec.view_w * 0.5, vec.view_h * 0.5);
@@ -310,11 +309,10 @@ fn progress(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
         sheen.set(pad);
     }
     faded(band, 1.0 - alpha);
-    if sweeps
-        && float::in_view(track.entity())
-        && let Some(live) = b.live.as_deref_mut()
-    {
-        live.anim = true;
+    if sweeps && float::in_view(track.entity()) {
+        if let Some(live) = b.live.as_deref_mut() {
+            live.anim = true;
+        }
     }
 }
 
@@ -361,6 +359,6 @@ fn image(v: View<'_>, node: &Value) {
         (false, t) if t.as_ref().is_none_or(|t| t.text.as_str() != alt) => {
             v.set(Tooltip { text: alt.as_str().into() });
         }
-        _ => {}
+        (true, None) | (false, Some(_) | None) => {}
     }
 }
