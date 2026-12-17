@@ -12,6 +12,7 @@ use blaze_hash::cap::{Entry, Map};
 use blaze_own::{Alloc, AllocFailure, DropWith, cap::Vec, replace_linear};
 
 use crate::digest::{BLAKE3_LEN, Blake3};
+use crate::reflect::{CodeDigest, ReflectFn};
 
 /// The empty effect row excludes computations with observable side effects.
 pub type PureCompute<In, Out> = fn(&In) -> Out / {};
@@ -45,6 +46,208 @@ pub fn fingerprint<T: Hash + ?Sized>(value: &T) -> Fingerprint {
     let mut hasher = FingerprintHasher(Blake3::new_derive_key("bstd::memo::fingerprint::v1"));
     value.hash(&mut hasher);
     Fingerprint(hasher.0.finalize())
+}
+
+pub const QUERY_KEY_DOMAIN: &str = "bstd::memo::query_key::v1";
+
+/// Lookup key for a concrete implementation and an input fingerprint.
+/// Equal keys do not imply equal inputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct QueryKey([u8; BLAKE3_LEN]);
+
+impl QueryKey {
+    pub fn derive(code: CodeDigest, input: Fingerprint) -> Self {
+        let mut hash = Blake3::new_derive_key(QUERY_KEY_DOMAIN);
+        hash.update(code.as_bytes()).update(input.as_bytes());
+        Self(hash.finalize())
+    }
+
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+/// Record function heads, bodies, constants or impl buckets. Keep expression
+/// and AST node visits out of the query store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GrainHint {
+    Item,
+}
+
+/// Direct reads of one caller, in evaluation order, including repeated hits.
+/// Use the same allocator for growth and teardown.
+#[blaze::linear]
+pub struct ReadRecorder {
+    keys: Vec<QueryKey>,
+    recomputations: u64,
+}
+
+impl ReadRecorder {
+    pub const fn new() -> Self {
+        Self { keys: Vec::new(), recomputations: 0 }
+    }
+
+    pub fn record(&mut self, key: QueryKey, grain: GrainHint) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_>
+    {
+        match grain {
+            GrainHint::Item => self.keys.try_push(key).map_err(|refused| refused.why),
+        }
+    }
+
+    pub fn as_slice(&self) -> &[QueryKey] {
+        self.keys.as_slice()
+    }
+
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// Number of query bodies run through this recorder since the last clear.
+    pub const fn recomputations(&self) -> u64 {
+        self.recomputations
+    }
+
+    pub fn clear(&mut self) {
+        self.keys.clear();
+        self.recomputations = 0;
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for ReadRecorder {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.keys.drop_with(alloc);
+    }
+}
+
+/// Sans-IO access to resident results. A successful put replaces both the
+/// value and its direct reads. Allocation failure preserves the old entry.
+pub trait QueryStore<V> {
+    fn get(&self, key: QueryKey) -> Option<&V>;
+
+    fn put(&mut self, key: QueryKey, value: V, reads: &[QueryKey]) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_>;
+}
+
+/// Keep the input alongside the result so a lookup can verify equality.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueryRecord<In, Out> {
+    pub input: In,
+    pub output: Out,
+}
+
+struct QueryEntry<V> {
+    value: V,
+    reads: Vec<QueryKey>,
+}
+
+/// In-memory store for one arena lifetime. Each key reuses its read buffer
+/// up to the longest list seen for that key. Use ordinary drop values for V
+/// and the same allocation capability for every put and for drop_with.
+#[blaze::linear]
+pub struct ArenaQueryStore<V> {
+    entries: Map<QueryKey, QueryEntry<V>>,
+}
+
+impl<V> ArenaQueryStore<V> {
+    pub const fn new() -> Self {
+        Self { entries: Map::new() }
+    }
+
+    pub fn reads_of(&self, key: QueryKey) -> Option<&[QueryKey]> {
+        Some(self.entries.get(&key)?.reads.as_slice())
+    }
+}
+
+impl<V> QueryStore<V> for ArenaQueryStore<V> {
+    fn get(&self, key: QueryKey) -> Option<&V> {
+        self.entries.get(&key).map(|entry| &entry.value)
+    }
+
+    fn put(&mut self, key: QueryKey, value: V, reads: &[QueryKey]) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_>
+    {
+        // Reserve the slot before allocating reads so insertion is infallible.
+        match self.entries.try_entry(key).map_err(|refused| refused.why)? {
+            Entry::Occupied(entry) => {
+                let previous = entry.into_mut();
+                // Growth reserves before changing the length. Shrinking retains
+                // capacity even when the new list is empty.
+                previous.reads.try_resize(reads.len(), key)?;
+                previous.reads.as_mut_slice().copy_from_slice(reads);
+                previous.value = value;
+            }
+            Entry::Vacant(entry) => {
+                let reads = Vec::try_from_slice(reads)?;
+                let _ = entry.insert(QueryEntry { value, reads });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'a, V> DropWith<Alloc<'a>> for ArenaQueryStore<V> {
+    #[blaze::consumes]
+    fn drop_with(mut self, alloc: Alloc<'a>) {
+        for entry in self.entries.values_mut() {
+            replace_linear(&mut entry.reads, Vec::new()).drop_with(alloc);
+        }
+        self.entries.drop_with(alloc);
+    }
+}
+
+/// Bind the descriptor and pure function together once per query type.
+pub trait PureQuery<In, Out>: ReflectFn {
+    const COMPUTE: PureCompute<In, Out>;
+
+    /// Composite queries expose the child keys collected while assembling
+    /// their input. Leaf queries have no dependencies.
+    fn reads<'input>(_input: &'input In) -> &'input [QueryKey] {
+        &[]
+    }
+}
+
+/// Evaluate one item and record its key in the caller on hits and misses.
+/// Input equality must cover all semantic inputs, including child values.
+/// A fingerprint collision replaces the slot and records the same caller edge
+/// as any other miss. Persistent stores need stable input encodings.
+pub fn eval_pure_query<F, In, Out, S>(
+    store: &mut S,
+    caller: &mut ReadRecorder,
+    input: &In,
+) -> Result<Out, AllocFailure>
+using alloc: Alloc<'_>
+where
+    F: PureQuery<In, Out>,
+    In: Hash + Eq + Clone,
+    Out: Clone,
+    S: QueryStore<QueryRecord<In, Out>> + ?Sized,
+{
+    let () = const { assert!(F::INFO.is_pure, "query requires a pure function") };
+    let key = QueryKey::derive(F::INFO.code_digest, fingerprint(input));
+    // A completed put must always have room for its edge in the caller.
+    caller.keys.try_reserve(1)?;
+    let value = match store.get(key).filter(|record| record.input == *input) {
+        Some(record) => record.output.clone(),
+        None => {
+            let value = (F::COMPUTE)(input);
+            caller.recomputations = caller.recomputations.saturating_add(1);
+            let record = QueryRecord { input: input.clone(), output: value.clone() };
+            store.put(key, record, F::reads(input))?;
+            value
+        }
+    };
+    caller.record(key, GrainHint::Item)?;
+    Ok(value)
 }
 
 struct MemoEntry<V> {
@@ -569,12 +772,171 @@ impl<K: Eq + Hash, V> MemoGraph<K, V> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EvalState, Memo, MemoCell, MemoError, MemoGraph, Revision, fingerprint};
+    use super::{
+        ArenaQueryStore, EvalState, Memo, MemoCell, MemoError, MemoGraph, PureCompute, PureQuery,
+        QueryKey, QueryRecord, QueryStore, ReadRecorder, Revision, eval_pure_query, fingerprint,
+    };
+    use crate::reflect::{CodeDigest, FnInfo, FnParamInfo, ReflectFn};
     use blaze_own::DropWith;
     use core::hash::{Hash, Hasher};
 
     fn parity(value: &i64) -> i64 / {} {
         *value % 2
+    }
+
+    struct Original;
+    struct Revised;
+
+    impl ReflectFn for Original {
+        const INFO: FnInfo = FnInfo {
+            name: "parity",
+            params: &[FnParamInfo { name: "value", ty_name: "&i64" }],
+            return_ty: "i64",
+            is_pure: true,
+            code_digest: CodeDigest::from_bytes([1; 32]),
+        };
+    }
+
+    impl PureQuery<i64, i64> for Original {
+        const COMPUTE: PureCompute<i64, i64> = parity;
+    }
+
+    impl ReflectFn for Revised {
+        const INFO: FnInfo = FnInfo {
+            code_digest: CodeDigest::from_bytes([2; 32]),
+            ..Original::INFO
+        };
+    }
+
+    fn revised_parity(value: &i64) -> i64 / {} {
+        *value & 1
+    }
+
+    impl PureQuery<i64, i64> for Revised {
+        const COMPUTE: PureCompute<i64, i64> = revised_parity;
+    }
+
+    #[test]
+    fn query_hits_skip_calls_and_code_changes_force_recomputation() {
+        let scratch = blaze_own::Inline::<4096>::new();
+        let erased = crate::cap::Erased::new(&scratch);
+        let handle = erased.handle();
+        with alloc = handle {
+            let mut store = ArenaQueryStore::<QueryRecord<i64, i64>>::new();
+            let mut reads = ReadRecorder::new();
+            let input = -3_i64;
+            let old = QueryKey::derive(Original::INFO.code_digest, fingerprint(&input));
+            let new = QueryKey::derive(Revised::INFO.code_digest, fingerprint(&input));
+            assert_ne!(old, new);
+            assert_eq!(old, QueryKey::from_bytes(*old.as_bytes()));
+            assert_ne!(old, QueryKey::derive(Original::INFO.code_digest, fingerprint(&3_i64)));
+            assert_eq!(eval_pure_query::<Original, _, _, _>(&mut store, &mut reads, &input), Ok(-1));
+            assert_eq!(eval_pure_query::<Original, _, _, _>(&mut store, &mut reads, &input), Ok(-1));
+            assert_eq!(reads.recomputations(), 1);
+            // Neither parity implementation can produce this cached result.
+            let sentinel = QueryRecord { input, output: 999 };
+            assert_eq!(store.put(old, sentinel, &[]), Ok(()));
+            assert_eq!(eval_pure_query::<Original, _, _, _>(&mut store, &mut reads, &input), Ok(999));
+            assert_eq!(reads.recomputations(), 1);
+            assert_eq!(eval_pure_query::<Revised, _, _, _>(&mut store, &mut reads, &input), Ok(1));
+            assert_eq!(reads.recomputations(), 2);
+            assert_eq!(reads.as_slice(), &[old, old, old, new]);
+            assert_eq!(store.reads_of(old), Some([].as_slice()));
+            assert_eq!(store.get(new), Some(&QueryRecord { input, output: 1 }));
+            reads.drop_with(handle);
+            store.drop_with(handle);
+        }
+    }
+
+    #[derive(Clone, Hash, PartialEq, Eq)]
+    struct ParentInput {
+        child: i64,
+        keys: [QueryKey; 1],
+    }
+
+    struct Parent;
+
+    impl ReflectFn for Parent {
+        const INFO: FnInfo = FnInfo {
+            name: "double",
+            params: &[FnParamInfo { name: "input", ty_name: "&ParentInput" }],
+            code_digest: CodeDigest::from_bytes([3; 32]),
+            ..Original::INFO
+        };
+    }
+
+    fn double(input: &ParentInput) -> i64 / {} {
+        input.child.wrapping_mul(2)
+    }
+
+    impl PureQuery<ParentInput, i64> for Parent {
+        const COMPUTE: PureCompute<ParentInput, i64> = double;
+
+        fn reads<'input>(input: &'input ParentInput) -> &'input [QueryKey] {
+            &input.keys
+        }
+    }
+
+    #[test]
+    fn query_store_owns_direct_reads_after_caller_clear() {
+        let scratch = blaze_own::Inline::<4096>::new();
+        let erased = crate::cap::Erased::new(&scratch);
+        let handle = erased.handle();
+        with alloc = handle {
+            let mut child_store = ArenaQueryStore::<QueryRecord<i64, i64>>::new();
+            let mut store = ArenaQueryStore::<QueryRecord<ParentInput, i64>>::new();
+            let mut children = ReadRecorder::new();
+            let mut caller = ReadRecorder::new();
+            let child = crate::test::expect_ok(eval_pure_query::<Original, _, _, _>(
+                &mut child_store, &mut children, &3_i64,
+            ));
+            let child_key = QueryKey::derive(Original::INFO.code_digest, fingerprint(&3_i64));
+            let keys = crate::test::expect_ok(children.as_slice().try_into());
+            let input = ParentInput { child, keys };
+            let parent = QueryKey::derive(Parent::INFO.code_digest, fingerprint(&input));
+            assert_eq!(eval_pure_query::<Parent, _, _, _>(&mut store, &mut caller, &input), Ok(2));
+            assert_eq!(children.len(), 1);
+            children.clear();
+            assert!(children.is_empty());
+            assert_eq!(caller.as_slice(), &[parent]);
+            assert_eq!(store.reads_of(parent), Some([child_key].as_slice()));
+            child_store.drop_with(handle);
+            caller.drop_with(handle);
+            children.drop_with(handle);
+            store.drop_with(handle);
+        }
+    }
+
+    #[test]
+    fn query_store_reuses_read_capacity_and_preserves_entries_on_failure() {
+        let scratch = blaze_own::Inline::<4096>::new();
+        let erased = crate::cap::Erased::new(&scratch);
+        let handle = erased.handle();
+        with alloc = handle {
+            let mut store = ArenaQueryStore::<i64>::new();
+            let parent = QueryKey::from_bytes([1; 32]);
+            let child = QueryKey::from_bytes([2; 32]);
+            let changed = QueryKey::from_bytes([3; 32]);
+            assert!(store.put(parent, 4, &[child; 256]).is_err());
+            assert_eq!(store.get(parent), None);
+            assert_eq!(store.reads_of(parent), None);
+            assert_eq!(store.put(parent, 2, &[child]), Ok(()));
+            assert!(store.put(parent, 4, &[child; 256]).is_err());
+            assert_eq!(store.get(parent), Some(&2));
+            assert_eq!(store.reads_of(parent), Some([child].as_slice()));
+            assert_eq!(store.put(parent, 3, &[changed, child]), Ok(()));
+            let used = scratch.used();
+            for _ in 0..256 {
+                assert_eq!(store.put(parent, 4, &[]), Ok(()));
+                assert_eq!(store.get(parent), Some(&4));
+                assert_eq!(store.reads_of(parent), Some([].as_slice()));
+                assert_eq!(store.put(parent, 3, &[child, changed]), Ok(()));
+                assert_eq!(store.get(parent), Some(&3));
+                assert_eq!(store.reads_of(parent), Some([child, changed].as_slice()));
+            }
+            assert_eq!(scratch.used(), used);
+            store.drop_with(handle);
+        }
     }
 
     fn node_parity(args: &[&i64]) -> i64 / {} {
@@ -608,22 +970,59 @@ mod tests {
         assert_eq!(memo.recomputations(), 4);
     }
 
+    #[derive(Clone, PartialEq, Eq)]
+    struct Key(i64);
+
+    impl Hash for Key {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            state.write_u8(0);
+        }
+    }
+
+    fn key_parity(key: &Key) -> i64 / {} {
+        parity(&key.0)
+    }
+
+    struct KeyParity;
+
+    impl ReflectFn for KeyParity {
+        const INFO: FnInfo = FnInfo {
+            name: "key_parity",
+            params: &[FnParamInfo { name: "key", ty_name: "&Key" }],
+            code_digest: CodeDigest::from_bytes([4; 32]),
+            ..Original::INFO
+        };
+    }
+
+    impl PureQuery<Key, i64> for KeyParity {
+        const COMPUTE: PureCompute<Key, i64> = key_parity;
+    }
+
+    #[test]
+    fn query_constant_hash_checks_input_before_reusing_output() {
+        let scratch = blaze_own::Inline::<4096>::new();
+        let erased = crate::cap::Erased::new(&scratch);
+        let handle = erased.handle();
+        with alloc = handle {
+            let mut store = ArenaQueryStore::<QueryRecord<Key, i64>>::new();
+            let mut reads = ReadRecorder::new();
+            assert_eq!(fingerprint(&Key(1)), fingerprint(&Key(2)));
+            let key = QueryKey::derive(KeyParity::INFO.code_digest, fingerprint(&Key(1)));
+            for (input, expected) in [(1, 1), (2, 0), (1, 1), (1, 1)] {
+                let result =
+                    eval_pure_query::<KeyParity, _, _, _>(&mut store, &mut reads, &Key(input));
+                assert_eq!(result, Ok(expected));
+            }
+            assert_eq!(reads.recomputations(), 3);
+            assert_eq!(reads.as_slice(), &[key; 4]);
+            reads.drop_with(handle);
+            store.drop_with(handle);
+        }
+    }
+
     #[test]
     fn memo_constant_hash_does_not_return_stale_value() {
-        #[derive(Clone, PartialEq)]
-        struct Key(i64);
-
-        impl Hash for Key {
-            fn hash<H: Hasher>(&self, state: &mut H) {
-                state.write_u8(0);
-            }
-        }
-
-        fn compute(key: &Key) -> i64 / {} {
-            parity(&key.0)
-        }
-
-        let mut memo = Memo::new(compute);
+        let mut memo = Memo::new(key_parity);
         assert_eq!(fingerprint(&Key(1)), fingerprint(&Key(2)));
         assert_eq!(memo.eval(&Key(1)), &1);
         assert_eq!(memo.eval(&Key(2)), &0);
