@@ -10,7 +10,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::TransmuteLifetimeExtend,
     name: "transmute-lifetime-extend",
     lint: "transmute_lifetime_extend",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "transmute-lifetime-extend",
@@ -231,10 +231,17 @@ fn inferred(v: &View<'_, '_>, mut start: usize, mut end: usize, src: Option<Ty>,
     })
 }
 
+enum Origin<'u> {
+    Mem,
+    Transmute,
+    FromModule(&'u str),
+    Other,
+}
+
 struct Binding<'u> {
     end: usize,
-    /// None shadows bare transmute. An alias introduces a new bare call name.
-    alias: Option<&'u str>,
+    name: &'u str,
+    origin: Origin<'u>,
 }
 
 pub(crate) struct Stream<'u> {
@@ -258,20 +265,52 @@ impl<'u> Stream<'u> {
     fn declarations(&mut self, v: &View<'u, '_>, mut at: usize, end: usize) using alloc: Alloc<'_> {
         while at < end {
             if v.is_ident(at, "fn") && v.path_ident(at + 1) == Some("transmute") {
-                self.names.push(Binding { end, alias: None });
+                self.names.push(Binding { end, name: "transmute", origin: Origin::Other });
             } else if v.is_ident(at, "use") {
                 let start = at + 1;
-                let mut mem = start + 2 * usize::from(v.colons(start));
+                let root = start + 2 * usize::from(v.colons(start));
+                let mut mem = root;
                 if matches!(v.path_ident(mem), Some("core" | "std")) && v.colons(mem + 1) {
                     mem += 3;
                 }
-                if v.path_ident(mem) == Some("mem") && v.colons(mem + 1)
-                    && v.path_ident(mem + 3) == Some("transmute") && v.is_ident(mem + 4, "as")
-                    && v.punct(mem + 6, b';')
-                {
-                    if let Some(name) = v.path_ident(mem + 5) {
-                        self.names.push(Binding { end, alias: Some(name) });
+                let standard = v.path_ident(mem) == Some("mem") && v.colons(mem + 1);
+                let mut item = if standard { mem + 3 } else { mem };
+                while !standard && v.path_ident(item).is_some() && v.colons(item + 1) {
+                    item += 3;
+                }
+                let from_std = mem != root && item == mem;
+                let via = if mem == root && item == root + 3 { v.path_ident(root) } else { None };
+                let grouped = v.punct(item, b'{');
+                let limit = if grouped {
+                    let close = v.closing(item).unwrap_or(item);
+                    item += 1;
+                    close
+                } else {
+                    end
+                };
+                while item < limit {
+                    let renamed = v.is_ident(item + 1, "as");
+                    let after = item + if renamed { 3 } else { 1 };
+                    let complete = if grouped { after == limit || v.punct(after, b',') } else { v.punct(after, b';') };
+                    if complete {
+                        if let Some(name) = v.path_ident(after - 1).filter(|&name| name != "_") {
+                            let origin = match v.path_ident(item) {
+                                Some("mem") if from_std => Origin::Mem,
+                                Some("self") if standard && grouped && renamed => Origin::Mem,
+                                Some("transmute") if standard => Origin::Transmute,
+                                Some("transmute") => via.map_or(Origin::Other, Origin::FromModule),
+                                Some(_) | None => Origin::Other,
+                            };
+                            self.names.push(Binding { end, name, origin });
+                        }
                     }
+                    if !grouped {
+                        break;
+                    }
+                    while item < limit && !v.punct(item, b',') {
+                        item = v.closing(item).unwrap_or(item) + 1;
+                    }
+                    item += 1;
                 }
             }
             at = v.closing(at).unwrap_or(at) + 1;
@@ -307,10 +346,26 @@ impl<'u> Stream<'u> {
             }
             return false;
         }
-        if name == "transmute" {
-            return v.has_path_prefix(i) || !self.names.iter().any(|n| n.alias.is_none());
+        if v.has_path_prefix(i) {
+            return name == "transmute";
         }
-        !tok.after_colons() && self.names.iter().any(|n| n.alias == Some(name))
+        if (tok.after_colons() && name != "transmute")
+            || !(v.punct(i + 1, b'(') || v.punct(i + 1, b')') || v.colons(i + 1))
+        {
+            return false;
+        }
+        let Some(binding) = self.names.iter().rev().find(|n| n.name == name) else {
+            return name == "transmute";
+        };
+        match binding.origin {
+            Origin::Transmute => true,
+            Origin::Mem | Origin::Other => false,
+            // Resolve in the import's scope, including items declared later.
+            Origin::FromModule(module) => {
+                self.names.iter().rev().find(|n| n.end >= binding.end && n.name == module)
+                    .is_some_and(|n| matches!(n.origin, Origin::Mem))
+            }
+        }
     }
 
     pub(crate) fn check_at(&self, v: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
@@ -389,6 +444,46 @@ mod tests {
     }
 
     #[test]
+    fn innermost_bare_import_wins_until_its_scope_ends() {
+        for text in [
+            "use core::mem as m; use m::transmute; fn f() { transmute::<_, &'static T>(x); }",
+            "use core::mem::{self as m}; use m::transmute; fn f() { transmute::<_, &'static T>(x); }",
+            "fn f() { use m::transmute; use std::mem as m; transmute::<_, &'static T>(x); }",
+            "use other::transmute; fn f() { use core::mem::transmute; transmute::<_, &'static T>(x); }",
+            "fn f() { use other::transmute;
+                { transmute::<_, &'static T>(x); use ::std::mem::{size_of, transmute}; }
+                transmute::<_, &'static T>(x);
+            }",
+            "fn f() { use other::transmute; { use mem::transmute; transmute::<_, &'static T>(x); } }",
+            "fn f() { use core::mem::transmute;
+                { use other::transmute; transmute::<_, &'static T>(x); }
+                transmute::<_, &'static T>(x);
+            }",
+        ] {
+            assert_eq!(found(RULE.rule, text, FILE), [("transmute-lifetime-extend", "transmute")], "{text}");
+        }
+        none(RULE.rule, &[
+            "use core::mem as m; fn f() { use other::m; use m::transmute; transmute::<_, &'static T>(x); }",
+            "use other::mem::{self as m}; use m::transmute; fn f() { transmute::<_, &'static T>(x); }",
+            "fn f() { use other::transmute; { use mem::transmute as cast; transmute::<_, &'static T>(x); } }",
+            "fn f() { use other::transmute; { use mem::transmute as _; transmute::<_, &'static T>(x); } }",
+        ]);
+    }
+
+    #[test]
+    fn inner_import_shadows_renamed_transmute_only_in_its_scope() {
+        none(RULE.rule, &[
+            "use core::mem::transmute as cast; fn f() { use other::cast; cast::<_, &'static T>(x); }",
+        ]);
+        let text = "use core::mem::transmute as cast;
+            fn f() {
+                { use other::{convert as cast}; cast::<_, &'static T>(x); }
+                cast::<_, &'static T>(x);
+            }";
+        assert_eq!(found(RULE.rule, text, FILE), [("transmute-lifetime-extend", "cast")]);
+    }
+
+    #[test]
     fn alias_and_suppression_apply_to_the_intended_call() {
         let text = "fn f() {
             use core::mem::transmute as extend;
@@ -396,6 +491,11 @@ mod tests {
             let b: &'static T = extend(x);
         }";
         assert_eq!(found(RULE.rule, text, FILE), [("transmute-lifetime-extend", "extend")]);
+        let grouped = "fn f() {
+            use ::std::mem::{size_of, transmute as cast,};
+            cast::<&T, &'static T>(x);
+        }";
+        assert_eq!(found(RULE.rule, grouped, FILE), [("transmute-lifetime-extend", "cast")]);
     }
 
     #[test]
@@ -408,6 +508,9 @@ mod tests {
             "fn f() { transmute::<usize, fn(&'static T)>(addr); }",
             r#"fn f() { transmute::<*const (), unsafe extern "C" fn(&'static T)>(addr); }"#,
             "fn f() { transmute::<_, &'static T>(x); fn transmute() {} }",
+            "fn f() { use other::transmute; transmute::<_, &'static T>(x); }",
+            "fn f() { use other::{cast as transmute}; transmute::<_, &'static T>(x); }",
+            "fn f() { use other::mem::{transmute as cast}; cast::<_, &'static T>(x); }",
             "fn f() { { use std::mem::transmute as cast; } cast::<_, &'static T>(x); }",
             "fn f(x: &'static T) -> &'static T { unsafe { transmute(x) } }",
             "fn f(x: &T) -> &'static T { unsafe { transmute(x); } other() }",

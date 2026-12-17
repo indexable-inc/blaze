@@ -415,9 +415,10 @@ pub(crate) fn lookup_word_in(bytes: &[u8], start: usize, len: usize) -> u16 {
         return NO_WORD;
     }
     if len <= 8 {
-        let w0 = if let Some(first8) = bytes.get(start..).and_then(|s| s.first_chunk::<8>()) {
-            u64::from_le_bytes(*first8) & (u64::MAX >> ((8 - len) << 3))
-        } else if let Some(tail) = start.checked_add(len).and_then(|end| bytes.get(start..end)) {
+        let Some(rest) = bytes.get(start..) else { return NO_WORD };
+        let w0 = if rest.len() >= 8 {
+            read_u64_le_const(rest, 0) & (u64::MAX >> ((8 - len) << 3))
+        } else if let Some(tail) = rest.get(..len) {
             window_short(tail)
         } else {
             return NO_WORD;
@@ -433,20 +434,11 @@ pub(crate) fn lookup_word_in(bytes: &[u8], start: usize, len: usize) -> u16 {
         return NO_WORD;
     }
     // Long path (`9 <= len <= MAX_WORD_LEN`).
-    let end = match start.checked_add(len) {
-        Some(e) if e <= bytes.len() => e,
-        Some(_) | None => return NO_WORD,
+    let Some(word) = bytes.get(start..).and_then(|rest| rest.get(..len)) else {
+        return NO_WORD;
     };
-    let first8 = match bytes[start..].first_chunk::<8>() {
-        Some(c) => *c,
-        None => return NO_WORD,
-    };
-    let last8 = match bytes[end - 8..].first_chunk::<8>() {
-        Some(c) => *c,
-        None => return NO_WORD,
-    };
-    let w0 = u64::from_le_bytes(first8);
-    let w1 = u64::from_le_bytes(last8);
+    let w0 = read_u64_le_const(word, 0);
+    let w1 = read_u64_le_const(word, len - 8);
     let slot = LONG_SLOTS[long_slot(w0, w1, len, LONG_MULTIPLIER)];
     if slot == EMPTY_SLOT {
         return NO_WORD;
@@ -456,7 +448,7 @@ pub(crate) fn lookup_word_in(bytes: &[u8], start: usize, len: usize) -> u16 {
         if len <= 16 {
             return entry.id;
         }
-        if bytes[start + 8..].first_chunk::<8>().is_some_and(|mid| u64::from_le_bytes(*mid) == entry.w2) {
+        if read_u64_le_const(word, 8) == entry.w2 {
             return entry.id;
         }
     }

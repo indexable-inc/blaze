@@ -1,24 +1,16 @@
 //! Sets of lints as bitsets over [`LintId`]: a group's members, the lints some level is set
 //! for in a crate, the command line's lints at one level.
 
-use blaze_ids::bits::{BitArray, BitIndex, Ones};
+use blaze_ids::bits::BitArray;
 
 use super::{LintId, index::LINT_COUNT};
 
 const WORDS: usize = LINT_COUNT.div_ceil(64);
 
-impl BitIndex for LintId {
-    #[inline]
-    fn to_bit(self) -> usize {
-        usize::from(self.0)
-    }
-
-    #[inline]
-    fn from_bit(bit: usize) -> LintId {
-        // This public trait can also be called on arbitrary bits outside LintSet.
-        // Even padding in the last word must never become a table index.
-        assert!(bit < LINT_COUNT, "bit outside the lint registry");
-        LintId(u16::from_bit(bit))
+impl LintId {
+    /// Decode an external bit index without admitting the last word's padding.
+    pub fn from_bit(bit: usize) -> Option<Self> {
+        if bit < LINT_COUNT { Some(Self(super::low_u16(bit))) } else { None }
     }
 }
 
@@ -26,16 +18,16 @@ impl BitIndex for LintId {
 /// insert or a removal is one load and one bit operation. Its own type, not a [`BitArray`],
 /// for a `Debug` that names its lints.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct LintSet(BitArray<WORDS, LintId>);
+pub struct LintSet(BitArray<WORDS>);
 
 const _: () = assert!(size_of::<LintSet>() == 8 * WORDS);
 
 impl LintSet {
-    pub const EMPTY: LintSet = LintSet(BitArray::<WORDS, LintId>::EMPTY);
+    pub const EMPTY: LintSet = LintSet(BitArray::<WORDS>::EMPTY);
 
     /// The set of `ids`, made at compile time for a pass's lints.
     pub const fn of(ids: &[LintId]) -> LintSet {
-        let mut set = BitArray::<WORDS, LintId>::EMPTY;
+        let mut set = BitArray::<WORDS>::EMPTY;
         let mut at = 0;
         while at < ids.len() {
             set = set.with_bit(ids[at].index());
@@ -58,19 +50,19 @@ impl LintSet {
 
     #[inline]
     pub fn contains(&self, id: LintId) -> bool {
-        self.0.contains(id)
+        self.0.contains(id.index())
     }
 
     /// Adds `id`; whether it was not a member.
     #[inline]
     pub fn insert(&mut self, id: LintId) -> bool {
-        self.0.insert(id)
+        self.0.insert(id.index())
     }
 
     /// Takes `id` out; whether it was a member.
     #[inline]
     pub fn remove(&mut self, id: LintId) -> bool {
-        self.0.remove(id)
+        self.0.remove(id.index())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -78,8 +70,8 @@ impl LintSet {
     }
 
     /// The lints of the set, in the order of their ids.
-    pub fn iter(&self) -> Ones<'_, LintId> {
-        self.0.iter()
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = LintId> + '_ {
+        self.0.iter().filter_map(LintId::from_bit)
     }
 }
 

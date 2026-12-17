@@ -10,7 +10,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::UncheckedSymbolUnderscoreStrip,
     name: "unchecked-symbol-underscore-strip",
     lint: "unchecked_symbol_underscore_strip",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "unchecked-symbol-underscore-strip",
@@ -442,7 +442,8 @@ fn symbol_receiver(v: &View<'_, '_>, mut end: usize, bindings: &[Binding<'_>], r
 }
 
 fn generic_method(v: &View<'_, '_>, mut at: usize) -> Option<usize> {
-    let mut depth = 1;
+    // At most one increment per token before the closing angle.
+    let mut depth = 1usize;
     while at > 0 {
         at -= 1;
         if v.punct(at, b'<') {
@@ -462,25 +463,62 @@ fn generic_method(v: &View<'_, '_>, mut at: usize) -> Option<usize> {
 }
 
 fn underscore(lit: &str) -> bool {
-    if matches!(lit, "'_'" | "\"_\"" | "'\\x5f'" | "\"\\x5f\"" | "'\\x5F'" | "\"\\x5F\"") {
+    if let Some(raw) = lit.strip_prefix('r') {
+        let Some((before, after)) = raw.split_once("\"_\"") else { return false };
+        return before == after && before.bytes().all(|b| b == b'#');
+    }
+    let body = lit.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
+        .or_else(|| lit.strip_prefix('"').and_then(|s| s.strip_suffix('"')));
+    let Some(body) = body else { return false };
+    if matches!(body, "_" | "\\x5f" | "\\x5F") {
         return true;
     }
-    let Some(raw) = lit.strip_prefix('r') else { return false };
-    let Some((before, after)) = raw.split_once("\"_\"") else { return false };
-    before == after && before.bytes().all(|b| b == b'#')
+    let Some(hex) = body.strip_prefix("\\u{").and_then(|s| s.strip_suffix('}')) else { return false };
+    // Rust permits separators only after a digit. Six hex digits fit in u32.
+    if hex.is_empty() || hex.starts_with('_') {
+        return false;
+    }
+    let mut value = 0u32;
+    for (i, ch) in hex.chars().filter(|&c| c != '_').enumerate() {
+        if i == 6 {
+            return false;
+        }
+        let Some(digit) = ch.to_digit(16) else { return false };
+        value = (value << 4) | digit;
+    }
+    char::from_u32(value) == Some('_')
 }
 
 impl Context<'_> {
     pub(crate) fn check_at(&self, v: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
         let bits = v.scope.statics | self.bits(i);
-        if bits & ALLOW_SYMBOL_STRIP != 0 || i < 2 || !v.punct(i - 1, b'.')
-            || !v.punct(i + 1, b'(') || !underscore(v.str_at(i + 2))
-        {
+        if bits & ALLOW_SYMBOL_STRIP != 0 || i < 2 {
             return;
         }
-        let end = if v.punct(i + 3, b',') { i + 4 } else { i + 3 };
-        if v.closing(i + 1) == Some(end)
-            && symbol_receiver(v, i - 1, &self.bindings[..], bits & SYMBOL_CONTEXT != 0)
+        let mut open = i + 1;
+        if v.colons(open) {
+            let Some(close) = scope_track::matching_angle_close(v, open + 2) else { return };
+            open = close + 1;
+        }
+        if !v.punct(open, b'(') {
+            return;
+        }
+        let Some(close) = v.closing(open) else { return };
+        let end = close - usize::from(v.punct(close - 1, b','));
+        if end <= open + 1 || !underscore(v.str_at(end - 1)) {
+            return;
+        }
+        let receiver_end = if v.punct(i - 1, b'.') && end == open + 2 {
+            i - 1
+        } else if i >= 3 && v.colons(i - 2) && v.path_ident(i - 3) == Some("str")
+            && end >= open + 4 && v.punct(end - 2, b',')
+        {
+            // str::strip_prefix(receiver, pattern) has the same receiver as a method call.
+            end - 2
+        } else {
+            return;
+        };
+        if symbol_receiver(v, receiver_end, &self.bindings[..], bits & SYMBOL_CONTEXT != 0)
             && !scope_track::is_locally_allowed(v, i, RULE.lint)
         {
             sink.report(v.span(i, i), 0);
@@ -494,12 +532,35 @@ mod tests {
     use crate::rules::tests::{FILE, found, none};
 
     #[test]
+    fn unicode_underscore_escapes() {
+        for text in [
+            "fn f() { sym.strip_prefix('\\u{05f}'); }",
+            "fn f() { sym.strip_prefix('\\u{005F}'); }",
+            "fn f() { sym.strip_prefix(\"\\u{00005f}\"); }",
+            "fn f() { sym.strip_prefix('\\u{0_0__5_F_}'); }",
+        ] {
+            assert_eq!(found(RULE.rule, text, FILE), [("unchecked-symbol-underscore-strip", "strip_prefix")], "{text}");
+        }
+        none(RULE.rule, &[
+            "fn f() { sym.strip_prefix('\\u{005e}'); }",
+            "fn f() { sym.strip_prefix(r\"\\u{005F}\"); }",
+        ]);
+        for lit in ["'\\u{_5f}'", "'\\u{000005f}'", "'\\u{110000}'", "'\\u{5g}'"] {
+            assert!(!super::underscore(lit), "{lit}");
+        }
+    }
+
+    #[test]
     fn symbol_names_and_resolution_helpers() {
         for (text, method) in [
             ("fn lookup_name(name: &str) -> &str { if let Some(verbatim) = name.strip_prefix('\\x01') { return verbatim.strip_prefix('_').unwrap_or(verbatim); } name }", "strip_prefix"),
             ("fn f() { let x = name.strip_prefix('\\x01')?; x.trim_start_matches('_'); }", "trim_start_matches"),
             ("fn strip_leading_underscore() { sym.strip_prefix('_'); }", "strip_prefix"),
             ("fn f() { sym.as_ref::<str>().strip_prefix('\\x5f'); }", "strip_prefix"),
+            ("fn f() { str::strip_prefix(&sym, '_',); }", "strip_prefix"),
+            ("fn f() { core::primitive::str::trim_start_matches::<char>(symbol.as_str(), '_'); }", "trim_start_matches"),
+            ("fn f() { (*sym).strip_prefix::<char>(\n'_',); }", "strip_prefix"),
+            ("fn f() { sym.trim_start_matches::<&str>(\"\\u{5F}\"); }", "trim_start_matches"),
             ("fn f() { symbols[i].0.strip_prefix(\"\\x5f\"); }", "strip_prefix"),
             ("fn f() { sym.strip_prefix(r\"_\"); }", "strip_prefix"),
             ("fn f() { sym.strip_prefix(r#\"_\"#); }", "strip_prefix"),
@@ -539,6 +600,9 @@ mod tests {
             "fn parse_symbol() { s.strip_prefix('_'); }",
             "fn f() { parser.text(symbol).strip_prefix('_'); symbolic.strip_prefix('_'); }",
             "fn f() { sym.strip_prefix(\"__\"); sym.strip_prefix(prefix); sym.trim_end_matches('_'); }",
+            "fn f() { str::strip_prefix(line, '_'); other::strip_prefix(sym, '_'); }",
+            "fn f() { if is_macho { str::strip_prefix(sym, '_'); } }",
+            "fn f() { sym.strip_prefix::<char>('a'); other.trim_start_matches::<char>('_'); }",
             "fn strip_macho_symbol() { symbol.strip_prefix('_'); }",
             "fn darwin_lookup() { fn_name.strip_prefix('_'); }",
             "fn resolve_symbol() { line.strip_prefix('_'); path.strip_prefix('_'); tag.strip_prefix('_'); prefix.strip_prefix('_'); flag.strip_prefix('_'); }",

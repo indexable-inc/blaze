@@ -532,14 +532,14 @@ impl Locals<'_> {
         self.stack.push(var);
     }
 
-    fn leave(&mut self, depth: u32) {
+    fn leave(&mut self, depth: u32) using alloc: Alloc<'_> {
         while self.stack.last().is_some_and(|v| v.scope_depth >= depth) {
-            let var = self.stack.pop().expect("active local");
+            let Some(var) = self.stack.pop() else { break };
             let name = text_slice(self.text, var.name_span);
             if let Some(previous) = var.previous {
-                *self.active.get_mut(name).expect("shadowing local") = previous;
+                let _ = self.active.insert(name, previous);
             } else {
-                self.active.remove(name).expect("active local");
+                let _ = self.active.remove(name);
             }
         }
     }

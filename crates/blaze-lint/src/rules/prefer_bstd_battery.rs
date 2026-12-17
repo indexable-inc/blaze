@@ -855,7 +855,7 @@ impl ModuleBindings {
 pub fn module_bindings(items: &[Item], unit: usize, text: &str) -> ModuleBindings {
     let mut bound = ModuleBindings::default();
     for (entry, _) in ChildHoles::of(items, unit) {
-        let item = &items[entry];
+        let Some(item) = items.get(entry) else { break };
         let kind = item.kind();
         if !matches!(kind, ItemKind::Use | ItemKind::Module | ItemKind::ExternCrate) {
             continue;
@@ -887,9 +887,10 @@ pub fn module_bindings_zir(view: blaze_zir::ZirView<'_>, unit: usize) -> ModuleB
     while let Some(item) = child {
         child = tree.next_sibling(item);
         let item = item as usize;
-        let tokens = match ZirKind::from_byte(view.item_kind[item]) {
-            Some(ZirKind::Use | ZirKind::ExternCrate) => view.item_tokens[item],
-            Some(ZirKind::Mod) => view.item_sig_tokens[item],
+        let Some(&kind) = view.item_kind.get(item) else { break };
+        let tokens = match ZirKind::from_byte(kind) {
+            Some(ZirKind::Use | ZirKind::ExternCrate) => view.item_tokens.get(item),
+            Some(ZirKind::Mod) => view.item_sig_tokens.get(item),
             None | Some(
                 ZirKind::Fn | ZirKind::Struct | ZirKind::Enum | ZirKind::Union | ZirKind::Trait
                 | ZirKind::Impl | ZirKind::Const | ZirKind::Static | ZirKind::Type | ZirKind::MacroDef
@@ -897,11 +898,12 @@ pub fn module_bindings_zir(view: blaze_zir::ZirView<'_>, unit: usize) -> ModuleB
                 | ZirKind::MacroRules | ZirKind::TraitAlias | ZirKind::Machine
             ) => continue,
         };
+        let Some(tokens) = tokens else { continue };
         let Some(last) = tokens.end.checked_sub(1).and_then(|end| view.token_ranges.get(end as usize)) else {
             continue;
         };
-        let start = view.item_file_starts[item] as usize;
-        if let Some(text) = view.strings.get(start..last.end as usize).and_then(|bytes| core::str::from_utf8(bytes).ok()) {
+        let Some(&start) = view.item_file_starts.get(item) else { break };
+        if let Some(text) = view.strings.get(start as usize..last.end as usize).and_then(|bytes| core::str::from_utf8(bytes).ok()) {
             bound.add_item(text);
         }
     }

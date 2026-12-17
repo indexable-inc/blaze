@@ -432,7 +432,7 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
         | Template::FailOpenBudgetBreak | Template::BoolStateAcrossTry | Template::LossyIoInDigest
         | Template::NestedLinearScan
         | Template::UncheckedAlignRound | Template::BrandedAllocNew | Template::UncheckedSliceCopyCast
-        | Template::UncheckedSymbolUnderscoreStrip | Template::TransmuteLifetimeExtend => match crate::rules::by_template(finding.template) {
+        | Template::UncheckedSymbolUnderscoreStrip | Template::TransmuteLifetimeExtend | Template::UncheckedNanPartialCmpSort => match crate::rules::by_template(finding.template) {
             Some(module) => crate::rules::show(module, range, args, out),
             None => {
                 out.str("`").str(range).str("`");

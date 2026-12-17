@@ -1,5 +1,5 @@
 //! `string-dispatch` (`blaze::string_dispatch`): detects `match <expr> { ... }` dispatch tables
-//! with `>= 5` string-literal arms (`string_arms * 4 >= total_arms * 3`), pointing to closed
+//! with `>= 5` string-literal arms (`string_arms >= total_arms - total_arms / 4`), pointing to closed
 //! enum vocabularies (`bstd::reflect::{EnumMeta, FromKebabStr, FromSnakeStr}` or `bstd::vocab!`).
 //!
 //! Clean exemptions (zero false positives):
@@ -220,9 +220,10 @@ fn check_match(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, at: usize) {
         arm_start = body;
     }
 
+    // Require at least three quarters without multiplying untrusted counts.
     if string_arms >= MIN_STRING_ARMS
         && word_string_arms >= MIN_STRING_ARMS
-        && string_arms * 4 >= total_arms * 3
+        && string_arms >= total_arms - total_arms / 4
     {
         sink.report(view.span(at, at), STRING_DISPATCH);
     }

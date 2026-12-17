@@ -8,7 +8,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::BrandedAllocNew,
     name: "branded-alloc-new",
     lint: "branded_alloc_new",
-    version: 1,
+    version: 2,
     exempt: TestBits::NONE,
     kinds: &[Kind {
         name: "branded-alloc-new",
@@ -45,6 +45,10 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
         return;
     }
     let mut call = method + 1;
+    if view.colons(call) && view.punct(call + 2, b'<') {
+        let Some(close) = scope_track::matching_angle_close(view, call + 2) else { return };
+        call = close + 1;
+    }
     // Each grouping must enclose just this path. Exclude function arguments.
     while view.punct(call, b')') {
         if start == 0 || view.opening(call) != Some(start - 1) {
@@ -83,6 +87,8 @@ mod tests {
             ("fn f() { blaze_own::BrandedAlloc::<A>::new(a, b); }", "BrandedAlloc::<A>::new"),
             ("fn f() { BrandedAlloc::<'_, Pool<Vec<X>>>::new(a,b); }", "BrandedAlloc::<'_, Pool<Vec<X>>>::new"),
             ("fn f() { BrandedAlloc /* μ */ ::\n new (a,b); }", "BrandedAlloc /* μ */ ::\n new"),
+            ("fn f() { <r#own::BrandedAlloc<A>>::new(a,b); }", "<r#own::BrandedAlloc<A>>::new"),
+            ("fn f() { (BrandedAlloc::new::<Pool<X>>)(a,b); }", "BrandedAlloc::new"),
             ("#[test] fn f() { r#BrandedAlloc::r#new(a,b); }", "r#BrandedAlloc::r#new"),
         ] {
             assert_eq!(found(RULE.rule, text, FILE), [("branded-alloc-new", span)], "{text}");
@@ -114,6 +120,7 @@ mod tests {
             "fn f() { OtherBrandedAlloc::new(a, b); }",
             "fn f() { BrandedAlloc::new_in(a, b); }",
             "fn f() { let constructor = BrandedAlloc::new; }",
+            "fn f() { let constructor = BrandedAlloc::new::<A>; }",
             "fn f() { let constructor = (BrandedAlloc::new); }",
             "fn f() { wrap(BrandedAlloc::new)(a, b); }",
             "fn f() { Other::<BrandedAlloc>::new(a, b); }",

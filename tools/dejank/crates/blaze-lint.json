@@ -2,7 +2,7 @@
   "crate": "blaze-lint",
   "status": "clean",
   "wave": 2,
-  "last_pr": 4054,
+  "last_pr": 4110,
   "fixed": [
     {
       "pr": 3885,
@@ -72,6 +72,45 @@
         "crates/blaze-lint/src/rules/unchecked_symbol_underscore_strip.rs",
         "crates/blaze-lint/src/tests.rs"
       ]
+    },
+    {
+      "pr": 4110,
+      "lane": "H222",
+      "severity": "P0",
+      "summary": "Production panic-free & Stage-0 sweep of blaze-lint, Rules 122-126 hardening, and Rule 127 unchecked_nan_partial_cmp_sort",
+      "mechanism": "Removed 4 Stage-0 first_chunk calls, eliminated recursive attribute traversal in no_expect_many_args (4,096-depth test), hardened checked ranges/UTF-8 boundaries/alloc math across engine/autofix/complexity_lint/dup/fix/redundant_auto_derive/sequences/units/wave2_attr and older rules (Units::unit -> Result), prevented inactive cfg_attr(test, allow(...)) suppression in scope_track, tightened Rules 122-126 (bumped to v2), and added deny-by-default streaming Rule 127 UncheckedNanPartialCmpSort (127 dense Rule IDs consuming final u128 bit, 64 module rules, 33 STREAM_TEMPLATES, 167 total templates, 57 Step::EDITION rules, RuleSet cache v7).",
+      "files": [
+        "crates/blaze-lint/src/allowed.rs",
+        "crates/blaze-lint/src/autofix.rs",
+        "crates/blaze-lint/src/complexity_lint.rs",
+        "crates/blaze-lint/src/dup.rs",
+        "crates/blaze-lint/src/engine.rs",
+        "crates/blaze-lint/src/fix.rs",
+        "crates/blaze-lint/src/lib.rs",
+        "crates/blaze-lint/src/message.rs",
+        "crates/blaze-lint/src/redundant_auto_derive.rs",
+        "crates/blaze-lint/src/rules.rs",
+        "crates/blaze-lint/src/rules/branded_alloc_new.rs",
+        "crates/blaze-lint/src/rules/discarded_error.rs",
+        "crates/blaze-lint/src/rules/indexed_slice_loop.rs",
+        "crates/blaze-lint/src/rules/lossy_map_err.rs",
+        "crates/blaze-lint/src/rules/nested_linear_scan.rs",
+        "crates/blaze-lint/src/rules/no_expect_many_args.rs",
+        "crates/blaze-lint/src/rules/prefer_bstd_battery.rs",
+        "crates/blaze-lint/src/rules/prefer_expect_over_allow.rs",
+        "crates/blaze-lint/src/rules/scope_track.rs",
+        "crates/blaze-lint/src/rules/silent_store_error_drop.rs",
+        "crates/blaze-lint/src/rules/string_dispatch.rs",
+        "crates/blaze-lint/src/rules/transmute_lifetime_extend.rs",
+        "crates/blaze-lint/src/rules/unchecked_align_round.rs",
+        "crates/blaze-lint/src/rules/unchecked_nan_partial_cmp_sort.rs",
+        "crates/blaze-lint/src/rules/unchecked_slice_copy_cast.rs",
+        "crates/blaze-lint/src/rules/unchecked_symbol_underscore_strip.rs",
+        "crates/blaze-lint/src/sequences.rs",
+        "crates/blaze-lint/src/tests.rs",
+        "crates/blaze-lint/src/units.rs",
+        "crates/blaze-lint/src/wave2_attr.rs"
+      ]
     }
   ],
   "open": [],
@@ -83,6 +122,7 @@
   "conclusions": [
     "Wave-2 H22 audit cleared all P0/P1 panic guards, anti-bypass mark verification, rule soundness, finite-enum wildcards, and Theta(N^2) complexity cliffs (#3885).",
     "H101 added 3 permanent deny-by-default Horde P0 prevention rules (124 dense Rule IDs, 30 STREAM_TEMPLATES, 54 Step::EDITION rules, RuleSet cache v5), fixed the engine.rs Stream::new compile mismatch, and tightened complexity/battery P2 edge cases (#3985).",
-    "H153 preserves forbid(unsafe_code), removes Stage-0 let-chains and finite-enum wildcards, and adds unchecked_symbol_underscore_strip (125) and transmute_lifetime_extend (126) to prevent symbol misresolution and use-after-free. RuleSet cache v6 covers 126 dense rule IDs, 32 streaming templates, and 56 edition rules (#4054)."
+    "H153 preserves forbid(unsafe_code), removes Stage-0 let-chains and finite-enum wildcards, and adds unchecked_symbol_underscore_strip (125) and transmute_lifetime_extend (126) to prevent symbol misresolution and use-after-free. RuleSet cache v6 covers 126 dense rule IDs, 32 streaming templates, and 56 edition rules (#4054).",
+    "H222 completes the production panic-free & Stage-0 sweep (removing 4 first_chunk calls, recursive attribute traversal, and inactive cfg_attr suppression), hardens Rules 122-126 (v2), and adds Rule 127 unchecked_nan_partial_cmp_sort (127 dense Rule IDs consuming final u128 bit, 33 streaming templates, 57 edition rules, RuleSet cache v7) (#4110)."
   ]
 }
