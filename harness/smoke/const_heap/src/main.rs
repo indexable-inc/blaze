@@ -15,7 +15,7 @@ fn vec_work() -> (usize, u64) {
     w.reverse();
     w.truncate(100);
     w.shrink_to_fit();
-    (v.len() + w.len(), v.iter().sum::<u64>() + w[0])
+    (v.len() + w.len(), v.iter().chain(w.first()).sum())
 }
 
 fn string_work() -> (usize, u32) {

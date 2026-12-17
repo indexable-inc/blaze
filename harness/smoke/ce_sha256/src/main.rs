@@ -4,7 +4,12 @@
 use sha2::{Digest, Sha256};
 
 fn digest() -> [u8; 32] {
-    let data: Vec<u8> = (0..1u32 << 20).map(|i| (i.wrapping_mul(31) % 251) as u8).collect();
+    let data: Vec<u8> = (0..1u32 << 20)
+        .map(|i| {
+            let [byte, ..] = (i.wrapping_mul(31) % 251).to_le_bytes();
+            byte
+        })
+        .collect();
     Sha256::digest(&data).into()
 }
 

@@ -46,7 +46,7 @@ fn shown(result: Result<u32, Error>) -> String {
     }
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     let Command::Greet { name } = &args.command;
     for _ in 0..args.count {
@@ -56,7 +56,8 @@ fn main() {
     for text in ["7", "70", "x"] {
         println!("parse {text}: {}", shown(parse(text, 10)));
     }
-    println!("version {}", Args::command().get_version().unwrap());
+    println!("version {}", Args::command().get_version().ok_or("missing command version")?);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -69,15 +70,16 @@ mod tests {
     }
 
     #[test]
-    fn defaults() {
-        let args = Args::try_parse_from(["derives", "greet", "x"]).unwrap();
+    fn defaults() -> Result<(), clap::Error> {
+        let args = Args::try_parse_from(["derives", "greet", "x"])?;
         assert_eq!((args.count, args.shout), (1, Shout::No));
         assert!(Args::try_parse_from(["derives", "--count", "x", "greet", "y"]).is_err());
+        Ok(())
     }
 
     #[test]
     fn errors() {
         assert!(matches!(parse("x", 1), Err(Error::Parse(_))));
-        assert_eq!(parse("3", 2).unwrap_err().to_string(), "3 is more than 2");
+        assert_eq!(shown(parse("3", 2)), "3 is more than 2");
     }
 }

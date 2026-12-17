@@ -125,11 +125,11 @@ async fn seed(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(pool)
         .await?;
     let mut tx = pool.begin().await?;
-    for n in 0..500i64 {
+    for n in 0..500u16 {
         sqlx::query("INSERT INTO notes (author, body, stars) VALUES (?, ?, ?)")
             .bind(format!("author{}", n % 7))
-            .bind(format!("note {n} says {}", "la ".repeat((n % 11) as usize)))
-            .bind(n % 5)
+            .bind(format!("note {n} says {}", "la ".repeat(usize::from(n % 11))))
+            .bind(i64::from(n % 5))
             .execute(&mut *tx)
             .await?;
     }
