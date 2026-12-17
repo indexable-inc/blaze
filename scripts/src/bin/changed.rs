@@ -205,6 +205,7 @@ fn member<'f>(
 /// members it depends on: by a `path`, or by `workspace = true` through the root's
 /// `[workspace.dependencies]` entry of that name.
 fn workspace(root: &Path) -> Result<Vec<Package>, String> {
+    let canonical_root = root.canonicalize().map_err(|e| format!("{}: {e}", root.display()))?;
     let top = read_toml(&root.join("Cargo.toml"))?;
     let root_name = top.get("package").and_then(|it| it.get("name")).and_then(Toml::as_str);
     let ws = top.get("workspace").and_then(Toml::as_map)
@@ -217,6 +218,9 @@ fn workspace(root: &Path) -> Result<Vec<Package>, String> {
         found.insert(".".to_owned(), (name.to_owned(), top.clone()));
     }
     for pattern in strs(ws, "members")? {
+        if Path::new(&normpath(pattern)).components().any(|part| !matches!(part, std::path::Component::Normal(_) | std::path::Component::CurDir)) {
+            return Err(format!("workspace member pattern {pattern:?} must stay under {root_s}"));
+        }
         let mut paths = glob(&join(&root_s, pattern));
         if paths.is_empty() {
             return Err(format!("no visible workspace members matching {pattern:?} under {root_s}"));
@@ -235,7 +239,11 @@ fn workspace(root: &Path) -> Result<Vec<Package>, String> {
                     Ok(_) => {}
                 }
             }
-            let toml = read_toml(&manifest)?;
+            let resolved = manifest.canonicalize().map_err(|e| format!("{}: {e}", manifest.display()))?;
+            if !resolved.starts_with(&canonical_root) {
+                return Err(format!("{} resolves outside the workspace to {}", manifest.display(), resolved.display()));
+            }
+            let toml = read_toml(&resolved)?;
             let name = toml.get("package").and_then(|it| it.get("name")).and_then(Toml::as_str).map(str::to_owned);
             if let Some(name) = name {
                 found.insert(rel, (name, toml));
@@ -419,8 +427,8 @@ fn changed_files(root: &Path, base: &str, direct: bool) -> Result<Vec<String>, S
 fn normalized_files(files: impl IntoIterator<Item = String>) -> Vec<String> {
     files
         .into_iter()
-        .map(|file| file.trim_start_matches("./").to_owned())
-        .filter(|file| !file.is_empty())
+        .map(|file| normpath(&file))
+        .filter(|file| file != ".")
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
@@ -440,7 +448,13 @@ fn input_files(root: &Path, args: &Args) -> Result<Vec<String>, String> {
     } else {
         changed_files(root, &args.base, args.direct)?
     };
-    Ok(normalized_files(files))
+    let files = normalized_files(files);
+    for file in &files {
+        if Path::new(file).components().any(|part| !matches!(part, std::path::Component::Normal(_))) {
+            return Err(format!("expected a checkout-relative changed path, got {file:?}"));
+        }
+    }
+    Ok(files)
 }
 
 /// A CI trigger changes selection, not the measured owners or reverse-dependency closure.

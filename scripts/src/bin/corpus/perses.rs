@@ -1282,6 +1282,10 @@ pub(crate) fn write_minimized_repro<F>(
     meta: &ReproHeaderMeta,
     filtered_manifest: Option<&str>,
 ) -> Result<PathBuf, String> {
+    let cluster = Path::new(&meta.cluster_id);
+    if cluster.file_name() != Some(cluster.as_os_str()) {
+        return Err(format!("invalid repro cluster ID {:?}", meta.cluster_id));
+    }
     std::fs::create_dir_all(repro_dir)
         .map_err(|e| format!("create repro dir {}: {e}", repro_dir.display()))?;
     let entry_contents = format_minimized_repro(report, meta);
@@ -1292,17 +1296,40 @@ pub(crate) fn write_minimized_repro<F>(
         return Ok(path);
     }
     let dir = repro_dir.join(&meta.cluster_id);
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("create multi-file repro dir {}: {e}", dir.display()))?;
+    // Reject existing symlinks before descending into any archive-derived subdirectory.
+    let ensure_dir = |path: &Path| -> Result<(), String> {
+        match std::fs::create_dir(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let metadata = std::fs::symlink_metadata(path)
+                    .map_err(|e| format!("stat {}: {e}", path.display()))?;
+                if !metadata.is_dir() {
+                    return Err(format!("expected a repro directory at {}", path.display()));
+                }
+                Ok(())
+            }
+            Err(e) => Err(format!("create {}: {e}", path.display())),
+        }
+    };
+    ensure_dir(&dir)?;
     if let Some(manifest) = filtered_manifest {
         super::atomic::write(&dir.join("Cargo.toml"), manifest.as_bytes())
             .map_err(|e| format!("write repro Cargo.toml in {}: {e}", dir.display()))?;
     }
     for (rel, content) in &report.files {
-        let dest = dir.join(rel);
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("create {}: {e}", parent.display()))?;
+        let mut dest = dir.clone();
+        let mut parts = Path::new(rel).components().peekable();
+        if parts.peek().is_none() {
+            return Err("empty repro file path".to_owned());
+        }
+        while let Some(component) = parts.next() {
+            let std::path::Component::Normal(part) = component else {
+                return Err(format!("invalid repro file path {rel:?}"));
+            };
+            dest.push(part);
+            if parts.peek().is_some() {
+                ensure_dir(&dest)?;
+            }
         }
         let body = if rel == &report.entry_file { entry_contents.as_str() } else { content.as_str() };
         super::atomic::write(&dest, body.as_bytes())

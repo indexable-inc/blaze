@@ -27,6 +27,18 @@ use crate::{
 const ENCODED_CAP: usize = 65_536;
 const PLAIN_CAP: usize = 32_768;
 
+#[test]
+fn inline_strings_keep_wire_text_but_filter_controls_on_display() {
+    let src = "a\x1b\x07\x08\r\n\u{9b}\u{9d}\x7f界";
+    let fixed = crate::FixedStr::<32>::new(src);
+    let slot = crate::SlotStr::<32>::from_prefix(src);
+    assert_eq!(fixed.as_str(), src);
+    assert_eq!(slot.as_str(), src);
+    let mut out = LineBuf::<32>::new();
+    write!(out, "{fixed}/{slot}").expect("display fits");
+    assert_eq!(out.as_str(), "a界/a界");
+}
+
 fn truecolor_terminal(progress: bool, tmux: bool) -> Terminal {
     Terminal {
         caps: ReportCaps { color: true, links: false, width: Some(140) },

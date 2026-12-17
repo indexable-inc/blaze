@@ -197,6 +197,9 @@ unsafe impl<T: RadixKey, const N: usize> RadixKey for [T; N] {
 
     #[inline(always)]
     fn image(&self) -> u128 {
+        if T::BYTES == 0 {
+            return 0;
+        }
         let mut image = 0u128;
         for item in self {
             image = join(image, T::BYTES, item.image());
@@ -215,6 +218,9 @@ unsafe impl<T: RadixKey, const N: usize> RadixKey for [T; N] {
 
     #[inline]
     fn cmp_image(&self, other: &Self) -> Ordering {
+        if size_of::<T>() == 0 {
+            return Ordering::Equal;
+        }
         for (a, b) in self.iter().zip(other) {
             match a.cmp_image(b) {
                 Ordering::Equal => {}

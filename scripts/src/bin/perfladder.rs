@@ -453,7 +453,15 @@ fn json_dispatch(raw: &str) -> Result<bool, String> {
                 continue;
             }
             let flag = format!("--{}", key.replace('_', "-"));
-            if let Some(flag_on) = v.as_bool() {
+            if v.is_null() {
+                continue;
+            }
+            // Match CLI arity before flattening. A string on a switch would
+            // otherwise become an independent argument, and a bare value
+            // flag could consume the next field's name.
+            if matches!(flag.as_str(), "--json" | "--record-kpi" | "--fail-superlinear") {
+                let flag_on = v.as_bool()
+                    .ok_or_else(|| format!("JSON field `{key}` requires a boolean"))?;
                 if flag_on {
                     synthesized.push(flag);
                 }
@@ -476,7 +484,7 @@ fn json_dispatch(raw: &str) -> Result<bool, String> {
                 }
                 synthesized.push(flag);
                 synthesized.push(joined.join(","));
-            } else if !v.is_null() {
+            } else {
                 return Err(format!("unsupported JSON value type for field `{key}`"));
             }
         }

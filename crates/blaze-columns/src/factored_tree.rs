@@ -269,8 +269,15 @@ impl<E, C: FactoredColumns<A, N>, A: Allocator, const N: usize> FactoredTree<E, 
         let mut out = output.iter_mut();
         let mut values = self.values::<T>();
         for &tag in self.tags() {
+            if out.len() == 0 || values.is_empty() {
+                break;
+            }
             let shape = &self.shapes[usize::from(tag)];
-            let Some((direct, remaining)) = values.split_at_checked(idx(shape.scalars[C::SLOT])) else { return };
+            let count = idx(shape.scalars[C::SLOT]);
+            if count > values.len() {
+                return;
+            }
+            let (direct, remaining) = values.split_at(count);
             if shape.children == 0 {
                 for (&value, dst) in direct.iter().zip(out.by_ref()) {
                     *dst = map(value);

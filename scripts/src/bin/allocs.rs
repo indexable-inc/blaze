@@ -957,7 +957,8 @@ fn selftest(p: &Patterns) {
     expect(!keeps("/// alloc: a doc line"), "a doc comment is not the comment");
     expect(!keeps("let v = Vec::new(); // allocates: no"), "another word is not the comment");
     expect(p.allowed.is_match("#[expect(blaze::implicit_allocator, reason = \"x\")]"), "an expect is a site");
-    expect(p.allowed.is_match("    #![allow(clippy::x, blaze::implicit_allocator)]"), "an inner allow is a site");
+    let inner = concat!("    #![", "allow(clippy::x, blaze::implicit_allocator)]");
+    expect(p.allowed.is_match(inner), "an inner allow is a site");
     expect(!p.allowed.is_match("let s = \"#[expect(blaze::implicit_allocator)]\";"), "a string that names one is not");
 
     // Test code in a file: the item after `#[cfg(test)]`, to its end, braces in strings,

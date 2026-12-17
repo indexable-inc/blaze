@@ -138,6 +138,9 @@ const BLOCK: usize = 64;
 /// Whether `v` is in its keys' order (non-decreasing): for `Ord` types core's `is_sorted`, for
 /// floats `is_sorted_by(|a, b| a.total_cmp(b).is_le())`.
 pub fn is_sorted<T: RadixKey>(v: &[T]) -> bool {
+    if size_of::<T>() == 0 {
+        return true;
+    }
     if const { T::BYTES <= 4 } {
         is_sorted_word::<T, u32>(v)
     } else if const { T::BYTES <= 8 } {
@@ -173,6 +176,9 @@ fn is_sorted_word<T: RadixKey, W: Word>(v: &[T]) -> bool {
 /// whether it differs from the last kept, which, a value being its image, is unobservable
 /// against keeping the first.
 pub fn dedup<T: RadixKey>(v: &mut [T]) -> usize {
+    if size_of::<T>() == 0 {
+        return usize::from(!v.is_empty());
+    }
     if const { T::BYTES <= 4 } {
         dedup_word::<T, u32>(v)
     } else if const { T::BYTES <= 8 } {
@@ -223,6 +229,9 @@ pub fn max<T: RadixKey>(v: &[T]) -> Option<T> {
 }
 
 fn extreme<T: RadixKey>(v: &[T], want: Ordering) -> Option<T> {
+    if size_of::<T>() == 0 {
+        return v.first().copied();
+    }
     if const { T::BYTES <= 4 } {
         extreme_word::<T, u32>(v, want)
     } else if const { T::BYTES <= 8 } {

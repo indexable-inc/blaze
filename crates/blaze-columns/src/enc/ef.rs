@@ -633,9 +633,9 @@ impl<'a> SortedIds<'a> {
         Iter::at(*self, 0, 0)
     }
 
-    /// The ids in both lists, in order, by leapfrogging `next_geq` from one to the other.
+    /// Leapfrog forward through both lists without rescanning crowded buckets.
     pub fn intersection<'b>(&self, other: &SortedIds<'b>) -> Intersection<'a, 'b> {
-        Intersection { left: *self, right: *other, from: Some(0) }
+        Intersection { left: self.iter(), right: other.iter(), from: Some(0) }
     }
 
     /// Whether any id is in both lists: the first step of [`SortedIds::intersection`].
@@ -702,8 +702,8 @@ impl ExactSizeIterator for Iter<'_> {}
 /// The ids two lists share, in order ([`SortedIds::intersection`]).
 #[derive(Clone, Debug)]
 pub struct Intersection<'a, 'b> {
-    left: SortedIds<'a>,
-    right: SortedIds<'b>,
+    left: Iter<'a>,
+    right: Iter<'b>,
     /// The least id not yet answered; `None` once done.
     from: Option<u64>,
 }
@@ -712,23 +712,36 @@ impl Iterator for Intersection<'_, '_> {
     type Item = u64;
 
     fn next(&mut self) -> Option<u64> {
-        let mut x = self.from?;
-        // Each round that does not answer moves `x` to a larger id of `right`: at most its
-        // length of rounds.
-        for _ in 0..=self.right.len() {
-            let found = self.left.next_geq(x).and_then(|(_, a)| self.right.next_geq(a).map(|(_, b)| (a, b)));
-            let Some((a, b)) = found else {
-                break;
-            };
-            if a == b {
-                // `a` is below a universe bound, so `a + 1` does not overflow.
-                self.from = a.checked_add(1);
-                return Some(a);
+        let x = self.from.take()?;
+        let advance = |it: &mut Iter<'_>, target: u64| -> Option<u64> {
+            let ids = it.ids;
+            let high = target >> ids.w;
+            if target >= ids.universe || high >= (ids.upper_bits - ids.n).widen_to::<u64>() {
+                return None;
             }
-            x = b;
+            // Jump only to a later word. Zero of rank r ends bucket r,
+            // with exactly position - r ids preceding it.
+            if high > 0 && !ids.zero_hints.is_empty() {
+                let sample = (high.truncate_to::<usize>() - 1) / QUANTUM;
+                let pos = idx(u32_at(ids.zero_hints, 4 * sample)?);
+                if (pos + 1) / 64 > it.word {
+                    *it = Iter::at(ids, pos + 1, pos - sample * QUANTUM);
+                }
+            }
+            it.find(|&id| id >= target)
+        };
+        let mut a = advance(&mut self.left, x)?;
+        let mut b = advance(&mut self.right, a)?;
+        // Keep the larger candidate until the other cursor catches up.
+        while a != b {
+            if a < b {
+                a = advance(&mut self.left, b)?;
+            } else {
+                b = advance(&mut self.right, a)?;
+            }
         }
-        self.from = None;
-        None
+        self.from = a.checked_add(1);
+        Some(a)
     }
 }
 

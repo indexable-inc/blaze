@@ -16,6 +16,7 @@
 //! `(key, index)` pairs, then one swap per misplaced item), the caller's with
 //! [`sort_copy_by_key_in`]. A serial sort keeps its counters on the stack.
 //!
+//! Failure to reserve scatter scratch panics before moving any items in that plan.
 //! If a key changes between reads or workers catch a job panic, an incomplete scatter
 //! is discarded and the sort panics with the items still a permutation.
 //!
@@ -598,10 +599,7 @@ fn passes<E: Copy, K: Key, C: Count>(
         }
     }
     scratch.clear();
-    if scratch.try_reserve_exact(items.len()).is_err() {
-        insertion(items, key);
-        return;
-    }
+    scratch.try_reserve_exact(items.len()).expect("cannot reserve serial radix scratch");
     scratch.extend_from_slice(items);
     let (mut src, mut dst) = (&mut *items, &mut scratch[..]);
     for (pass, (starts, &shift)) in counts.chunks_exact_mut(buckets).zip(plan.shifts()).enumerate()
@@ -718,10 +716,7 @@ fn parallel<E: Copy + Send + Sync, K: Key>(
     let mut starts = vec![0usize; jobs * buckets];
     let mut ends = vec![0usize; jobs * buckets];
     scratch.clear();
-    if scratch.try_reserve_exact(n).is_err() {
-        insertion(items, key);
-        return;
-    }
+    scratch.try_reserve_exact(n).expect("cannot reserve parallel radix scratch");
     for (pass, &shift) in plan.shifts().iter().enumerate() {
         let (src, to) = if pass % 2 == 0 {
             (&*items, scratch.as_mut_ptr())

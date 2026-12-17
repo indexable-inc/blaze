@@ -423,12 +423,26 @@ pub(crate) fn run_repro_files(
         String::from("# Corpus Repros\n\n| File | Outcome | Milliseconds | Error |\n|---|---|---:|---|\n");
     let mut passed = 0usize;
     for (slot, path) in repro_files.iter().enumerate() {
-        let abs = std::path::absolute(path)
+        // Ledger paths can be stale or edited. Only run direct children of the configured root.
+        let root = args.harness.repro_dir.canonicalize()
+            .map_err(|e| format!("resolve repro directory {}: {e}", args.harness.repro_dir.display()))?;
+        let abs = path.canonicalize()
             .map_err(|e| format!("resolve repro {}: {e}", path.display()))?;
+        if abs.parent() != Some(root.as_path()) {
+            return Err(format!("repro {} is outside {}", path.display(), root.display()));
+        }
+        let repro = std::fs::symlink_metadata(&abs)
+            .map_err(|e| format!("stat repro {}: {e}", abs.display()))?;
         let mut temp_holder = None;
-        let run_dir: PathBuf = if abs.is_dir() && abs.join("Cargo.toml").is_file() {
+        let run_dir: PathBuf = if repro.is_dir() {
+            let manifest = abs.join("Cargo.toml");
+            let meta = std::fs::symlink_metadata(&manifest)
+                .map_err(|e| format!("stat {}: {e}", manifest.display()))?;
+            if !meta.is_file() {
+                return Err(format!("expected a regular repro manifest at {}", manifest.display()));
+            }
             abs.clone()
-        } else {
+        } else if repro.is_file() {
             let work = TempDir::new("blaze-corpus-repro-")
                 .map_err(|e| format!("create repro temp dir: {e}"))?;
             let src_dir = work.path().join("src");
@@ -446,6 +460,8 @@ pub(crate) fn run_repro_files(
             let dir = work.path().to_path_buf();
             temp_holder = Some(work);
             dir
+        } else {
+            return Err(format!("expected a regular repro file or directory at {}", abs.display()));
         };
         let mut argv = vec![
             args.blaze.clone(),

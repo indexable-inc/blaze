@@ -114,6 +114,12 @@ impl Input for Asked {
                     Some(value) => value.as_u64().filter(|&n| n > 0),
                 }.ok_or_else(|| InputError(format!("{} must be a positive u64", fields.at("timeout_secs"))))?;
                 let bin = fields.str("bin", Some("blaze"))?;
+                let package = fields.str("package", Some("blaze-cli"))?;
+                for (field, value) in [("package", &package), ("bin", &bin)] {
+                    if value.is_empty() || value.starts_with('-') {
+                        return Err(InputError(format!("{} must be a nonempty name that does not start with '-'", fields.at(field))));
+                    }
+                }
                 if !matches!(
                     (Path::new(&bin).components().next(), Path::new(&bin).file_name()),
                     (Some(Component::Normal(_)), Some(name)) if name == OsStr::new(&bin)
@@ -124,7 +130,7 @@ impl Input for Asked {
                     blaze: fields.str("blaze", None)?.into(),
                     work: fields.str("work", None)?.into(),
                     tree: fields.str("tree", Some("."))?.into(),
-                    package: fields.str("package", Some("blaze-cli"))?,
+                    package,
                     bin,
                     target: fields.str_or_null("target")?,
                     mode,

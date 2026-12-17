@@ -7,14 +7,18 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{BrandedAlloc, DropWith, Erased, LinearGuard, cap::CompactVec, replace_linear};
+use blaze_own::{
+    BrandedAlloc, DropWith, Erased, LinearGuard,
+    cap::{BTreeSet, CompactVec},
+    replace_linear,
+};
 use blaze_text::{Put, Show, Writes};
 
 use crate::plant::CapPlant;
 use crate::policy::{
     CapError, CapabilityPolicy, EnvDenyCause, FixedHost, FixedName, FixedPath, FsAccess,
-    FsDenyCause, NetDenyCause, NetKind, ProcDenyCause, ResourceLimits, SensitivePathKind,
-    push_unique,
+    FsDenyCause, FsRule, NetDenyCause, NetKind, NetRule, ProcDenyCause, ResourceLimits,
+    SensitivePathKind, push_unique,
 };
 
 /// Dense typed crate identifier passed from Lean-4 SFI `x23` PAL hostcalls.
@@ -353,10 +357,21 @@ impl<'id> CapabilityPolicy<'id> {
                 }
             }
             (false, false) => {
+                // Many pairs can produce the same intersection. Index results
+                // so deduplication does not add a third linear scan per pair.
+                let erased = Erased::new(alloc.alloc());
+                let mut seen = LinearGuard::new(BTreeSet::new(), |s: BTreeSet<FsRule>| {
+                    s.drop_with(erased.handle())
+                });
                 for r1 in self.fs_allow.as_slice() {
                     for r2 in requested.fs_allow.as_slice() {
                         if let Some(inter) = r1.intersect(r2, plant) {
-                            push_unique(&mut out.fs_allow, inter, alloc)?;
+                            let fresh = with alloc = erased.handle() {
+                                seen.try_insert(inter).map_err(|r| CapError::Alloc(r.why))?
+                            };
+                            if fresh {
+                                out.fs_allow.try_extend_from_slice(alloc, &[inter])?;
+                            }
                         }
                     }
                 }
@@ -377,10 +392,19 @@ impl<'id> CapabilityPolicy<'id> {
                 }
             }
             (false, false) => {
+                let erased = Erased::new(alloc.alloc());
+                let mut seen = LinearGuard::new(BTreeSet::new(), |s: BTreeSet<NetRule>| {
+                    s.drop_with(erased.handle())
+                });
                 for r1 in self.net_allow.as_slice() {
                     for r2 in requested.net_allow.as_slice() {
                         if let Some(inter) = r1.intersect(r2) {
-                            push_unique(&mut out.net_allow, inter, alloc)?;
+                            let fresh = with alloc = erased.handle() {
+                                seen.try_insert(inter).map_err(|r| CapError::Alloc(r.why))?
+                            };
+                            if fresh {
+                                out.net_allow.try_extend_from_slice(alloc, &[inter])?;
+                            }
                         }
                     }
                 }

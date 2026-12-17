@@ -29,7 +29,7 @@ pub const BLZCAP_VERSION: u16 = 1;
 /// Hard upper bound on `.blzcap` manifest size in bytes (Rule 18 / Trust rule).
 pub const MAX_MANIFEST_BYTES: usize = 65_536;
 /// Hard upper bound on rule count per section in a `.blzcap` manifest.
-pub const MAX_RULES_PER_SECTION: usize = 512;
+pub const MAX_RULES_PER_SECTION: usize = crate::policy::MAX_POLICY_RULES_PER_SECTION;
 
 /// Fixed header byte size: magic(8) + version(2) + flags(2) + limits(8+8+4=20) + 8 counts(16) = 48.
 const HEADER_LEN: usize = 48;
@@ -376,43 +376,45 @@ pub fn decode_blzcap_planted<'id, A: Allocator>(
     };
     let mut policy = LinearGuard::new(policy, |p: CapabilityPolicy<'id>| p.free(alloc));
 
+    // Each decoder validates its rule. Append in wire order and verify strict
+    // ordering below, avoiding a linear duplicate search for every insertion.
     for _ in 0..fs_allow_n {
         let rule = decode_fs_rule(&mut cur)?;
-        policy.allow_fs(rule, alloc)?;
+        policy.fs_allow.try_extend_from_slice(alloc, &[rule])?;
     }
     for _ in 0..fs_deny_n {
         let rule = decode_fs_rule(&mut cur)?;
-        policy.deny_fs(rule, alloc)?;
+        policy.fs_deny.try_extend_from_slice(alloc, &[rule])?;
     }
     for _ in 0..net_allow_n {
         let rule = decode_net_rule(&mut cur)?;
-        policy.allow_net(rule, alloc)?;
+        policy.net_allow.try_extend_from_slice(alloc, &[rule])?;
     }
     for _ in 0..net_deny_n {
         let rule = decode_net_rule(&mut cur)?;
-        policy.deny_net(rule, alloc)?;
+        policy.net_deny.try_extend_from_slice(alloc, &[rule])?;
     }
     for _ in 0..env_allow_n {
         let s = cur.read_str()?;
-        policy.allow_env(EnvRule { var_name: FixedName::from_env_name(s)? }, alloc)?;
+        policy.env_allow.try_extend_from_slice(alloc, &[EnvRule::new(s)?])?;
     }
     for _ in 0..env_deny_n {
         let s = cur.read_str()?;
-        policy.deny_env(EnvRule { var_name: FixedName::from_env_name(s)? }, alloc)?;
+        policy.env_deny.try_extend_from_slice(alloc, &[EnvRule::new(s)?])?;
     }
     for _ in 0..proc_allow_n {
         let s = cur.read_str()?;
-        policy.allow_proc(ProcRule { executable: FixedName::from_executable(s)? }, alloc)?;
+        policy.proc_allow.try_extend_from_slice(alloc, &[ProcRule::new(s)?])?;
     }
     for _ in 0..proc_deny_n {
         let s = cur.read_str()?;
-        policy.deny_proc(ProcRule { executable: FixedName::from_executable(s)? }, alloc)?;
+        policy.proc_deny.try_extend_from_slice(alloc, &[ProcRule::new(s)?])?;
     }
     if cur.remaining() != 0 {
         return Err(ManifestError::TrailingBytes);
     }
-    // Insertion deduplicates but preserves order. A trailer over an alternate
-    // ordering or repeated rows is not a digest of the canonical policy.
+    // A trailer over an alternate ordering or repeated rows is not a
+    // digest of the canonical policy.
     if !canonical_section(policy.fs_allow.as_slice(), fs_allow_n)
         || !canonical_section(policy.fs_deny.as_slice(), fs_deny_n)
         || !canonical_section(policy.net_allow.as_slice(), net_allow_n)

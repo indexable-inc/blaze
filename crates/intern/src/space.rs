@@ -62,11 +62,14 @@ struct PaddedCursor(AtomicUsize);
 impl PaddedCursor {
     /// Reserve a disjoint range. A failed claim must never wrap the cursor back into live data.
     fn try_claim(&self, base: usize, layout: Layout) -> Option<(usize, usize)> {
-        let size = layout.size().max(1).checked_next_multiple_of(LINE)?;
+        // Both alignments are powers of two. Round the absolute address because
+        // the requested alignment can exceed the region's base alignment.
+        let size = layout.size().max(1).checked_add(LINE - 1)? & !(LINE - 1);
         let align = layout.align().max(LINE);
         let mut start = self.0.load(Ordering::Relaxed);
         loop {
-            let at = base.checked_add(start)?.checked_next_multiple_of(align)? - base;
+            let address = base.checked_add(start)?.checked_add(align - 1)? & !(align - 1);
+            let at = address - base;
             let end = at.checked_add(size)?;
             if end > RESERVED {
                 return None;

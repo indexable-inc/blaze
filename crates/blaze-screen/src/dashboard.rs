@@ -101,7 +101,7 @@ impl<const N: usize> Default for FixedStr<N> {
 
 impl<const N: usize> fmt::Display for FixedStr<N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        fitting(f, self.as_str(), usize::MAX).map(drop)
     }
 }
 
@@ -1194,13 +1194,13 @@ fn render_header_progress(
                     write!(
                         counts,
                         "{pct}%{overall_tag}{sep}{} {}/{}",
-                        p.name.as_str(),
+                        p.name,
                         p.done.min(p.total),
                         p.total
                     )?;
                 }
                 Some(p) => {
-                    write!(counts, "{pct}%{overall_tag}{sep}{} {clamped}/{}", p.name.as_str(), snap.total)?;
+                    write!(counts, "{pct}%{overall_tag}{sep}{} {clamped}/{}", p.name, snap.total)?;
                 }
                 None => {
                     write!(counts, "{pct}%{overall_tag}{sep}{clamped}/{}", snap.total)?;
@@ -1627,7 +1627,9 @@ fn render_crate_row(
         if detail.is_empty() {
             reason.write_str(reason_kind)?;
         } else {
-            write!(reason, "{reason_kind}({detail})")?;
+            write!(reason, "{reason_kind}(")?;
+            fitting(&mut reason, detail, usize::MAX)?;
+            reason.write_char(')')?;
         }
 
         let pane_w = row.budget;

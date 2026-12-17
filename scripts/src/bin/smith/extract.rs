@@ -118,10 +118,8 @@ fn slice_for_fn(
     let mut selected: BTreeSet<usize> = BTreeSet::new();
     selected.insert(root_idx);
 
-    for (i, it) in index.items.iter().enumerate() {
-        if it.file_rel == root.file_rel && it.is_std_use {
-            selected.insert(i);
-        }
+    if let Some(imports) = index.std_uses_by_file.get(&root.file_rel) {
+        selected.extend(imports.iter().copied());
     }
 
     let mut direct_defs: BTreeMap<String, String> = BTreeMap::new();
@@ -168,7 +166,7 @@ fn slice_for_fn(
     drop(writeln!(
         out,
         "//! Extracted {depth}-hop slice: `{}::{}`",
-        root.file_rel, target_fn
+        root.file_rel.escape_debug(), target_fn
     ));
 
     let mut stubbed_types = Vec::new();

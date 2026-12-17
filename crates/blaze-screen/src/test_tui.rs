@@ -1806,10 +1806,8 @@ fn render_running_test_row(
             let (tag, tag_token) = if loading_only { ("[cache] ", Token::Path) } else { ("[jit] ", Token::Warning) };
             // Longest suffix is two separators, "loading cached", a u32 and " found".
             let mut body = LineBuf::<{ SUITE_NAME_BYTES + 38 }>::new();
-            let suite = slot.suite.as_str();
-            if !suite.is_empty() {
-                body.write_str(suite)?;
-                body.write_str(sep)?;
+            if !slot.suite.is_empty() {
+                write!(body, "{}{sep}", slot.suite)?;
             }
             if loading_only {
                 write!(body, "loading cached{sep}{found} found")?;
@@ -1879,12 +1877,12 @@ fn render_failures_strip(
         }
         let mut entry = LineBuf::<{ SUITE_NAME_BYTES + TEST_NAME_BYTES + FAIL_REASON_BYTES + 4 }>::new();
         if !f.suite.is_empty() && !f.name.as_str().starts_with(f.suite.as_str()) {
-            write!(entry, "{}/{}", f.suite.as_str(), f.name.as_str())?;
+            write!(entry, "{}/{}", f.suite, f.name)?;
         } else {
-            entry.write_str(f.name.as_str())?;
+            write!(entry, "{}", f.name)?;
         }
         if !f.reason.is_empty() && i == 0 {
-            write!(entry, " ({})", f.reason.as_str())?;
+            write!(entry, " ({})", f.reason)?;
         }
         let rem = row.remaining();
         if i == 0 {

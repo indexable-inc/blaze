@@ -439,7 +439,8 @@ fn detach(number: u64, log_path: &Path, pid_path: &Path, work_root: &Path) {
         // `nohup` ignores SIGHUP, `&` backgrounds the waiter, and `run_within` reaps the
         // short-lived `sh` parent immediately so the waiter is reparented cleanly with zero
         // zombie processes and zero `unsafe`. Invokes via `blaze run` so JIT runs work too.
-        let launcher = r#"log="$1"; shift; nohup "$@" </dev/null >>"$log" 2>&1 & printf '%s\n' "$!""#;
+        // Open the log before forking so a redirection failure reaches the caller.
+        let launcher = r#"exec 3>>"$1" || exit 1; shift; nohup "$@" </dev/null >&3 2>&1 3>&- & printf '%s\n' "$!""#;
         let argv = [
             "sh",
             "-c",
@@ -528,22 +529,23 @@ fn follow_waiter(number: u64, cwd: &Path) -> ! {
     use std::io::{Read, Seek, SeekFrom};
     let mut position = 0u64;
     let mut idle = 0u32;
+    let mut bytes = Vec::new();
     loop {
-        let mut bytes = Vec::new();
-        match fs::File::open(&log_path) {
+        // Retain a partial line and scan only newly appended bytes on each poll.
+        let pending_len = bytes.len();
+        let read = match fs::File::open(&log_path) {
             Ok(mut file) => {
                 file.seek(SeekFrom::Start(position)).and_then(|_| file.read_to_end(&mut bytes))
-                    .unwrap_or_else(|e| fail(SCRIPT, &format!("reading {}: {e}", log_path.display())));
+                    .unwrap_or_else(|e| fail(SCRIPT, &format!("reading {}: {e}", log_path.display())))
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
             Err(e) => fail(SCRIPT, &format!("opening {}: {e}", log_path.display())),
-        }
+        };
         // Keep offsets in file bytes even when lossy decoding replaces invalid UTF-8.
-        let complete_len = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |idx| idx + 1);
-        let (lines, pending) = bytes.split_at_checked(complete_len)
-            .unwrap_or_else(|| fail(SCRIPT, &format!("invalid line boundary in {}", log_path.display())));
-        let complete = String::from_utf8_lossy(lines);
-        let consumed = u64::try_from(complete_len).unwrap_or_else(|e| fail(SCRIPT, &format!("log offset: {e}")));
+        let complete_len = bytes[pending_len..].iter().rposition(|&b| b == b'\n')
+            .map_or(0, |idx| pending_len + idx + 1);
+        let complete = String::from_utf8_lossy(&bytes[..complete_len]);
+        let consumed = u64::try_from(read).unwrap_or_else(|e| fail(SCRIPT, &format!("log offset: {e}")));
         position = position.checked_add(consumed)
             .unwrap_or_else(|| fail(SCRIPT, &format!("log offset overflow in {}", log_path.display())));
         let had_new = !complete.is_empty();
@@ -553,11 +555,14 @@ fn follow_waiter(number: u64, cwd: &Path) -> ! {
             }
             write_stdout_line(line);
         }
+        if had_new {
+            drop(bytes.drain(..complete_len));
+        }
         if !had_new && alive(&pid_path, cwd).is_none() {
             idle += 1;
             if idle >= 3 {
                 // Flush any trailing unterminated line before failing.
-                let trailing = String::from_utf8_lossy(pending);
+                let trailing = String::from_utf8_lossy(&bytes);
                 let remainder = trailing.as_ref();
                 if let Some(code) = parse_exit_marker(remainder) {
                     exit(code);

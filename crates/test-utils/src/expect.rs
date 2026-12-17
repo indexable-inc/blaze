@@ -243,7 +243,8 @@ fn publish(path: &Path, text: &str, original: Option<&str>) {
     }
 }
 
-/// Whether the help has been printed in this process: once is enough.
+/// Only elects one printer. No data is published through this flag, so even on
+/// weakly ordered targets the swap needs atomicity alone.
 static HELP_PRINTED: AtomicBool = AtomicBool::new(false);
 
 /// The source files rewritten in this process, each with the patches made to it so far: a
@@ -446,7 +447,8 @@ fn find_str_lit_len(text: &str) -> Option<usize> {
 #[derive(Debug)]
 pub struct Patchwork {
     pub text: String,
-    /// Each edit made: the original range deleted and the length inserted for it.
+    /// Sorted by original start. Each entry maps an original range to the end
+    /// of its replacement in the current text.
     indels: Vec<(Range<usize>, usize)>,
 }
 
@@ -467,13 +469,12 @@ impl Patchwork {
             "overlapping snapshot update at {range:?}"
         );
         let original = range.clone();
-        let Some((delete, insert)) = self.indels[..at].iter().try_fold(
-            (0usize, 0usize),
-            |(d, i), (deleted, inserted)| Some((d.checked_add(deleted.len())?, i.checked_add(*inserted)?)),
-        ) else {
-            panic!("snapshot edit lengths overflow at {original:?}")
-        };
-        let shift = |pos: usize| pos.checked_sub(delete)?.checked_add(insert);
+        // Between edits the gap is unchanged. Avoid rescanning all earlier
+        // edits on every append when snapshots are updated in source order.
+        let (old_end, new_end) = self.indels[..at]
+            .last()
+            .map_or((0, 0), |(deleted, end)| (deleted.end, *end));
+        let shift = |pos: usize| pos.checked_sub(old_end)?.checked_add(new_end);
         let (Some(start), Some(end)) = (shift(range.start), shift(range.end)) else {
             panic!("invalid snapshot byte range {original:?}")
         };
@@ -482,8 +483,17 @@ impl Patchwork {
         if let Err(error) = self.text.try_reserve(patch.len().saturating_sub(range.len())) {
             panic!("can't resize snapshot at {original:?}: {error}")
         }
+        if let Err(error) = self.indels.try_reserve(1) {
+            panic!("can't record snapshot edit at {original:?}: {error}")
+        }
+        let removed = range.len();
         self.text.replace_range(range, patch);
-        self.indels.insert(at, (original, patch.len()));
+        // Every later end includes the removed bytes and its shifted value
+        // fits in the resized string.
+        for (_, end) in &mut self.indels[at..] {
+            *end = *end - removed + patch.len();
+        }
+        self.indels.insert(at, (original, start + patch.len()));
     }
 }
 
@@ -655,6 +665,16 @@ mod tests {
         assert_eq!(fs::read_to_string(&path)?, "new");
         fs::remove_file(path)?;
         fs::remove_dir(root)
+    }
+
+    #[test]
+    fn earlier_edits_shift_later_replacement_ends() {
+        let mut work = Patchwork::new("abcdefg".to_owned());
+        work.patch(3..4, "λλ");
+        work.patch(0..2, "");
+        work.patch(2..2, "!");
+        work.patch(5..6, "🦀");
+        assert_eq!(work.text, "!cλλe🦀g");
     }
 
     #[test]
