@@ -26,7 +26,7 @@
 
 use blaze_sys::Errno;
 use blaze_sys::linux::fdctl::{MemfdFlags, memfd_create};
-use blaze_sys::posix::proc::{Elf64_Addr, Elf64_Phdr, PF_R, PF_X, PT_LOAD};
+use blaze_sys::posix::proc::{Elf64_Phdr, PF_R, PF_X, PT_LOAD};
 use blaze_sys::posix::thread::{dl_iterate_phdr, dl_phdr_info};
 use blaze_sys::posix::types::{c_int, c_void, size_t};
 use blaze_core::lock::Lock;
@@ -99,7 +99,7 @@ pub fn file(bodies: &[(u64, u64, Box<str>)]) -> Vec<u8> {
     let Some(names) = bodies.len().checked_add(1)
         .and_then(|count| count.checked_mul(SYMBOL))
         .and_then(|bytes| symbols.checked_add(bytes))
-        .filter(|&start| start < isize::MAX as usize)
+        .filter(|&start| start < isize::MAX.cast_unsigned())
     else { return Vec::new() };
     let mut strings = vec![0u8]; // alloc: the file's bytes, once a file
     let mut table = vec![0u8; SYMBOL]; // alloc: as above; the first symbol is null
@@ -107,7 +107,7 @@ pub fn file(bodies: &[(u64, u64, Box<str>)]) -> Vec<u8> {
         let Ok(name_at) = u32::try_from(strings.len()) else { return Vec::new() };
         let Some(next) = strings.len().checked_add(name.len()).and_then(|n| n.checked_add(1))
         else { return Vec::new() };
-        if next > isize::MAX as usize - names {
+        if next > isize::MAX.cast_unsigned() - names {
             return Vec::new();
         }
         table.extend_from_slice(&name_at.to_le_bytes());
@@ -131,8 +131,8 @@ pub fn file(bodies: &[(u64, u64, Box<str>)]) -> Vec<u8> {
         out.extend_from_slice(&field.to_le_bytes());
     }
     out.extend_from_slice(&[0; 64]);
-    section(&mut out, 1, 2, symbols as u64, table.len() as u64, 2, 1, SYMBOL as u64);
-    section(&mut out, 9, 3, names as u64, strings.len() as u64, 0, 0, 0);
+    section(&mut out, 1, 2, crate::wide(symbols), crate::wide(table.len()), 2, 1, crate::wide(SYMBOL));
+    section(&mut out, 9, 3, crate::wide(names), crate::wide(strings.len()), 0, 0, 0);
     section(&mut out, 17, 3, 64 + 4 * 64, 27, 0, 0, 0);
     out.extend_from_slice(NAMES);
     out.extend_from_slice(&table);
@@ -251,11 +251,11 @@ pub unsafe extern "C" fn iterate(
     let segment = Elf64_Phdr {
         p_type: PT_LOAD,
         p_flags: PF_R | PF_X,
-        p_memsz: len as u64,
+        p_memsz: crate::wide(len),
         ..Elf64_Phdr::default()
     };
     let mut info = dl_phdr_info::ZERO;
-    info.dlpi_addr = base as Elf64_Addr;
+    info.dlpi_addr = crate::wide(base);
     info.dlpi_name = name.as_ptr();
     info.dlpi_phdr = core::ptr::from_ref(&segment);
     info.dlpi_phnum = 1;

@@ -254,7 +254,7 @@ pub fn offer_digest(offer: &[Callee]) -> [u8; 32] {
         }
         Err(_) => {
             let mut h = blaze_blake3::Hasher::new_derive_key("blaze offer set v2");
-            h.update(&(offer.len() as u64).to_le_bytes());
+            h.update(&blaze_own::blaze_int::Cast::<usize, u64>::widen(offer.len()).to_le_bytes());
             h
         }
     };

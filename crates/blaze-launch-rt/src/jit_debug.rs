@@ -147,7 +147,7 @@ impl core::error::Error for JitError {}
 fn instance_of(code: &Code<'_>, frame: u32) -> Result<InstanceKey, JitError> {
     match frame {
         OUTERMOST => Ok(code.instance),
-        k => code.frames.get(k as usize).map(|f| f.instance).ok_or(JitError::FrameIndex { at: code.at, frame: k }),
+        k => code.frames.get(blaze_own::blaze_int::idx(k)).map(|f| f.instance).ok_or(JitError::FrameIndex { at: code.at, frame: k }),
     }
 }
 
@@ -163,7 +163,7 @@ pub fn chain(code: &Code<'_>, offset: u32, out: &mut cap::Vec<Located>) -> Resul
     let mut frame = position.frame;
     out.push(Located { instance: instance_of(code, frame)?, span_lo: position.span_lo, span_hi: position.span_hi, inlined: frame != OUTERMOST });
     while frame != OUTERMOST {
-        let this = *code.frames.get(frame as usize).ok_or(JitError::FrameIndex { at: code.at, frame })?;
+        let this = *code.frames.get(blaze_own::blaze_int::idx(frame)).ok_or(JitError::FrameIndex { at: code.at, frame })?;
         if this.parent != OUTERMOST && this.parent >= frame {
             return Err(JitError::ParentAfterChild { at: code.at, frame, parent: this.parent });
         }
@@ -336,7 +336,8 @@ pub fn object(batch: &[Code<'_>], arch: Arch, lines: &impl Lines) -> Result<cap:
                 uleb(&mut line, u64::from(at - pc));
                 pc = at;
             }
-            let index = files.binary_search(&place.file).map_err(|_| JitError::NoFile { file: place.file })? as u64 + 1;
+            let file_index = files.binary_search(&place.file).map_err(|_| JitError::NoFile { file: place.file })?;
+            let index = crate::wide(file_index) + 1;
             if index != file {
                 line.push(c::DW_LNS_SET_FILE);
                 uleb(&mut line, index);
@@ -389,7 +390,7 @@ pub fn object(batch: &[Code<'_>], arch: Arch, lines: &impl Lines) -> Result<cap:
     }
     let shoff = at;
     let total = shoff.checked_add(8 * c::SHDR)
-        .filter(|&bytes| bytes <= isize::MAX as usize)
+        .filter(|&bytes| bytes <= isize::MAX.cast_unsigned())
         .ok_or(too_large)?;
     let em = match arch {
         Arch::Arm64 => c::EM_AARCH64,
@@ -403,7 +404,7 @@ pub fn object(batch: &[Code<'_>], arch: Arch, lines: &impl Lines) -> Result<cap:
     u32le(&mut out, 1);
     u64le(&mut out, 0);
     u64le(&mut out, 0);
-    u64le(&mut out, shoff as u64);
+    u64le(&mut out, crate::wide(shoff));
     u32le(&mut out, 0);
     u16le(&mut out, u16::try_from(c::EHDR).map_err(|_| too_large)?);
     u16le(&mut out, 0);
@@ -416,17 +417,17 @@ pub fn object(batch: &[Code<'_>], arch: Arch, lines: &impl Lines) -> Result<cap:
         out.extend_from_slice(part);
     }
     out.resize(shoff, 0);
-    let offsets = offsets.map(|offset| offset as u64);
+    let offsets = offsets.map(crate::wide);
     // (type, flags, addr, offset, size, link, info, align, entsize) for sections 0 to 7.
     let headers: [(u32, u64, u64, u64, u64, u32, u32, u64, u64); 8] = [
         (0, 0, 0, 0, 0, 0, 0, 0, 0),
-        (c::SHT_NOBITS, c::SHF_ALLOC | c::SHF_EXECINSTR, lo, c::EHDR as u64, hi - lo, 0, 0, 4, 0),
-        (c::SHT_SYMTAB, 0, 0, offsets[0], symtab.len() as u64, 3, 1, 8, c::SYM as u64),
-        (c::SHT_STRTAB, 0, 0, offsets[1], strtab.len() as u64, 0, 0, 1, 0),
-        (c::SHT_PROGBITS, 0, 0, offsets[2], c::ABBREV.len() as u64, 0, 0, 1, 0),
-        (c::SHT_PROGBITS, 0, 0, offsets[3], info.len() as u64, 0, 0, 1, 0),
-        (c::SHT_PROGBITS, 0, 0, offsets[4], line.len() as u64, 0, 0, 1, 0),
-        (c::SHT_STRTAB, 0, 0, offsets[5], c::SHSTRTAB.len() as u64, 0, 0, 1, 0),
+        (c::SHT_NOBITS, c::SHF_ALLOC | c::SHF_EXECINSTR, lo, crate::wide(c::EHDR), hi - lo, 0, 0, 4, 0),
+        (c::SHT_SYMTAB, 0, 0, offsets[0], crate::wide(symtab.len()), 3, 1, 8, crate::wide(c::SYM)),
+        (c::SHT_STRTAB, 0, 0, offsets[1], crate::wide(strtab.len()), 0, 0, 1, 0),
+        (c::SHT_PROGBITS, 0, 0, offsets[2], crate::wide(c::ABBREV.len()), 0, 0, 1, 0),
+        (c::SHT_PROGBITS, 0, 0, offsets[3], crate::wide(info.len()), 0, 0, 1, 0),
+        (c::SHT_PROGBITS, 0, 0, offsets[4], crate::wide(line.len()), 0, 0, 1, 0),
+        (c::SHT_STRTAB, 0, 0, offsets[5], crate::wide(c::SHSTRTAB.len()), 0, 0, 1, 0),
     ];
     for (name, &(kind, flags, addr, offset, size, link, sh_info, align, entsize)) in c::NAME_AT.into_iter().zip(headers.iter()) {
         u32le(&mut out, name);
@@ -522,7 +523,7 @@ impl Jit {
             let source = guard(object, alloc);
             with alloc = heap { guard(cap::Vec::from_slice(source.as_slice()), heap) }
         };
-        let entry = CodeEntry { next: null_mut(), prev: null_mut(), symfile_addr: object.as_ptr(), symfile_size: object.len() as u64 };
+        let entry = CodeEntry { next: null_mut(), prev: null_mut(), symfile_addr: object.as_ptr(), symfile_size: crate::wide(object.len()) };
         let mut entry = with alloc = heap { guard(cap::Box::new(entry), heap) };
         let this: *mut CodeEntry = &mut *entry.get_mut().0;
         let descriptor = __jit_debug_descriptor.0.get();

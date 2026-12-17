@@ -195,8 +195,8 @@ pub fn format_perf_map_line(entry: &PerfMapEntry, out: &mut [u8]) -> Result<usiz
     let size = blaze_hex::encode_u64(entry.size);
     let start_len = (64 - entry.pc_start.leading_zeros()).div_ceil(4).max(1);
     let size_len = (64 - entry.size.leading_zeros()).div_ceil(4);
-    let start_len = usize::try_from(start_len).map_err(|_| PerfMapError::EmptyOrOverflowRange)?;
-    let size_len = usize::try_from(size_len).map_err(|_| PerfMapError::EmptyOrOverflowRange)?;
+    let start_len = blaze_own::blaze_int::idx(start_len);
+    let size_len = blaze_own::blaze_int::idx(size_len);
     let sym_bytes = if entry.symbol.is_empty() {
         b"<unnamed>".as_slice()
     } else {

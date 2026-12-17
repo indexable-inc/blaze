@@ -130,11 +130,6 @@ fn retry_interrupted<T>(mut operation: impl FnMut() -> Result<T, Errno>) -> Resu
     }
 }
 
-#[cfg(unix)]
-fn checked_u64(call: &'static str, value: usize, at: usize, len: usize) -> Result<u64, SysError> {
-    u64::try_from(value).map_err(|_| SysError { call, errno: Errno::Inval.raw().into(), at, len })
-}
-
 /// Maps a [`WindowBoundsError`] onto [`SysError`] (`EFAULT`).
 fn window_bounds_err(call: &'static str, base_at: usize, err: WindowBoundsError) -> SysError {
     SysError {
@@ -368,7 +363,7 @@ impl Code {
         let page = page()?;
         let whole = len.checked_add(data);
         match whole {
-            Some(whole) if len != 0 && whole <= isize::MAX as usize
+            Some(whole) if len != 0 && whole <= isize::MAX.cast_unsigned()
                 && len % page == 0 && data % page == 0 => Ok(whole),
             Some(_) | None => Err(SysError { call: "mapping code", errno: Errno::Inval.raw().into(), at: 0, len }),
         }
@@ -710,7 +705,7 @@ mod macos {
     use core::ffi::{c_int, c_void};
     use core::ptr::NonNull;
 
-    use super::{Errno, SysError, checked_u64, thread};
+    use super::{Errno, SysError, thread};
 
     /// A Mach port name (`mach_port_t`).
     pub(super) type Port = u32;
@@ -811,7 +806,7 @@ mod macos {
 
     impl VmGuard {
         pub(super) fn allocate(call: &'static str, len: usize) -> Result<Self, SysError> {
-            let size = checked_u64(call, len, 0, len)?;
+            let size = crate::wide(len);
             let mut address = 0u64;
             // SAFETY: anonymous memory anywhere (`VM_FLAGS_ANYWHERE`) replaces nothing of this
             // process; `address` is a live out-pointer read only on `KERN_SUCCESS`.
@@ -827,7 +822,7 @@ mod macos {
         /// Remaps `source`'s `len` bytes as a shared alias (`copy = 0`) over `self`'s prefix.
         pub(super) fn remap_prefix_from(&mut self, source: &VmGuard, len: usize) -> Result<(), SysError> {
             let call = "mach_vm_remap(the run view)";
-            let size = checked_u64(call, len, 0, len)?;
+            let size = crate::wide(len);
             if size > self.size || size > source.size {
                 return Err(SysError { call, errno: Errno::Inval.raw().into(), at: 0, len });
             }
@@ -865,7 +860,7 @@ mod macos {
             protection: c_int,
             call: &'static str,
         ) -> Result<(), SysError> {
-            let size = checked_u64(call, len, 0, len)?;
+            let size = crate::wide(len);
             if size > self.size {
                 return Err(SysError { call, errno: Errno::Inval.raw().into(), at: 0, len });
             }
@@ -878,7 +873,7 @@ mod macos {
         /// Sets fork inheritance on this unexposed view.
         pub(super) fn set_inherit(&mut self, len: usize, inheritance: u32) -> Result<(), SysError> {
             let call = "mach_vm_inherit(the write view)";
-            let size = checked_u64(call, len, 0, len)?;
+            let size = crate::wide(len);
             if size > self.size {
                 return Err(SysError { call, errno: Errno::Inval.raw().into(), at: 0, len });
             }
@@ -917,7 +912,7 @@ mod macos {
     /// (`VM_PROT_NONE`, not inherited): the pages that were there go back to the system, and
     /// the addresses stay taken, so the system places nothing else there.
     pub(super) fn cover(call: &'static str, address: u64, at: usize, len: usize) -> Result<(), SysError> {
-        let size = checked_u64(call, len, at, len)?;
+        let size = crate::wide(len);
         let mut placed = address;
         // SAFETY: a fixed mapping over `address..address + len`, which the caller owns and in
         // which nothing is live (`Code::decommit`'s contract); `placed` is a live in-out
@@ -1087,9 +1082,8 @@ impl Code {
         if len == 0 {
             return Ok(());
         }
-        let exec_addr = checked_u64("mach_vm_map(over the run view)", self.base() + at, at, len)?;
-        let write_addr =
-            checked_u64("mach_vm_map(over the write view)", self.write.addr().get() + at, at, len)?;
+        let exec_addr = crate::wide(self.base() + at);
+        let write_addr = crate::wide(self.write.addr().get() + at);
         // The run view first: once it is covered, no thread could run the pages even were the
         // core wrong about them.
         macos::cover("mach_vm_map(over the run view)", exec_addr, at, len)?;
@@ -1105,6 +1099,7 @@ impl Code {
     /// live pointers into this mapping (`EmbeddedRuntime::drop` after settling all epochs).
     // SAFETY: only the owner may release the mapping after all users have stopped.
     pub(crate) unsafe fn release(self) {
+        // Drop cannot report teardown failures. Attempt each release once to avoid freeing a reused address.
         let task = macos::task();
         // SAFETY: `self.exec..self.exec + self.len + self.data` and `self.write..self.write + self.len`
         // were allocated in `Code::map_with_data` and are exclusively owned by `self`; caller
@@ -1112,13 +1107,13 @@ impl Code {
         unsafe {
             let _ = macos::mach_vm_deallocate(
                 task,
-                self.exec.addr().get() as u64,
-                (self.len + self.data) as u64,
+                crate::wide(self.exec.addr().get()),
+                crate::wide(self.len + self.data),
             );
             let _ = macos::mach_vm_deallocate(
                 task,
-                self.write.addr().get() as u64,
-                self.len as u64,
+                crate::wide(self.write.addr().get()),
+                crate::wide(self.len),
             );
         }
     }
@@ -1229,6 +1224,7 @@ mod linux_map {
 
     impl Drop for MmapGuard {
         fn drop(&mut self) {
+            // Rollback must preserve the original mapping error even if munmap fails.
             // SAFETY: `self.base..self.base + self.len` was mapped by `MmapGuard::map_fresh` and
             // never disarmed, so nothing has run, written, or named it.
             let _ = unsafe { munmap(self.base, self.len) };
@@ -1314,8 +1310,8 @@ impl Code {
         if at % page != 0 || len % page != 0 {
             return Err(SysError { call: "fallocate(PUNCH_HOLE)", errno: Errno::Inval.raw().into(), at, len });
         }
-        let at_u64 = checked_u64("fallocate(PUNCH_HOLE)", at, at, len)?;
-        let len_u64 = checked_u64("fallocate(PUNCH_HOLE)", len, at, len)?;
+        let at_u64 = crate::wide(at);
+        let len_u64 = crate::wide(len);
         if len == 0 {
             return Ok(());
         }
@@ -1334,6 +1330,7 @@ impl Code {
     /// live pointers into this mapping (`EmbeddedRuntime::drop` after settling all epochs).
     // SAFETY: only the owner may release the mapping after all users have stopped.
     pub(crate) unsafe fn release(self) {
+        // Drop cannot report teardown failures. Attempt each release once to avoid freeing a reused address.
         use blaze_sys::linux::munmap;
 
         // SAFETY: `self.exec` (`len + data`) and `self.write` (`len`) came from `mmap` in
@@ -1376,6 +1373,7 @@ impl Code {
         struct SectionGuard(Handle);
         impl Drop for SectionGuard {
             fn drop(&mut self) {
+                // Drop cannot report a close failure. A second close could target a reused handle.
                 // SAFETY: this guard is the sole owner of the section handle.
                 let _closed = unsafe { close_handle(self.0) };
             }
@@ -1390,6 +1388,7 @@ impl Code {
         }
         impl Drop for ViewGuard {
             fn drop(&mut self) {
+                // Rollback must preserve the original mapping error even if unmapping fails.
                 // SAFETY: `self.0` was mapped in `map_with_data` and never exposed.
                 let _unmapped = unsafe { unmap_view(self.0) };
             }
@@ -1631,6 +1630,7 @@ impl Code {
     /// live pointers into this mapping (`EmbeddedRuntime::drop` after settling all epochs).
     // SAFETY: only the owner may release the mapping after all users have stopped.
     pub(crate) unsafe fn release(self) {
+        // Drop cannot report teardown failures. Attempt each release once to avoid freeing a reused address.
         use blaze_sys::windows::memory::{MemFree, unmap_view, virtual_free};
 
         // SAFETY: the mappings were created in `map_with_data`
@@ -1728,7 +1728,7 @@ unsafe impl Send for Data {}
 impl Data {
     /// Reserves `len` bytes. Nothing is committed until written.
     pub fn map(len: usize) -> Result<Data, SysError> {
-        if len == 0 || len > isize::MAX as usize {
+        if len == 0 || len > isize::MAX.cast_unsigned() {
             return Err(SysError { call: "mapping data", errno: Errno::Inval.raw().into(), at: 0, len });
         }
         #[cfg(unix)]
@@ -1859,6 +1859,7 @@ impl Data {
     /// Caller guarantees no thread holds live pointers into this data mapping.
     // SAFETY: only the owner may release the mapping after all users have stopped.
     pub(crate) unsafe fn release(self) {
+        // Drop cannot report teardown failures. Attempt each release once to avoid freeing a reused address.
         #[cfg(unix)]
         // SAFETY: `self.base..self.base + self.len` came from `mmap` in `Data::map` and belongs
         // exclusively to `self`.

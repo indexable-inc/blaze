@@ -48,8 +48,9 @@
 use core::fmt;
 
 use blaze_hash::cap::Set;
+use blaze_own::blaze_int::{Cast, idx};
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, BrandedAlloc, DropWith, soa};
+use blaze_own::{Alloc, AllocFailure, BrandedAlloc, DropWith, soa};
 
 use crate::guarded::GuardedVec;
 
@@ -80,11 +81,11 @@ impl Word {
             Tier::Fast => 0,
             Tier::Optimized => OPTIMIZED_BIT,
         };
-        Word((body.0 as u64 + 1) | bit)
+        Word((Cast::<u32, u64>::widen(body.0) + 1) | bit)
     }
 
     pub const fn stub(watch: Watch) -> Word {
-        Word(STUB_BIT | watch.0 as u64)
+        Word(STUB_BIT | Cast::<u16, u64>::widen(watch.0))
     }
 
     /// What a call that loaded this word runs. A malformed word names no
@@ -92,14 +93,14 @@ impl Word {
     pub const fn names(self) -> Names {
         if self.0 & STUB_BIT != 0 {
             let watch = self.0 & !STUB_BIT;
-            if watch > u16::MAX as u64 {
+            if watch > Cast::<u16, u64>::widen(u16::MAX) {
                 return Names::Need;
             }
             let [lo, hi, ..] = watch.to_le_bytes();
             return Names::Stub(Watch(u16::from_le_bytes([lo, hi])));
         }
         let payload = self.0 & !OPTIMIZED_BIT;
-        if payload == 0 || payload > u32::MAX as u64 + 1 {
+        if payload == 0 || payload > Cast::<u32, u64>::widen(u32::MAX) + 1 {
             return Names::Need;
         }
         let tier = if self.0 & OPTIMIZED_BIT != 0 { Tier::Optimized } else { Tier::Fast };
@@ -283,15 +284,18 @@ impl<'id> Slots<'id> {
         if slots == 0 {
             return Err(Error::Config { what: "a table of no slot", value: 0 });
         }
-        let count = usize::try_from(slots).map_err(|_| Error::Config {
-            what: "slot count exceeds address space",
-            value: u64::from(slots),
-        })?;
+        let count = idx(slots);
         let table = Rows::try_from_elem_in(
             alloc,
             Row { slot_word: Word::NEED, body_word: Word::NEED, watch: Watch::NONE },
             count,
-        ).map_err(|_| Error::Config { what: "cannot allocate slot table", value: u64::from(slots) })?;
+        ).map_err(|cause| Error::Config {
+            what: match cause {
+                AllocFailure::CapacityOverflow { .. } => "slot table exceeds address space",
+                AllocFailure::Refused { .. } => "allocator refused slot table",
+            },
+            value: u64::from(slots),
+        })?;
         Ok(Slots {
             table,
             bodies: Vec::new(),
@@ -328,7 +332,7 @@ impl<'id> Slots<'id> {
     }
 
     pub fn found(&self, body: Body) -> Option<Found> {
-        let placed = self.bodies.get(body.0 as usize)?;
+        let placed = self.bodies.get(idx(body.0))?;
         Some(Found {
             slot: placed.slot,
             tier: placed.tier,
@@ -360,7 +364,7 @@ impl<'id> Slots<'id> {
         let next = u32::try_from(self.bodies.len()).map_err(|_| Error::Full { most: self.most_bodies })?;
         let retired = match old.names() {
             Names::Code { body, .. } => {
-                let placed = self.bodies.get(body.0 as usize).ok_or(Error::Config {
+                let placed = self.bodies.get(idx(body.0)).ok_or(Error::Config {
                     what: "slot names a missing body", value: u64::from(body.0),
                 })?;
                 if placed.code == code {
@@ -377,7 +381,13 @@ impl<'id> Slots<'id> {
         let raw = *alloc.alloc();
         with alloc = raw {
             self.bodies.try_push(Placed { slot, tier, code, life: Life::Bound, on_stack: false })
-                .map_err(|_| Error::Config { what: "cannot allocate body", value: u64::from(next) })?;
+                .map_err(|refused| Error::Config {
+                    what: match refused.why {
+                        AllocFailure::CapacityOverflow { .. } => "body table exceeds address space",
+                        AllocFailure::Refused { .. } => "allocator refused body table growth",
+                    },
+                    value: u64::from(next),
+                })?;
         }
         let word = Word::of(body, tier);
         *body_word = word;
@@ -403,7 +413,7 @@ impl<'id> Slots<'id> {
         }
         if let Some(old) = retired {
             // The prior body was checked above and publication only appends.
-            self.bodies.get_mut(old.0 as usize).ok_or(Error::Config {
+            self.bodies.get_mut(idx(old.0)).ok_or(Error::Config {
                 what: "slot lost its prior body", value: u64::from(old.0),
             })?.life = Life::Retired;
             // At most one retirement per publication, bounded by most_bodies (u32).
@@ -513,7 +523,7 @@ impl<'id> Slots<'id> {
         if epoch > self.epoch {
             return Err(Error::Epoch { thread, said: epoch, published: self.epoch });
         }
-        if let Some(body) = frames.iter().find(|body| body.0 as usize >= self.bodies.len()) {
+        if let Some(body) = frames.iter().find(|body| idx(body.0) >= self.bodies.len()) {
             return Err(Error::NoBody { thread, body: *body });
         }
         if !self.threads.contains(&thread) {
@@ -523,18 +533,18 @@ impl<'id> Slots<'id> {
             return Ok(());
         }
         for body in frames {
-            self.bodies.get_mut(body.0 as usize).ok_or(Error::NoBody { thread, body: *body })?.on_stack = true;
+            self.bodies.get_mut(idx(body.0)).ok_or(Error::NoBody { thread, body: *body })?.on_stack = true;
         }
         for batch in self.batches.iter_mut() {
             if batch.stamp > epoch {
                 break;
             }
-            if self.bodies.get(batch.body.0 as usize).is_some_and(|placed| !placed.on_stack) {
+            if self.bodies.get(idx(batch.body.0)).is_some_and(|placed| !placed.on_stack) {
                 batch.waiting.remove(&thread);
             }
         }
         for body in frames {
-            self.bodies.get_mut(body.0 as usize).ok_or(Error::NoBody { thread, body: *body })?.on_stack = false;
+            self.bodies.get_mut(idx(body.0)).ok_or(Error::NoBody { thread, body: *body })?.on_stack = false;
         }
         Ok(())
     }
@@ -556,7 +566,7 @@ impl<'id> Slots<'id> {
         while let Some(batch) = self.batches.get(at) {
             let body = batch.body;
             // Only a known retired body can be freed. Keep every other wait list intact.
-            if let Some(placed) = self.bodies.get_mut(body.0 as usize).filter(|_| batch.waiting.is_empty() || free_early) {
+            if let Some(placed) = self.bodies.get_mut(idx(body.0)).filter(|_| batch.waiting.is_empty() || free_early) {
                 self.freed_through = self.freed_through.max(batch.stamp);
                 placed.life = Life::Freed;
                 out.push(Write::Free { body });

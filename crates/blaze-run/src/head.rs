@@ -40,6 +40,7 @@
 
 use core::fmt;
 
+use blaze_own::blaze_int::idx;
 use blaze_own::cap::Vec as CapVec;
 use blaze_own::{Alloc, DropWith, LinearGuard};
 
@@ -208,7 +209,7 @@ fn encode_rows<'b>(
         let start = count(asks.len(), "asks")?;
         let end = asks.len().checked_add(scratch.len()).ok_or(HeadError::TooMany { what: "asks", count: usize::MAX })?;
         let total = count(end, "asks")?;
-        if end > (isize::MAX as usize) / ASK {
+        if end > isize::MAX.unsigned_abs() / ASK {
             return Err(HeadError::TooMany { what: "asks", count: end });
         }
         ranges.push((start, total - start));
@@ -252,7 +253,7 @@ fn table_ends(tests: usize, asks: usize, reads: usize) -> Option<(usize, usize, 
     let rows_end = HEADER.checked_add(tests.checked_mul(ROW)?)?;
     let asks_end = rows_end.checked_add(asks.checked_mul(ASK)?)?;
     let len = asks_end.checked_add(reads.checked_mul(READ)?)?;
-    if len > isize::MAX as usize {
+    if len > isize::MAX.unsigned_abs() {
         return None;
     }
     Some((rows_end, asks_end, len))
@@ -286,7 +287,7 @@ impl<'r> Head<'r> {
         if bytes.len() < HEADER || !bytes.starts_with(&MAGIC) || le32(bytes, 4) != VERSION {
             return Err(HeadError::NotThisRecord);
         }
-        let (tests, asks, reads) = (le32(bytes, 8) as usize, le32(bytes, 12) as usize, le32(bytes, 16) as usize);
+        let (tests, asks, reads) = (idx(le32(bytes, 8)), idx(le32(bytes, 12)), idx(le32(bytes, 16)));
         let Some((rows_end, asks_end, len)) = table_ends(tests, asks, reads) else {
             return Err(HeadError::Length { tests, asks, reads, len: bytes.len() });
         };
@@ -328,7 +329,7 @@ impl<'r> Head<'r> {
                 return Err(HeadError::Order { row });
             }
             previous = Some(test);
-            let (start, n) = (le32(bytes, START_AT) as usize, le32(bytes, COUNT_AT) as usize);
+            let (start, n) = (idx(le32(bytes, START_AT)), idx(le32(bytes, COUNT_AT)));
             if start != next || n > asks - next {
                 return Err(HeadError::AsksRange { row });
             }
@@ -416,7 +417,7 @@ impl<'r> Head<'r> {
         let bytes = self.rows.chunks_exact(ROW).nth(at)?;
         let last = last_of(bytes)?;
         let kept = Kept { test: TestId(word(bytes, 0)), last, micros: le64(bytes, MICROS_AT) };
-        Some(RowRef { kept, start: le32(bytes, START_AT) as usize, count: le32(bytes, COUNT_AT) as usize })
+        Some(RowRef { kept, start: idx(le32(bytes, START_AT)), count: idx(le32(bytes, COUNT_AT)) })
     }
 
     /// The read table's row of `name`, by one binary search.

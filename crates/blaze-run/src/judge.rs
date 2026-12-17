@@ -222,7 +222,7 @@ impl Kind {
     }
 
     pub const fn rule(self) -> u16 {
-        JUDGE_RULE_FIRST + self.code() as u16
+        JUDGE_RULE_FIRST + blaze_own::blaze_int::Cast::<u8, u16>::widen(self.code())
     }
 
     /// Whether CI refuses a merge with it unless the pull request carries `Judge-changed: <test

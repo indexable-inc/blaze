@@ -70,7 +70,7 @@ fn render(style: Style, entries: &[Entry<'_>], flaky: &[Finding], filtered_out: 
 fn shuffled<T: Clone>(tape: &Tape, items: &[T]) -> Vec<T> {
     let mut out = items.to_vec();
     for i in (1..out.len()).rev() {
-        let j = tape.below(i as u64 + 1, "the order tests ended in") as usize;
+        let j = tape.index(i + 1, "the order tests ended in");
         out.swap(i, j);
     }
     out
@@ -251,7 +251,7 @@ fn not_kept_detail_names_exact_foreign_symbol_in_summary() {
 
 #[test]
 fn signal_failures_report_exact_signal_names_and_captured_output() {
-    let cases: &[(i32, &str)] = &[
+    let cases: &[(u8, &str)] = &[
         (6, "ended by signal 6 (SIGABRT)"),
         (11, "ended by signal 11 (SIGSEGV)"),
         (9, "ended by signal 9 (SIGKILL)"),
@@ -264,10 +264,10 @@ fn signal_failures_report_exact_signal_names_and_captured_output() {
         let failed = Failed {
             run: CheckoutKey(key(1)),
             micros: 4_000,
-            ended: Ended::Signal { number: sig },
+            ended: Ended::Signal { number: i32::from(sig) },
             output: Captured::of([3; 32], b"captured before crash\n"),
         };
-        failure(&mut out, Style::text(80, false), &Ending { test: test_id(sig as u64), path: "m::crash", failed, at: None })
+        failure(&mut out, Style::text(80, false), &Ending { test: test_id(u64::from(sig)), path: "m::crash", failed, at: None })
             .expect("signal failure");
         assert!(
             out.contains(&format!("FAILED m::crash after 0.004 s: {expected}\n")),
@@ -275,9 +275,9 @@ fn signal_failures_report_exact_signal_names_and_captured_output() {
         );
         assert!(out.contains("captured before crash\n"), "signal {sig} output missing:\n{out}");
         let entries = [Entry {
-            test: test_id(sig as u64),
+            test: test_id(u64::from(sig)),
             path: "m::crash",
-            outcome: Outcome::Failed { ran: Missed::NoRecord, why: Failure::Signal { number: sig } },
+            outcome: Outcome::Failed { ran: Missed::NoRecord, why: Failure::Signal { number: i32::from(sig) } },
             not_kept_detail: None,
         }];
         let summary_text = render(Style::text(80, false), &entries, &[], 0);

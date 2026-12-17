@@ -12,6 +12,7 @@
 use std::collections::VecDeque as StdDeque;
 
 use blaze_own::Alloc;
+use blaze_own::blaze_int::Cast;
 use blaze_own::cap::Vec as CapVec;
 use blaze_sim::{Broke, Config, Tape, check, control};
 
@@ -29,7 +30,7 @@ struct Nodes {
 }
 
 fn instance(n: usize) -> InstanceKey {
-    InstanceKey(key(n as u64))
+    InstanceKey(key(Cast::<usize, u64>::widen(n)))
 }
 
 fn index(instance: InstanceKey) -> usize {
@@ -61,7 +62,7 @@ fn draw_graph(tape: &Tape) -> Nodes {
                 None
             } else {
                 let size = u32::try_from(tape.below(25, "size")).expect("small");
-                Some(Body { code: CodeId(key(1000 + i as u64)), size })
+                Some(Body { code: CodeId(key(1000 + Cast::<usize, u64>::widen(i))), size })
             }
         })
         .collect();
@@ -70,7 +71,7 @@ fn draw_graph(tape: &Tape) -> Nodes {
             let count = tape.below(4, "edges");
             (0..count)
                 .map(|_| Edge {
-                    callee: instance(usize::try_from(tape.below(n as u64, "callee")).expect("small")),
+                    callee: instance(usize::try_from(tape.below(Cast::<usize, u64>::widen(n), "callee")).expect("small")),
                     heat: tape.below(4, "heat"),
                 })
                 .collect()

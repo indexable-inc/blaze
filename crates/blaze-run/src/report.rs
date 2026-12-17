@@ -280,7 +280,7 @@ fn shown<'o>(failed: &Failed<'o>, cap: usize) -> Result<(&'o [u8], u64), fmt::Er
             shown = rest;
         }
     }
-    Ok((shown, failed.output.total.saturating_sub(shown.len() as u64)))
+    Ok((shown, failed.output.total.saturating_sub(blaze_own::blaze_int::Cast::<usize, u64>::widen(shown.len()))))
 }
 
 fn failure_text(out: &mut dyn Write, style: Style, ending: &Ending<'_>) -> fmt::Result {

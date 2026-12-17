@@ -113,6 +113,51 @@
         "crates/blaze-run/src/wire.rs",
         "crates/blaze-run/src/zygote.rs"
       ]
+    },
+    {
+      "lane": "H378",
+      "severity": "P1",
+      "summary": "Move runtime containers to allocator capabilities and remove numeric casts.",
+      "mechanism": "Migrated 18 internal fields and locals plus 20 test vectors to capability containers with guarded or owner-managed teardown. Replaced 83 production casts, distinguished allocation overflow from refusal and retained precise wire error offsets.",
+      "files": [
+        "crates/blaze-run/src/events.rs",
+        "crates/blaze-run/src/first_call.rs",
+        "crates/blaze-run/src/head.rs",
+        "crates/blaze-run/src/heat.rs",
+        "crates/blaze-run/src/jit_sched.rs",
+        "crates/blaze-run/src/judge.rs",
+        "crates/blaze-run/src/lib.rs",
+        "crates/blaze-run/src/offer.rs",
+        "crates/blaze-run/src/offer_tests.rs",
+        "crates/blaze-run/src/parent.rs",
+        "crates/blaze-run/src/parent/declare.rs",
+        "crates/blaze-run/src/plan.rs",
+        "crates/blaze-run/src/postings.rs",
+        "crates/blaze-run/src/promote.rs",
+        "crates/blaze-run/src/report.rs",
+        "crates/blaze-run/src/result.rs",
+        "crates/blaze-run/src/serve_loop.rs",
+        "crates/blaze-run/src/serve_loop_tests.rs",
+        "crates/blaze-run/src/sim/declare.rs",
+        "crates/blaze-run/src/sim/first_call.rs",
+        "crates/blaze-run/src/sim/heat_tier.rs",
+        "crates/blaze-run/src/sim/judge.rs",
+        "crates/blaze-run/src/sim/parent.rs",
+        "crates/blaze-run/src/sim/plan.rs",
+        "crates/blaze-run/src/sim/promote.rs",
+        "crates/blaze-run/src/sim/registry.rs",
+        "crates/blaze-run/src/sim/report.rs",
+        "crates/blaze-run/src/sim/slots.rs",
+        "crates/blaze-run/src/sim/suite.rs",
+        "crates/blaze-run/src/sim/toggle.rs",
+        "crates/blaze-run/src/sim/zygote.rs",
+        "crates/blaze-run/src/slots.rs",
+        "crates/blaze-run/src/tapes.rs",
+        "crates/blaze-run/src/tier.rs",
+        "crates/blaze-run/src/viewer.rs",
+        "crates/blaze-run/src/wire.rs",
+        "crates/blaze-run/src/zygote.rs"
+      ]
     }
   ],
   "open": [
@@ -139,6 +184,7 @@
     "Miri-grade unsafe audit verified #![forbid(unsafe_code)] across crates/blaze-run/src/**: 0 unsafe blocks/fns/impls (all 3 unsafe keyword matches in jit_sched.rs, pgo_warmup.rs, and zygote.rs are doc comments) (#4015).",
     "H182 source review covered 31 production files, including property.rs under property-sim. sim and both standalone test modules are cfg(test). The unsafe prohibition and generative allocator scopes remain intact. No production let-chains, precise captures, allow attributes or finite-enum catch-all arms found after edits.",
     "H182 hardened record sizes, event status decoding and batch offsets, slot words and tables, worker and deadline handling, and frame and ask ranges. No remaining P0/P1 issues identified by manual review. Compilation and tests were excluded.",
-    "H195 source audit traced JIT waiter transfer, publication before wake, epoch retirement, the one-thread fork gate, child setup and reaping. The sans-IO machines delegate ARM64 atomic operations, locks, signal handling and descriptor ownership to the runtime."
+    "H195 source audit traced JIT waiter transfer, publication before wake, epoch retirement, the one-thread fork gate, child setup and reaping. The sans-IO machines delegate ARM64 atomic operations, locks, signal handling and descriptor ownership to the runtime.",
+    "H378 source review found no callers of tapes::encode outside blaze-run in the repository. Its output parameter now takes GuardedVec. No builds or tests ran."
   ]
 }

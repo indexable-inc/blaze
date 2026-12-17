@@ -49,7 +49,7 @@ impl RunMode<'_> {
 
 /// One entry per slot at the tier the run mode places.
 pub(super) fn run_registry(alloc: SharedAlloc<'static>) -> Result<Arc<RunRegistry>, RunModeError> {
-    RunRegistry::install(MOST_SLOTS as usize, alloc).map_err(RunModeError::Unwinder)
+    RunRegistry::install(blaze_own::blaze_int::idx(MOST_SLOTS), alloc).map_err(RunModeError::Unwinder)
 }
 
 /// The registry's row for a record on its way in: its code's range, its entry's `.eh_frame`
@@ -58,10 +58,10 @@ pub(super) fn run_registry(alloc: SharedAlloc<'static>) -> Result<Arc<RunRegistr
 /// `None` for a record with no entry (nothing to unwind through).
 pub(super) fn span_of(placing: &Placing<'_>) -> Option<Span> {
     let (eh_at, bytes, parts) = placing.entry?;
-    let eh_len = parts.lsda.unwrap_or(bytes.len()) as u64;
+    let eh_len = crate::wide(parts.lsda.unwrap_or(bytes.len()));
     Some(Span {
         code_lo: placing.code_at,
-        code_hi: placing.code_at + placing.code.len() as u64,
+        code_hi: placing.code_at + crate::wide(placing.code.len()),
         eh_at,
         eh_len,
         id: u64::from(placing.slot.0),

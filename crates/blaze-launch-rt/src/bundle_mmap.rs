@@ -31,9 +31,9 @@ pub struct MmapBundleSlice {
 fn pread_exact(fd: Fd, bytes: &mut [u8], offset: u64) -> Result<(), Errno> {
     let mut done = 0;
     while done < bytes.len() {
-        let at = offset.checked_add(done as u64).ok_or(Errno::Inval)?;
+        let at = offset.checked_add(crate::wide(done)).ok_or(Errno::Inval)?;
         // Darwin limits a single read to INT_MAX bytes.
-        let count = (bytes.len() - done).min(i32::MAX as usize);
+        let count = (bytes.len() - done).min(blaze_own::blaze_int::Cast::<u32, usize>::widen(i32::MAX.cast_unsigned()));
         let chunk = bytes.get_mut(done..done + count).ok_or(Errno::Inval)?;
         match io::pread(fd, chunk, at) {
             Ok(0) => return Err(Errno::Io),
@@ -56,7 +56,7 @@ impl MmapBundleSlice {
         payload_len: usize,
         page_size: usize,
     ) -> Result<Self, Errno> {
-        if payload_len == 0 || payload_len > isize::MAX as usize || !page_size.is_power_of_two() {
+        if payload_len == 0 || payload_len > isize::MAX.cast_unsigned() || !page_size.is_power_of_two() {
             return Err(Errno::Inval);
         }
         // Reject out-of-file requests before allocating anonymous pages.
@@ -65,7 +65,7 @@ impl MmapBundleSlice {
             return Err(Errno::Inval);
         }
         let file_size = u64::try_from(st.st_size).map_err(|_| Errno::Inval)?;
-        let payload_len_u64 = u64::try_from(payload_len).map_err(|_| Errno::Inval)?;
+        let payload_len_u64 = crate::wide(payload_len);
         let payload_end = payload_offset.checked_add(payload_len_u64).ok_or(Errno::Inval)?;
         if payload_end > file_size {
             return Err(Errno::Inval);
@@ -91,7 +91,7 @@ impl MmapBundleSlice {
     /// Its length must be at least `len`, with permanent write and shrink seals in force.
     #[cfg(target_os = "linux")]
     pub(crate) unsafe fn map_sealed(fd: &OwnedFd, len: usize) -> Result<Self, Errno> {
-        if len == 0 || len > isize::MAX as usize {
+        if len == 0 || len > isize::MAX.cast_unsigned() {
             return Err(Errno::Inval);
         }
         // SAFETY: the caller guarantees immutable backing covering the full range.
@@ -124,6 +124,7 @@ impl Drop for MmapBundleSlice {
     fn drop(&mut self) {
         // SAFETY: both constructors store the original base and full mapping length.
         // The last borrow ended before drop, including on initialization failure.
+        // Drop cannot return an unmap error, and retrying could unmap a reused address.
         let _ = unsafe { io::munmap(self.map_ptr, self.map_len) };
     }
 }
@@ -165,7 +166,9 @@ impl BundleStamp {
         let name_hash = blaze_blake3::derive_key(MARKER_NAME_DOMAIN, &body[0..88]);
         let mut out = [0u8; 36];
         out[0..3].copy_from_slice(b"bv-");
-        let _ = blaze_hex::encode_into(&name_hash[0..16], &mut out[3..35]);
+        let mut prefix = [0u8; 16];
+        prefix.copy_from_slice(&name_hash[..16]);
+        out[3..35].copy_from_slice(&blaze_hex::encode_array::<16, 32>(&prefix));
         out[35] = 0;
         out
     }
@@ -208,7 +211,7 @@ impl VerifiedBundleProof {
         force_verify: bool,
     ) -> Result<(Self, BundleVerifyOutcome), BundleError> {
         let bytes = slice.as_bytes();
-        if u64::try_from(bytes.len()).map_err(|_| BundleError::Bounds)? != trailer.payload_len {
+        if crate::wide(bytes.len()) != trailer.payload_len {
             return Err(BundleError::Bounds);
         }
         let Some(stamp) = stamp else {
@@ -254,8 +257,10 @@ fn open_marker_dir(dir_bytes: &[u8]) -> Option<OwnedFd> {
         Ok(fd) => Some(fd),
         Err(Errno::NoEnt) => {
             // Try creating the leaf cache directory `0700` (e.g. `~/.blaze/bundle-verified`).
-            let _ = io::mkdirat(io::CWD, path, 0o700);
-            io::open(path, flags, 0).ok()
+            match io::mkdirat(io::CWD, path, 0o700) {
+                Ok(()) | Err(Errno::Exist) => io::open(path, flags, 0).ok(),
+                Err(_) => None,
+            }
         }
         Err(_) => None,
     }
@@ -334,6 +339,8 @@ fn write_boot_marker(
     let Ok(tmp_file) = io::openat(dir_fd.fd(), tmp_path, flags, 0o600) else {
         return false;
     };
+    // Write and rename failures both report an uncached result, even if
+    // removing the unpublished temporary marker also fails.
     let mut remaining = marker.as_slice();
     while !remaining.is_empty() {
         match io::write(tmp_file.fd(), remaining) {

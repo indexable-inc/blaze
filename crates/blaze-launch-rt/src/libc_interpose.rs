@@ -169,8 +169,8 @@ unsafe extern "C" {
     #[cfg(target_os = "linux")]
     pub fn execvpe(file: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> c_int;
     #[cfg(target_os = "macos")]
-    #[allow(non_snake_case, reason = "matches Darwin libSystem symbol name `execvP`")]
-    pub fn execvP(file: *const c_char, search_path: *const c_char, argv: *const *const c_char) -> c_int;
+    #[link_name = "execvP"]
+    pub(crate) fn execv_p(file: *const c_char, search_path: *const c_char, argv: *const *const c_char) -> c_int;
     pub fn posix_spawn(
         pid: *mut pid_t,
         path: *const c_char,

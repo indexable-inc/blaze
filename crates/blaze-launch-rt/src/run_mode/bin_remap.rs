@@ -366,7 +366,7 @@ impl MallocBuf {
 
     fn alloc(bytes: usize) -> Result<MallocBuf, RemapErr> {
         let size = bytes.max(1);
-        if size > isize::MAX as usize {
+        if size > isize::MAX.cast_unsigned() {
             return Err(RemapErr::TooBig);
         }
         // SAFETY: size is nonzero and the owner frees the allocation on drop.
@@ -626,7 +626,7 @@ unsafe fn remap_cstr_list_with<'a>(
     entries: &[Entry],
     slots: &'a [ScratchSlot],
     guard: &mut SlotGuard<'a>,
-) -> Result<*const *const c_char, ()> {
+) -> Result<*const *const c_char, RemapErr> {
     // SAFETY: the caller supplies a stable vector. The exclusive lease covers total
     // initialized bytes at a page base plus a pointer-aligned slot stride.
     unsafe {
@@ -635,7 +635,6 @@ unsafe fn remap_cstr_list_with<'a>(
             Ok(guard.base())
         })
     }
-    .map_err(|_| ())
 }
 
 // SAFETY: list must be null or a stable null-terminated vector of C strings.
@@ -643,7 +642,7 @@ unsafe fn remap_cstr_list_with<'a>(
 unsafe fn remap_cstr_list<'a>(
     list: *const *const c_char,
     guard: &mut SlotGuard<'a>,
-) -> Result<*const *const c_char, ()> {
+) -> Result<*const *const c_char, RemapErr> {
     if list.is_null() {
         return Ok(list);
     }
@@ -695,7 +694,7 @@ unsafe fn rewrite_cstr_list(
     let ptr_slots = count.checked_add(1).ok_or(RemapErr::TooBig)?;
     let ptr_bytes = ptr_slots.checked_mul(size_of::<*const c_char>()).ok_or(RemapErr::TooBig)?;
     let total = ptr_bytes.checked_add(need_bytes).ok_or(RemapErr::TooBig)?;
-    if total > isize::MAX as usize {
+    if total > isize::MAX.cast_unsigned() {
         return Err(RemapErr::TooBig);
     }
     let base = reserve(total)?;
@@ -847,7 +846,7 @@ const WORKSPACE_GUEST: &[u8] = b"/workspace";
 
 /// The bytes one rewritten path may take with its NUL: the platform's `PATH_MAX`, which the
 /// kernel refuses past anyway.
-const PATH_BYTES: usize = proc::PATH_MAX as usize;
+const PATH_BYTES: usize = blaze_own::blaze_int::idx(proc::PATH_MAX.cast_unsigned());
 
 /// What a path too long for [`PATH_BYTES`] once rewritten is handed to the kernel as: one
 /// component longer than any file system's `NAME_MAX` (255 on APFS and Linux), so the call fails
@@ -1028,14 +1027,20 @@ pub(crate) unsafe extern "C" fn remap_execve(
     let mut argv_slot = SlotGuard::EMPTY;
     let mut envp_slot = SlotGuard::EMPTY;
     // SAFETY: `argv` is a caller-supplied NULL-terminated C string vector per POSIX `execve`.
-    let Ok(new_argv) = (unsafe { remap_cstr_list(argv, &mut argv_slot) }) else {
-        crate::signals::set_errno(c_int::from(Errno::TooBig.raw()));
-        return -1;
+    let new_argv = match unsafe { remap_cstr_list(argv, &mut argv_slot) } {
+        Ok(list) => list,
+        Err(error) => {
+            crate::signals::set_errno(error.errno());
+            return -1;
+        }
     };
     // SAFETY: `envp` is a caller-supplied NULL-terminated C string vector per POSIX `execve`.
-    let Ok(new_envp) = (unsafe { remap_cstr_list(envp, &mut envp_slot) }) else {
-        crate::signals::set_errno(c_int::from(Errno::TooBig.raw()));
-        return -1;
+    let new_envp = match unsafe { remap_cstr_list(envp, &mut envp_slot) } {
+        Ok(list) => list,
+        Err(error) => {
+            crate::signals::set_errno(error.errno());
+            return -1;
+        }
     };
     // SAFETY: `remap_cstr`, `new_argv`, and `new_envp` stay live across `execve`.
     unsafe { libc_interpose::execve(remap_cstr(path, &mut PathScratch::new()), new_argv, new_envp) }
@@ -1045,9 +1050,12 @@ pub(crate) unsafe extern "C" fn remap_execve(
 pub(crate) unsafe extern "C" fn remap_execv(path: *const c_char, argv: *const *const c_char) -> c_int {
     let mut argv_slot = SlotGuard::EMPTY;
     // SAFETY: `argv` is a caller-supplied NULL-terminated C string vector per POSIX `execv`.
-    let Ok(new_argv) = (unsafe { remap_cstr_list(argv, &mut argv_slot) }) else {
-        crate::signals::set_errno(c_int::from(Errno::TooBig.raw()));
-        return -1;
+    let new_argv = match unsafe { remap_cstr_list(argv, &mut argv_slot) } {
+        Ok(list) => list,
+        Err(error) => {
+            crate::signals::set_errno(error.errno());
+            return -1;
+        }
     };
     // SAFETY: `remap_cstr` and `new_argv` stay live across `execv`.
     unsafe { libc_interpose::execv(remap_cstr(path, &mut PathScratch::new()), new_argv) }
@@ -1057,9 +1065,12 @@ pub(crate) unsafe extern "C" fn remap_execv(path: *const c_char, argv: *const *c
 pub(crate) unsafe extern "C" fn remap_execvp(file: *const c_char, argv: *const *const c_char) -> c_int {
     let mut argv_slot = SlotGuard::EMPTY;
     // SAFETY: `argv` is a caller-supplied NULL-terminated C string vector per POSIX `execvp`.
-    let Ok(new_argv) = (unsafe { remap_cstr_list(argv, &mut argv_slot) }) else {
-        crate::signals::set_errno(c_int::from(Errno::TooBig.raw()));
-        return -1;
+    let new_argv = match unsafe { remap_cstr_list(argv, &mut argv_slot) } {
+        Ok(list) => list,
+        Err(error) => {
+            crate::signals::set_errno(error.errno());
+            return -1;
+        }
     };
     // SAFETY: `remap_cstr` and `new_argv` stay live across `execvp`.
     unsafe { libc_interpose::execvp(remap_cstr(file, &mut PathScratch::new()), new_argv) }
@@ -1075,23 +1086,28 @@ pub(crate) unsafe extern "C" fn remap_execvpe(
     let mut argv_slot = SlotGuard::EMPTY;
     let mut envp_slot = SlotGuard::EMPTY;
     // SAFETY: `argv` is a caller-supplied NULL-terminated C string vector per `execvpe`.
-    let Ok(new_argv) = (unsafe { remap_cstr_list(argv, &mut argv_slot) }) else {
-        crate::signals::set_errno(c_int::from(Errno::TooBig.raw()));
-        return -1;
+    let new_argv = match unsafe { remap_cstr_list(argv, &mut argv_slot) } {
+        Ok(list) => list,
+        Err(error) => {
+            crate::signals::set_errno(error.errno());
+            return -1;
+        }
     };
     // SAFETY: `envp` is a caller-supplied NULL-terminated C string vector per `execvpe`.
-    let Ok(new_envp) = (unsafe { remap_cstr_list(envp, &mut envp_slot) }) else {
-        crate::signals::set_errno(c_int::from(Errno::TooBig.raw()));
-        return -1;
+    let new_envp = match unsafe { remap_cstr_list(envp, &mut envp_slot) } {
+        Ok(list) => list,
+        Err(error) => {
+            crate::signals::set_errno(error.errno());
+            return -1;
+        }
     };
     // SAFETY: `remap_cstr`, `new_argv`, and `new_envp` stay live across `execvpe`.
     unsafe { libc_interpose::execvpe(remap_cstr(file, &mut PathScratch::new()), new_argv, new_envp) }
 }
 
 #[cfg(target_os = "macos")]
-#[expect(non_snake_case, reason = "matches Darwin libc symbol name `execvP`")]
 // SAFETY: supply stable file and search path strings and a null-terminated C string vector.
-pub(crate) unsafe extern "C" fn remap_execvP(
+pub(crate) unsafe extern "C" fn remap_execv_p(
     file: *const c_char,
     search_path: *const c_char,
     argv: *const *const c_char,
@@ -1104,12 +1120,15 @@ pub(crate) unsafe extern "C" fn remap_execvP(
         return -1;
     };
     // SAFETY: `argv` is a caller-supplied NULL-terminated C string vector per Darwin `execvP`.
-    let Ok(new_argv) = (unsafe { remap_cstr_list(argv, &mut argv_slot) }) else {
-        crate::signals::set_errno(c_int::from(Errno::TooBig.raw()));
-        return -1;
+    let new_argv = match unsafe { remap_cstr_list(argv, &mut argv_slot) } {
+        Ok(list) => list,
+        Err(error) => {
+            crate::signals::set_errno(error.errno());
+            return -1;
+        }
     };
     // SAFETY: `remap_cstr`, `new_path`, and `new_argv` stay live across Darwin `execvP`.
-    unsafe { libc_interpose::execvP(remap_cstr(file, &mut PathScratch::new()), new_path, new_argv) }
+    unsafe { libc_interpose::execv_p(remap_cstr(file, &mut PathScratch::new()), new_path, new_argv) }
 }
 
 /// Collects variadic `execl`/`execlp`/`execle` arguments into a tiny 32-pointer stack buffer

@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use blaze_own::{Alloc, BrandedAlloc, LinearGuard};
+use blaze_own::{Alloc, BrandedAlloc, LinearGuard, blaze_int::idx};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use super::{harness, key, oracle};
@@ -48,7 +48,7 @@ fn heated(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             |t| t.free(alloc),
         );
         // Each count stub's counter, as the stub counts it down, while its stub is in.
-        let mut counters: [Option<u32>; SLOTS as usize] = [Some(heat.bound()); SLOTS as usize];
+        let mut counters: [Option<u32>; idx(SLOTS)] = [Some(heat.bound()); idx(SLOTS)];
         let mut crossed = BTreeSet::new();
         let mut hot = GuardedVec::new_in(heap);
         let mut effects = GuardedVec::new_in(heap);
@@ -66,8 +66,8 @@ fn heated(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             let action = if step < steps { tape.below(6, "action") } else { 2 + 3 * (step % 2) };
             match action {
                 0 | 1 => {
-                    let slot = SlotId(tape.below(u64::from(SLOTS), "slot") as u32);
-                    let by = tape.below(30, "calls") as u32;
+                    let slot = SlotId(u32::try_from(tape.below(u64::from(SLOTS), "slot")).map_err(harness)?);
+                    let by = u32::try_from(tape.below(30, "calls")).map_err(harness)?;
                     let Some(left) = counters[slot.index()] else { continue };
                     if by < left {
                         counters[slot.index()] = Some(left - by);

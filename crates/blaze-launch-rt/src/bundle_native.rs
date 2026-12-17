@@ -312,8 +312,14 @@ fn open_verified_private_dir(parent: Fd, rel: &[u8]) -> Result<OwnedFd, BundleNa
         return Err(BundleNativeError::InsecureCacheDir);
     }
     if (st.st_mode & MODE_PERM_MASK) != MODE_PRIVATE_DIR {
-        change_mode(dir.fd(), MODE_PRIVATE_DIR).map_err(|_| BundleNativeError::InsecureCacheDir)?;
-        let re = stat_fd(dir.fd()).map_err(|_| BundleNativeError::InsecureCacheDir)?;
+        change_mode(dir.fd(), MODE_PRIVATE_DIR).map_err(|err| BundleNativeError::Io {
+            op: "chmod bundle native cache dir",
+            errno: i32::from(err.raw()),
+        })?;
+        let re = stat_fd(dir.fd()).map_err(|err| BundleNativeError::Io {
+            op: "restat bundle native cache dir",
+            errno: i32::from(err.raw()),
+        })?;
         if (re.st_mode & MODE_PERM_MASK) != MODE_PRIVATE_DIR {
             return Err(BundleNativeError::InsecureCacheDir);
         }
@@ -357,7 +363,7 @@ fn verify_existing_cached_file(
         op: "stat cached native library",
         errno: i32::from(err.raw()),
     })?;
-    let expected_size = u64::try_from(expected_len).map_err(|_| BundleNativeError::PayloadBounds { index })?;
+    let expected_size = crate::wide(expected_len);
     let actual_size = u64::try_from(st.st_size).map_err(|_| BundleNativeError::CacheCorrupt { index })?;
     if (st.st_mode & S_IFMT) != S_IFREG
         || st.st_uid != geteuid()
@@ -376,7 +382,7 @@ fn verify_existing_cached_file(
                     Ok(0) => break,
                     Ok(n) => {
                         let chunk = buf.get(..n).ok_or(BundleNativeError::CacheCorrupt { index })?;
-                        total += u64::try_from(n).map_err(|_| BundleNativeError::CacheCorrupt { index })?;
+                        total += crate::wide(n);
                         if total > expected_size {
                             return Err(BundleNativeError::CacheCorrupt { index });
                         }
@@ -485,6 +491,8 @@ pub fn materialize_verified_to_cache(
         }
     })?;
 
+    // On failure, preserve the primary write, chmod or rename error even if
+    // best-effort removal of the unpublished temporary file also fails.
     if let Err(err) = write_all(tmp_fd.fd(), entry.payload()) {
         drop(tmp_fd);
         let _ = unlink_at(slot_dir.fd(), tmp_path, Unlink::File);
@@ -504,7 +512,8 @@ pub fn materialize_verified_to_cache(
         Ok(()) => Ok((final_len, MaterializeOutcome::Extracted)),
         Err(Errno::Exist) => {
             // Another process won the race for this exact content-addressed `<digest>/<name>`.
-            let _ = unlink_at(slot_dir.fd(), tmp_path, Unlink::File);
+            // Clean up immediately, but give errors opening or verifying the winner priority.
+            let cleanup = unlink_at(slot_dir.fd(), tmp_path, Unlink::File);
             let existing = openat(slot_dir.fd(), name_path, read_flags, 0).map_err(|err| {
                 BundleNativeError::Io {
                     op: "open concurrently published native library",
@@ -518,7 +527,13 @@ pub fn materialize_verified_to_cache(
                 check,
                 entry.index(),
             )?;
-            Ok((final_len, MaterializeOutcome::CacheHit))
+            match cleanup {
+                Ok(()) | Err(Errno::NoEnt) => Ok((final_len, MaterializeOutcome::CacheHit)),
+                Err(err) => Err(BundleNativeError::Io {
+                    op: "remove redundant temp native library file",
+                    errno: i32::from(err.raw()),
+                }),
+            }
         }
         Err(err) => {
             let _ = unlink_at(slot_dir.fd(), tmp_path, Unlink::File);
@@ -1098,8 +1113,8 @@ mod tests {
                 eh_pointers: cap::Vec::new(),
             }, alloc)
         };
-        let mut bnl2_file = blaze_own::Vec::new_in(alloc);
-        write_bnl2(&image, IDENT, &mut bnl2_file, alloc).expect("write synthetic BNL2");
+        let mut bnl2_file = guard(cap::Vec::new(), alloc);
+        with alloc = alloc { write_bnl2(&image, IDENT, &mut bnl2_file) }.expect("write synthetic BNL2");
 
         let target = host_target_triple();
         let archive_name = if cfg!(target_os = "macos") {

@@ -13,7 +13,7 @@
 
 use std::collections::VecDeque;
 
-use blaze_own::{BrandedAlloc, LinearGuard};
+use blaze_own::{BrandedAlloc, LinearGuard, blaze_int::idx};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use super::{harness, key, oracle};
@@ -42,14 +42,14 @@ struct Thread {
 
 fn carry(write: Write, memory: &mut Memory, threads: &[Thread]) -> Result<(), Broke> {
     let grow = |flags: &mut Vec<bool>, body: Body| {
-        if flags.len() <= body.0 as usize {
-            flags.resize(body.0 as usize + 1, false);
+        if flags.len() <= idx(body.0) {
+            flags.resize(idx(body.0) + 1, false);
         }
     };
     match write {
         Write::Place { body, .. } => {
             grow(&mut memory.placed, body);
-            memory.placed[body.0 as usize] = true;
+            memory.placed[idx(body.0)] = true;
         }
         Write::Body { slot, word } => memory.body_words[slot.index()] = word,
         Write::Slot { slot, word } => memory.slot_words[slot.index()] = word,
@@ -61,7 +61,7 @@ fn carry(write: Write, memory: &mut Memory, threads: &[Thread]) -> Result<(), Br
                 })?;
             }
             grow(&mut memory.freed, body);
-            memory.freed[body.0 as usize] = true;
+            memory.freed[idx(body.0)] = true;
         }
     }
     Ok(())
@@ -75,11 +75,11 @@ fn call(memory: &Memory, slot: usize) -> Result<Option<Body>, Broke> {
         oracle(!matches!(word.names(), Names::Stub(_)), || format!("slot {slot}'s body word names a stub"))?;
     }
     let Names::Code { body, .. } = word.names() else { return Ok(None) };
-    let placed = memory.placed.get(body.0 as usize).copied().unwrap_or(false);
+    let placed = memory.placed.get(idx(body.0)).copied().unwrap_or(false);
     oracle(placed, || {
         format!("a call of slot {slot} reached body {}, not placed yet: a publish seen half-written", body.0)
     })?;
-    let freed = memory.freed.get(body.0 as usize).copied().unwrap_or(false);
+    let freed = memory.freed.get(idx(body.0)).copied().unwrap_or(false);
     oracle(!freed, || format!("a call of slot {slot} reached freed body {}", body.0))?;
     Ok(Some(body))
 }
@@ -87,7 +87,7 @@ fn call(memory: &Memory, slot: usize) -> Result<Option<Body>, Broke> {
 /// With every write carried: each slot word is what the watch asked for says, each body word
 /// the newest publish.
 fn settled(memory: &Memory, asked: &[Watch], newest: &[Word]) -> Result<(), Broke> {
-    for slot in 0..SLOTS as usize {
+    for slot in 0..idx(SLOTS) {
         let body = memory.body_words[slot];
         oracle(body == newest[slot], || {
             format!("slot {slot}'s body word is {body:?}, not its newest publish {:?}: a store was lost", newest[slot])
@@ -112,14 +112,14 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         );
         core.plant = plant;
         let mut memory = Memory {
-            slot_words: vec![Word::NEED; SLOTS as usize],
-            body_words: vec![Word::NEED; SLOTS as usize],
+            slot_words: vec![Word::NEED; idx(SLOTS)],
+            body_words: vec![Word::NEED; idx(SLOTS)],
             placed: Vec::new(),
             freed: Vec::new(),
             epoch: 0,
         };
-        let mut asked = [Watch::NONE; SLOTS as usize];
-        let mut newest = [Word::NEED; SLOTS as usize];
+        let mut asked = [Watch::NONE; idx(SLOTS)];
+        let mut newest = [Word::NEED; idx(SLOTS)];
         let mut pending: VecDeque<Write> = VecDeque::new();
         let mut out = GuardedVec::new_in(blaze_own::testing::heap().alloc());
         let mut threads: Vec<Thread> = Vec::new();
@@ -140,7 +140,7 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                 }
                 2 if !threads.is_empty() => {
                     let at = tape.index(threads.len(), "caller");
-                    let slot = tape.below(u64::from(SLOTS), "slot") as usize;
+                    let slot = tape.index(idx(SLOTS), "slot");
                     if let Some(body) = call(&memory, slot)? {
                         threads[at].stack.push(body);
                     }
@@ -150,7 +150,7 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                     threads[at].stack.pop();
                 }
                 4 if pending.is_empty() => {
-                    let slot = SlotId(tape.below(u64::from(SLOTS), "published slot") as u32);
+                    let slot = SlotId(u32::try_from(tape.below(u64::from(SLOTS), "published slot")).map_err(harness)?);
                     let tier = if tape.coin("optimized") { Tier::Optimized } else { Tier::Fast };
                     next_code += 1;
                     let body = core
@@ -184,7 +184,7 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                 }
                 // A watch on or off at any time, a publish's writes still pending or not.
                 8 => {
-                    let slot = SlotId(tape.below(u64::from(SLOTS), "watched slot") as u32);
+                    let slot = SlotId(u32::try_from(tape.below(u64::from(SLOTS), "watched slot")).map_err(harness)?);
                     let watch = WATCHES[tape.index(WATCHES.len(), "watch")];
                     let on = tape.coin("on");
                     asked[slot.index()] = asked[slot.index()].with(watch, on);

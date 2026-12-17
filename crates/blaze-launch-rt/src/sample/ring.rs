@@ -62,15 +62,15 @@ impl Slot {
     }
 
     fn read(&self) -> SampleEntry {
-        let word_thread = self.word_thread.load(Ordering::Relaxed);
+        let [a, b, c, d, e, f, g, h] = self.word_thread.load(Ordering::Relaxed).to_le_bytes();
         SampleEntry {
             pc: self.pc.load(Ordering::Relaxed),
             lr: self.lr.load(Ordering::Relaxed),
             fp: self.fp.load(Ordering::Relaxed),
             frame_ret: self.frame_ret.load(Ordering::Relaxed),
             // The low and the high 32 bits: each fits a `u32` exactly.
-            word: (word_thread & 0xffff_ffff) as u32,
-            thread: (word_thread >> 32) as u32,
+            word: u32::from_le_bytes([a, b, c, d]),
+            thread: u32::from_le_bytes([e, f, g, h]),
         }
     }
 }
@@ -124,7 +124,7 @@ impl<A: Allocator> Ring<A> {
         }
         // `% NonZeroU64` cannot divide by zero, and the result is below the slot count, which the
         // constructor made equal to the capacity: `get` always finds the slot.
-        let Some(slot) = self.slots.get((tail % self.capacity) as usize) else {
+        let Some(slot) = self.slots.get(usize::from_ne_bytes((tail % self.capacity).to_ne_bytes())) else {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return false;
         };
@@ -146,7 +146,7 @@ impl<A: Allocator> Ring<A> {
         if head == tail {
             return None;
         }
-        let slot = self.slots.get((head % self.capacity) as usize)?;
+        let slot = self.slots.get(usize::from_ne_bytes((head % self.capacity).to_ne_bytes()))?;
         let entry = slot.read();
         self.head.store(head.wrapping_add(1), Ordering::Release);
         Some(entry)

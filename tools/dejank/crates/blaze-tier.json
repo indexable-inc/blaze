@@ -48,6 +48,15 @@
       "files": [
         "crates/blaze-tier/src/record/form.rs"
       ]
+    },
+    {
+      "lane": "H378",
+      "severity": "P1",
+      "summary": "Use exact widening conversions for record offsets, lengths and indices.",
+      "mechanism": "Replaced 11 redundant map_err conversions with blaze_int::idx and Cast::<usize, u64>::widen. Narrowing conversions and checked record arithmetic retain their domain errors.",
+      "files": [
+        "crates/blaze-tier/src/record/form.rs"
+      ]
     }
   ],
   "open": [
@@ -75,6 +84,7 @@
     "H195 source audit found no shared atomics, locks, fork, signal or descriptor operations. record/place.rs patches caller-owned slices and checks eight-byte import alignment. The runtime owns cache maintenance, release publication and the acquire load in the ARM64 entry thunk for GOT calls.",
     "H327 source-only review covered 14/14 production files. Imports and calls match blaze-lir, blaze-code, blaze-own and blaze-ids. Public signatures are unchanged. No compilation or tests ran.",
     "H327 changed six files. features.rs checks feature lookups, preserves UTF-8 diagnostic prefixes and returns false for cross-architecture subset checks. regs.rs avoids register array indexing. routines.rs checks SoftFloat slot order and bounds at compile time. record/form.rs carries checked section counts through sealing and checks target remapping. record/declared.rs deduplicates rows by iteration and reuses fixed-width readers. record/stencil.rs uses LinearGuard for teardown and removes the small-table digest assertion.",
-    "H327 retained the same-architecture precondition for Features::union. Infallible record access relies on validated fixed fields and tags, valid row indices and live ranges. The wide stencil digest relies on each new ID consuming a distinct non-sentinel u32 wire index."
+    "H327 retained the same-architecture precondition for Features::union. Infallible record access relies on validated fixed fields and tags, valid row indices and live ranges. The wide stencil digest relies on each new ID consuming a distinct non-sentinel u32 wire index.",
+    "H378 source review found no production numeric or pointer casts, legacy allocator containers or macro_rules definitions. Public signatures are unchanged. No builds or tests ran."
   ]
 }

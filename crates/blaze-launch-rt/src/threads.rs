@@ -167,7 +167,10 @@ pub(crate) fn ensure_key(
         }
         key
     };
-    let Some(encoded) = (key as usize).checked_add(1) else {
+    let Ok(raw) = usize::try_from(key) else {
+        crate::stub_wait::Line::new().text("blaze: pthread key exceeds launcher key range\n").stop();
+    };
+    let Some(encoded) = raw.checked_add(1) else {
         crate::stub_wait::Line::new().text("blaze: pthread key exceeds launcher key range\n").stop();
     };
     match slot.compare_exchange(0, encoded, Ordering::AcqRel, Ordering::Acquire) {

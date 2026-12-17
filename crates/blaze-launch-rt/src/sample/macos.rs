@@ -51,7 +51,6 @@ type State = [u64; 34];
 const STATE_FLAVOR: c_int = 4; // x86_THREAD_STATE64
 #[cfg(target_arch = "x86_64")]
 type State = [u64; 21];
-const STATE_COUNT: u32 = (size_of::<State>() / size_of::<u32>()) as u32;
 
 // SAFETY: these Darwin Mach declarations use 32-bit port names, counts
 // and return codes, and 64-bit mach_vm_address_t and mach_vm_size_t.
@@ -76,13 +75,15 @@ unsafe extern "C" {
 pub(crate) fn read_word<const N: usize>(at: u64) -> Option<[u8; N]> {
     let mut word = [0; N];
     let mut copied = 0;
+    let size = crate::wide(N);
+    let dest = crate::wide(word.as_mut_ptr().expose_provenance());
     // SAFETY: mach_task_self supplies a borrowed right. Mach validates the
     // source address and copies at most N bytes into the exclusive local
     // array. Both it and the aligned size output live until the trap returns.
     let status = unsafe {
-        mach_vm_read_overwrite(mach_task_self(), at, N as u64, word.as_mut_ptr().expose_provenance() as u64, &mut copied)
+        mach_vm_read_overwrite(mach_task_self(), at, size, dest, &mut copied)
     };
-    (status == KERN_SUCCESS && copied == N as u64).then_some(word)
+    (status == KERN_SUCCESS && copied == size).then_some(word)
 }
 
 /// The Mach calls this file makes, each with why (rule 45); `sample::tests` looks each up.
@@ -179,8 +180,8 @@ impl<A: Allocator> Threads<A> {
         let port = current_port(index).inspect_err(|_| slot.phase.store(FREE, Ordering::Release))?;
         slot.port.store(port, Ordering::Relaxed);
         slot.index.store(index, Ordering::Relaxed);
-        slot.low.store(low as u64, Ordering::Relaxed);
-        slot.high.store(high as u64, Ordering::Relaxed);
+        slot.low.store(crate::wide(low), Ordering::Relaxed);
+        slot.high.store(crate::wide(high), Ordering::Relaxed);
         slot.phase.store(LIVE, Ordering::Release);
         Ok(Ticket { table: self.id, slot: at })
     }
@@ -376,6 +377,13 @@ fn sample_one<R: Allocator>(
     thread: u32,
     ring: &Ring<R>,
 ) -> Result<Sampled, SampleError> {
+    let state_words = size_of::<State>() / size_of::<u32>();
+    let Ok(words) = u32::try_from(state_words) else {
+        return Err(SampleError::Alloc {
+            what: "Mach thread state words",
+            count: crate::wide(state_words),
+        });
+    };
     // SAFETY: `port` holds a user reference the table owns (taken at registration, given back only
     // after the sampler releases its pin), so it names that thread or a dead name, never another
     // thread; it is not this control thread (the caller compared it).
@@ -389,12 +397,12 @@ fn sample_one<R: Allocator>(
     // From here to the resume: no lock, no allocation, no early return, nothing that can panic.
     let stopped = Stopped { port };
     let mut state: State = [0; size_of::<State>() / size_of::<u64>()];
-    let mut count = STATE_COUNT;
+    let mut count = words;
     // SAFETY: the pinned port is suspended. The architecture's state flavor
     // writes at most count 32-bit words into our exclusive, 8-aligned buffer.
     // Count is a separate live in/out word. Both remain valid until return.
     let got = unsafe { thread_get_state(port, STATE_FLAVOR, state.as_mut_ptr().cast::<u32>(), &mut count) };
-    let entry = if got == KERN_SUCCESS && count == STATE_COUNT {
+    let entry = if got == KERN_SUCCESS && count == words {
         #[cfg(target_arch = "aarch64")]
         let (regs, sp) = (Regs { pc: state[32], lr: state[30], fp: state[29] }, state[31]);
         #[cfg(target_arch = "x86_64")]

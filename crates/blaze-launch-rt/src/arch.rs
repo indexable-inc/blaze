@@ -208,7 +208,7 @@ pub fn stub_head(context: u64, entry: u64) -> [u8; STUB_HEAD] {
 pub fn stub(slot: u32) -> Result<[u8; STUB], OutOfReach> {
     use encode::ADR_X16_HERE;
 
-    let at = STUB_HEAD as u64 + u64::from(slot) * STUB as u64;
+    let at = crate::wide(STUB_HEAD) + u64::from(slot) * crate::wide(STUB);
     if at + 4 >= 1 << 27 {
         return Err(OutOfReach { what: "a stub's branch to the head", from: at, to: 0 });
     }
@@ -235,7 +235,7 @@ pub fn stub_head(context: u64, entry: u64) -> [u8; STUB_HEAD] {
 /// `lea r11, [rip - 7]; jmp head`.
 #[cfg(target_arch = "x86_64")]
 pub fn stub(slot: u32) -> Result<[u8; STUB], OutOfReach> {
-    let at = STUB_HEAD as u64 + u64::from(slot) * STUB as u64;
+    let at = crate::wide(STUB_HEAD) + u64::from(slot) * crate::wide(STUB);
     // The jump's displacement counts from its end, 12 bytes into the stub.
     let Ok(back) = i32::try_from(at + 12) else {
         return Err(OutOfReach { what: "a stub's jump to the head", from: at, to: 0 });

@@ -32,10 +32,13 @@ use blaze_code::record::Symbol as CodeSymbol;
 use blaze_code::tls::{CAP, DESC_BYTES, DESC_COUNT, ROW_BYTES, descriptor, var_row};
 use blaze_launch::wire::RecordId;
 use blaze_launch::wire::run::Symbol as WireSymbol;
+use blaze_own::blaze_int::{Cast, idx};
 
 use super::{Act, HashIndexMap, MOST_STATICS, Memory, RunMode, RunModeError, StaticAt};
 
-pub(super) const DESCRIPTOR_LEN: usize = DESC_BYTES + CAP as usize * ROW_BYTES;
+// CAP is a wire u64. Ensure all rows fit the host reservation before narrowing.
+const _: () = assert!(CAP <= crate::wide((usize::MAX - DESC_BYTES) / ROW_BYTES));
+pub(super) const DESCRIPTOR_LEN: usize = DESC_BYTES + Cast::<u64, usize>::truncate(CAP) * ROW_BYTES;
 
 /// Only the next unpublished row and its freshly reserved index may be filled.
 /// A failed publication can restart that row with a new index word.
@@ -67,7 +70,7 @@ impl TlsWrites {
     }
 
     pub(super) fn validate(&self, at: u64, bytes: &[u8]) -> Result<Self, RunModeError> {
-        let bad = RunModeError::DataPast { at, len: bytes.len() as u64 };
+        let bad = RunModeError::DataPast { at, len: crate::wide(bytes.len()) };
         if at % 8 != 0 {
             return Err(bad);
         }
@@ -77,7 +80,7 @@ impl TlsWrites {
             WriteStep::Idle => return Err(bad),
             WriteStep::Row(word) => {
                 // The whole descriptor was reserved and begin bounded count by CAP.
-                if at != descriptor + DESC_BYTES as u64 + count * ROW_BYTES as u64 || bytes.len() != ROW_BYTES {
+                if at != descriptor + crate::wide(DESC_BYTES) + count * crate::wide(ROW_BYTES) || bytes.len() != ROW_BYTES {
                     return Err(bad);
                 }
                 WriteStep::Index(word)
@@ -90,7 +93,7 @@ impl TlsWrites {
             }
             WriteStep::Count => {
                 count += 1;
-                if at != descriptor + DESC_COUNT as u64 || bytes != &count.to_le_bytes() {
+                if at != descriptor + u64::from(DESC_COUNT.cast_unsigned()) || bytes != &count.to_le_bytes() {
                     return Err(bad);
                 }
                 WriteStep::Idle
@@ -134,16 +137,16 @@ impl Made<'_> {
             return Ok(word);
         }
         let template = template?;
-        let index = self.vars.len() as u64;
+        let index = crate::wide(self.vars.len());
         if index >= CAP {
             return Err(RunModeError::ThreadLocalsFull);
         }
         let word = memory.reserve_tls_index()?;
         let row = var_row(template.len, template.align, template.at, template.len);
-        memory.write(self.at + DESC_BYTES as u64 + index * ROW_BYTES as u64, &row)?;
+        memory.write(self.at + crate::wide(DESC_BYTES) + index * crate::wide(ROW_BYTES), &row)?;
         memory.write(word, &index.to_le_bytes())?;
         // A failed word write must not expose a row that the next symbol can reuse.
-        memory.write(self.at + DESC_COUNT as u64, &(index + 1).to_le_bytes())?;
+        memory.write(self.at + u64::from(DESC_COUNT.cast_unsigned()), &(index + 1).to_le_bytes())?;
         self.vars.insert(symbol.0, word);
         Ok(word)
     }
@@ -180,8 +183,10 @@ impl RunMode<'_> {
         if self.slots.bound_outside.contains_key(&symbol.0) {
             return Err(RunModeError::DefinedAfterBound { symbol });
         }
-        let index = u32::try_from(self.statics.len()).map_err(|_| RunModeError::StaticsFull)?;
-        if self.told.len() >= (MOST_STATICS as usize).saturating_sub(self.statics.len()) {
+        let Ok(index) = u32::try_from(self.statics.len()) else {
+            return Err(RunModeError::StaticsFull);
+        };
+        if self.told.len() >= idx(MOST_STATICS.saturating_sub(index)) {
             return Err(RunModeError::StaticsFull);
         }
         let (slot, new) = self.slots.number(ender)?;
@@ -192,19 +197,19 @@ impl RunMode<'_> {
         // both a validated static word and room for the full descriptor.
         let at = memory.reserve_tls_descriptor()?;
         // Made::index_word can now address every row and the count without wrapping.
-        if at == 0 || at % 16 != 0 || at.checked_add(DESCRIPTOR_LEN as u64).is_none() {
+        if at == 0 || at % 16 != 0 || at.checked_add(crate::wide(DESCRIPTOR_LEN)).is_none() {
             return Err(RunModeError::NotBuilt { what: "invalid thread-local descriptor reservation" });
         }
         let pending = memory.pending_thread_key(memory.thunk(slot))?;
         let key = pending.value;
         // The header alone: the rows are written as indexes are given (zero until then, as the
         // reservation is).
-        let header = descriptor(key.key, key.root, 0, CAP, at + DESC_BYTES as u64);
+        let header = descriptor(key.key, key.root, 0, CAP, at + crate::wide(DESC_BYTES));
         // In the code area: the program only reads the descriptor; its rows are written by the
         // control thread through the write view ([`super::Memory::write`]).
         memory.publish_static(index, at, &header, super::Room::Code)?;
         pending.release();
-        self.statics.insert(symbol.0, StaticAt { index, at, len: DESC_BYTES as u64, align: 16 });
+        self.statics.insert(symbol.0, StaticAt { index, at, len: crate::wide(DESC_BYTES), align: 16 });
         self.thread_locals = ThreadLocals::Made(Made { at, vars: HashIndexMap::new_in(self.alloc) });
         Ok(())
     }
@@ -241,7 +246,9 @@ impl Drop for PendingThreadKey {
     fn drop(&mut self) {
         #[cfg(unix)]
         if let Some(key) = self.native.take() {
-            // Cleanup must not replace the root lookup or publication error.
+            // On failed root lookup or publication, pthread_key_delete
+            // consumes the one cleanup attempt. Retrying could delete a recycled key,
+            // and Drop has no error channel separate from the primary failure.
             #[cfg(target_os = "macos")]
             let _ = blaze_sys::posix::thread::key_delete(key);
             #[cfg(not(target_os = "macos"))]
@@ -408,17 +415,61 @@ const fn select_auxv_source(probe: Result<usize, blaze_sys::Errno>) -> Result<Au
     }
 }
 
-/// Reads this Linux executable's `PT_TLS` `(p_memsz, p_align)` from its auxiliary vector.
+// The ladder API reports an offset (zero before PT_TLS is available). The runtime
+// can additionally identify the failed kernel operation and preserve its errno.
 #[cfg(all(target_os = "linux", not(blaze_stage0_rustc), any(target_arch = "aarch64", target_arch = "x86_64")))]
-fn read_linux_pt_tls() -> Result<(u64, u64), u64> {
-    use blaze_sys::facts::Aux;
-    let source = select_auxv_source(blaze_sys::linux::auxv::prctl_get_auxv(&mut [])).map_err(|_| 0u64)?;
-    let aux = match source {
-        AuxvSource::Prctl => Aux::from_prctl(),
-        AuxvSource::Proc => Aux::from_proc(),
+mod hosted {
+    use super::{AuxvSource, RunModeError, select_auxv_source};
+    use blaze_sys::facts::{Aux, AuxError};
+
+    pub(super) enum Failure {
+        Aux(AuxError),
+        Offset(u64),
     }
-    .map_err(|_| 0u64)?;
-    aux.pt_tls().ok_or(0u64)
+
+    impl Failure {
+        pub(super) fn offset(self) -> u64 {
+            match self {
+                Self::Aux(_) => 0,
+                Self::Offset(offset) => offset,
+            }
+        }
+
+        pub(super) fn runtime(self) -> RunModeError {
+            let (call, errno) = match self {
+                Self::Offset(offset) => return RunModeError::TlsRoot { offset },
+                Self::Aux(AuxError::Prctl(errno)) => ("prctl(PR_GET_AUXV)", errno),
+                Self::Aux(AuxError::Proc(errno)) => ("read /proc/self/auxv", errno),
+                Self::Aux(AuxError::TooLong) => return RunModeError::NotBuilt { what: "oversized Linux auxiliary vector" },
+                Self::Aux(AuxError::Malformed) => return RunModeError::NotBuilt { what: "malformed Linux auxiliary vector" },
+                Self::Aux(AuxError::Missing { key }) => return RunModeError::NotBuilt { what: key },
+                Self::Aux(AuxError::Invalid { field }) => return RunModeError::NotBuilt { what: field },
+                Self::Aux(AuxError::Length { .. } | AuxError::Version { .. }) => {
+                    return RunModeError::NotBuilt { what: "invalid Linux auxiliary vector encoding" };
+                }
+            };
+            RunModeError::Sys(crate::sys::SysError { call, errno: i32::from(errno.raw()), at: 0, len: 0 })
+        }
+    }
+
+    pub(super) fn root() -> Result<u64, Failure> {
+        #[cfg(target_arch = "aarch64")]
+        use blaze_code::tls::aarch64_hosted_root_offset_from_pt_tls as root_offset;
+        #[cfg(target_arch = "aarch64")]
+        use super::encode_aarch64_root_offset as encode;
+        #[cfg(target_arch = "x86_64")]
+        use super::{encode_x86_64_root_offset as encode, x86_64_hosted_root_offset_from_pt_tls as root_offset};
+
+        let source = select_auxv_source(blaze_sys::linux::auxv::prctl_get_auxv(&mut []))
+            .map_err(|errno| Failure::Aux(AuxError::Prctl(errno)))?;
+        let aux = match source {
+            AuxvSource::Prctl => Aux::from_prctl(),
+            AuxvSource::Proc => Aux::from_proc(),
+        }.map_err(Failure::Aux)?;
+        let (memsz, align) = aux.pt_tls().ok_or(Failure::Offset(0))?;
+        let offset = root_offset(memsz, align).ok_or(Failure::Offset(memsz))?;
+        encode(offset).map_err(Failure::Offset)
+    }
 }
 
 /// Computes the Linux AArch64 descriptor `root` word (slot offset from `tpidr_el0` with
@@ -433,18 +484,12 @@ pub fn linux_aarch64_hosted_tls_root() -> Result<u64, u64> {
         // thread pointer the static TLS block is addressed from.
         unsafe { core::arch::asm!("mrs {}, tpidr_el0", out(reg) tp, options(nomem, nostack, preserves_flags)) };
         // Generated code reconstructs the slot pointer from TP and this offset.
-        let Ok(root_addr) = u64::try_from(ROOT.as_ptr().expose_provenance()) else {
-            return Err(0);
-        };
+        let root_addr = crate::wide(ROOT.as_ptr().expose_provenance());
         encode_aarch64_root_offset(root_addr.wrapping_sub(tp))
     }
     #[cfg(not(blaze_stage0_rustc))]
     {
-        let (p_memsz, p_align) = read_linux_pt_tls()?;
-        let Some(offset) = blaze_code::tls::aarch64_hosted_root_offset_from_pt_tls(p_memsz, p_align) else {
-            return Err(p_memsz);
-        };
-        encode_aarch64_root_offset(offset)
+        hosted::root().map_err(hosted::Failure::offset)
     }
 }
 
@@ -460,18 +505,12 @@ pub fn linux_x86_64_hosted_tls_root() -> Result<u64, u64> {
         // first word, as the psABI's TLS layout requires): a read with no effect.
         unsafe { core::arch::asm!("mov {}, qword ptr fs:[0]", out(reg) tp, options(nostack, preserves_flags, readonly)) };
         // Generated code reconstructs the slot pointer from TP and this offset.
-        let Ok(root_addr) = u64::try_from(ROOT.as_ptr().expose_provenance()) else {
-            return Err(0);
-        };
+        let root_addr = crate::wide(ROOT.as_ptr().expose_provenance());
         encode_x86_64_root_offset(root_addr.wrapping_sub(tp))
     }
     #[cfg(not(blaze_stage0_rustc))]
     {
-        let (p_memsz, p_align) = read_linux_pt_tls()?;
-        let Some(offset) = x86_64_hosted_root_offset_from_pt_tls(p_memsz, p_align) else {
-            return Err(p_memsz);
-        };
-        encode_x86_64_root_offset(offset)
+        hosted::root().map_err(hosted::Failure::offset)
     }
 }
 
@@ -486,18 +525,21 @@ fn root_word(key: u64) -> Result<u64, RunModeError> {
     }
 }
 
-/// The descriptor's `root` word on Linux AArch64: the static `PT_TLS` hosted-run slot offset from
-/// `tpidr_el0`, with `ROOT_OWN` set.
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+/// The descriptor's root word relative to the architecture's thread pointer.
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 fn root_word(_key: u64) -> Result<u64, RunModeError> {
-    linux_aarch64_hosted_tls_root().map_err(|offset| RunModeError::TlsRoot { offset })
-}
-
-/// The descriptor's `root` word on x86-64 Linux: the static `PT_TLS` hosted-run slot offset from
-/// `fs:[0]` (negative: the static TLS block is below the thread pointer), with `ROOT_OWN` set.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn root_word(_key: u64) -> Result<u64, RunModeError> {
-    linux_x86_64_hosted_tls_root().map_err(|offset| RunModeError::TlsRoot { offset })
+    #[cfg(blaze_stage0_rustc)]
+    {
+        #[cfg(target_arch = "aarch64")]
+        let root = linux_aarch64_hosted_tls_root();
+        #[cfg(target_arch = "x86_64")]
+        let root = linux_x86_64_hosted_tls_root();
+        root.map_err(|offset| RunModeError::TlsRoot { offset })
+    }
+    #[cfg(not(blaze_stage0_rustc))]
+    {
+        hosted::root().map_err(hosted::Failure::runtime)
+    }
 }
 
 /// Any other Unix system: the access sequence is AArch64's on macOS or Linux, and x86-64's on Linux.
@@ -513,9 +555,9 @@ mod tests {
     #[test]
     fn tls_writes_only_accept_the_next_row_word_and_count() {
         let descriptor = 0x1000;
-        let row = descriptor + DESC_BYTES as u64;
-        let count = descriptor + DESC_COUNT as u64;
-        let word = descriptor + DESCRIPTOR_LEN as u64;
+        let row = descriptor + crate::wide(DESC_BYTES);
+        let count = descriptor + u64::from(DESC_COUNT.cast_unsigned());
+        let word = descriptor + crate::wide(DESCRIPTOR_LEN);
         let mut writes = TlsWrites::new(descriptor);
         let bytes = [0; ROW_BYTES];
         assert!(writes.validate(row, &bytes).is_err());
@@ -531,7 +573,7 @@ mod tests {
         writes = writes.validate(count, &1u64.to_le_bytes()).expect("count");
         writes.begin(word + 8).expect("second index");
         assert!(writes.validate(row, &bytes).is_err());
-        writes = writes.validate(row + ROW_BYTES as u64, &bytes).expect("second row");
+        writes = writes.validate(row + crate::wide(ROW_BYTES), &bytes).expect("second row");
         assert!(writes.validate(word, &1u64.to_le_bytes()).is_err());
     }
 

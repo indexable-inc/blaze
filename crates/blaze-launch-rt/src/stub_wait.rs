@@ -267,13 +267,13 @@ struct RingRefused;
 
 impl Ring {
     fn capacity(&self) -> u64 {
-        self.cells.len() as u64
+        crate::wide(self.cells.len())
     }
 
     /// The cell of position `pos`.
     fn cell(&self, pos: u64) -> &Cell {
         // `capacity` is not zero (a `NonZeroU32` of rows), and the remainder is below it.
-        match self.cells.get((pos % self.capacity()) as usize) {
+        match self.cells.get(usize::from_ne_bytes((pos % self.capacity()).to_ne_bytes())) {
             Some(cell) => cell,
             None => Line::new().text("blaze: invalid waiter ring position ").number(pos).text("\n").stop(),
         }
@@ -454,12 +454,12 @@ impl Waiters {
     ///
     /// The mapping exceeds pointer-offset limits or the OS refused the allocation.
     pub fn reserve(most: NonZeroU32) -> Result<Waiters, SysError> {
-        let count = most.get() as usize;
+        let count = blaze_own::blaze_int::idx(most.get());
         const {
             assert!(align_of::<Row>() <= 4096);
             assert!(align_of::<Cell>() <= align_of::<Row>());
         }
-        if count > isize::MAX as usize / (size_of::<Row>() + size_of::<Cell>()) {
+        if count > isize::MAX.cast_unsigned() / (size_of::<Row>() + size_of::<Cell>()) {
             return Err(SysError { call: "stub waiters mapping exceeds isize::MAX", errno: 0, at: 0, len: count });
         }
         let len = Waiters::bytes(count);
@@ -499,7 +499,7 @@ impl Waiters {
             // fresh mapping (page aligned, so aligned for both), which holds no value yet.
             unsafe {
                 rows.add(index).write(Row::new());
-                cells.add(index).write(Cell { seq: AtomicU64::new(index as u64), row: AtomicU32::new(0) });
+                cells.add(index).write(Cell { seq: AtomicU64::new(crate::wide(index)), row: AtomicU32::new(0) });
             }
         }
         // Keep the original writable provenance for destruction. No borrow outlives its owner.
@@ -653,7 +653,7 @@ impl Waiters {
 
     /// Row `row`: one the table has, or the process stops naming it.
     fn row(&self, row: u32) -> &Row {
-        match self.rows.get(row as usize) {
+        match self.rows.get(blaze_own::blaze_int::idx(row)) {
             Some(at) => at,
             None => fault(row, "is past the table's end", u64::from(self.most())),
         }

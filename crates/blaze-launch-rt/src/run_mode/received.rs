@@ -124,7 +124,7 @@ impl<'a> Received<'a> {
     pub(super) fn assembling(&self) -> Option<RunModeError> {
         self.open.as_ref().map(|open| RunModeError::Sent {
             record: open.record,
-            why: SentRefused::Partial { got: open.bytes.get().0.len() as u64, total: open.total },
+            why: SentRefused::Partial { got: crate::wide(open.bytes.get().0.len()), total: open.total },
         })
     }
 
@@ -161,13 +161,13 @@ impl<'a> Received<'a> {
         if open.total != total {
             return Err(refused(SentRefused::TotalChanged { total, was: open.total }));
         }
-        let want = open.bytes.get().0.len() as u64;
+        let want = crate::wide(open.bytes.get().0.len());
         if at != want {
             return Err(refused(SentRefused::OutOfOrder { at, want }));
         }
         // Within the capacity reserved: `at + part.len() <= total`, so no reallocation.
         with alloc = self.alloc { open.bytes.get_mut().0.extend_from_slice(part); }
-        if let Some(whole) = self.open.take_if(|open| open.bytes.get().0.len() as u64 == open.total) {
+        if let Some(whole) = self.open.take_if(|open| crate::wide(open.bytes.get().0.len()) == open.total) {
             let got = blaze_blake3::hash(whole.bytes.get().0.as_slice());
             if got != record.0 {
                 return Err(refused(SentRefused::Digest { got }));

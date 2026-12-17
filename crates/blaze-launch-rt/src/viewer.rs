@@ -357,7 +357,8 @@ fn acquire_viewer_lock(runs_dir: &Path, alloc: Alloc<'_>) -> io::Result<blaze_sy
         path.extend_from_slice(leaf);
         path.push(0);
     }
-    let cstr = CStr::from_bytes_with_nul(path.as_slice()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let cstr = CStr::from_bytes_with_nul(path.as_slice())
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
     let sys_path = blaze_sys::Path::new(cstr);
     let owned = blaze_sys::posix::io::open(
         sys_path,
@@ -1123,7 +1124,7 @@ fn read_bounded<'a, P: AsRef<Path> + ?Sized>(path: &P, most: usize, alloc: Alloc
     // The viewer has one event loop. A FIFO must not wait for a writer on open.
     // Check the descriptor we actually read and bound the reads even if it grows.
     let flags = i32::try_from(blaze_sys::posix::io::OpenFlags::NONBLOCK.bits())
-        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
     let mut file = fs::OpenOptions::new().read(true).custom_flags(flags).open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
@@ -1165,8 +1166,9 @@ fn escape_json(s: &str) -> String {
             '\n' => out.push_str(r"\n"),
             '\r' => out.push_str(r"\r"),
             '\t' => out.push_str(r"\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
+            c if u32::from(c) < 0x20 => {
+                // Formatting primitive values into String cannot return fmt::Error.
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
             }
             c => out.push(c),
         }
@@ -1224,7 +1226,7 @@ pub fn host_topology_json() -> String {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let ncpu = std::thread::available_parallelism().map(|n| n.get() as u64).unwrap_or(1);
+        let ncpu = std::thread::available_parallelism().map(|n| crate::wide(n.get())).unwrap_or(1);
         let numa_nodes = std::fs::read_dir("/sys/devices/system/node")
             .ok()
             .map(|rd| {
@@ -1300,6 +1302,7 @@ fn read_source_snippet_json(query: &str, alloc: Alloc<'_>) -> Option<String> {
             out.push(',');
         }
         first = false;
+        // Formatting primitive values into String cannot return fmt::Error.
         let _ = write!(out, r#"{{"n":{ln},"text":"{}"}}"#, escape_json(text));
     }
     out.push_str("]}");
@@ -1311,8 +1314,10 @@ fn read_source_snippet_json(query: &str, alloc: Alloc<'_>) -> Option<String> {
 pub fn probe_active_viewers(port: u16) -> Option<u32> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(120)).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(150)));
+    let timeout = Some(Duration::from_millis(150));
+    if stream.set_read_timeout(timeout).is_err() || stream.set_write_timeout(timeout).is_err() {
+        return None;
+    }
     stream
         .write_all(b"GET /api/info HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
         .ok()?;

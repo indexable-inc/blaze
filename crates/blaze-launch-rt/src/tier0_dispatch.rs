@@ -353,8 +353,7 @@ impl Tier0DispatchRuntime {
         if native_base == 0 {
             return Err(DispatchInitError::ZeroNativeBase);
         }
-        let slot_count = usize::try_from(ring.slot_count())
-            .map_err(|_| DispatchInitError::Ring(ShmRingError::LayoutOverflow))?;
+        let slot_count = blaze_own::blaze_int::idx(ring.slot_count());
         // The validated ring bounds this count by the launcher slot limit.
         let mut words = Vec::new();
         let mut meta = Vec::new();

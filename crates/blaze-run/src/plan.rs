@@ -22,9 +22,9 @@ use core::cmp::Reverse;
 use core::fmt;
 
 use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts, hash_map::Entry};
-use blaze_own::{ABTreeSet, Alloc, BTreeSet, Heap4};
+use blaze_own::{Alloc, cap::{BTreeSet, Heap4}};
 
-use crate::guarded::GuardedVec;
+use crate::guarded::{Guard, GuardedVec, guard};
 use crate::postings::{Ask, Postings};
 use crate::{Hex, Nanos, TestId};
 
@@ -347,17 +347,16 @@ pub struct Plan<'a, 'r> {
     /// Equal-priority ties (notably cold runs where every test has `priority == u64::MAX`) break by
     /// `asked` order so tests from the same suite stay grouped instead of scattering randomly by
     /// `TestId` hash across all suites at once.
-    queue: Heap4<(Reverse<u64>, usize), Alloc<'a>>,
+    queue: Guard<'a, Heap4<(Reverse<u64>, usize)>>,
     /// Outstanding Look effects. Queued rows are counted by the heap itself.
     looking: usize,
     /// Only Running rows have a deadline. Killing rows still occupy width until reaped.
-    deadlines: ABTreeSet<'a, (Nanos, usize)>,
+    deadlines: Guard<'a, BTreeSet<(Nanos, usize)>>,
     running: u32,
     filtered: u32,
     fail_fast_triggered: bool,
     fail_fast_skipped: u32,
     decided: bool,
-    alloc: Alloc<'a>,
     #[cfg(test)]
     pub(crate) plant: Plant,
 }
@@ -371,15 +370,14 @@ impl<'a, 'r> Plan<'a, 'r> {
             config,
             rows: GuardedVec::new_in(alloc),
             by_test: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
-            queue: Heap4::new_in(alloc),
+            queue: guard(Heap4::new(), alloc),
             looking: 0,
-            deadlines: BTreeSet::new_in(alloc),
+            deadlines: guard(BTreeSet::new(), alloc),
             running: 0,
             filtered: 0,
             fail_fast_triggered: false,
             fail_fast_skipped: 0,
             decided: false,
-            alloc,
             #[cfg(test)]
             plant: Plant::None,
         })
@@ -409,13 +407,14 @@ impl<'a, 'r> Plan<'a, 'r> {
             }
         }
         // Expand each changed ask once, keeping only the least one per affected test for Missed.
-        let mut candidates = Map::new(MapOpts { hasher: FixedState, alloc: self.alloc, capacity: None });
+        let alloc = self.rows.alloc();
+        let mut candidates = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
         #[cfg(test)]
         let looked_up = if self.plant == Plant::FirstMovedOnly { moved.len().min(1) } else { moved.len() };
         #[cfg(not(test))]
         let looked_up = moved.len();
         if !postings.is_empty() {
-            let mut seen = Set::new(SetOpts { hasher: FixedState, alloc: self.alloc, capacity: None });
+            let mut seen = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
             for &ask in moved.iter().take(looked_up) {
                 if seen.insert(ask) {
                     postings.for_each_test(ask, |test| {
@@ -508,7 +507,7 @@ impl<'a, 'r> Plan<'a, 'r> {
         let row = self.rows.get_mut(at).ok_or(PlanError::NotRunning { test })?;
         row.missed = missed;
         row.state = State::Queued;
-        self.queue.push((Reverse(row.priority), at));
+        with alloc = self.queue.1 { self.queue.0.push((Reverse(row.priority), at)); }
         Ok(())
     }
 
@@ -522,7 +521,7 @@ impl<'a, 'r> Plan<'a, 'r> {
             return;
         }
         self.fail_fast_triggered = true;
-        while let Some((_, at)) = self.queue.pop() {
+        while let Some((_, at)) = self.queue.0.pop() {
             if let Some(row) = self.rows.get_mut(at).filter(|row| row.state == State::Queued) {
                 row.state = State::Done;
                 self.fail_fast_skipped = self.fail_fast_skipped.saturating_add(1);
@@ -536,12 +535,12 @@ impl<'a, 'r> Plan<'a, 'r> {
             return;
         }
         while self.running < self.config.width {
-            let Some((_, at)) = self.queue.pop() else { break };
+            let Some((_, at)) = self.queue.0.pop() else { break };
             let deadline = now.after(self.config.deadline);
             // Only enqueue inserts indices, after get_mut succeeds. Rows never shrink.
             let row = &mut self.rows[at];
             row.state = State::Running { started: now, deadline };
-            self.deadlines.insert((deadline, at));
+            with alloc = self.deadlines.1 { self.deadlines.0.insert((deadline, at)); }
             self.running += 1;
             emit(Effect::Start { test: row.test, deadline });
         }
@@ -617,7 +616,7 @@ impl<'a, 'r> Plan<'a, 'r> {
         let row = self.rows.get_mut(at).ok_or(PlanError::NotRunning { test })?;
         match row.state {
             State::Running { deadline, .. } => {
-                self.deadlines.remove(&(deadline, at));
+                with alloc = self.deadlines.1 { self.deadlines.0.remove(&(deadline, at)); }
             }
             State::Killing { .. } => {}
             State::Looking { .. } | State::Queued | State::Done => return Err(PlanError::NotRunning { test }),
@@ -634,12 +633,12 @@ impl<'a, 'r> Plan<'a, 'r> {
             return;
         }
         // A late tick can cover several start times. Emit in asked order across all of them.
-        let mut due = GuardedVec::new_in(self.alloc);
-        while let Some(&(deadline, at)) = self.deadlines.first() {
+        let mut due = GuardedVec::new_in(self.deadlines.1);
+        while let Some(&(deadline, at)) = self.deadlines.0.first() {
             if deadline > now {
                 break;
             }
-            self.deadlines.remove(&(deadline, at));
+            with alloc = self.deadlines.1 { self.deadlines.0.remove(&(deadline, at)); }
             due.push(at);
         }
         due.sort_unstable();
@@ -655,13 +654,13 @@ impl<'a, 'r> Plan<'a, 'r> {
 
     /// The earliest deadline of a run not yet killed: when the driver must call [`Plan::tick`].
     pub fn next_deadline(&self) -> Option<Nanos> {
-        self.deadlines.first().map(|&(deadline, _)| deadline)
+        self.deadlines.0.first().map(|&(deadline, _)| deadline)
     }
 
     /// Every test let through has its outcome. Polling touches only the three counts,
     /// regardless of how many rows have already finished.
     pub fn done(&self) -> bool {
-        self.decided && self.looking == 0 && self.running == 0 && self.queue.is_empty()
+        self.decided && self.looking == 0 && self.running == 0 && self.queue.0.is_empty()
     }
 
     /// How many asked tests the filter, `--skip` or `--ignored` left out (libtest's "filtered out").

@@ -36,6 +36,7 @@
 use core::fmt;
 
 use blaze_own::Alloc;
+use blaze_own::blaze_int::idx;
 
 use crate::guarded::GuardedVec;
 use crate::head::{le32, word};
@@ -223,7 +224,7 @@ fn wire_len(what: &'static str, len: usize, cap: usize) -> Result<u32, WireError
     if len > cap {
         return Err(WireError::TooLong { what, len, cap });
     }
-    u32::try_from(len).map_err(|_| WireError::TooLong { what, len, cap: u32::MAX as usize })
+    u32::try_from(len).map_err(|_| WireError::TooLong { what, len, cap: idx(u32::MAX) })
 }
 
 /// The header's first 24 bytes.
@@ -345,20 +346,20 @@ fn header(bytes: &[u8; HEADER]) -> Result<(u8, usize), WireError> {
         KIND_STACKS => STACKS_CAP - HEADER,
         byte => return Err(WireError::Tag { at: 8, byte }),
     };
-    zero(bytes, 9, 12)?;
-    zero(bytes, 20, 24)?;
+    zero(bytes, 0, 9, 12)?;
+    zero(bytes, 0, 20, 24)?;
     // Both framing and direct opens add HEADER only after this bound, even on 32-bit hosts.
-    let body = le32(bytes, 16) as usize;
+    let body = idx(le32(bytes, 16));
     if body > cap {
         return Err(WireError::TooLong { what: "body", len: body, cap });
     }
     Ok((kind, body))
 }
 
-fn zero(bytes: &[u8], from: usize, to: usize) -> Result<(), WireError> {
+fn zero(bytes: &[u8], base: usize, from: usize, to: usize) -> Result<(), WireError> {
     let field = bytes.get(from..to).ok_or(WireError::Short { len: bytes.len(), least: to })?;
     match field.iter().position(|byte| *byte != 0) {
-        Some(at) => Err(WireError::NotZero { at: from + at }),
+        Some(at) => Err(WireError::NotZero { at: base + from + at }),
         None => Ok(()),
     }
 }
@@ -395,9 +396,9 @@ fn open_ended(row: u32, body: &[u8]) -> Result<TestEnded<'_>, WireError> {
     let len = body.len();
     let (body, payload) = body.split_first_chunk::<ENDED_FIXED>().ok_or(WireError::Short { len, least: ENDED_FIXED })?;
     let at = |offset: usize| HEADER + offset;
-    let text_len = le32(body, 4) as usize;
-    let entered = le32(body, 8) as usize;
-    let reads = le32(body, 12) as usize;
+    let text_len = idx(le32(body, 4));
+    let entered = idx(le32(body, 8));
+    let reads = idx(le32(body, 12));
     if text_len > TEXT_CAP {
         return Err(WireError::TooLong { what: "text", len: text_len, cap: TEXT_CAP });
     }
@@ -412,12 +413,12 @@ fn open_ended(row: u32, body: &[u8]) -> Result<TestEnded<'_>, WireError> {
     if len != want {
         return Err(mismatch);
     }
-    zero(body, 52, ENDED_FIXED).map_err(|_| WireError::NotZero { at: at(52) })?;
+    zero(body, HEADER, 52, ENDED_FIXED)?;
     let &[outcome_tag, place_tag, refusal_tag, keep_tag, ..] = body;
     let keep = not_kept_of(keep_tag).ok_or(WireError::Tag { at: at(3), byte: keep_tag })?;
     let place = match (place_tag, outcome_tag) {
         (0, _) => {
-            zero(body, 16, 52).map_err(|_| WireError::NotZero { at: at(16) })?;
+            zero(body, HEADER, 16, 52)?;
             None
         }
         (1, PANICKED) => Some(Place { item: FnName(word(body, 16)), offset: le32(body, 48) }),
@@ -429,7 +430,7 @@ fn open_ended(row: u32, body: &[u8]) -> Result<TestEnded<'_>, WireError> {
     let (read_bytes, text_bytes) = rest.split_at_checked(NAME * reads).ok_or(mismatch)?;
     in_order(entered_bytes, "entered function")?;
     in_order(read_bytes, "outside read")?;
-    let text = core::str::from_utf8(text_bytes).map_err(|_| WireError::NotUtf8 { at: at(names_end) })?;
+    let text = core::str::from_utf8(text_bytes).map_err(|error| WireError::NotUtf8 { at: at(names_end + error.valid_up_to()) })?;
     let outcome = match outcome_tag {
         RETURNED if text_len == 0 && refusal_tag == 0 => Outcome::Returned,
         RETURNED if refusal_tag != 0 => return Err(WireError::NotZero { at: at(2) }),
@@ -453,7 +454,7 @@ fn in_order(names: &[u8], what: &'static str) -> Result<(), WireError> {
 fn open_stacks(row: u32, body: &[u8]) -> Result<Stacks<'_>, WireError> {
     let len = body.len();
     let (body, frames) = body.split_first_chunk::<STACKS_FIXED>().ok_or(WireError::Short { len, least: STACKS_FIXED })?;
-    let count = le32(body, 0) as usize;
+    let count = idx(le32(body, 0));
     if count > FRAMES_CAP {
         return Err(WireError::TooLong { what: "frame count", len: count, cap: FRAMES_CAP });
     }
@@ -461,6 +462,6 @@ fn open_stacks(row: u32, body: &[u8]) -> Result<Stacks<'_>, WireError> {
     if len != want {
         return Err(WireError::Length { want: HEADER + want, len: HEADER + len });
     }
-    zero(body, 4, 8).map_err(|_| WireError::NotZero { at: HEADER + 4 })?;
+    zero(body, HEADER, 4, 8)?;
     Ok(Stacks { row, frames })
 }

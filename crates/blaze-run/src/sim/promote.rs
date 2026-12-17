@@ -69,13 +69,13 @@ fn promoted(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                     let mut edges = Vec::new();
                     for at in 0..SLOTS {
                         if tape.coin("sampled") {
-                            rows.push(SlotSamples { slot: SlotId(at), samples: tape.below(12, "samples") as u32 });
+                            rows.push(SlotSamples { slot: SlotId(at), samples: u32::try_from(tape.below(12, "samples")).map_err(harness)? });
                         }
                     }
                     for _ in 0..tape.below(4, "edges") {
-                        let caller = SlotId(tape.below(u64::from(SLOTS), "caller") as u32);
-                        let callee = SlotId(tape.below(u64::from(SLOTS), "callee") as u32);
-                        edges.push(SlotEdge { caller, callee, samples: tape.below(12, "edge samples") as u32 });
+                        let caller = SlotId(u32::try_from(tape.below(u64::from(SLOTS), "caller")).map_err(harness)?);
+                        let callee = SlotId(u32::try_from(tape.below(u64::from(SLOTS), "callee")).map_err(harness)?);
+                        edges.push(SlotEdge { caller, callee, samples: u32::try_from(tape.below(12, "edge samples")).map_err(harness)? });
                     }
                     promote.sampled(&rows, &edges, &mut hot).map_err(harness)?;
                     for slot in hot.drain(..) {

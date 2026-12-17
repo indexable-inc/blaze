@@ -79,20 +79,36 @@ pub enum Path {
 /// does (or since the launcher must stand between the program and the library's).
 pub fn own(name: &str, path: Path) -> Option<u64> {
     match name {
-        "__dso_handle" => u64::try_from((&raw const crate::native_lib::GUEST_DSO_HANDLE).addr()).ok(),
+        "__dso_handle" => Some(crate::wide((&raw const crate::native_lib::GUEST_DSO_HANDLE).expose_provenance())),
         // The program's threads are started through the launcher, which tells the core of
         // each before it runs (`threads`). In process nothing listens, so libc's is bound.
         "pthread_create" => match path {
-            Path::Launcher => Some(crate::threads::create as *const () as u64),
+            Path::Launcher => {
+                let entry: unsafe extern "C" fn(_, _, _, _) -> c_int = crate::threads::create;
+                // SAFETY: entry is typed as a thin C function pointer.
+                Some(unsafe { crate::fn_address(entry) })
+            }
             Path::InProcess => None,
         },
         // The images of the process, with the launcher's code as one more: where the
         // program's backtraces find the names of its own functions (`symbols`).
         #[cfg(target_os = "linux")]
-        "dl_iterate_phdr" => Some(crate::symbols::iterate as *const () as u64),
+        "dl_iterate_phdr" => {
+            let entry: unsafe extern "C" fn(_, _) -> c_int = crate::symbols::iterate;
+            // SAFETY: entry is typed as a thin C function pointer.
+            Some(unsafe { crate::fn_address(entry) })
+        }
         // The program's view of its SIGSEGV/SIGBUS actions (this module's doc).
-        "sigaction" => Some(sigaction as *const () as u64),
-        "signal" => Some(signal as *const () as u64),
+        "sigaction" => {
+            let entry: unsafe extern "C" fn(_, _, _) -> c_int = sigaction;
+            // SAFETY: entry is typed as a thin C function pointer.
+            Some(unsafe { crate::fn_address(entry) })
+        }
+        "signal" => {
+            let entry: unsafe extern "C" fn(_, _) -> sighandler_t = signal;
+            // SAFETY: entry is typed as a thin C function pointer.
+            Some(unsafe { crate::fn_address(entry) })
+        }
         // Dedicated runtime OSR poll page (starts PROT_READ, flipped to PROT_NONE when armed).
         "blaze_poll_page" => Some(crate::poll::poll_page_addr()),
         _ => None,
@@ -157,7 +173,9 @@ pub unsafe fn install<const N: usize>(table: &'static Table<N>, area: Range<usiz
     TABLE.store(ptr::from_ref(table).cast_mut().cast(), Ordering::Release);
     AREA_START.store(area.start, Ordering::Release);
     AREA_END.store(area.end, Ordering::Release);
-    RETIRED_AT.store(retired_at::<N> as *const () as *mut (), Ordering::Release);
+    let reader: unsafe fn(usize) = retired_at::<N>;
+    // SAFETY: reader is a thin Rust function pointer.
+    RETIRED_AT.store(unsafe { crate::fn_raw_ptr(reader) }.cast_mut(), Ordering::Release);
     alternate_stack()?;
     for (&sig, previous) in OWNED.iter().zip(&PREVIOUS) {
         let before = os::get_action(sig)
@@ -174,7 +192,8 @@ pub unsafe fn install<const N: usize>(table: &'static Table<N>, area: Range<usiz
         }
         let mut ours = os::sigaction::DEFAULT;
         let handler: unsafe extern "C" fn(c_int, *mut os::siginfo_t, *mut c_void) = on_fault;
-        ours.sa_sigaction = handler as *const () as sighandler_t;
+        // SAFETY: handler is a thin C function pointer.
+        ours.sa_sigaction = unsafe { crate::fn_raw_ptr(handler) }.expose_provenance();
         ours.sa_flags = os::SA_SIGINFO | os::SA_ONSTACK;
         // SAFETY: `ours` names `on_fault`, which is async-signal-safe and lives as long as the
         // process (a function of this binary).
@@ -377,12 +396,12 @@ impl SignalStack {
         }
         // Without an alternate stack the signal frame itself lives immediately
         // below sp. Never use any of it for the variant's outgoing arguments.
-        self.can_spill(ptr::from_ref(self).addr() as u64, alt)
+        self.can_spill(crate::wide(ptr::from_ref(self).addr()), alt)
     }
 
     fn can_spill(&self, handler: u64, alt: &os::stack_t) -> bool {
-        let lo = alt.ss_sp.addr() as u64;
-        let Some(hi) = lo.checked_add(alt.ss_size as u64) else { return false };
+        let lo = crate::wide(alt.ss_sp.addr());
+        let Some(hi) = lo.checked_add(crate::wide(alt.ss_size)) else { return false };
         // The interrupted stack is live at sp. Stay in its same 4 KiB
         // subpage (minimum AArch64 page size) to exclude a guard below it.
         lo != 0
@@ -404,7 +423,7 @@ impl crate::poll::StackMemory for SignalStack {
         // SAFETY: a matched live poll's registered frame describes initialized
         // saved words and live cells. This whole aligned word lies within that
         // stopped frame, or within the test's initialized private array.
-        Some(unsafe { core::ptr::read(at as *const u64) })
+        Some(unsafe { core::ptr::read(ptr::with_exposed_provenance(usize::from_ne_bytes(at.to_ne_bytes()))) })
     }
 
     fn write(&mut self, at: u64, word: u64) -> Option<()> {
@@ -415,7 +434,7 @@ impl crate::poll::StackMemory for SignalStack {
         // area shares the interrupted SP's writable page and is separate from
         // the handler. The fast poll reserves no live data below SP. The test
         // supplies a private array instead. This aligned word fits wholly inside.
-        unsafe { core::ptr::write(at as *mut u64, word) };
+        unsafe { core::ptr::write(ptr::with_exposed_provenance_mut(usize::from_ne_bytes(at.to_ne_bytes())), word) };
         Some(())
     }
 }
@@ -443,7 +462,7 @@ fn poll_disarm_line(err: SysError) -> Line {
     line.put(b" len=");
     line.hex(err.len);
     line.put(b" errno=");
-    line.hex(err.errno as usize);
+    line.hex(usize::from_ne_bytes(i64::from(err.errno).to_ne_bytes()));
     line.put(b"\n");
     line
 }
@@ -489,8 +508,9 @@ pub(crate) unsafe fn handle_osr_poll_fault(ctx: *mut c_void) {
                 regs.x[30] = (*mc).__ss.__lr;
                 regs.sp = (*mc).__ss.__sp;
                 regs.pc = (*mc).__ss.__pc;
-                for (d, v) in regs.d.iter_mut().zip(&(*mc).__ns.__v) {
-                    *d = (*v & u128::from(u64::MAX)) as u64;
+                for (dest, v) in regs.d.iter_mut().zip(&(*mc).__ns.__v) {
+                    let [a, b, c, d, e, f, g, h, ..] = v.to_le_bytes();
+                    *dest = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
                 }
             }
             (mc, crate::poll::RegisterSet::Full)
@@ -627,7 +647,7 @@ fn required<T>(sig: c_int, operation: &[u8], result: Result<T, Errno>) -> T {
             line.put(b" failed while ");
             line.put(operation);
             line.put(b" errno=");
-            line.hex(error.raw() as usize);
+            line.hex(usize::from(error.raw()));
             line.put(b"\n");
             line.write();
             os::exit_now(70)
@@ -656,7 +676,7 @@ fn launcher_thread_key() -> usize {
     #[cfg(target_os = "macos")]
     let key = blaze_sys::posix::thread::pthread_self().addr();
     #[cfg(target_os = "linux")]
-    let key = blaze_sys::posix::thread::pthread_self() as usize;
+    let key = usize::from_ne_bytes(blaze_sys::posix::thread::pthread_self().to_ne_bytes());
     key
 }
 
@@ -854,13 +874,15 @@ impl Line {
             let digit = (value >> shift) & 0xf;
             if digit != 0 || started || shift == 0 {
                 started = true;
-                self.put(&[blaze_hex::digit(digit as u8)]);
+                let [nibble, ..] = digit.to_le_bytes();
+                self.put(&[blaze_hex::digit(nibble)]);
             }
         }
     }
 
     /// Writes the line to descriptor 2.
     fn write(&self) {
+        // A fault cannot safely retry a short write or report a failed stderr via stderr.
         let _ = io::write(Fd::STDERR, self.bytes.get(..self.at).unwrap_or(&self.bytes));
     }
 }

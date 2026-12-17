@@ -34,6 +34,7 @@
 use core::fmt;
 
 use blaze_own::Alloc;
+use blaze_own::blaze_int::{idx, Cast};
 
 use crate::guarded::GuardedVec;
 use crate::head::{le32, le64, word as key};
@@ -165,12 +166,12 @@ impl<'r> Captured<'r> {
             Some(tail) => tail.as_slice(),
             None => all,
         };
-        Captured { digest, total: all.len() as u64, tail }
+        Captured { digest, total: Cast::<usize, u64>::widen(all.len()), tail }
     }
 
     /// How many of the first bytes are not kept here.
     pub const fn cut(&self) -> u64 {
-        self.total.saturating_sub(self.tail.len() as u64)
+        self.total.saturating_sub(Cast::<usize, u64>::widen(self.tail.len()))
     }
 }
 
@@ -336,7 +337,7 @@ fn check_output(tail: usize, total: u64) -> Result<(), ResultError> {
     if tail > OUTPUT_CAP {
         return Err(ResultError::TooLong { field: Capped::Output, len: tail, cap: OUTPUT_CAP });
     }
-    if tail as u64 != total.min(OUTPUT_CAP as u64) {
+    if Cast::<usize, u64>::widen(tail) != total.min(Cast::<usize, u64>::widen(OUTPUT_CAP)) {
         return Err(ResultError::Output { tail, total });
     }
     Ok(())
@@ -443,8 +444,8 @@ fn open_pass<'a>(bytes: &'a [u8], header: &[u8; HEADER]) -> Result<Verdict<'a>, 
 fn open_fail(bytes: &[u8]) -> Result<Verdict<'_>, ResultError> {
     let len = bytes.len();
     let (bytes, payload) = bytes.split_first_chunk::<FAIL_FIXED>().ok_or(ResultError::Short { len, least: FAIL_FIXED })?;
-    let text_len = le32(bytes, 108) as usize;
-    let tail_len = le32(bytes, 152) as usize;
+    let text_len = idx(le32(bytes, 108));
+    let tail_len = idx(le32(bytes, 152));
     let total = le64(bytes, 144);
     if text_len > TEXT_CAP {
         return Err(ResultError::TooLong { field: Capped::Text, len: text_len, cap: TEXT_CAP });
@@ -497,7 +498,7 @@ fn open_fail(bytes: &[u8]) -> Result<Verdict<'_>, ResultError> {
     }
     let (text, tail) = payload.split_at_checked(text_len).ok_or(ResultError::Length { want, len })?;
     let text = core::str::from_utf8(text)
-        .map_err(|_| ResultError::NotUtf8 { at: FAIL_FIXED })?;
+        .map_err(|error| ResultError::NotUtf8 { at: FAIL_FIXED + error.valid_up_to() })?;
     let ended = match tag {
         0 => Ended::Panicked { message: text, at: place },
         1 => Ended::DidNotPanic,

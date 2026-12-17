@@ -34,9 +34,9 @@
 use core::fmt;
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::{ABTreeSet, Alloc, BTreeSet};
+use blaze_own::{Alloc, blaze_int::idx, cap::BTreeSet};
 
-use crate::guarded::GuardedVec;
+use crate::guarded::{Guard, GuardedVec, guard};
 use crate::{CodeRef, Nanos, SlotId, ThreadId, Why};
 
 /// A function instance as a code record names its target: the item's stable id and its type
@@ -217,8 +217,8 @@ impl<'a> Waiters<'a> {
 }
 
 /// Walk only due deadlines. Simultaneous callbacks retain the original slot order.
-pub(crate) fn expired<'a>(deadlines: &ABTreeSet<'a, (Nanos, SlotId)>, now: Nanos) -> GuardedVec<'a, SlotId> {
-    let mut due = GuardedVec::new_in(*deadlines.allocator());
+pub(crate) fn expired<'a>(deadlines: &BTreeSet<(Nanos, SlotId)>, now: Nanos, alloc: Alloc<'a>) -> GuardedVec<'a, SlotId> {
+    let mut due = GuardedVec::new_in(alloc);
     for &(deadline, slot) in deadlines.iter() {
         if deadline > now {
             break;
@@ -236,7 +236,7 @@ pub struct FirstCall<'a> {
     by_symbol: Map<Symbol, SlotId, FixedState, Alloc<'a>>,
     /// Threads waiting in a stub, each with its slot; at most `config.most_waiters`.
     waiters: Waiters<'a>,
-    deadlines: ABTreeSet<'a, (Nanos, SlotId)>,
+    deadlines: Guard<'a, BTreeSet<(Nanos, SlotId)>>,
     #[cfg(test)]
     pub(crate) slip: Slip,
 }
@@ -248,7 +248,7 @@ impl<'a> FirstCall<'a> {
             rows: GuardedVec::new_in(alloc),
             by_symbol: Map::new(MapOpts { hasher: FixedState, alloc: alloc, capacity: None }),
             waiters: Waiters::new(alloc),
-            deadlines: BTreeSet::new_in(alloc),
+            deadlines: guard(BTreeSet::new(), alloc),
             #[cfg(test)]
             slip: Slip::None,
         }
@@ -331,13 +331,13 @@ impl<'a> FirstCall<'a> {
                 return Ok(());
             }
             State::Stub | State::Known(_) | State::Asked { .. } | State::Publishing(_)
-                if !self.waiters.admit(slot, thread, self.config.most_waiters as usize) =>
+                if !self.waiters.admit(slot, thread, idx(self.config.most_waiters)) =>
             {
                 return Err(Error::Waiters { most: self.config.most_waiters });
             }
             State::Stub => {
                 self.row_mut(slot)?.state = State::Asked { since: now };
-                self.deadlines.insert((now.after(self.config.ask_bound), slot));
+                with alloc = self.deadlines.1 { self.deadlines.0.insert((now.after(self.config.ask_bound), slot)); }
                 out.extend([Do::Ask { slot, symbol: row.symbol }]);
             }
             State::Known(code) => self.publish(slot, code, out)?,
@@ -396,7 +396,7 @@ impl<'a> FirstCall<'a> {
     /// waiters with [`Why::Overran`].
     pub fn tick(&mut self, now: Nanos, out: &mut impl Extend<Do>) {
         let bound = self.config.ask_bound;
-        for slot in expired(&self.deadlines, now) {
+        for slot in expired(&self.deadlines.0, now, self.deadlines.1) {
             self.fail_ask(slot, Why::Overran { bound }, out);
         }
     }
@@ -405,7 +405,7 @@ impl<'a> FirstCall<'a> {
         if let Some(row) = self.rows.get_mut(slot.index()) {
             if let State::Asked { since } = row.state {
                 row.state = State::Failed(why);
-                self.deadlines.remove(&(since.after(self.config.ask_bound), slot));
+                with alloc = self.deadlines.1 { self.deadlines.0.remove(&(since.after(self.config.ask_bound), slot)); }
                 self.wake(slot, Woken::Fail(why), out);
             }
         }
@@ -413,7 +413,7 @@ impl<'a> FirstCall<'a> {
 
     fn publish(&mut self, slot: SlotId, code: CodeRef, out: &mut impl Extend<Do>) -> Result<(), Error> {
         if let State::Asked { since } = self.row(slot)?.state {
-            self.deadlines.remove(&(since.after(self.config.ask_bound), slot));
+            with alloc = self.deadlines.1 { self.deadlines.0.remove(&(since.after(self.config.ask_bound), slot)); }
         }
         self.row_mut(slot)?.state = State::Publishing(code);
         out.extend([Do::Publish { slot, code }]);

@@ -272,7 +272,7 @@ fn plan_moves(
     }
     let poll = record.poll(lo);
     // The seal refuses a poll naming no loop (record/form.rs `PollHeader`).
-    let header = record.loop_header(poll.header as usize);
+    let header = record.loop_header(blaze_own::blaze_int::idx(poll.header));
     let frame: Frame = record.unwind_frame().ok_or(PollError::NoFrame { offset })?;
     let entry = records.variant(base, poll.header).ok_or(PollError::NoVariant { offset, header: poll.header })?;
     if available == RegisterSet::GeneralOnly && frame.d_pairs != 0 {
@@ -283,7 +283,7 @@ fn plan_moves(
     if count > MAX_WORDS {
         return Err(PollError::TooManyValues { header: poll.header, count });
     }
-    let stack_words = count.saturating_sub(ARG_REGS) as u64;
+    let stack_words = crate::wide(count.saturating_sub(ARG_REGS));
     let sp = regs.sp;
     let fp = regs.x[29];
     if sp == 0 || sp % 16 != 0 {
@@ -345,13 +345,13 @@ fn plan_moves(
         };
         let to = match i < ARG_REGS {
             true => Dst::X(u8::try_from(i).map_err(|_| PollError::TooManyMoves)?),
-            false => Dst::Stack(new_sp + 8 * (i - ARG_REGS) as u64),
+            false => Dst::Stack(new_sp + 8 * crate::wide(i - ARG_REGS)),
         };
         resume.push(Move { from, to })?;
     }
     // The caller's callee-saved registers, from the fast frame's save area.
     for (k, (lo, hi)) in frame.pairs().enumerate() {
-        let at = fp.checked_sub(16 * (k as u64 + 1)).ok_or(PollError::StackUnderflow { sp: fp })?;
+        let at = fp.checked_sub(16 * (crate::wide(k) + 1)).ok_or(PollError::StackUnderflow { sp: fp })?;
         resume.push(Move { from: Src::Stack(at), to: saved_dst(lo)? })?;
         resume.push(Move { from: Src::Stack(at + 8), to: saved_dst(hi)? })?;
     }
@@ -469,7 +469,7 @@ pub(crate) fn use_reserved_poll_page(addr: usize, len: usize) -> Result<u64, cra
     use blaze_sys::posix::io;
     let page = crate::sys::page()?;
     // Reject ranges that the kernel could round outside the reserved page.
-    let Some(ptr) = core::ptr::NonNull::new(addr as *mut u8)
+    let Some(ptr) = core::ptr::NonNull::new(core::ptr::with_exposed_provenance_mut::<u8>(addr))
         .filter(|_| addr % page == 0 && len == page && addr.checked_add(len).is_some())
     else {
         return Err(crate::sys::SysError {
@@ -497,7 +497,7 @@ pub(crate) fn use_reserved_poll_page(addr: usize, len: usize) -> Result<u64, cra
             len,
         });
     }
-    Ok(addr as u64)
+    Ok(crate::wide(addr))
 }
 
 /// Maps the process's dedicated OSR poll page (`blaze_poll_page`) near `hint` (if not already
@@ -506,12 +506,12 @@ pub(crate) fn use_reserved_poll_page(addr: usize, len: usize) -> Result<u64, cra
 pub fn ensure_poll_page_near(hint: usize) -> u64 {
     let existing = POLL_PAGE_BASE.load(Ordering::Acquire);
     if existing != 0 && existing != POLL_PAGE_INITIALIZING {
-        return existing as u64;
+        return crate::wide(existing);
     }
     use blaze_sys::posix::io;
     let Ok(page) = crate::sys::page() else { return 0 };
     let hint_ptr = if hint != 0 {
-        core::ptr::NonNull::new((hint & !(page.saturating_sub(1))) as *mut u8)
+        core::ptr::NonNull::new(core::ptr::without_provenance_mut::<u8>(hint & !page.saturating_sub(1)))
     } else {
         None
     };
@@ -530,7 +530,7 @@ pub fn ensure_poll_page_near(hint: usize) -> u64 {
         .map(|mapped| mapped.as_ptr().expose_provenance())
     });
     match result {
-        Ok(base) => base as u64,
+        Ok(base) => crate::wide(base),
         Err(_) => 0,
     }
 }
@@ -550,9 +550,9 @@ pub fn is_poll_page_addr(address: usize) -> bool {
 #[cfg(unix)]
 pub fn arm_poll_page() -> Result<(), crate::sys::SysError> {
     use blaze_sys::posix::io;
-    let base = poll_page_addr() as usize;
+    let base = usize::from_ne_bytes(poll_page_addr().to_ne_bytes());
     let len = POLL_PAGE_LEN.load(Ordering::Acquire);
-    let Some(ptr) = core::ptr::NonNull::new(base as *mut u8) else {
+    let Some(ptr) = core::ptr::NonNull::new(core::ptr::with_exposed_provenance_mut::<u8>(base)) else {
         return Err(crate::sys::SysError {
             call: "poll::arm_poll_page (mmap failed)",
             errno: i32::from(blaze_sys::Errno::NoMem.raw()),
@@ -581,7 +581,7 @@ pub fn disarm_poll_page() -> Result<(), crate::sys::SysError> {
         return Ok(());
     }
     let len = POLL_PAGE_LEN.load(Ordering::Acquire);
-    let Some(ptr) = core::ptr::NonNull::new(base as *mut u8) else {
+    let Some(ptr) = core::ptr::NonNull::new(core::ptr::with_exposed_provenance_mut::<u8>(base)) else {
         return Ok(());
     };
     // SAFETY: the acquired base names a permanently mapped page reserved
@@ -677,7 +677,7 @@ impl OsrRegistry {
             return false;
         }
         let verified = match read_record(record_bytes) {
-            Ok(view) if view.code().len() as u64 == code_len => Some(view.verified_bytes()),
+            Ok(view) if crate::wide(view.code().len()) == code_len => Some(view.verified_bytes()),
             Ok(_) => return false,
             Err(_) if ptr::eq(self, &GLOBAL_OSR_REGISTRY) => return false,
             Err(_) => None,
@@ -719,7 +719,7 @@ impl OsrRegistry {
         }
         if ptr::eq(self, &GLOBAL_OSR_REGISTRY) {
             let Some((base, view)) = self.holding(fast_base) else { return false };
-            if base != fast_base || header as usize >= view.loops() {
+            if base != fast_base || blaze_own::blaze_int::idx(header) >= view.loops() {
                 return false;
             }
         }
@@ -804,7 +804,8 @@ impl PlacedRecords for OsrRegistry {
         }
         #[cfg(target_arch = "aarch64")]
         {
-            loop_exit as *const () as u64
+            // SAFETY: the explicit signature coerces loop_exit to a thin C function pointer.
+            unsafe { crate::fn_address::<unsafe extern "C" fn()>(loop_exit) }
         }
         #[cfg(not(target_arch = "aarch64"))]
         {

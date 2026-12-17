@@ -22,7 +22,7 @@
 //! `the_oracle_catches_*` controls, `judge_follows_the_reference` and
 //! `postings_refuse_rows_out_of_order` `... ok`.
 
-use blaze_own::Vec as Own;
+use blaze_own::blaze_int::{Cast, idx};
 use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 
 use super::{harness, key, oracle};
@@ -46,19 +46,19 @@ const DEADLINE: Nanos = Nanos(1_000);
 const PANIC_TEXT: &str = "boom";
 
 fn fn_name(f: usize) -> FnName {
-    FnName(key(f as u64))
+    FnName(key(Cast::<usize, u64>::widen(f)))
 }
 
 fn read_name(r: usize) -> ReadName {
-    ReadName(key(100 + r as u64))
+    ReadName(key(100 + Cast::<usize, u64>::widen(r)))
 }
 
 fn test_id(t: usize) -> TestId {
-    TestId(key(200 + t as u64))
+    TestId(key(200 + Cast::<usize, u64>::widen(t)))
 }
 
 fn index_of(test: TestId) -> Result<usize, Broke> {
-    let t = (test.0[0] as usize).wrapping_sub(200);
+    let t = usize::from(test.0[0]).wrapping_sub(200);
     match t < TESTS {
         true => Ok(t),
         false => Err(harness("an effect names a test the suite does not have")),
@@ -74,8 +74,8 @@ struct World {
 impl World {
     fn answer(&self, ask: &Ask) -> u8 {
         match ask {
-            Ask::Fn(FnName(name)) => self.fns[name[0] as usize],
-            Ask::Read(ReadName(name)) => self.reads[name[0] as usize - 100],
+            Ask::Fn(FnName(name)) => self.fns[usize::from(name[0])],
+            Ask::Read(ReadName(name)) => self.reads[usize::from(name[0]) - 100],
         }
     }
 }
@@ -96,10 +96,10 @@ struct Spec {
 
 fn spec(tape: &Tape) -> Spec {
     Spec {
-        base: tape.below(64, "the functions it enters") as u8,
-        branch: tape.below(FNS as u64, "its branch function") as usize,
-        alt: tape.below(64, "what it enters when its branch is odd") as u8,
-        reads: tape.below(8, "what it reads") as u8,
+        base: u8::try_from(tape.below(64, "the functions it enters")).expect("bounded draw"),
+        branch: tape.index(FNS, "its branch function"),
+        alt: u8::try_from(tape.below(64, "what it enters when its branch is odd")).expect("bounded draw"),
+        reads: u8::try_from(tape.below(8, "what it reads")).expect("bounded draw"),
         hangs: tape.one_in(4, "it hangs when its branch is at version 3"),
         clock: tape.one_in(5, "it reads the clock"),
         should_panic: tape.below(4, "should_panic"),
@@ -176,7 +176,7 @@ impl Book {
             self.addresses.push((t, asks.to_vec(), answers.to_vec()));
             self.addresses.len() - 1
         });
-        Address(key(1_000 + index as u64))
+        Address(key(1_000 + Cast::<usize, u64>::widen(index)))
     }
 }
 
@@ -199,11 +199,11 @@ fn request_config(tape: &Tape) -> Config<'static> {
     };
     let filter = match tape.below(5, "filter") {
         0..=2 => Filter::All,
-        3 => Filter::Substring(FILTERS[tape.below(FILTERS.len() as u64, "its text") as usize]),
-        _ => Filter::Exact(PATHS[tape.below(TESTS as u64, "its path") as usize]),
+        3 => Filter::Substring(FILTERS[tape.index(FILTERS.len(), "its text")]),
+        _ => Filter::Exact(PATHS[tape.index(TESTS, "its path")]),
     };
     Config {
-        width: 1 + tape.below(3, "width") as u32,
+        width: u32::try_from(tape.range(1..4, "width")).expect("width at most 3"),
         deadline: DEADLINE,
         run_all: tape.one_in(8, "run all"),
         ignored,
@@ -233,12 +233,12 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         let before = world;
         for f in 0..FNS {
             if tape.one_in(3, "edit a function") {
-                world.fns[f] = tape.below(4, "its version") as u8;
+                world.fns[f] = u8::try_from(tape.below(4, "its version")).map_err(harness)?;
             }
         }
         for r in 0..READS {
             if tape.one_in(4, "change a read") {
-                world.reads[r] = tape.below(3, "its digest") as u8;
+                world.reads[r] = u8::try_from(tape.below(3, "its digest")).map_err(harness)?;
             }
         }
         let config = request_config(tape);
@@ -277,7 +277,7 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
 
         let mut plan = Plan::new(config, blaze_own::testing::heap().alloc()).map_err(harness)?;
         plan.plant = plant;
-        let mut out = Own::new_in(blaze_own::testing::heap().alloc());
+        let mut out = GuardedVec::new_in(blaze_own::testing::heap().alloc());
         let mut now = Nanos(0);
         plan.decide(&asked, &kept, &moved, &postings, now, &mut out).map_err(harness)?;
 
@@ -321,11 +321,11 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                         }
                         Effect::Start { test, deadline } => {
                             let t = index_of(test)?;
-                            oracle(running.len() < config.width as usize, || {
+                            oracle(running.len() < idx(config.width), || {
                                 format!("test {t} started with {} running, over the width {}", running.len(), config.width)
                             })?;
                             let fresh = specs[t].run(&world);
-                            let ends_at = fresh.end.map(|_| now.after(Nanos(100 + 150 * t as u64)));
+                            let ends_at = fresh.end.map(|_| now.after(Nanos(100 + 150 * Cast::<usize, u64>::widen(t))));
                             let exit = fresh.end.unwrap_or(Exit::Returned);
                             running.push(Running { test: t, started: now, deadline, ends_at, exit, keep: fresh.keep, killed: false });
                         }
@@ -397,7 +397,7 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         let mut reported: Vec<usize> = reports.iter().map(|(t, _)| *t).collect();
         reported.sort_unstable();
         oracle(reported == through, || format!("reported tests {reported:?}, but the filter lets through {through:?}"))?;
-        oracle(plan.filtered_out() as usize == TESTS - through.len(), || {
+        oracle(idx(plan.filtered_out()) == TESTS - through.len(), || {
             format!("{} filtered out, the model says {}", plan.filtered_out(), TESTS - through.len())
         })?;
 
@@ -490,7 +490,7 @@ fn postings_refuse_rows_out_of_order() {
     let pairs = [(Ask::Fn(fn_name(1)), test_id(0)), (Ask::Read(read_name(0)), test_id(1))];
     let bytes = encode(&pairs, blaze_own::testing::heap().alloc()).expect("two rows encode");
     let open = Postings::open(bytes.as_slice()).expect("written bytes open");
-    let mut found = Own::new_in(blaze_own::testing::heap().alloc());
+    let mut found = GuardedVec::new_in(blaze_own::testing::heap().alloc());
     open.tests_of(Ask::Read(read_name(0)), &mut found);
     assert_eq!(found.as_slice(), &[test_id(1)]);
     // The two 72-byte rows swapped: refused at the second row, by name.
@@ -532,7 +532,7 @@ fn cold_tests_start_in_asked_order_preserving_suite_grouping() {
         fail_fast: crate::plan::FailFast::Off,
     };
     let mut plan = Plan::new(config, alloc).expect("plan");
-    let mut out = Own::new_in(alloc);
+    let mut out = GuardedVec::new_in(alloc);
     plan.decide(&asked, &[], &[], &Postings::EMPTY, Nanos(0), &mut out).expect("cold decide");
     let mut started: GuardedVec<'_, TestId> = GuardedVec::new_in(alloc);
     for step in 0..3u64 {
@@ -596,15 +596,15 @@ fn completion_polls_follow_live_work_across_a_long_finished_prefix() {
     let asked: Vec<_> = (0..4096).map(|i| Asked {
         test: test_id(i), path: "t", ignore: None, should_panic: ShouldPanic::No, bench: false,
     }).collect();
-    let mut out = Own::new_in(alloc);
+    let mut out = GuardedVec::new_in(alloc);
     let mut plan = Plan::new(config, alloc).expect("plan");
     assert!(!plan.done());
     plan.decide(&asked, &[], &[], &Postings::EMPTY, Nanos(0), &mut out).expect("decide");
     for (i, row) in asked.iter().enumerate() {
         assert!(!plan.done());
-        assert_eq!(plan.next_deadline(), Some(Nanos(i.saturating_sub(1) as u64).after(DEADLINE)));
+        assert_eq!(plan.next_deadline(), Some(Nanos(Cast::<usize, u64>::widen(i.saturating_sub(1))).after(DEADLINE)));
         out.clear();
-        plan.not_run(row.test, Nanos(i as u64 + 1), &mut out).expect("release in start order");
+        plan.not_run(row.test, Nanos(Cast::<usize, u64>::widen(i) + 1), &mut out).expect("release in start order");
     }
     assert!(plan.done());
     assert_eq!(plan.next_deadline(), None);
@@ -631,9 +631,9 @@ fn check_fail_fast(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     use crate::plan::FailFast;
 
     let alloc = blaze_own::testing::heap().alloc();
-    let count = 3 + tape.below(6, "tests") as usize;
-    let width = 1 + tape.below(3, "width") as u32;
-    let fail_idx = tape.below(count as u64, "failing test") as usize;
+    let count = 3 + tape.index(6, "tests");
+    let width = u32::try_from(tape.range(1..4, "width")).map_err(harness)?;
+    let fail_idx = tape.index(count, "failing test");
     let fail_fast = if tape.coin("fail_fast") { FailFast::On } else { FailFast::Off };
     let fail_by_signal = tape.coin("fail by SIGABRT");
 
@@ -656,7 +656,7 @@ fn check_fail_fast(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     };
     let mut plan = Plan::new(config, alloc).map_err(harness)?;
     plan.plant = plant;
-    let mut out = Own::new_in(alloc);
+    let mut out = GuardedVec::new_in(alloc);
     plan.decide(asked.as_slice(), &[], &[], &Postings::EMPTY, Nanos(0), &mut out).map_err(harness)?;
 
     let mut running: GuardedVec<'_, TestId> = GuardedVec::new_in(alloc);
@@ -678,7 +678,7 @@ fn check_fail_fast(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         if running.is_empty() {
             break;
         }
-        let pick = tape.below(running.len() as u64, "next to finish") as usize;
+        let pick = tape.index(running.len(), "next to finish");
         let test = running.remove_shift(pick);
         now = Nanos(now.0 + 10);
         let is_fail = test == ids[fail_idx];
@@ -710,7 +710,7 @@ fn check_fail_fast(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                     || format!("--fail-fast started {started_after_failure} new test(s) after a failure"),
                 )?;
                 oracle(plan.fail_fast_triggered(), || "fail_fast_triggered must be true after failure".into())?;
-                let expected_skipped = (count - started_count) as u32;
+                let expected_skipped = u32::try_from(count - started_count).map_err(harness)?;
                 oracle(
                     plan.fail_fast_skipped() == expected_skipped,
                     || format!("expected {expected_skipped} fail_fast_skipped, got {}", plan.fail_fast_skipped()),

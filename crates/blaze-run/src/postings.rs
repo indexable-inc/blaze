@@ -106,7 +106,7 @@ pub fn encode<'b>(pairs: &[(Ask, TestId)], alloc: Alloc<'b>) -> Result<GuardedVe
     rows.dedup();
     let count = u32::try_from(rows.len()).map_err(|_| PostingsError::TooMany { rows: rows.len() })?;
     let len = rows.len().checked_mul(ROW).and_then(|n| n.checked_add(HEADER))
-        .filter(|&n| n <= isize::MAX as usize)
+        .filter(|&n| isize::try_from(n).is_ok())
         .ok_or(PostingsError::TooMany { rows: rows.len() })?;
     let mut out = with alloc = alloc { GuardedVec::with_capacity(len) };
     out.extend_from_slice(&MAGIC);
@@ -139,7 +139,7 @@ impl<'r> Postings<'r> {
         if !header.starts_with(&MAGIC) || le32(header, 4) != VERSION {
             return Err(PostingsError::NotThisRecord);
         }
-        let count = le32(header, 8) as usize;
+        let count = blaze_own::blaze_int::idx(le32(header, 8));
         let (rows, rest) = body.as_chunks::<ROW>();
         if count != rows.len() || !rest.is_empty() || le32(header, 12) != 0 {
             return Err(PostingsError::Length { rows: count, len: bytes.len() });
