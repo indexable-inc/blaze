@@ -137,6 +137,12 @@ impl core::error::Error for WorldFormatError {}
 
 type WorldResult<T> = core::result::Result<T, WorldFormatError>;
 
+/// Borrow a fixed-width wire field and the unconsumed suffix.
+fn split_field<const N: usize>(bytes: &[u8]) -> Option<(&[u8; N], &[u8])> {
+    let field = bytes.get(..N)?.try_into().expect("field width");
+    Some((field, &bytes[N..]))
+}
+
 /// Read a fixed field after bounding its enclosing header or row.
 fn word(bytes: &[u8], off: usize) -> u32 {
     u32::from_le_bytes(bytes[off..off + 4].try_into().expect("validated world word"))

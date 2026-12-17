@@ -153,7 +153,7 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
                 })?;
                 self.layouts.get(layout).size
             };
-            if evaluated.record.alloc(0).is_none_or(|root| (root.bytes.len() as u64) < required) {
+            if evaluated.record.alloc(0).map_or(true, |root| (root.bytes.len() as u64) < required) {
                 return Err(malformed("a constant record whose root is shorter than its type"));
             }
             let root = self.emit_const_rows(builder, evaluated)?;

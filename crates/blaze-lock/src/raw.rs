@@ -109,7 +109,9 @@ mod macos_clock {
     #[cfg(not(blaze_check))]
     pub(super) fn deadline_ticks(within: core::time::Duration) -> u64 {
         let (numer, denom) = timebase();
-        let ticks = within.as_nanos().saturating_mul(u128::from(denom)).div_ceil(u128::from(numer));
+        let scaled = within.as_nanos().saturating_mul(u128::from(denom));
+        let divisor = u128::from(numer);
+        let ticks = scaled / divisor + u128::from(scaled % divisor != 0);
         now_ticks().saturating_add(u64::try_from(ticks).unwrap_or(u64::MAX))
     }
 }
@@ -314,7 +316,10 @@ impl Word {
         // Chunk finite waits below INFINITE and round sub-millisecond waits up.
         // A zero timeout still compares the word once.
         const MAX_FINITE_MS: u32 = INFINITE - 1;
-        let mut remaining = within.map(|limit| limit.as_nanos().div_ceil(1_000_000));
+        let mut remaining = within.map(|limit| {
+            let ns = limit.as_nanos();
+            ns / 1_000_000 + u128::from(ns % 1_000_000 != 0)
+        });
         loop {
             let step = remaining.map_or(INFINITE, |ms| {
                 u32::try_from(ms).unwrap_or(MAX_FINITE_MS).min(MAX_FINITE_MS)

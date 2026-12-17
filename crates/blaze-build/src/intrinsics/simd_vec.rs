@@ -711,7 +711,7 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
                 None => {
                     // `[u8; k]`: its k bytes are the integer's, little endian.
                     if !matches!(s.node(c.ret), Some(PNode::Array(elem, _)) if s.node(elem) == Some(PNode::Uint(UintTy::U8)))
-                        || ret_size != l.count.div_ceil(8)
+                        || ret_size != l.count / 8 + u64::from(l.count % 8 != 0)
                     {
                         return Err(shape("`U` must be the smallest array of `u8` with enough bits for the lanes of `T`"));
                     }

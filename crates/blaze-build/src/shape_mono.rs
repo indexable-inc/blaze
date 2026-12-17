@@ -547,7 +547,7 @@ impl AbiClass<'_> {
                 } else if size > 16 {
                     Passing::Indirect
                 } else {
-                    Passing::Words(size.div_ceil(8) as u8)
+                    Passing::Words((size / 8 + u64::from(size % 8 != 0)) as u8)
                 }
             }
         })

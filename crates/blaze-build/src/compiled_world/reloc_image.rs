@@ -1133,7 +1133,7 @@ pub(super) mod tests {
             let sections = [h.crates, h.symbols, h.impls, h.heads, h.bodies, h.code_index];
             let mut end = HEADER_SIZE;
             for (r, len) in sections.into_iter().zip([59, 84, 44, 16, 17, 25]) {
-                assert_eq!(r.offset as usize, end.next_multiple_of(8));
+                assert_eq!(r.offset as usize, end + (8 - end % 8) % 8);
                 assert_eq!(r.len, len);
                 assert!(mapped[end..r.offset as usize].iter().all(|&b| b == 0));
                 end = (r.offset + r.len) as usize;

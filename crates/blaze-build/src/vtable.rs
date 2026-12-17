@@ -604,7 +604,7 @@ pub enum SinglePayloadTagSpec {
 impl SinglePayloadTagSpec {
     pub fn of(layout: &Layout) -> Result<Self, BuildError> {
         if let Some(niche) = layout.niche {
-            if niche.offset.checked_add(niche.scalar.prim.size()).is_none_or(|end| end > layout.size) {
+            if niche.offset.checked_add(niche.scalar.prim.size()).map_or(true, |end| end > layout.size) {
                 return Err(BuildError::Malformed { what: "a witness enum niche outside the payload" });
             }
             if let Some((start, reserved)) = niche.reserve(1) {

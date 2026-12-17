@@ -8,7 +8,7 @@ use blaze_typeck::ItemKey;
 
 use super::{
     FRAME_LEN, RelocError, ShardId, VerifiedRelocWorld, WorldFormatError, WorldItemId, key_hash,
-    open_frame, seal_frame, word,
+    open_frame, seal_frame, split_field, word,
 };
 
 pub const SHARD_TARGET_ITEMS: usize = 256;
@@ -22,9 +22,13 @@ const VERSION: u32 = 1;
 pub(super) const HEADER: usize = 64;
 pub(super) const STRIDE: usize = 40;
 
+pub(super) fn shard_blocks(items: usize) -> usize {
+    items / SHARD_TARGET_ITEMS + usize::from(items % SHARD_TARGET_ITEMS != 0)
+}
+
 /// At least one shard, capped at the largest power of two representable in u32.
 pub fn shard_count_for_items(total_items: usize) -> u32 {
-    let needed = total_items.div_ceil(SHARD_TARGET_ITEMS).min(1 << 31);
+    let needed = shard_blocks(total_items).min(1 << 31);
     (needed as u32).next_power_of_two()
 }
 
@@ -160,7 +164,7 @@ fn decode_header(body: &[u8], tag: [u8; 8]) -> Result<ItemShardHeader, ShardErro
         delta_table_off,
         payload_off,
         total_bytes,
-        content_hash: *body[32..].first_chunk::<32>().ok_or(ShardError::HeaderBounds)?,
+        content_hash: body[32..HEADER].try_into().map_err(|_| ShardError::HeaderBounds)?,
     })
 }
 
@@ -249,14 +253,13 @@ impl<'a> ItemShardView<'a> {
         };
         let start = FRAME_LEN.checked_add(table)?.checked_add(index.checked_mul(STRIDE)?)?;
         let row = self.bytes.get(start..start.checked_add(STRIDE)?)?;
-        let (key, rest) = row.split_first_chunk::<16>()?;
-        let (hash, rest) = rest.split_first_chunk::<16>()?;
-        let (offset, rest) = rest.split_first_chunk::<4>()?;
+        let (key, rest) = split_field::<16>(row)?;
+        let (hash, rest) = split_field::<16>(rest)?;
         Some(ItemDirectoryRow {
             key: ItemKey(u128::from_le_bytes(*key)),
             content_hash: u128::from_le_bytes(*hash),
-            offset: u32::from_le_bytes(*offset),
-            len: u32::from_le_bytes(*rest.first_chunk::<4>()?),
+            offset: word(rest, 0),
+            len: word(rest, 4),
         })
     }
 
@@ -822,17 +825,18 @@ impl ToolchainShard {
     /// The consumer verifies the selected generation and its sealed rows once.
     pub fn open(bytes: &[u8], expected: ContentId) -> Result<Self, ShardError> {
         let body = open_frame(bytes, Self::CONTRACT).map_err(ShardError::Frame)?;
-        let (scope, mut tail) = body.split_first_chunk::<32>().ok_or(ShardError::HeaderBounds)?;
+        let (scope, mut tail) = split_field::<32>(body).ok_or(ShardError::HeaderBounds)?;
         if *scope != expected.0 {
             return Err(ShardError::DigestMismatch { expected, actual: ContentId(*scope) });
         }
         let mut rows = Vec::new();
         while !tail.is_empty() {
             let (header, rest) =
-                tail.split_first_chunk::<{ Self::ROW_HEADER }>().ok_or(ShardError::HeaderBounds)?;
-            let (id, rest_header) = header.split_first_chunk::<32>().ok_or(ShardError::HeaderBounds)?;
+                split_field::<{ Self::ROW_HEADER }>(tail).ok_or(ShardError::HeaderBounds)?;
+            let (id, rest_header) = split_field::<32>(header).ok_or(ShardError::HeaderBounds)?;
             let id = ContentId(*id);
-            let generation = ContentId(*rest_header.first_chunk::<32>().ok_or(ShardError::HeaderBounds)?);
+            let (generation, _) = split_field::<32>(rest_header).ok_or(ShardError::HeaderBounds)?;
+            let generation = ContentId(*generation);
             if rows.last().is_some_and(|(old, _, _)| *old >= id) {
                 return Err(ShardError::UnsortedKeys);
             }
@@ -933,11 +937,12 @@ impl<'a> ShardImportTable<'a> {
 
     pub fn get(&self, index: usize) -> Option<ShardImportEntry> {
         let start = index.checked_mul(IMPORT_STRIDE)?;
-        let row = self.bytes.get(start..)?.first_chunk::<IMPORT_STRIDE>()?;
-        let (source, rest) = row.split_first_chunk::<32>()?;
+        let row = self.bytes.get(start..start.checked_add(IMPORT_STRIDE)?)?;
+        let (source, rest) = split_field::<32>(row)?;
+        let (key, _) = split_field::<16>(rest)?;
         Some(ShardImportEntry {
             source_shard: *source,
-            item_key: u128::from_le_bytes(*rest.first_chunk::<16>()?),
+            item_key: u128::from_le_bytes(*key),
             local_slot: word(row, 48),
             kind: u16::from_le_bytes([row[52], row[53]]),
             flags: u16::from_le_bytes([row[54], row[55]]),
@@ -1071,7 +1076,7 @@ impl ShardKind {
         use DependencyHeadsError as Error;
 
         let digest = ContentId::of("blaze frozen dependency payload", item.payload).fingerprint().0;
-        let error = match item.payload.split_first_chunk::<32>() {
+        let error = match split_field::<32>(item.payload) {
             Some((names, head)) if head.starts_with(&FROZEN_HEAD_TAG) => {
                 if item.content_hash != digest {
                     return Err(Error::Digest(index));
@@ -1130,7 +1135,7 @@ pub struct DependencyHeadRow<'a> {
 impl<'a> DependencyHeadRow<'a> {
     fn at(items: &ItemShardView<'a>, index: u32) -> Option<Self> {
         let (start, item) = items.item_at_offset(index)?;
-        let (names, head) = item.payload.split_first_chunk::<32>()?;
+        let (names, head) = split_field::<32>(item.payload)?;
         Some(Self { index, key: item.key, payload: item.payload, names, head, start })
     }
 

@@ -109,7 +109,11 @@ impl ToolchainCrate<'_> {
     /// The portable directory belongs to one manifest, target and compiler.
     /// Individual rows still require the full feature- and cfg-closed unit key.
     pub fn shard_scope(id: ToolchainId, target: ContentId, compiler: ContentId) -> ContentId {
-        ContentId::of("blaze toolchain shard scope 1", [id.0, target.0, compiler.0].as_flattened())
+        let mut bytes = [0u8; 96];
+        bytes[..32].copy_from_slice(&id.0);
+        bytes[32..64].copy_from_slice(&target.0);
+        bytes[64..].copy_from_slice(&compiler.0);
+        ContentId::of("blaze toolchain shard scope 1", &bytes)
     }
 
     /// The dependency-closed seed, independent of the workspace's row and pack indices.

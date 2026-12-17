@@ -209,7 +209,7 @@ pub(crate) fn analyze_with_coroutine<A: Allocator + Copy>(
                 };
                 let discriminant = if inhabited {
                     layouts.discriminant(id, index)
-                        .ok_or_else(|| error("a union variant without a discriminant"))?.cast_unsigned()
+                        .ok_or_else(|| error("a union variant without a discriminant"))? as u128
                 } else {
                     u128::from(index)
                 };
@@ -243,7 +243,7 @@ pub(crate) fn analyze_with_coroutine<A: Allocator + Copy>(
                     for (index, variant) in adt.variants.iter().enumerate() {
                         let index = u32::try_from(index).map_err(|_| error("enum variant index exceeds u32"))?;
                         let discriminant = layouts.discriminant(id, index)
-                            .ok_or_else(|| error("an enum variant without a discriminant"))?.cast_unsigned();
+                            .ok_or_else(|| error("an enum variant without a discriminant"))? as u128;
                         let inhabited = layouts.variant(id, index)
                             .is_some_and(|variant| !layouts.get(variant).uninhabited);
                         let fields = usize::try_from(variant.fields.len).map_err(|_| error("enum field count exceeds usize"))?;
@@ -587,7 +587,7 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
                                 DropField { place: original, flagged: variant_kind == DropKind::Flag },
                                 Some(index),
                                 variant_kind != DropKind::Nothing,
-                                core::iter::repeat_n(None, variant.fields),
+                                (0..variant.fields).map(|_| None),
                                 &mut branch,
                                 analysis,
                                 alloc,
@@ -647,10 +647,10 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
             self.collect_children(owner, None, initialized, core::iter::once(None), steps, analysis, alloc, Self::field_index)
         } else if let Some(PortableTy::Adt { .. }) = portable {
             let Some(Shape::Struct(count)) = self.shapes.get(ty.index()).copied().flatten() else { return Err(incomplete) };
-            self.collect_children(owner, None, initialized, core::iter::repeat_n(None, count), steps, analysis, alloc, Self::field_index)
+            self.collect_children(owner, None, initialized, (0..count).map(|_| None), steps, analysis, alloc, Self::field_index)
         } else if let Some(PortableTy::Array(elem, count)) = portable {
             let count = usize::try_from(count).map_err(|_| "partial array drop length")?;
-            let types = core::iter::repeat_n(Some(elem), count);
+            let types = (0..count).map(|_| Some(elem));
             self.collect_children(owner, None, initialized, types, steps, analysis, alloc, |proj| {
                 if let FlowProj::ConstantIndex { offset, from_end: false, .. } = proj {
                     Some(offset)

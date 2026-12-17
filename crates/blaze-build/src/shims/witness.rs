@@ -247,8 +247,8 @@ impl<A: Allocator + Copy> ShimCx<'_, '_, '_, A> {
         for (index, (block, field)) in variants.into_iter().zip(bridge.payloads).enumerate() {
             self.b.begin(block);
             if field.size != 0 {
-                let concrete_field = self.addr(concrete, field.offset);
-                let erased_field = self.addr(erased, bridge.offset);
+                let concrete_field = self.offset_addr(concrete, field.offset);
+                let erased_field = self.offset_addr(erased, bridge.offset);
                 let (dst, src) = if to_erased {
                     (erased_field, concrete_field)
                 } else {
@@ -394,7 +394,7 @@ impl<A: Allocator + Copy> ShimCx<'_, '_, '_, A> {
                     Pass::Ignore => 0,
                     Pass::Scalar { .. } | Pass::Ref | Pass::Memory { .. } => 1,
                     Pass::Wide { .. } => 2,
-                    Pass::Words { size } => size.div_ceil(8),
+                    Pass::Words { size } => Pass::word_count(size),
                     Pass::Hfa { count, .. } => u32::from(count),
                 };
                 for _ in 0..words {
@@ -405,7 +405,7 @@ impl<A: Allocator + Copy> ShimCx<'_, '_, '_, A> {
             } else {
                 let value = self.take_param(layout, pass, &mut values)?;
                 let (ptr, offset) = self.in_memory(value, layout)?;
-                let concrete = self.addr(ptr, offset);
+                let concrete = self.offset_addr(ptr, offset);
                 let erased = match adapt {
                     Adapt::Enum(bridge) => {
                         let erased = self.witness_enum_buffer(bridge);

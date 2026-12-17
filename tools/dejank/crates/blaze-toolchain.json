@@ -52,6 +52,17 @@
       "files": [
         "crates/blaze-toolchain/src/implied.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H262",
+      "severity": "P1",
+      "summary": "Read manifests and pack footers with Stage-0 slice APIs",
+      "mechanism": "Use bounded slices and fixed-width conversions for magic, header and footer fields. Binary search the validated target rows using the chunks_exact count and midpoint offsets.",
+      "files": [
+        "crates/blaze-toolchain/src/record.rs",
+        "crates/blaze-toolchain/src/shelf.rs"
+      ]
     }
   ],
   "open": [],
@@ -65,6 +76,7 @@
     "Canonical source pack-kind decoding is centralized in record::source_pack_kind and shared with blaze-world (#4014).",
     "H181 (#4043) enforced #![forbid(unsafe_code)], hardened implied.rs/record.rs/shelf.rs/side.rs against panics and narrowing casts, and verified zero Stage-0 traps or finite-enum wildcards.",
     "H212 (#4064) re-verified manifest/pack size caps and BLAKE3/footer verification before trust in shelf.rs, #[path] normalization & backslash/escape rejection in implied.rs, fallible try_reserve allocations, #![forbid(unsafe_code)], and zero Stage-0 traps.",
-    "H232 (#4094) corrected item and parameter cfg scope in implied dependency scanning. The soundness audit verified cross-crate signature parity and found no Stage-0 split_at_checked traps."
+    "H232 (#4094) corrected item and parameter cfg scope in implied dependency scanning. The soundness audit verified cross-crate signature parity and found no Stage-0 split_at_checked traps.",
+    "H262 reviewed source only. Manifest targets and cfg rows have validated order. Implied dependency traversal uses ordered sets for membership and follows the source queue. The allow attribute occurs only in fixture text. The unsafe_code forbid remains intact. No compilation or tests ran."
   ]
 }

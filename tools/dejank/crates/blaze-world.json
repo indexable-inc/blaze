@@ -82,6 +82,19 @@
         "crates/blaze-world/src/machine.rs",
         "crates/blaze-world/src/toolchain.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H262",
+      "severity": "P1",
+      "summary": "Stabilize proc-macro identity diagnostics and remove Stage-0 calls",
+      "mechanism": "Sort non-hidden identity paths before reading them so directory enumeration cannot select the first malformed or conflicting identity. Preserve the 96-byte manifest, target and compiler digest input with three slice copies. Round bitset lengths by quotient and remainder and use string repetition in checkout coverage.",
+      "files": [
+        "crates/blaze-world/src/check_scope.rs",
+        "crates/blaze-world/src/checkout.rs",
+        "crates/blaze-world/src/procs.rs",
+        "crates/blaze-world/src/toolchain.rs"
+      ]
     }
   ],
   "open": [],
@@ -95,6 +108,7 @@
     "list.rs uses indexed UnitCrates::package_bins directly and toolchain pack replay/opening binds both pack digest and kind to the opened slice (#4014).",
     "H181 (#4043) eliminated the sole unsafe in checkout.rs via SharedSegs, enforced #![forbid(unsafe_code)], and hardened all untrusted index/table/manifest/lockfile paths with zero Stage-0 traps or finite-enum wildcards.",
     "H212 (#4064) replaced the remaining wildcard error arm in Checkout::source with explicit guarded arms and re-verified SHA-256 publication, bounded capacities, path checks, and Stage-0 cleanliness.",
-    "H232 (#4094) aligned perform with the linear fetch contract and closed package-root and proc-macro validation gaps. The soundness audit verified cross-crate signature parity and found no Stage-0 split_at_checked traps."
+    "H232 (#4094) aligned perform with the linear fetch contract and closed package-root and proc-macro validation gaps. The soundness audit verified cross-crate signature parity and found no Stage-0 split_at_checked traps.",
+    "H262 reviewed source only. Listing and toolchain keys use ordered indexes and sorted dependency, feature and cfg inputs. The directory change affects diagnostic precedence. Both unsafe_code forbids remain intact. No compilation or tests ran."
   ]
 }

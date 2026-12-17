@@ -466,7 +466,7 @@ impl<'a> Waiting<'a> {
                 span,
                 since_ns: start_ns,
                 deadline_ns: deadline(start_ns, limit),
-                on: graph::lock(meta.name, mode, ptr::from_ref(meta).addr()),
+                on: graph::lock(meta.name, mode, ptr::from_ref(meta) as usize),
                 holder: None,
                 site: Some(site),
             })

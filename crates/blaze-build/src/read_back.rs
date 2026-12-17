@@ -165,7 +165,7 @@ pub fn read_back<A: Allocator + Clone>(
     }
     let mut words: Vec<u128, A> = Vec::new_in(alloc.clone());
     let end = host_size(end)?;
-    let word_count = end.div_ceil(16) + 1;
+    let word_count = end / 16 + usize::from(end % 16 != 0) + 1;
     words.try_reserve_exact(word_count).map_err(|_| too_large())?;
     words.resize(word_count, 0);
     let buf = blaze_own::pod::as_bytes_slice_mut(words.as_mut_slice()).get_mut(..end).ok_or_else(too_large)?;

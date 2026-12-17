@@ -97,7 +97,7 @@ fn compare_bytes_orders_as_byte_order() {
             vec![scalar(env.call(b, &c).unwrap())]
         });
         assert!(ops(&f).iter().any(|&(op, _)| op == Op::Memcmp), "\"will usually lower to `memcmp`\"");
-        let got = (eval(&f, &[n])[0] as u32).cast_signed().signum();
+        let got = (eval(&f, &[n])[0] as u32 as i32).signum();
         let want = byte_order(&l[..n as usize], &r[..n as usize]);
         assert_eq!(got, want, "{l:?} against {r:?}, {n} bytes");
     }

@@ -49,7 +49,7 @@ pub enum Pass {
     /// C: a composite past 16 bytes by the address of a copy (`byval`), a result through
     /// `sret`.
     Memory { size: u32, align: u8 },
-    /// C: a composite of `size` (1 to 16) bytes in `size.div_ceil(8)` `i64` registers, the
+    /// C: a composite of `size` (1 to 16) bytes in one or two `i64` registers, the
     /// last read at a width inside the size.
     Words { size: u32 },
     /// C (AAPCS64 5.9.5.1 / 6.8 C.2 / 6.9): a homogeneous floating-point aggregate of
@@ -59,6 +59,10 @@ pub enum Pass {
 }
 
 impl Pass {
+    pub(crate) fn word_count(size: u32) -> u32 {
+        size / 8 + u32::from(size % 8 != 0)
+    }
+
     /// Maps an AAPCS64 HFA float member byte size (`2`, `4`, `8`, `16`) to its LIR scalar type.
     #[inline]
     pub const fn hfa_ty(size: u8) -> Option<Ty> {
@@ -150,7 +154,7 @@ fn fill_sig(
             push_ret(Param::of(metadata));
         }
         Pass::Words { size } => {
-            for _ in 0..size.div_ceil(8) {
+            for _ in 0..Pass::word_count(size) {
                 push_ret(Param::of(Ty::I64));
             }
         }
@@ -188,7 +192,7 @@ fn fill_sig(
                 push_param(Param::of(metadata));
             }
             Pass::Words { size } => {
-                for _ in 0..size.div_ceil(8) {
+                for _ in 0..Pass::word_count(size) {
                     push_param(Param::of(Ty::I64));
                 }
             }
