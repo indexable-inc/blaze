@@ -8,7 +8,7 @@ pub(crate) mod opaque;
 use crate::syntax::wide;
 use crate::BpTreeView;
 use blaze_surface::{FileItemsView, OwnedFileItems};
-use crate::{checked_offset, wire_size};
+use crate::wire_size;
 use blaze_format::{
     FormatError, Part as WirePart, Persist, Record, SchemaHash, Slice, Verified, Writer, WriterIn,
     declared::Reflected, schema_of,
@@ -69,44 +69,44 @@ pub struct ZirRecord {
 }
 
 impl ZirRecord {
-    const MAGIC: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("magic");
-    const SETTINGS: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("settings");
-    const SOURCE_LEN: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("source_len");
-    const TAGS: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("tags");
-    const FLAGS: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("flags");
-    const DATA: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("data");
-    const EXTRA: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("extra");
-    const ITEM_KIND: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("item_kind");
-    const ITEM_FLAGS: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("item_flags");
-    const ITEM_METADATA: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("item_metadata");
-    const ITEM_PARENT: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("item_parent");
-    const ITEM_BP_BYTES: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("item_bp_bytes");
-    const ITEM_NAME: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("item_name");
-    const ITEM_DISAMBIG: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("item_disambig");
-    const ITEM_SIG_RANGE: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("item_sig_range");
-    const ITEM_BODY_RANGE: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("item_body_range");
-    const ITEM_SIG_HASH: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("item_sig_hash");
-    const ITEM_BODY_HASH: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("item_body_hash");
-    const INST_SPAN_DELTA: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("inst_span_delta");
-    const SPAN_OVERFLOW: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("span_overflow");
-    const SPAN_OVERFLOW_INST: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("span_overflow_inst");
-    const INST_ITEM: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("inst_item");
-    const ITEM_FILE_STARTS: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("item_file_starts");
-    const LINE_STARTS: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("line_starts");
-    const STRINGS: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("strings");
-    const RAW_TOKENS: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("raw_tokens");
-    const TOKEN_RANGES: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("token_ranges");
-    const INST_TOKENS: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("inst_tokens");
-    const ITEM_TOKENS: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("item_tokens");
-    const ITEM_SIG_TOKENS: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("item_sig_tokens");
-    const HYGIENE: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("hygiene");
-    const TOKEN_INPUTS: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("token_inputs");
-    const TOKEN_CONTEXTS: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("token_contexts");
-    const ORIGIN_MAP: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("origin_map");
-    const HOLES: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("holes");
-    const SURFACE_RECORD: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("surface_record");
-    const SURFACE_DIGEST: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("surface_digest");
-    const SURFACE_NAMES: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("surface_names");
+    const MAGIC: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("magic");
+    const SETTINGS: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("settings");
+    const SOURCE_LEN: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("source_len");
+    const TAGS: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("tags");
+    const FLAGS: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("flags");
+    const DATA: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("data");
+    const EXTRA: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("extra");
+    const ITEM_KIND: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("item_kind");
+    const ITEM_FLAGS: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("item_flags");
+    const ITEM_METADATA: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("item_metadata");
+    const ITEM_PARENT: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("item_parent");
+    const ITEM_BP_BYTES: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("item_bp_bytes");
+    const ITEM_NAME: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("item_name");
+    const ITEM_DISAMBIG: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("item_disambig");
+    const ITEM_SIG_RANGE: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("item_sig_range");
+    const ITEM_BODY_RANGE: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("item_body_range");
+    const ITEM_SIG_HASH: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("item_sig_hash");
+    const ITEM_BODY_HASH: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("item_body_hash");
+    const INST_SPAN_DELTA: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("inst_span_delta");
+    const SPAN_OVERFLOW: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("span_overflow");
+    const SPAN_OVERFLOW_INST: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("span_overflow_inst");
+    const INST_ITEM: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("inst_item");
+    const ITEM_FILE_STARTS: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("item_file_starts");
+    const LINE_STARTS: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("line_starts");
+    const STRINGS: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("strings");
+    const RAW_TOKENS: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("raw_tokens");
+    const TOKEN_RANGES: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("token_ranges");
+    const INST_TOKENS: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("inst_tokens");
+    const ITEM_TOKENS: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("item_tokens");
+    const ITEM_SIG_TOKENS: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("item_sig_tokens");
+    const HYGIENE: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("hygiene");
+    const TOKEN_INPUTS: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("token_inputs");
+    const TOKEN_CONTEXTS: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("token_contexts");
+    const ORIGIN_MAP: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("origin_map");
+    const HOLES: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("holes");
+    const SURFACE_RECORD: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("surface_record");
+    const SURFACE_DIGEST: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("surface_digest");
+    const SURFACE_NAMES: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("surface_names");
 }
 
 const _: () = assert!(

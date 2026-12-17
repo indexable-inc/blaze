@@ -41,6 +41,7 @@ use blaze_format::FormatError;
 use blaze_hash::HashMap;
 use blaze_hash::cap::{Map, Set};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
+use blaze_own::blaze_int::idx as u32_to_usize;
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, Arena, Bump, LinearGuard, replace_linear};
 pub use blaze_own::found::{Found, Unread};
@@ -1930,26 +1931,31 @@ fn record_paths<'a>(files: &'a [&'a SourceFile<'a>], bump: Bump<'a>) -> Result<&
 
 #[cfg(all(test, feature = "records"))]
 #[test]
-fn stretches_borrow_the_same_record_paths_only_for_the_original_slice() {
+fn stretches_borrow_the_same_record_paths_only_for_the_original_slice() -> Result<(), TreeRecordError> {
     let arena = crate::tests::SyncFrame::new();
     let bump = arena.bump();
     let paths = ["/pkg/lib.rs", "/pkg/z.rs", "/pkg/a.rs"];
     let files = record_files_from_text(paths.len(), Edition::E2021, "/pkg", bump, |i| {
-        Ok((paths[usize::try_from(i).expect("file index")], "fn f() {}"))
-    }).expect("build file snapshot");
-    let index = record_paths(files, bump).expect("record paths");
+        let path = paths.get(u32_to_usize(i)).copied().ok_or("file index")?;
+        Ok((path, "fn f() {}"))
+    }).map_err(|what| TreeRecordError::Malformed { what })?;
+    let index = record_paths(files, bump)?;
     for _ in 0..100 {
-        assert!(core::ptr::eq(index, record_paths(files, bump).expect("record paths")));
+        assert!(core::ptr::eq(index, record_paths(files, bump)?));
     }
     assert_eq!(index.get("/pkg/z.rs"), Some(&1));
-    let reordered = [files[1], files[0], files[2]];
-    assert_eq!(record_paths(&reordered, bump).expect("record paths").get("/pkg/z.rs"), Some(&0));
-    let suffix = record_paths(&files[1..], bump).expect("record paths");
+    let [first, second, third] = files else {
+        return Err(TreeRecordError::Malformed { what: "expected three snapshot files" });
+    };
+    let reordered = [*second, *first, *third];
+    assert_eq!(record_paths(&reordered, bump)?.get("/pkg/z.rs"), Some(&0));
+    let suffix = record_paths(&files[1..], bump)?;
     assert_eq!(suffix.get("/pkg/lib.rs"), None);
     assert_eq!(suffix.get("/pkg/a.rs"), Some(&1));
     let other = record_files_from_text(1, Edition::E2021, "/pkg", bump, |_| Ok(("/pkg/a.rs", "")))
-        .expect("independent snapshot");
-    assert_eq!(record_paths(other, bump).expect("record paths").get("/pkg/a.rs"), Some(&0));
+        .map_err(|what| TreeRecordError::Malformed { what })?;
+    assert_eq!(record_paths(other, bump)?.get("/pkg/a.rs"), Some(&0));
+    Ok(())
 }
 
 /// Owned 16-aligned copy of a record's bytes: drops its buffer instead of freezing in a bump arena.
@@ -4609,12 +4615,6 @@ fn note_sort_key(note: &NamesNote<'_>) -> (u8, Option<ItemKey>, u32, u32) {
         NamesNote::Made { at, .. } => (5, None, at.file, at.offset),
         NamesNote::ExternDropped { .. } => (6, None, 0, 0),
     }
-}
-
-#[inline]
-fn u32_to_usize(v: u32) -> usize {
-    let [b0, b1, b2, b3] = v.to_le_bytes();
-    usize::from(u16::from_le_bytes([b0, b1])) | (usize::from(u16::from_le_bytes([b2, b3])) << 16)
 }
 
 #[inline]
@@ -9445,7 +9445,7 @@ impl<'a, F: Fn(usize) -> T, T> ParMapWork<'a, F, T> {
 
 #[cfg(test)]
 #[test]
-fn file_place_tracks_the_included_file_across_git_packages() {
+fn file_place_tracks_the_included_file_across_git_packages() -> Result<(), blaze_expand::seen::RepoDirError<'static>> {
     use crate::crate_env::{BinNames, CrateEnv, EnvFacts};
     use blaze_expand::seen::SeenRoot;
 
@@ -9456,7 +9456,7 @@ fn file_place_tracks_the_included_file_across_git_packages() {
         crate_name: "pkg",
         package: Some(("pkg", "1.0.0")),
         bin: None,
-        seen: SeenRoot::git("crates/pkg").unwrap(),
+        seen: SeenRoot::git("crates/pkg")?,
         read_folder: package,
         build_script: false,
         #[cfg(feature = "build-script")]
@@ -9465,7 +9465,10 @@ fn file_place_tracks_the_included_file_across_git_packages() {
         bin_exes: BinNames::NONE,
         meta: None,
     };
-    let env = CrateEnv::of(facts, bump.alloc()).unwrap();
+    let env = match CrateEnv::of(facts, bump.alloc()) {
+        Ok(env) => env,
+        Err(error) => panic!("invalid crate environment for included file: {error}"),
+    };
     for (path, expected) in [
         ("/7/crates/pkg/src/sub/a.rs", "pkg-1.0.0/src/sub/a.rs"),
         ("/7/crates/other/deep/d.rs", "pkg-1.0.0/../other/deep/d.rs"),
@@ -9475,6 +9478,7 @@ fn file_place_tracks_the_included_file_across_git_packages() {
         let cache = core::cell::OnceCell::new();
         assert_eq!(file.place(PlaceOf::File, None, Some(&env), &cache, bump), Ok(HostPlace::Text(expected)));
     }
+    Ok(())
 }
 
 #[cfg(all(test, feature = "parallel", feature = "records"))]

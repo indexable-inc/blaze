@@ -1110,23 +1110,21 @@ mod blaze_edition_tests {
     /// refused by name rather than cut.
     fn said(args: fmt::Arguments<'_>) -> FixedString<128> {
         let mut out = FixedString::new();
-        out.write_fmt(args).expect("a test's text fits 128 bytes");
+        assert_eq!(out.write_fmt(args), Ok(()), "a test's text fits 128 bytes");
         out
     }
 
     /// Each blaze edition is read back from each of its spellings, and every spelling is
     /// derived from the version: the manifest's value and the crate attribute.
     #[test]
-    fn every_spelling_of_a_blaze_edition_reads_back() {
+    fn every_spelling_of_a_blaze_edition_reads_back() -> Result<(), NoEdition> {
         for it in BlazeEdition::ALL {
             assert_eq!(BlazeEdition::from_version(it.version()), Some(it));
             assert_eq!(BlazeEdition::of_manifest(it.manifest()), Ok(Some(it)));
             assert_eq!(BlazeEdition::from_manifest(it.manifest()), Ok(Some(it)));
-            assert!(PackageEdition::of_manifest(it.manifest()).unwrap().is_blaze());
-            assert_eq!(
-                PackageEdition::of_manifest(it.manifest()),
-                Ok(PackageEdition { syntax: it.rust(), blaze: Some(it) })
-            );
+            let package = PackageEdition::of_manifest(it.manifest())?;
+            assert!(package.is_blaze());
+            assert_eq!(package, PackageEdition { syntax: it.rust(), blaze: Some(it) });
             assert_eq!(it.manifest(), &*said(format_args!("{}{}", BlazeEdition::MANIFEST_PREFIX, it.version())));
             assert_eq!(it.crate_attr(), &*said(format_args!("#![{} = \"{}\"]", BlazeEdition::ATTR, it.version())));
             assert_eq!(&*said(format_args!("{it}")), it.manifest());
@@ -1135,13 +1133,14 @@ mod blaze_edition_tests {
         assert_eq!(BlazeEdition::Blaze2027.prelude(), "blaze_2026_11");
         assert_eq!(BlazeEdition::LATEST, BlazeEdition::Blaze2026_11);
         assert_eq!(BlazeEdition::NEXT, BlazeEdition::Blaze2027);
-        assert_eq!(BlazeEdition::NEXT, *BlazeEdition::ALL.last().unwrap());
+        assert_eq!(BlazeEdition::ALL.last(), Some(&BlazeEdition::NEXT));
         assert_eq!(BlazeEdition::Blaze2026_11.rust(), Edition::Edition2024);
         assert_eq!(BlazeEdition::Blaze2027.rust(), Edition::Edition2024);
+        Ok(())
     }
 
     #[test]
-    fn only_blaze_editions_enable_safety_defaults() {
+    fn only_blaze_editions_enable_safety_defaults() -> Result<(), NoEdition> {
         const fn syntax_policy(edition: Edition) -> [bool; 8] {
             [
                 edition.is_blaze_safe_by_default(),
@@ -1196,10 +1195,11 @@ mod blaze_edition_tests {
             assert_eq!(package_policy(package), [false; 8], "{package:?}");
         }
         for blaze in BlazeEdition::ALL {
-            let package = PackageEdition::of_manifest(blaze.manifest()).expect("blaze edition");
+            let package = PackageEdition::of_manifest(blaze.manifest())?;
             assert_eq!(blaze_policy(blaze), [true; 8], "{blaze:?}");
             assert_eq!(package_policy(package), [true; 8], "{package:?}");
         }
+        Ok(())
     }
 
     #[test]
@@ -1285,16 +1285,17 @@ mod blaze_edition_tests {
     }
 
     #[test]
-    fn only_blaze_editions_forbid_scripts_and_proc_macros() {
+    fn only_blaze_editions_forbid_scripts_and_proc_macros() -> Result<(), NoEdition> {
         for edition in BlazeEdition::ALL {
             assert!(edition.forbids_scripts_and_proc_macros(), "{edition}");
-            let file = FileEdition::of_manifest(edition.manifest()).unwrap();
+            let file = FileEdition::of_manifest(edition.manifest())?;
             assert!(file.forbids_scripts_and_proc_macros(), "{edition}");
         }
         for syntax in Edition::iter() {
             let file = FileEdition { syntax, blaze: None };
             assert!(!file.forbids_scripts_and_proc_macros(), "Rust {syntax}");
         }
+        Ok(())
     }
 
     /// Both `Blaze2026_11` and `Blaze2027` enable all 7 syntax extensions, arbitrary-width
@@ -1302,7 +1303,7 @@ mod blaze_edition_tests {
     /// while `Blaze2026_11` keeps open effects and `Blaze2027` defaults to closed effects.
     /// Standard Rust editions (`2015`–`2024`) stay 100% untouched.
     #[test]
-    fn blaze_2027_closed_effects_and_default_extensions() {
+    fn blaze_2027_closed_effects_and_default_extensions() -> Result<(), NoEdition> {
         assert!(!BlazeEdition::Blaze2026_11.closed_effects_by_default());
         assert!(BlazeEdition::Blaze2027.closed_effects_by_default());
 
@@ -1311,7 +1312,7 @@ mod blaze_edition_tests {
         assert_eq!(Extensions::BLAZE_2027, all);
 
         for ed in BlazeEdition::ALL {
-            let pkg = PackageEdition::of_manifest(ed.manifest()).expect("blaze edition");
+            let pkg = PackageEdition::of_manifest(ed.manifest())?;
             assert!(pkg.is_blaze());
             assert_eq!(ed.default_extensions(), Extensions::ALL_BLAZE);
             assert_eq!(pkg.default_extensions(), Extensions::ALL_BLAZE);
@@ -1341,7 +1342,7 @@ mod blaze_edition_tests {
 
         // Plain Rust editions (`2015`–`2024`) stay 100% untouched.
         for rust in ["2015", "2018", "2021", "2024"] {
-            let pkg = PackageEdition::of_manifest(rust).expect("rust edition");
+            let pkg = PackageEdition::of_manifest(rust)?;
             assert!(!pkg.is_blaze(), "Rust {rust} must not be a Blaze edition");
             assert_eq!(pkg.default_extensions(), Extensions::NONE, "Rust {rust} extensions");
             assert!(!pkg.default_arbitrary_ints(), "Rust {rust} arbitrary_ints");
@@ -1356,12 +1357,13 @@ mod blaze_edition_tests {
         assert!(Extensions::ALL_BLAZE.schedule());
         assert!(Extensions::ALL_BLAZE.enum_literals());
         assert!(!Extensions::ALL_BLAZE.is_none());
+        Ok(())
     }
 
     /// All 7 extension bits round-trip through `bits()`/`from_bits()`, unknown upper bits are
     /// refused, and every predicate checks its own bit exclusively.
     #[test]
-    fn extensions_all_six_bits_round_trip() {
+    fn extensions_all_seven_bits_round_trip() -> Result<(), &'static str> {
         assert_eq!(Extensions::ALL.len(), 7);
         assert_eq!(Extensions::BITS, 7);
         assert!(Extensions::NONE.is_none());
@@ -1375,7 +1377,7 @@ mod blaze_edition_tests {
 
         for raw in 0u8..=u8::MAX {
             if raw < (1u8 << Extensions::BITS) {
-                let ext = Extensions::from_bits(raw).expect("valid 7-bit mask");
+                let ext = Extensions::from_bits(raw).ok_or("valid 7-bit mask rejected")?;
                 assert_eq!(ext.bits(), raw);
                 assert_eq!(ext.is_none(), raw == 0);
                 assert_eq!(ext.uniq(), raw & (1 << 0) != 0);
@@ -1396,6 +1398,7 @@ mod blaze_edition_tests {
             assert_eq!(single.with(Extensions::NONE), single);
             assert_eq!(single.with(single), single);
         }
+        Ok(())
     }
 
     /// A Rust edition is no blaze edition and no error; a `blaze-` value blaze does not know

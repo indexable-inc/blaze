@@ -587,8 +587,8 @@ impl<'t, S: Sink> Parser<'t, S> {
         .then_some(kind)
     }
 
-    /// Called immediately after a contextual modifier. The cursor only moves
-    /// forward, so any overlapping scan starts in the same run (never at an ABI string).
+    /// Look past Rust and contextual modifiers for a function. The cursor only moves
+    /// forward, so overlapping scans reuse the end of the same modifier run.
     pub(crate) fn is_fn_after_modifiers(&mut self, start_offset: usize) -> bool {
         let limit = self.inp.len();
         let mut pos = (self.pos + start_offset).max(self.modifier_end);

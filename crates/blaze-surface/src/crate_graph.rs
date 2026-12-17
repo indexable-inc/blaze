@@ -867,7 +867,11 @@ impl<'a> CrateGraphView<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        ContentId, CrateFlags, CrateGraphView, CrateIndex, CrateInput, CrateItemKey, CrateRow,
+        DepInput, EdgeFlags, EdgeRow, Edition, GraphError, GraphRoot, PrefixRow, build_crate_graph,
+        offset_of,
+    };
     use crate::column::{at_of, at_of_record};
     use blaze_format::Aligned;
     use core::num::TryFromIntError;

@@ -39,17 +39,13 @@
 //!
 //! # `no_std`
 //!
-//! Builders use capability containers for scratch storage. Their output, [`RecordBytes`],
-//! still links `std` because `Writer<Alloc>` returns a standard vector. Changing that type
-//! also requires porting callers such as blaze-ladder and blaze-expand that construct it.
+//! Builders use capability containers for scratch storage. [`RecordBytes`] names the buffer
+//! that [`blaze_format::Writer`] returns for the caller's allocator.
 
 #![cfg_attr(not(test), no_std)]
 #![feature(allocator_api, register_tool)]
 #![register_tool(blaze)]
-
-// `RecordBytes` names `std`'s vector; see the crate docs.
-#[cfg(not(test))]
-extern crate std;
+#![deny(blaze::std_use)]
 
 // Use the same layout metadata as blaze_format::record! and field!. Call
 // inside an inline const so a missing field is a compile-time error.

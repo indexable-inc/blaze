@@ -345,7 +345,7 @@ impl<'a> CompactImplTable<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{BucketKey, CompactImplRow, ContentId, ImplFlags, ImplRow, ItemKey, SelfShape, wide};
 
     #[test]
     fn compact_layout_and_checked_packing() {

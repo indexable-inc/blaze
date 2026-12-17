@@ -158,12 +158,6 @@ pub struct InstRef {
     pub inst: ZirInst,
 }
 
-const fn checked_offset<S: 'static, const N: usize>(name: &str) -> usize {
-    let offset = Reflected::<S>::offset::<N>(name);
-    assert!(offset != usize::MAX, "missing reflected field");
-    offset
-}
-
 const fn wire_size(n: usize) -> u64 {
     blaze_own::blaze_int::Cast::<usize, u64>::widen(n)
 }
@@ -177,8 +171,8 @@ pub struct RangeU32 {
 }
 
 impl RangeU32 {
-    const START: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("start");
-    const END: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("end");
+    const START: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("start");
+    const END: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("end");
 }
 
 const _: () = assert!(
@@ -220,8 +214,8 @@ pub struct ItemSpan {
 }
 
 impl ItemSpan {
-    const LO: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("lo");
-    const HI: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("hi");
+    const LO: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("lo");
+    const HI: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("hi");
 }
 
 const _: () = assert!(
@@ -253,7 +247,7 @@ pub struct Origin {
 }
 
 impl Origin {
-    const WORD: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("word");
+    const WORD: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("word");
 }
 
 const _: () = assert!(
@@ -293,8 +287,8 @@ pub struct Hole {
 }
 
 impl Hole {
-    const TOKEN: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("token");
-    const KIND: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("kind");
+    const TOKEN: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("token");
+    const KIND: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("kind");
 }
 
 const _: () = assert!(
@@ -672,9 +666,9 @@ pub struct ReprMetadata {
 }
 
 impl ReprMetadata {
-    const FLAGS: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("flags");
-    const ALIGN: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("align");
-    const PACKED: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("packed");
+    const FLAGS: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("flags");
+    const ALIGN: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("align");
+    const PACKED: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("packed");
 }
 
 const _: () = assert!(
@@ -713,8 +707,8 @@ pub struct ItemMetadata {
 }
 
 impl ItemMetadata {
-    const REPR: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("repr");
-    const BLAZE: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("blaze");
+    const REPR: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("repr");
+    const BLAZE: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("blaze");
 }
 
 const _: () = assert!(

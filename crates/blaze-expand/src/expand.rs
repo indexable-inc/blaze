@@ -502,7 +502,6 @@ mod edition_policy_tests {
     };
 
     const SITE: CallSite = CallSite::root(Edition::E2024);
-    const EDITIONS: [BlazeEdition; 2] = [BlazeEdition::Blaze2026_11, BlazeEdition::Blaze2027];
     const SYNTAX: &str = "comptime fn id(comptime T: type) -> type { T } \
         fn f(x: u32) -> u32 { let y = x |> inc; y.match { v => v } }";
 
@@ -594,7 +593,7 @@ mod edition_policy_tests {
             clean(expand(&def, call, &legacy, alloc));
             assert_eq!(legacy.ran.get(), matches!(kind, ProcMacro(_)));
 
-            for edition in EDITIONS {
+            for edition in BlazeEdition::ALL {
                 let cx = Cx { edition: Some(edition), ran: Cell::new(false) };
                 let expected = ExpandError::MacrosForbiddenInBlazeEdition { edition, kind };
                 assert_eq!(prepare_for_edition(&def, Some(edition)).err(), Some(expected));
@@ -628,7 +627,7 @@ mod edition_policy_tests {
         let alloc = heap().alloc();
         let path = crate::ok(lex(r#""syntax.rs""#, SITE.edition, alloc));
         let source = crate::ok(lex(SYNTAX, SITE.edition, alloc));
-        for edition in EDITIONS {
+        for edition in BlazeEdition::ALL {
             let cx = Cx { edition: Some(edition), ran: Cell::new(false) };
             let included = builtin(BuiltinFn::Include, &path, &cx, alloc);
             assert!(included.nested.is_empty());
@@ -695,7 +694,7 @@ mod edition_policy_tests {
         let kind = ProcKind::FnLike;
         let def = crate::ok(MacroDefinition::proc_macro(at().site.krate, kind, "make", &[], at(), alloc));
         let prepared = crate::ok(prepare_for_edition(&def, None));
-        for edition in EDITIONS {
+        for edition in BlazeEdition::ALL {
             let cx = Cx { edition: Some(edition), ran: Cell::new(false) };
             let included = builtin(BuiltinFn::Include, &path, &cx, alloc);
             let [nested] = included.nested.as_slice() else { panic!("expected one nested call") };
@@ -719,7 +718,7 @@ mod edition_policy_tests {
         let predicate = crate::ok(lex("unix", SITE.edition, alloc));
         let copy = MacroDefinition::builtin_derive(BuiltinDerive::Copy, at(), alloc);
         let item = crate::ok(lex("struct Value;", SITE.edition, alloc));
-        for edition in EDITIONS {
+        for edition in BlazeEdition::ALL {
             let cx = Cx { edition: Some(edition), ran: Cell::new(false) };
             for which in [BuiltinFn::Stringify, BuiltinFn::Concat] {
                 assert!(!builtin(which, &args, &cx, alloc).tokens.is_empty());
@@ -745,7 +744,7 @@ mod edition_policy_tests {
             clean(expand(&def, &call, &Cx { edition: None, ran: Cell::new(false) }, alloc));
             let nested = crate::ok(lex(expression, SITE.edition, alloc));
             let answers = [&input];
-            for edition in EDITIONS {
+            for edition in BlazeEdition::ALL {
                 let cx = Cx { edition: Some(edition), ran: Cell::new(false) };
                 let expected = Some(ExpandError::MacrosForbiddenInBlazeEdition { edition, kind });
                 assert_eq!(expand(&def, &call, &cx, alloc).err(), expected);
@@ -801,7 +800,7 @@ mod edition_policy_tests {
             let user_def = MacroDefinition::rules(crate::ok(lex(body, SITE.edition, alloc)), user_at);
             let user_prepared = crate::ok(prepare(&user_def));
 
-            for edition in EDITIONS {
+            for edition in BlazeEdition::ALL {
                 let cx = Cx { edition: Some(edition), ran: Cell::new(false) };
 
                 assert_eq!(check_macro_allowed_for_cx(&core_def, &cx), Ok(()));
@@ -830,7 +829,7 @@ mod edition_policy_tests {
             .with_library_macro(true);
         let empty = TokenStream::new_in(alloc);
         let call = Call::fn_like(&empty, SITE);
-        for edition in EDITIONS {
+        for edition in BlazeEdition::ALL {
             let cx = Cx { edition: Some(edition), ran: Cell::new(false) };
             let expected = Some(ExpandError::MacrosForbiddenInBlazeEdition {
                 edition,

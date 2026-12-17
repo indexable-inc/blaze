@@ -1073,7 +1073,11 @@ pub fn imports_part(bytes: &[u8], cell: [u8; CELL]) -> Result<CellSeen, TableRef
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Alloc, BuildError, CELL, CellSeen, ContentId, Def, DefKind, DropWith, ImportsBuilder,
+        ImportsView, ItemKey, KEY, LinksBuilder, LinksView, Namespace, Origin, PathKind, TRAITS_CELL,
+        Table, TargetView, Unresolved, Visibility, imports_part, links_part, refused,
+    };
     use blaze_own::LinearGuard;
 
     fn cell(n: u8) -> [u8; CELL] {

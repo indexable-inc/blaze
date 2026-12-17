@@ -1043,7 +1043,14 @@ impl<'a> NoImplsOfView<'a> {
 
 #[cfg(test)]
 mod reuse_tests {
-    use super::*;
+    use super::{
+        Alloc, BUCKET_SCHEMA, BucketHash, BucketKey, BucketRoot, BucketView, ContentId, CrateImpls,
+        CrateItemKey, DIRECTORY_SCHEMA, DeltaPlant, DirEntry, DirectoryRoot, DirectoryView, DropWith,
+        ImplFlags, ImplIndexError, ImplRow, ItemKey, KIND_BLIND, KIND_TRAIT, LinearGuard, MAX_ROWS,
+        NoImplsOfView, NoImplsRoot, ReuseBucket, ScratchVec, SelfShape, StoredRow, Unread,
+        at_of_record, build_impl_index, build_impl_index_with_reuse, build_impl_index_with_reuse_planted,
+        offset_of, write_bucket, write_directory, write_no_impls,
+    };
     use blaze_sim::{Broke, Config, Tape};
 
     fn item_in(krate: CrateItemKey, id: u8) -> ItemKey {
