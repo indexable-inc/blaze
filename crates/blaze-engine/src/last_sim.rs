@@ -474,7 +474,7 @@ impl Fold<'static> for SimLast {
 
     fn fold(self, work: Work<'static>) -> Result<Answer<'static>, EngineError> {
         let mut answer = self.to_answer(work.alloc());
-        work.apply_to(&mut answer);
+        work.apply_to(&mut answer)?;
         Ok(answer)
     }
 }
@@ -684,7 +684,8 @@ fn paged_dag(tape: &Tape) -> Result<(), Broke> {
     let cold = dag_request(Answer::new_in(alloc()), &[(outline, &plans)], outline, scope, &values, &readers)
         .map_err(|e| Broke::Harness(format!("cold DAG: {e}")))?;
     let mut memory = Kept::after(crate::SMap::new_in(alloc()), cold.answer, &cold.causes, crate::SMap::new_in(alloc()));
-    let mut encoded = encode(&memory, None, alloc());
+    let mut encoded = encode(&memory, None, alloc())
+        .map_err(|e| Broke::Harness(format!("cold DAG pages: {e}")))?;
     let mut page_bytes: BTreeMap<Key, StdVec<u8>> = encoded
         .puts
         .iter()
@@ -692,7 +693,7 @@ fn paged_dag(tape: &Tape) -> Result<(), Broke> {
         .collect();
     let (mut header_keys, writes) = HeaderPages::encode(&memory, None, |_| Ok(None), alloc())
         .map_err(|e| Broke::Harness(format!("cold DAG headers: {e}")))?;
-    let mut header_bytes: BTreeMap<_, _> = writes.into_iter().collect();
+    let mut header_bytes: BTreeMap<_, _> = writes.collect();
     let fine_only = 1 << (1 + tape.index(SELECTORS - 1, "one fine selector"));
     let random = tape.index(1 << SELECTORS, "changed selector mask");
     for (step, mask) in [0, fine_only, random, 1].into_iter().enumerate() {
@@ -779,12 +780,13 @@ fn paged_dag(tape: &Tape) -> Result<(), Broke> {
                 page_bytes.get(&k).map(|b| Sealed::hashed(k, b))
             })
             .map_err(|e| Broke::Oracle(format!("publish DAG step {step}: {e}")))?;
-            let headers = HeaderPages::encode(&changed, Some(&header_keys), |slot| Ok(stored.headers.get(&slot)), alloc())
+            let (keys, writes) = HeaderPages::encode(&changed, Some(&header_keys), |slot| Ok(stored.headers.get(&slot)), alloc())
                 .map_err(|e| Broke::Oracle(format!("publish DAG headers at step {step}: {e}")))?;
-            (next, headers)
+            (next, (keys, writes.collect::<StdVec<_>>()))
         };
         memory = Kept::after(memory.causes, eager.answer, &eager.causes, memory.records);
-        let expected_root = encode(&memory, None, alloc()).root;
+        let expected_root = encode(&memory, None, alloc())
+            .map_err(|e| Broke::Oracle(format!("encode DAG step {step}: {e}")))?.root;
         oracle(next.root == expected_root, || {
             format!("after DAG step {step}, mask {mask:#b}: in-memory root {expected_root:?}, published {:?}", next.root)
         })?;
@@ -893,7 +895,7 @@ fn encode_changes_repages_when_growing_from_small_base() {
     small_plans.push(Planned { source: dag_body_source(0, &small_readers[0]), ..plan(dag_body(0), Stage::Bodies) });
     let base_res = dag_request(Answer::new_in(alloc()), &[(outline, &small_plans)], outline, scope, &values, &small_readers).expect("small base");
     let base_kept = Kept::after(crate::SMap::new_in(alloc()), base_res.answer, &base_res.causes, crate::SMap::new_in(alloc()));
-    let base_encoded = encode(&base_kept, None, alloc());
+    let base_encoded = encode(&base_kept, None, alloc()).expect("encode whole answer");
     assert_eq!(base_encoded.bits, 1, "small base fits on bits=1 (page 0 content, page 1 readers)");
     let mut base_bytes: crate::SMap<'_, Key, crate::SVec<'_, u8>> = crate::SMap::new_in(alloc());
     for (k, v) in base_encoded.puts.iter() {
@@ -927,7 +929,7 @@ fn encode_changes_repages_when_growing_from_small_base() {
         encode_changes(&paged_kept, &base_root, alloc(), |k| base_bytes.get(&k).map(|b| Sealed::hashed(k, b))).expect("repage encode_changes")
     };
     let mem_kept = Kept::after(base_kept.causes, eager.answer, &eager.causes, base_kept.records);
-    let expected = encode(&mem_kept, Some(&base_root), alloc());
+    let expected = encode(&mem_kept, Some(&base_root), alloc()).expect("encode whole answer");
 
     assert!(repaged.bits > base_root.bits, "growing from tiny base must increase bits: {} -> {}", base_root.bits, repaged.bits);
     assert_eq!(repaged.bits, expected.bits, "repaged bits match full encode");

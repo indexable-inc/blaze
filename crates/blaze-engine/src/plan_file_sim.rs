@@ -243,7 +243,7 @@ fn plan_of(answer: &Answer<'_>, file: Name) -> Option<StdVec<Name>> {
 /// The answer and its stored pages' root (pages.rs), the answer handed back for the next request.
 fn stored(finished: Finished<'static>) -> (Answer<'static>, Key) {
     let kept = Kept::after(blaze_own::BTreeMap::new_in(alloc()), finished.answer, &finished.causes, blaze_own::BTreeMap::new_in(alloc()));
-    let root = crate::pages::encode(&kept, None, alloc()).root;
+    let root = crate::pages::encode(&kept, None, alloc()).expect("encode whole answer").root;
     (kept.answer, root)
 }
 

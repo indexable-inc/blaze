@@ -933,9 +933,8 @@ fn outline_request(texts: &[(Name, &str)], changed: &[Name], last: Answer<'stati
     assert!(drove.panicked.is_empty(), "no outline panics: {:?}", drove.panicked);
     // The wait accounting: one kind, one run a changed file, nothing parked.
     let report = drove.quiet.report();
-    assert_eq!(report.kinds.len(), 1, "{report}");
-    assert_eq!((report.kinds[0].kind, usize::try_from(report.kinds[0].runs).ok(), report.kinds[0].parks), (Kind::FileItems, Some(changed.len()), 0), "{report}");
-    assert!(report.kinds[0].largest.is_some(), "{report}");
+    assert!(matches!(report.kinds(), [kind] if kind.kind == Kind::FileItems
+        && usize::try_from(kind.runs) == Ok(changed.len()) && kind.parks == 0 && kind.largest.is_some()), "{report}");
     match drove.quiet.finish() {
         Ok(finished) => finished,
         Err(error) => panic!("the finish refused: {error}"),

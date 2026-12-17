@@ -236,7 +236,8 @@ impl History {
         let encoded = match reader {
             Some(reader) => encode_changes(&kept, &reader.root, alloc(), |k| self.store.records.get(&k).map(|b| Sealed::hashed(k, b)))
                 .map_err(|error| Broke::Oracle(format!("request {serial}: the pages' commit: {error}")))?,
-            None => encode(&kept, None, alloc()),
+            None => encode(&kept, None, alloc())
+                .map_err(|error| Broke::Oracle(format!("request {serial}: initial pages: {error}")))?,
         };
         let (headers, shard_puts) = Headers::after(
             reader.map(|reader| &reader.headers),
@@ -251,6 +252,7 @@ impl History {
             alloc(),
         )
         .map_err(|error| Broke::Oracle(format!("request {serial}: the header index's commit: {error}")))?;
+        let shard_puts: StdVec<_> = shard_puts.collect();
         let mut step = Step {
             committed: None,
             shard_puts: shard_puts.len(),

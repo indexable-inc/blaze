@@ -62,7 +62,9 @@ const COMPACT_CELL_BYTES: usize = 4 + 16;
 fn chunk_field<const N: usize>(bytes: &[u8], at: usize) -> Result<[u8; N], PagesError> {
     let short = || PagesError::Short { page: ROOT_PAGE, at: crate::pages::bep7::sat_u32(at) };
     let end = at.checked_add(N).ok_or_else(short)?;
-    bytes.get(at..end).ok_or_else(short)?.try_into().map_err(|_| short())
+    let mut field = [0; N];
+    field.copy_from_slice(bytes.get(at..end).ok_or_else(short)?);
+    Ok(field)
 }
 
 /// Stable 4-byte global identifier of a task `Name` in a [`TaskTable`].
@@ -267,13 +269,14 @@ impl<'a> TaskChunk<'a> {
     }
 
     /// Encodes this chunk into canonical `BEX2` wire bytes and returns `(content_key, bytes)`.
-    pub fn encode<'out>(&self, alloc: SharedAlloc<'out>) -> (Key, SVec<'out, u8>) {
+    pub fn encode<'out>(&self, alloc: SharedAlloc<'out>) -> Result<(Key, SVec<'out, u8>), PagesError> {
         let tomb_bytes = if self.names.is_empty() { 0 } else { TOMBSTONE_BYTES };
         let cap = TASK_CHUNK_HEAD
             .saturating_add(tomb_bytes)
             .saturating_add(self.names.len().saturating_mul(NAME_BYTES))
             .saturating_add(self.cells.len().saturating_mul(COMPACT_CELL_BYTES));
-        let mut out = Vec::with_capacity_in(cap, alloc);
+        let mut out = Vec::try_with_capacity_in(cap, alloc)
+            .map_err(|why| PagesError::allocation(ROOT_PAGE, "task chunk bytes", why))?;
         out.extend_from_slice(TASK_CHUNK_MAGIC);
         out.extend_from_slice(&self.index.to_le_bytes());
         let count_u16 = crate::pages::bep7::sat_u16(self.names.len());
@@ -296,7 +299,7 @@ impl<'a> TaskChunk<'a> {
             out.extend_from_slice(&cell.0);
         }
         let key = content_key(&out);
-        (key, out)
+        Ok((key, out))
     }
 
     /// Decodes and validates one `BEX2` chunk record proved by `sealed`.
@@ -650,8 +653,7 @@ fn append_task_slot<'a>(
         TaskId::from_parts(target_c, 0)
             .ok_or(PagesError::Count { page: ROOT_PAGE, count: u32::MAX })?;
         if target_c == chunks.len() {
-            let next_idx = u32::try_from(target_c)
-                .map_err(|_| PagesError::Count { page: ROOT_PAGE, count: u32::MAX })?;
+            let next_idx = PagesError::wire_u32(ROOT_PAGE, "task chunk index", target_c)?;
             let chunk = TaskChunk::new_in(next_idx, alloc);
             with alloc = alloc.local() { chunks.push(chunk); }
         }
@@ -692,8 +694,7 @@ fn append_cell_slot<'a>(
         CellNo::from_parts(target_c, 0)
             .ok_or(PagesError::Count { page: ROOT_PAGE, count: u32::MAX })?;
         if target_c == chunks.len() {
-            let next_idx = u32::try_from(target_c)
-                .map_err(|_| PagesError::Count { page: ROOT_PAGE, count: u32::MAX })?;
+            let next_idx = PagesError::wire_u32(ROOT_PAGE, "cell chunk index", target_c)?;
             let chunk = TaskChunk::new_in(next_idx, alloc);
             with alloc = alloc.local() { chunks.push(chunk); }
         }
@@ -812,13 +813,16 @@ impl<'a> TaskTable<'a> {
 
     /// Treat estimates as hints. Preallocate at most one chunk per stream
     /// until inserts establish the actual number of distinct keys.
-    pub fn reserve(&mut self, extra_tasks: usize, extra_cells: usize) {
+    pub fn reserve(&mut self, extra_tasks: usize, extra_cells: usize) -> Result<(), PagesError> {
         if extra_tasks > 0 {
-            self.name_to_id.reserve(extra_tasks.min(TASK_CHUNK_SIZE));
+            self.name_to_id.try_reserve(extra_tasks.min(TASK_CHUNK_SIZE))
+                .map_err(|why| PagesError::allocation(ROOT_PAGE, "task index", why))?;
         }
         if extra_cells > 0 {
-            self.cell_to_no.reserve(extra_cells.min(CELL_CHUNK_SIZE));
+            self.cell_to_no.try_reserve(extra_cells.min(CELL_CHUNK_SIZE))
+                .map_err(|why| PagesError::allocation(ROOT_PAGE, "cell index", why))?;
         }
+        Ok(())
     }
 
     /// Moves all live tasks from the sorted prefix `0..sorted_tasks` into `name_to_id` and clears
@@ -1004,8 +1008,7 @@ impl<'a> TaskTable<'a> {
             if strictly_ascending {
                 let need_chunks = names.chunks(TASK_CHUNK_SIZE).len();
                 while self.chunks.len() < need_chunks {
-                    let next_idx = u32::try_from(self.chunks.len())
-                        .map_err(|_| PagesError::Count { page: ROOT_PAGE, count: u32::MAX })?;
+                    let next_idx = PagesError::wire_u32(ROOT_PAGE, "task chunk index", self.chunks.len())?;
                     with alloc = self.alloc.local() { self.chunks.push(TaskChunk::new_in(next_idx, self.alloc)); }
                 }
                 for (c_idx, chunk_slice) in names.chunks(TASK_CHUNK_SIZE).enumerate() {
@@ -1028,7 +1031,7 @@ impl<'a> TaskTable<'a> {
                 return Ok(());
             }
         }
-        self.reserve(names.len(), 0);
+        self.reserve(names.len(), 0)?;
         for &name in names.iter() {
             let _id = self.intern(name)?;
         }
@@ -1066,8 +1069,7 @@ impl<'a> TaskTable<'a> {
                 }
                 let need_chunks = cells.chunks(CELL_CHUNK_SIZE).len();
                 while self.chunks.len() < need_chunks {
-                    let next_idx = u32::try_from(self.chunks.len())
-                        .map_err(|_| PagesError::Count { page: ROOT_PAGE, count: u32::MAX })?;
+                    let next_idx = PagesError::wire_u32(ROOT_PAGE, "cell chunk index", self.chunks.len())?;
                     with alloc = self.alloc.local() { self.chunks.push(TaskChunk::new_in(next_idx, self.alloc)); }
                 }
                 for (c_idx, chunk_slice) in cells.chunks(CELL_CHUNK_SIZE).enumerate() {
@@ -1093,7 +1095,7 @@ impl<'a> TaskTable<'a> {
                 return Err(PagesError::Count { page: ROOT_PAGE, count: of.0 });
             }
         }
-        self.reserve(0, cells.len());
+        self.reserve(0, cells.len())?;
         for &(of, cell) in cells.iter() {
             let _cno = self.intern_cell_parts(of, cell)?;
         }
@@ -1228,8 +1230,7 @@ impl<'a> TaskTable<'a> {
                 }
                 let actual_chunks = out_chunks.len();
                 while self.chunks.len() < actual_chunks {
-                    let next_idx = u32::try_from(self.chunks.len())
-                        .map_err(|_| PagesError::Count { page: ROOT_PAGE, count: u32::MAX })?;
+                    let next_idx = PagesError::wire_u32(ROOT_PAGE, "cell chunk index", self.chunks.len())?;
                     with alloc = self.alloc.local() { self.chunks.push(TaskChunk::new_in(next_idx, self.alloc)); }
                 }
                 for (chunk, cells) in self.chunks.iter_mut().zip(out_chunks.iter_mut()) {
@@ -1252,7 +1253,7 @@ impl<'a> TaskTable<'a> {
                 return Ok(());
             }
         }
-        self.reserve(0, cell_ids.len());
+        self.reserve(0, cell_ids.len())?;
         let mut last_of: Option<(Name, TaskId)> = None;
         for &cid in cell_ids.iter() {
             let of = match last_of {
@@ -1322,7 +1323,7 @@ impl<'a> TaskTable<'a> {
             if let Some(&id) = self.name_to_id.get(&key) {
                 return Ok(id);
             }
-            self.name_to_id.reserve(1);
+            self.reserve(1, 0)?;
         }
         match self.name_to_id.entry(key) {
             Entry::Occupied(occupied) => Ok(*occupied.get()),
@@ -1357,7 +1358,7 @@ impl<'a> TaskTable<'a> {
             if let Some(&no) = self.cell_to_no.get(&key) {
                 return Ok(no);
             }
-            self.cell_to_no.reserve(1);
+            self.reserve(0, 1)?;
         }
         match self.cell_to_no.entry(key) {
             Entry::Occupied(occupied) => Ok(*occupied.get()),
@@ -1567,32 +1568,34 @@ impl<'a> TaskTable<'a> {
     pub fn encode_dirty<'out>(
         &mut self,
         alloc: SharedAlloc<'out>,
-    ) -> (SVec<'out, Key>, SVec<'out, (Key, SVec<'out, u8>)>) {
-        let (keys, puts) = self.stage_dirty(alloc);
+    ) -> Result<(SVec<'out, Key>, SVec<'out, (Key, SVec<'out, u8>)>), PagesError> {
+        let (keys, puts) = self.stage_dirty(alloc)?;
         // stage_dirty emits exactly one key per chunk with no intervening edit.
         self.apply_chunk_keys(&keys);
-        (keys, puts)
+        Ok((keys, puts))
     }
 
     /// Keep every dirty bit until the entire enclosing page operation succeeds.
     pub(crate) fn stage_dirty<'out>(
         &self,
         alloc: SharedAlloc<'out>,
-    ) -> (SVec<'out, Key>, SVec<'out, (Key, SVec<'out, u8>)>) {
-        let mut keys = Vec::with_capacity_in(self.chunks.len(), alloc);
+    ) -> Result<(SVec<'out, Key>, SVec<'out, (Key, SVec<'out, u8>)>), PagesError> {
+        let mut keys = Vec::try_with_capacity_in(self.chunks.len(), alloc)
+            .map_err(|why| PagesError::allocation(ROOT_PAGE, "task chunk keys", why))?;
         let mut puts = Vec::new_in(alloc);
         for chunk in self.chunks.iter() {
             if chunk.dirty || chunk.key == Key::default() {
-                let (new_key, bytes) = chunk.encode(alloc);
+                let (new_key, bytes) = chunk.encode(alloc)?;
                 keys.push(new_key);
                 if new_key != chunk.key {
-                    puts.push((new_key, bytes));
+                    puts.try_push((new_key, bytes))
+                        .map_err(|refused| PagesError::allocation(ROOT_PAGE, "dirty task chunk puts", refused.why))?;
                 }
             } else {
                 keys.push(chunk.key);
             }
         }
-        (keys, puts)
+        Ok((keys, puts))
     }
 
     fn validate_chunk_keys(&self, keys: &[Key]) -> Result<(), PagesError> {
@@ -1615,15 +1618,17 @@ impl<'a> TaskTable<'a> {
     pub fn encode_all<'out>(
         &self,
         alloc: SharedAlloc<'out>,
-    ) -> (SVec<'out, Key>, SVec<'out, (Key, SVec<'out, u8>)>) {
-        let mut keys = Vec::with_capacity_in(self.chunks.len(), alloc);
-        let mut puts = Vec::with_capacity_in(self.chunks.len(), alloc);
+    ) -> Result<(SVec<'out, Key>, SVec<'out, (Key, SVec<'out, u8>)>), PagesError> {
+        let mut keys = Vec::try_with_capacity_in(self.chunks.len(), alloc)
+            .map_err(|why| PagesError::allocation(ROOT_PAGE, "task chunk keys", why))?;
+        let mut puts = Vec::try_with_capacity_in(self.chunks.len(), alloc)
+            .map_err(|why| PagesError::allocation(ROOT_PAGE, "task chunk puts", why))?;
         for chunk in self.chunks.iter() {
-            let (key, bytes) = chunk.encode(alloc);
+            let (key, bytes) = chunk.encode(alloc)?;
             keys.push(key);
             puts.push((key, bytes));
         }
-        (keys, puts)
+        Ok((keys, puts))
     }
 
     /// Decodes a complete [`TaskTable`] from `chunk_keys` through `get`, validating every chunk,
@@ -1647,8 +1652,7 @@ impl<'a> TaskTable<'a> {
         let mut tasks_closed = false;
         let mut cells_closed = false;
         for (i, &key) in chunk_keys.iter().enumerate() {
-            let expected_idx = u32::try_from(i)
-                .map_err(|_| PagesError::Count { page: ROOT_PAGE, count: u32::MAX })?;
+            let expected_idx = PagesError::wire_u32(ROOT_PAGE, "task chunk index", i)?;
             let sealed = crate::pages::requested(get(key), key, ROOT_PAGE)?;
             let chunk = TaskChunk::decode(sealed, expected_idx, alloc)?;
             if chunk.names.is_empty() && chunk.cells.is_empty() {
@@ -1760,8 +1764,10 @@ impl<'a> TaskTable<'a> {
         table.sorted_tasks = sorted_tasks;
         table.sorted_tasks_live = sorted_tasks_live;
         table.sorted_cells = sorted_cells;
-        table.name_to_id.reserve(tail_live_est);
-        table.cell_to_no.reserve(tail_cells_est);
+        table.name_to_id.try_reserve(tail_live_est)
+            .map_err(|why| PagesError::allocation(ROOT_PAGE, "decoded task index", why))?;
+        table.cell_to_no.try_reserve(tail_cells_est)
+            .map_err(|why| PagesError::allocation(ROOT_PAGE, "decoded cell index", why))?;
 
         // 3. Populate and duplicate-check any post-prefix delta tasks (`id >= sorted_tasks`).
         let mut skip_tasks = crate::pages::bep7::sat_usize(table.sorted_tasks);
@@ -1937,8 +1943,10 @@ impl TaskEdit<'_, '_> {
             field: "missing task edit journal",
         })?;
         // Complete both potentially allocating reserves while rollback is armed.
-        base.names.reserve(table.name_to_id.len());
-        base.cells.reserve(table.cell_to_no.len());
+        base.names.try_reserve(table.name_to_id.len())
+            .map_err(|why| PagesError::allocation(ROOT_PAGE, "committed task index", why))?;
+        base.cells.try_reserve(table.cell_to_no.len())
+            .map_err(|why| PagesError::allocation(ROOT_PAGE, "committed cell index", why))?;
         for key in base.retired.iter() {
             let _old = base.names.remove(key);
         }
@@ -2024,7 +2032,7 @@ mod tests {
         assert_eq!(table.sorted_task_prefix_len(), 0);
         assert_eq!(table.sorted_cell_prefix_len(), 0);
         let id = table.intern(name).expect("retry name");
-        let keys = table.encode_dirty(alloc).0;
+        let keys = table.encode_dirty(alloc).expect("encode task chunks").0;
         {
             let mut edit = table.edit();
             edit.intern_sorted_cells(&[(id, cid.cell)]).expect("first cell");
@@ -2047,9 +2055,9 @@ mod tests {
         let owner = table.id_of(name(0)).expect("owner");
         let cell = Cell([1; 16]);
         let old = table.intern_cell_parts(owner, cell).expect("base cell");
-        let _encoded = table.encode_dirty(alloc);
+        let _encoded = table.encode_dirty(alloc).expect("encode task chunks");
         let delta = table.intern(name(end)).expect("dirty second chunk");
-        let before = table.stage_dirty(alloc).0;
+        let before = table.stage_dirty(alloc).expect("encode task chunks").0;
         let added = name(end + 1);
         let extra = Cell([2; 16]);
         {
@@ -2063,7 +2071,7 @@ mod tests {
             assert!(edit.intern_cell_parts(TaskId(u32::MAX), cell).is_err());
             assert!(matches!(edit.commit(&[]), Err(PagesError::Total { field: "task chunk key count", .. })));
         }
-        assert_eq!(table.stage_dirty(alloc).0.as_slice(), before.as_slice());
+        assert_eq!(table.stage_dirty(alloc).expect("encode task chunks").0.as_slice(), before.as_slice());
         assert_eq!(table.chunks[0].current_key(), Some(before[0]));
         assert!(table.chunks[1].dirty);
         assert_eq!(table.id_of(name(0)), Some(owner));
@@ -2078,12 +2086,12 @@ mod tests {
         let no = edit.intern_cell_parts(id, extra).expect("retry cell");
         assert_eq!(no, CellNo(1));
         assert_eq!(edit.tombstone(name(end)), Some(delta));
-        let keys = edit.stage_dirty(alloc).0;
+        let keys = edit.stage_dirty(alloc).expect("encode task chunks").0;
         edit.commit(&keys).expect("commit complete task edit");
         assert_eq!(table.id_of(name(end)), None);
         assert_eq!(table.id_of(added), Some(id));
         assert_eq!(table.cell_no_of_parts(id, extra), Some(no));
-        assert!(table.stage_dirty(alloc).1.is_empty());
+        assert!(table.stage_dirty(alloc).expect("encode task chunks").1.is_empty());
     }
 
     #[test]
@@ -2094,7 +2102,7 @@ mod tests {
         let new = Name::new(Kind::BodyCheck, ContentId([2; 32]));
         let mut table = TaskTable::from_names([old, new], alloc).expect("prefix");
         let id = table.tombstone(old).expect("retire");
-        let keys = table.encode_dirty(alloc).0;
+        let keys = table.encode_dirty(alloc).expect("encode task chunks").0;
         table.set_plant(TaskTablePlant::StaleTaskIdReuse);
         let replacement = Name::new(Kind::BodyCheck, ContentId([3; 32]));
         let mut reached = false;
@@ -2125,7 +2133,7 @@ mod tests {
     fn task_chunk_reports_the_nonzero_reserved_byte() {
         let alloc = blaze_own::testing::heap().shared();
         for offset in [14u8, 15] {
-            let (_, mut bytes) = TaskChunk::new_in(0, alloc).encode(alloc);
+            let (_, mut bytes) = TaskChunk::new_in(0, alloc).encode(alloc).expect("encode task chunks");
             bytes[usize::from(offset)] = 0x80;
             let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("hashed");
             assert_eq!(
@@ -2143,7 +2151,7 @@ mod tests {
             with alloc = alloc.local() { chunk.names.push(Name::new(kind, ContentId([7; 32]))); }
             chunk.live_count += 1;
         }
-        let (key, mut bytes) = chunk.encode(alloc);
+        let (key, mut bytes) = chunk.encode(alloc).expect("encode task chunks");
         let sealed = Sealed::hashed(key, &bytes).expect("hashed");
         let decoded = TaskChunk::decode(sealed, 0, alloc).expect("decode all kinds");
         let start = TASK_CHUNK_HEAD + TOMBSTONE_BYTES;
@@ -2194,7 +2202,7 @@ mod tests {
             assert_eq!(cno.0, i);
         }
         assert_eq!(table.chunk_count(), 2, "8,300 cells spans 2 BEX2 chunks (8,192 + 108)");
-        let (keys, puts) = table.encode_dirty(alloc);
+        let (keys, puts) = table.encode_dirty(alloc).expect("encode task chunks");
         assert_eq!(keys.len(), 2);
         assert_eq!(puts.len(), 2);
         let decoded = TaskTable::decode_all(
@@ -2299,9 +2307,9 @@ mod tests {
         assert_eq!(bulk_pairs.sorted_cell_prefix_len(), pairs.len());
 
         // Byte-for-byte BEX2 chunk parity across all three builders.
-        let (inc_keys, inc_puts) = inc.encode_all(alloc);
-        let (bulk_keys, bulk_puts) = bulk.encode_all(alloc);
-        let (pair_keys, pair_puts) = bulk_pairs.encode_all(alloc);
+        let (inc_keys, inc_puts) = inc.encode_all(alloc).expect("encode task chunks");
+        let (bulk_keys, bulk_puts) = bulk.encode_all(alloc).expect("encode task chunks");
+        let (pair_keys, pair_puts) = bulk_pairs.encode_all(alloc).expect("encode task chunks");
         assert_eq!(inc_keys, bulk_keys);
         assert_eq!(inc_keys, pair_keys);
         for ((_, ib), (_, bb)) in inc_puts.iter().zip(bulk_puts.iter()) {
@@ -2356,8 +2364,8 @@ mod tests {
             let _cno = inc.intern_cell_parts(of, c).expect("warm inc cells");
         }
 
-        let (inc_k2, inc_p2) = inc.encode_all(alloc);
-        let (bulk_k2, bulk_p2) = bulk.encode_all(alloc);
+        let (inc_k2, inc_p2) = inc.encode_all(alloc).expect("encode task chunks");
+        let (bulk_k2, bulk_p2) = bulk.encode_all(alloc).expect("encode task chunks");
         assert_eq!(inc_k2, bulk_k2);
         for ((_, ib), (_, bb)) in inc_p2.iter().zip(bulk_p2.iter()) {
             assert_eq!(ib.as_slice(), bb.as_slice());
@@ -2396,7 +2404,7 @@ mod tests {
                 bulk.cell_no_of_parts(of, c).map(|n| n.0)
             );
         }
-        let (dec_k, _) = decoded.encode_all(alloc);
+        let (dec_k, _) = decoded.encode_all(alloc).expect("encode task chunks");
         assert_eq!(dec_k, bulk_k2);
 
         // StaleTaskIdReuse planted bug demotes sorted prefix cleanly and still reproduces reuse.
@@ -2426,7 +2434,7 @@ mod tests {
             bad_name_chunk.names.push(lo);
         }
         bad_name_chunk.live_count = 3;
-        let (k, b) = bad_name_chunk.encode(alloc);
+        let (k, b) = bad_name_chunk.encode(alloc).expect("encode task chunks");
         let err = TaskTable::decode_all(&[k], |want| (want == k).then(|| Sealed::hashed(k, &b)), alloc).err();
         assert_eq!(
             err,
@@ -2449,7 +2457,7 @@ mod tests {
             bad_cell_chunk.cells.push((TaskId(1), c0));
             bad_cell_chunk.cells.push((TaskId(0), c0));
         }
-        let (kc, bc) = bad_cell_chunk.encode(alloc);
+        let (kc, bc) = bad_cell_chunk.encode(alloc).expect("encode task chunks");
         let err_c = TaskTable::decode_all(&[kc], |want| (want == kc).then(|| Sealed::hashed(kc, &bc)), alloc).err();
         assert_eq!(
             err_c,
@@ -2510,7 +2518,7 @@ mod tests {
 
         // Incremental reference
         let mut inc = TaskTable::new_in(alloc);
-        inc.reserve(names.len(), cell_ids.len());
+        inc.reserve(names.len(), cell_ids.len()).expect("reserve task and cell indexes");
         for &n in names.iter() {
             let _id = inc.intern(n).expect("inc intern");
         }
@@ -2543,8 +2551,8 @@ mod tests {
             acc = acc.wrapping_add(u64::from(table.cell_no_of(cid).expect("cno").0));
         }
         let cloned = table.clone_in(alloc);
-        let (keys, puts) = table.encode_all(alloc);
-        let (inc_keys, _) = inc.encode_all(alloc);
+        let (keys, puts) = table.encode_all(alloc).expect("encode task chunks");
+        let (inc_keys, _) = inc.encode_all(alloc).expect("encode task chunks");
         assert_eq!(keys, inc_keys, "bulk BEX2 chunk keys must match incremental byte-for-byte");
 
         let mut put_map: blaze_hash::Map<Key, &[u8], blaze_hash::FixedState, SharedAlloc<'_>> =

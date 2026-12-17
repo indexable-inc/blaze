@@ -500,6 +500,34 @@ pub enum PagesError {
     /// Producer header shard `page` was asked of an answer whose index is
     /// [`Headers::Absent`] (headers.rs): a lookup that should have read the row's page.
     HeadersAbsent { page: u32, since: Gen },
+    Overflow { page: u32, field: &'static str, value: usize },
+    BatchExhausted { last: u64 },
+    Capacity { page: u32, field: &'static str, what: &'static str, len: usize, additional: usize },
+    Refused { page: u32, field: &'static str, what: &'static str, size: usize, align: usize },
+}
+
+impl PagesError {
+    // Preserve layout details while retaining deterministic ordering across workers.
+    pub(crate) fn allocation(page: u32, field: &'static str, why: blaze_own::AllocFailure) -> Self {
+        match why {
+            blaze_own::AllocFailure::CapacityOverflow { what, len, additional } =>
+                Self::Capacity { page, field, what, len, additional },
+            blaze_own::AllocFailure::Refused { what, layout } =>
+                Self::Refused { page, field, what, size: layout.size(), align: layout.align() },
+        }
+    }
+
+    fn wire_index(page: u32, count: u32) -> Result<usize, Self> {
+        usize::try_from(count).map_err(|_| Self::Count { page, count })
+    }
+
+    fn wire_value<T: TryFrom<usize>>(page: u32, field: &'static str, value: usize) -> Result<T, Self> {
+        T::try_from(value).map_err(|_| Self::Overflow { page, field, value })
+    }
+
+    pub(crate) fn wire_u32(page: u32, field: &'static str, value: usize) -> Result<u32, Self> {
+        Self::wire_value(page, field, value)
+    }
 }
 
 impl fmt::Display for PagesError {
@@ -509,6 +537,19 @@ impl fmt::Display for PagesError {
             page => write!(f, "the stored answer's page {page}"),
         };
         match self {
+            PagesError::Overflow { page: p, field, value } => {
+                page(f, *p)?;
+                write!(f, " has out-of-range {field} ({value})")
+            }
+            PagesError::BatchExhausted { last } => write!(f, "page batch ID exhausted at {last}"),
+            PagesError::Capacity { page: p, field, what, len, additional } => {
+                page(f, *p)?;
+                write!(f, " {field} capacity overflow for {len} + {additional} elements of {what}")
+            }
+            PagesError::Refused { page: p, field, what, size, align } => {
+                page(f, *p)?;
+                write!(f, " {field} allocation refused for {what} ({size} bytes aligned to {align})")
+            }
             PagesError::Base { serial } => write!(f, "answer {:?} needs its stored base and request changes for incremental publication", serial),
             PagesError::Reach { owner, index, what } => write!(f, "answer record {owner:?}, reach index {index:?}: {what}"),
             PagesError::PageRecord { page: p, key } => {
@@ -704,15 +745,11 @@ impl<'a> Encoded<'a> {
 
     /// The keys the checkout's root names after the puts: the root, then its auxiliary tree
     /// records and (for flat roots) every non-zero page, so compaction keeps the whole answer.
-    pub fn pins(&self, alloc: SharedAlloc<'a>) -> SVec<'a, Key> {
-        let mut pins = Vec::new_in(alloc);
-        pins.push(self.root);
-        if self.plant == PagesPlant::PagesNotPinned {
-            return pins;
-        }
-        pins.extend(self.tree_keys.iter().copied());
-        pins.extend(self.pages.iter().copied().filter(|key| *key != Key::default()));
-        pins
+    pub fn pins(&self) -> impl Iterator<Item = Key> + '_ {
+        let auxiliary = self.tree_keys.iter().copied()
+            .chain(self.pages.iter().copied().filter(|key| *key != Key::default()));
+        let limit = if self.plant == PagesPlant::PagesNotPinned { 0 } else { usize::MAX };
+        core::iter::once(self.root).chain(auxiliary.take(limit))
     }
 }
 
@@ -960,7 +997,7 @@ pub(super) fn next_batch() -> Result<u64, PagesError> {
     use core::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .map_err(|_| PagesError::Total { page: ROOT_PAGE, field: "page batch ID exhausted" })
+        .map_err(|last| PagesError::BatchExhausted { last })
 }
 
 /// One independent encode unit of a whole-answer encode ([`encode_par`], [`encode_compact_par`]):
@@ -1058,7 +1095,10 @@ impl WholePageJob<'_, '_, '_> {
             WholeJobKind::TaskChunk { chunk_idx, old_key, chunk } => {
                 let (key, bytes) = match chunk.current_key() {
                     Some(key) if key == *old_key => (key, Vec::new_in(alloc)),
-                    Some(_) | None => chunk.encode(alloc),
+                    Some(_) | None => match chunk.encode(alloc) {
+                        Ok(encoded) => encoded,
+                        Err(error) => return WholePageBuilt { batch: self.batch, kind: WholeBuiltKind::Page(Err(error)) },
+                    },
                 };
                 let changed = key != *old_key;
                 let out_bytes = if changed { bytes } else { Vec::new_in(alloc) };
@@ -1107,7 +1147,7 @@ impl PageEncodeJob<'_, '_, '_> {
         let wire_members = total_file_members.checked_mul(bep7::FILE_MEMBER_V7).ok_or(too_large)?;
         let wire_len = self.files.len().checked_mul(bep7::IDX + 4)
             .and_then(|head| head.checked_add(wire_members)).ok_or(too_large)?;
-        u32::try_from(wire_len).map_err(|_| too_large)?;
+        PagesError::wire_u32(self.index, "file bytes", wire_len)?;
         let staging_len = self.files.len().checked_mul(NAME + 4)
             .and_then(|head| head.checked_add(total_file_members.checked_mul(FILE_MEMBER)?))
             .filter(|&n| isize::try_from(n).is_ok()).ok_or(too_large)?;
@@ -1118,7 +1158,7 @@ impl PageEncodeJob<'_, '_, '_> {
             let start = files_arena.len();
             files_arena.push(file.kind.wire_byte());
             files_arena.extend_from_slice(&file.subject.0);
-            let count = u32::try_from(names.len()).map_err(|_| too_large)?;
+            let count = PagesError::wire_u32(self.index, "file members", names.len())?;
             files_arena.extend_from_slice(&count.to_le_bytes());
             let mut standing = true;
             for &name in names.iter() {
@@ -1328,7 +1368,7 @@ impl PageEncodeJob<'_, '_, '_> {
             bep7::encode_page_from_sources(self.bits, self.index, self.page_flags, self.tasks, slices, out_alloc)?;
 
         let key = content_key(&page);
-        let byte_len = u64::try_from(page.len()).map_err(|_| PagesError::Total { page: self.index, field: "page bytes" })?;
+        let byte_len = PagesError::wire_value::<u64>(self.index, "page bytes", page.len())?;
         let changed = self.last_flat_key != Some(key);
         let crc = if changed { crc_fn.map(|f| f(&key.0.0, &page)) } else { None };
         let (bytes, mut records) = if changed {
@@ -1972,7 +2012,7 @@ fn verify_page_jobs(
     let mut chunks = guard_column(with alloc = alloc.local() { CapVec::from_elem(false, chunk_count.unwrap_or(0)) }, alloc.local());
     for job in jobs {
         let pending = match &job.kind {
-            WholeJobKind::Page(p) => pages.get_mut(usize::try_from(p.index).map_err(|_| incomplete)?),
+            WholeJobKind::Page(p) => pages.get_mut(PagesError::wire_index(ROOT_PAGE, p.index)?),
             WholeJobKind::TaskChunk { chunk_idx, .. } => chunks.get_mut(*chunk_idx),
         }.ok_or(incomplete)?;
         if core::mem::replace(pending, true) {
@@ -1989,7 +2029,7 @@ fn verify_page_jobs(
                 failure = Some(failure.map_or(*error, |prior| prior.min(*error)));
                 continue;
             }
-            WholeBuiltKind::Page(Ok(p)) => pages.get_mut(usize::try_from(p.index).map_err(|_| incomplete)?),
+            WholeBuiltKind::Page(Ok(p)) => pages.get_mut(PagesError::wire_index(ROOT_PAGE, p.index)?),
             WholeBuiltKind::TaskChunk { chunk_idx, .. } => chunks.get_mut(*chunk_idx),
         };
         if !pending.map_or(false, core::mem::take) {
@@ -2479,11 +2519,14 @@ impl<'k, 'm, 'a> SectionParts<'k, 'm, 'a> {
 
 /// `kept` as pages of about [`PAGE_BYTES`], paged as the last
 /// root was while its bits still fit ([`bits_kept`]); `last` is that root, whose pages
-/// are not put again. The CLI expects an infallible result here and in the
-/// explicit-bit and planted variants. Invalid input panics at these boundaries.
-/// Use [`try_encode_par`] to propagate errors from whole-answer encoding.
-pub fn encode<'a>(kept: &Kept<'_>, last: Option<&Root<'_>>, alloc: SharedAlloc<'a>) -> Encoded<'a> {
-    encode_planted(kept, last, PagesPlant::None, alloc)
+/// are not put again. A partial or invalid answer returns its encoding error.
+pub fn encode<'a>(kept: &Kept<'_>, last: Option<&Root<'_>>, alloc: SharedAlloc<'a>) -> Result<Encoded<'a>, PagesError> {
+    let result = try_encode_par(
+        kept, last, |_| None, alloc,
+        |jobs| run_parts_serial(jobs, alloc),
+        |jobs| run_whole_serial(jobs, alloc),
+    )?;
+    Ok(result.encoded)
 }
 
 /// [`encode`] with caller-supplied executors for both the 8 independent [`PartitionJob`]s and
@@ -2758,7 +2801,7 @@ where
             WholePageJob {
                 batch,
                 kind: WholeJobKind::Page(PageEncodeJob {
-                    index: u32::try_from(index).map_err(|_| bad_index)?,
+                    index: PagesError::wire_u32(ROOT_PAGE, "page index", index)?,
                     bits,
                     page_flags,
                     tasks,
@@ -2828,7 +2871,7 @@ where
 
     if radix_same_paging {
         for one in built.iter_mut() {
-            let idx = usize::try_from(one.index).map_err(|_| bad_index)?;
+            let idx = PagesError::wire_index(ROOT_PAGE, one.index)?;
             *pages.get_mut(idx).ok_or(bad_index)? = one.key;
             bytes = bytes.checked_add(one.byte_len).ok_or(bad_size)?;
             live_pages = live_pages.saturating_add(1);
@@ -2843,7 +2886,7 @@ where
         for shard_idx in 0..shard_count {
             let from = shard_idx * RADIX_LEAF_PAGES;
             let to = from + RADIX_LEAF_PAGES;
-            let shard_u32 = u32::try_from(shard_idx).map_err(|_| bad_index)?;
+            let shard_u32 = PagesError::wire_u32(ROOT_PAGE, "page index", shard_idx)?;
             let slice = pages.get(from..to).ok_or(bad_index)?;
             let old_shard_key = same_paging
                 .and_then(|r| r.page_shards.get(shard_idx).copied())
@@ -2871,7 +2914,7 @@ where
         }
         built.reverse();
         while let Some(one) = built.pop() {
-            let (shard_idx, slot) = Root::shard_of(usize::try_from(one.index).map_err(|_| bad_index)?);
+            let (shard_idx, slot) = Root::shard_of(PagesError::wire_index(ROOT_PAGE, one.index)?);
             let unchanged = *shard_unchanged.get(shard_idx).ok_or(bad_index)?
                 || old_shards
                     .get(shard_idx)
@@ -2899,7 +2942,7 @@ where
                     let new = *pages.get(from + slot).ok_or(bad_index)?;
                     if old != new {
                         deltas.push(PageDelta {
-                            index: u32::try_from(from + slot).map_err(|_| bad_index)?,
+                            index: PagesError::wire_u32(ROOT_PAGE, "page index", from + slot)?,
                             old,
                             new,
                         });
@@ -2911,7 +2954,7 @@ where
     } else {
         built.reverse();
         while let Some(one) = built.pop() {
-            let idx = usize::try_from(one.index).map_err(|_| bad_index)?;
+            let idx = PagesError::wire_index(ROOT_PAGE, one.index)?;
             *pages.get_mut(idx).ok_or(bad_index)? = one.key;
             bytes = bytes.checked_add(one.byte_len).ok_or(bad_size)?;
             live_pages = live_pages.saturating_add(1);
@@ -2925,7 +2968,7 @@ where
             }
         }
     }
-    let task_puts = u32::try_from(puts.len()).map_err(|_| bad_index)?;
+    let task_puts = PagesError::wire_u32(ROOT_PAGE, "task puts", puts.len())?;
     // Append any dirty `BEX2` task chunks after task pages and before directory records / root.
     chunk_puts.reverse();
     while let Some(put) = chunk_puts.pop() {
@@ -2964,10 +3007,9 @@ impl<'b> Rd<'b> {
     }
 
     fn array<const N: usize>(&mut self) -> Result<[u8; N], PagesError> {
-        self.take(N)?.try_into().map_err(|_| PagesError::Short {
-            page: self.page,
-            at: bep7::sat_u32(self.bytes.len()),
-        })
+        let mut field = [0; N];
+        field.copy_from_slice(self.take(N)?);
+        Ok(field)
     }
 
     fn u8(&mut self) -> Result<u8, PagesError> {
@@ -3017,7 +3059,7 @@ impl<'b> Rd<'b> {
     /// A count of entries of `width` bytes each that the page still holds.
     fn count(&mut self, width: usize) -> Result<usize, PagesError> {
         let count = self.u32()?;
-        let n = usize::try_from(count).map_err(|_| PagesError::Count { page: self.page, count })?;
+        let n = PagesError::wire_index(self.page, count)?;
         match n.checked_mul(width).and_then(|need| self.at.checked_add(need)) {
             Some(end) if end <= self.bytes.len() => Ok(n),
             Some(_) | None => Err(PagesError::Short { page: self.page, at: bep7::sat_u32(self.bytes.len()) }),
@@ -3199,7 +3241,10 @@ fn require_task_table(
         });
     }
     for (chunk, &want) in tasks.chunks().iter().zip(root.task_chunks.iter()) {
-        let got = chunk.current_key().unwrap_or_else(|| chunk.encode(alloc).0);
+        let got = match chunk.current_key() {
+            Some(key) => key,
+            None => chunk.encode(alloc)?.0,
+        };
         if got != want {
             return Err(PagesError::Digest { page: ROOT_PAGE, want, got });
         }
@@ -3392,7 +3437,7 @@ mod codex_regression_tests {
     #[test]
     fn exhaustive_restore_reconciles_directory_totals_and_obligations() {
         let alloc = blaze_own::testing::heap().shared();
-        let encoded = encode(&Kept::new_in(alloc), None, alloc);
+        let encoded = encode(&Kept::new_in(alloc), None, alloc).expect("encode whole answer");
         let (_, bytes) = encoded.puts.last().expect("root");
         let mut root = decode_root_hashed(encoded.root, bytes, alloc).expect("empty root");
         root.bytes = 1;
@@ -3452,7 +3497,7 @@ mod codex_regression_tests {
             |jobs| run_whole_serial(jobs, alloc),
         )
         .expect("whole answer");
-        assert_eq!(parallel.encoded.root, encode(&kept, None, alloc).root);
+        assert_eq!(parallel.encoded.root, encode(&kept, None, alloc).expect("encode whole answer").root);
     }
 
     struct TestStored<'p, 'm> {
@@ -3680,7 +3725,7 @@ mod codex_regression_tests {
             }
             h
         };
-        let serial = encode(&kept, None, alloc);
+        let serial = encode(&kept, None, alloc).expect("encode whole answer");
         let par_rev_out = encode_par(
             &kept,
             None,
@@ -3729,7 +3774,7 @@ mod codex_regression_tests {
             Ok(back) => back,
             Err(why) => panic!("decode after encode_par failed: {why}"),
         };
-        let reencoded = encode(&decoded, None, alloc);
+        let reencoded = encode(&decoded, None, alloc).expect("encode whole answer");
         assert_eq!(reencoded.root, par_rev.root, "round-trip after encode_par must preserve root");
     }
 
@@ -4916,12 +4961,14 @@ mod codex_regression_tests {
 
         // 3. Batch `wake_with_mask_from_readers` over 32 readers opens the `READERS` page ONCE.
         let readers_before = counting.readers_asks.load(Ordering::Relaxed);
-        let mut woken = Vec::new_in(alloc);
-        overlay.wake_with_mask_from_readers(
-            crate::CellDelta::masked(hub_cid, 1u128 << 1),
-            bloom_reader_names.as_slice(),
-            &mut woken,
-        );
+        let mut woken = guard_column(CapVec::new(), alloc.local());
+        with alloc = alloc.local() {
+            overlay.wake_with_mask_from_readers(
+                crate::CellDelta::masked(hub_cid, 1u128 << 1),
+                bloom_reader_names.as_slice(),
+                &mut woken,
+            ).expect("wake matching readers");
+        }
         assert_eq!(
             woken.as_slice(),
             expected_even_readers.as_slice(),

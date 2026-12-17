@@ -88,11 +88,13 @@ use blaze_drive::key::{ABSENT, Key, Kind, Name};
 use blaze_hash::hash_map::Entry;
 use blaze_hash::{DigestState, Map, MapOpts, Set, SetOpts};
 use blaze_id::ContentId;
-use blaze_own::{Alloc, BTreeMap, BTreeSet, SharedAlloc, Vec};
+use blaze_own::brand::replace_linear;
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{Alloc, BTreeMap, BTreeSet, DropWith, LinearGuard, SharedAlloc, Vec};
 
 use crate::cell_table::CellTable;
 use crate::engine::{Answer, Cause, CellId, EngineError, Gen, Phase, Plant, Planned, Row, SMap, SSet, SVec, Stage};
-use crate::last::{BatchReads, Found, LastAnswer, LastError, LastRow, Touched, guard_column, guarded_column};
+use crate::last::{BatchReads, Found, LastAnswer, LastError, LastRow, Touched, guard_column, try_guarded_column};
 use crate::pages::bep7::{sat_u32, sat_u64};
 use crate::readers::{NameKey, ReaderEdits, canonicalize, merge_readers, name_order};
 
@@ -283,22 +285,38 @@ impl RowFacts {
 /// A row taken out of the tables (retired, or replaced by a result): its facts and its lists,
 /// for the reverse index and the cells it defined.
 pub struct Taken<'a> {
+    alloc: SharedAlloc<'a>,
     pub facts: RowFacts,
     /// Its reads, in read order.
-    pub reads: SVec<'a, CellId>,
+    pub(crate) reads: CapVec<CellId>,
     /// Its defined cells and their digests, by cell.
-    pub defines: SVec<'a, (Cell, CellDigest)>,
+    pub(crate) defines: CapVec<(Cell, CellDigest)>,
     /// Whether this row came from the last answer rather than written earlier in this request.
     pub(crate) from_last: bool,
+}
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        let cap = self.alloc.local();
+        replace_linear(&mut self.reads, CapVec::new()).drop_with(cap);
+        replace_linear(&mut self.defines, CapVec::new()).drop_with(cap);
+    }
 }
 
 /// A file's old planned members taken out of the tables, optionally paired with each standing
 /// member's certified key from the last answer's single `Ask::File` lookup.
 pub(crate) struct TakenFile<'a> {
     /// Old planned member names, sorted ascending.
-    pub(crate) names: SVec<'a, Name>,
+    pub(crate) names: CapVec<Name>,
+    alloc: SharedAlloc<'a>,
     /// Only made members with a key can certify a plan. Membership order lives in names.
     pub(crate) standing: Option<StandingKeys<'a>>,
+}
+
+impl Drop for TakenFile<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.names, CapVec::new()).drop_with(self.alloc.local());
+    }
 }
 
 pub(crate) type StandingKeys<'a> = Map<NameKey, Key, DigestState, SharedAlloc<'a>>;
@@ -608,10 +626,11 @@ impl<'a> Answer<'a> {
                 return Err(EngineError::AuditCount { base, field, count, limit });
             }
         }
+        let Ok(heads) = usize::try_from(record.heads) else {
+            return Err(EngineError::AuditCount { base, field: "heads", count: record.heads, limit: sat_u64(usize::MAX) });
+        };
         let mut audit = ReadAudit {
-            heads: usize::try_from(record.heads).map_err(|_| EngineError::AuditCount {
-                base, field: "heads", count: record.heads, limit: sat_u64(usize::MAX),
-            })?, signatures: record.signatures,
+            heads, signatures: record.signatures,
             missing: BTreeSet::new_in(alloc), examples: [None; 8], examples_changed: false,
         };
         let mut last = None;
@@ -776,14 +795,15 @@ impl<'a> Work<'a> {
     /// by this request's writes, table by table; the owed sets are replaced whole.
     /// Invalid work leaves the tables untouched and records a [`LastAnswer::refusal`].
     /// Page-backed answers require [`Fold::fold`] to retain their delta.
-    pub fn apply_to(self, answer: &mut Answer<'a>) {
+    pub fn apply_to(self, answer: &mut Answer<'a>) -> Result<(), LastError> {
         if let Err(error) = self.validate_base(answer) {
             answer.read_audit = Some(Err(error));
-            return;
+            return Err(error);
         }
         if answer.stored.is_some() {
-            answer.read_audit = Some(Err(LastError::Pages(crate::pages::PagesError::Base { serial: answer.serial })));
-            return;
+            let error = LastError::Pages(crate::pages::PagesError::Base { serial: answer.serial });
+            answer.read_audit = Some(Err(error));
+            return Err(error);
         }
         let alloc = self.alloc;
         let cold = answer.rows.is_empty()
@@ -796,22 +816,31 @@ impl<'a> Work<'a> {
         if answer.rows.is_empty() && answer.readers.is_empty() {
             answer.certify_reads(alloc);
         }
+        if let Some(Err(error)) = answer.read_audit.as_ref() {
+            return Err(*error);
+        }
         let mut read_audit = answer.read_audit.take();
         if let Some(Ok(audit)) = read_audit.as_mut() {
             let advanced = if cold { audit.advance_cold(&self) } else { audit.advance(answer, &self) };
             if let Err(error) = advanced {
                 answer.read_audit = Some(Err(error));
-                return;
+                return Err(error);
             }
         }
-        answer.serial = self.serial;
         if cold {
+            answer.cells = match self.cells.into_present() {
+                Ok(cells) => cells,
+                Err(why) => {
+                    let error = LastError::Allocation(why);
+                    answer.read_audit = Some(Err(error));
+                    return Err(error);
+                }
+            };
             for (name, row) in self.rows.into_iter() {
                 if let Some(row) = row {
                     answer.rows.insert(name, row);
                 }
             }
-            answer.cells = self.cells.into_present();
             answer.readers.apply_edits(&self.readers);
             for (edge, bloom) in self.reader_blooms.into_iter() {
                 if let Some(bloom) = bloom {
@@ -887,12 +916,14 @@ impl<'a> Work<'a> {
                 }
             }
         }
+        answer.serial = self.serial;
         answer.owed_tasks = self.owed_tasks;
         answer.owed_cells = self.owed_cells;
         if let Some(Ok(audit)) = read_audit.as_mut() {
             audit.refresh_examples(answer);
         }
         answer.read_audit = read_audit;
+        Ok(())
     }
 }
 
@@ -917,7 +948,7 @@ impl<'a> Fold<'a> for Answer<'a> {
             }
             return Ok(self);
         }
-        work.apply_to(&mut self);
+        work.apply_to(&mut self)?;
         if let Some(error) = self.refusal() {
             return Err(error.into());
         }
@@ -1085,54 +1116,43 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
     }
 
     /// The cells `name`'s row defines, by cell; none for no row.
-    pub fn defines(&self, name: Name) -> Result<SVec<'a, Cell>, EngineError> {
-        let mut out = Vec::new_in(self.work.alloc);
+    pub fn defines(&self, name: Name) -> Result<CapVec<Cell>, EngineError> using alloc: Alloc<'_> {
+        let mut out = guard_column(CapVec::new(), alloc);
         if let Some(slot) = self.work.rows.get(&name) {
             if let Some(row) = slot {
-                for (cell, _) in row.defines.iter() {
-                    out.push(*cell);
+                out.try_extend_from_iter(row.defines.iter().map(|(cell, _)| *cell))?;
+            }
+        } else if let Some(task) = self.last.task(&name) {
+            if self.last_facts(task)?.is_some() {
+                if let Some(defines) = self.last.defines(task) {
+                    for (cell, _) in defines {
+                        out.try_push(self.id_of(cell, name)?.cell).map_err(|refused| refused.why)?;
+                    }
                 }
             }
-            return Ok(out);
         }
-        let Some(task) = self.last.task(&name) else { return Ok(out) };
-        if self.last_facts(task)?.is_none() {
-            return Ok(out);
-        }
-        if let Some(defines) = self.last.defines(task) {
-            for (cell, _) in defines {
-                out.push(self.id_of(cell, name)?.cell);
-            }
-        }
-        Ok(out)
+        Ok(LinearGuard::dismiss(out))
     }
 
     /// The rows `name`'s row read a cell of, each once, sorted by name, into `out` (cleared
     /// first); none for no row. The ready driver's same-stage finality walks these (ready.rs R1).
-    pub fn producers_into(&self, name: Name, out: &mut SVec<'a, Name>) -> Result<(), EngineError> {
+    pub fn producers_into(&self, name: Name, out: &mut CapVec<Name>) -> Result<(), EngineError> using alloc: Alloc<'_> {
         out.clear();
-        self.visit_producers(name, |producer| out.push(producer))?;
-        out.sort_unstable();
-        out.dedup();
-        Ok(())
-    }
-
-    pub(crate) fn visit_producers(&self, name: Name, mut visit: impl FnMut(Name)) -> Result<(), EngineError> {
         if let Some(slot) = self.work.rows.get(&name) {
             if let Some(row) = slot {
-                for (id, _) in row.reads.iter() {
-                    visit(id.of);
-                }
+                out.try_extend_from_iter(row.reads.iter().map(|(id, _)| id.of))?;
             }
         } else if let Some(task) = self.last.task(&name) {
             if self.last_facts(task)?.is_some() {
                 if let Some(cells) = self.last.reads(task) {
                     for cell in cells {
-                        visit(self.id_of(cell, name)?.of);
+                        out.try_push(self.id_of(cell, name)?.of).map_err(|refused| refused.why)?;
                     }
                 }
             }
         }
+        out.sort_unstable();
+        out.dedup();
         Ok(())
     }
 
@@ -1161,25 +1181,27 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
 
     fn detach_row(&mut self, name: Name) -> Result<Option<(Taken<'a>, bool)>, EngineError> {
         let alloc = self.work.alloc;
+        let cap = alloc.local();
         if let Some(slot) = self.work.rows.get_mut(&name) {
-            self.replaced_again.insert(name);
+            let _ = self.replaced_again.try_insert(name).map_err(|refused| refused.why)?;
+            let Some(row) = slot.as_ref() else { return Ok(None) };
+            let mut taken = Taken {
+                alloc, facts: RowFacts::of(row), reads: CapVec::new(), defines: CapVec::new(), from_last: false,
+            };
+            with alloc = cap {
+                taken.reads.try_extend_from_iter(row.reads.iter().map(|(id, _)| *id))?;
+                taken.defines.try_extend_from_iter(row.defines.iter().map(|(cell, digest)| (*cell, CellDigest::of(digest))))?;
+            }
             let Some(row) = slot.take() else { return Ok(None) };
-            let mut reads = Vec::with_capacity_in(row.reads.len(), alloc);
             for (id, seen) in row.reads.iter() {
-                reads.push(*id);
                 // Its stale reads of counted cells leave the counts (the module's "Stale counts").
                 if self.stale.contains_key(id) && *seen != self.digest(id) {
                     self.unstale(*id)?;
                 }
             }
-            let mut defines = Vec::with_capacity_in(row.defines.len(), alloc);
-            for (cell, digest) in row.defines.iter() {
-                defines.push((*cell, CellDigest::of(digest)));
-            }
-            return Ok(Some((Taken { facts: RowFacts::of(&row), reads, defines, from_last: false }, true)));
+            return Ok(Some((taken, true)));
         }
         let Some(task) = self.last.task(&name) else { return Ok(None) };
-        let cap = Alloc::from(alloc);
         let fast = if self.stale.is_empty() && self.plant == Plant::None {
             with alloc = cap { self.last.take_row_fast(task)? }
         } else {
@@ -1189,28 +1211,23 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
             let Some((facts, fast_reads, fast_defines, last_has_grown)) = fast else {
                 return Ok(None);
             };
-            let fast_reads = guard_column(fast_reads, cap);
-            let fast_defines = guard_column(fast_defines, cap);
-            let mut reads = Vec::with_capacity_in(fast_reads.len(), alloc);
-            reads.extend_from_slice(fast_reads.as_slice());
-            let mut defines = Vec::with_capacity_in(fast_defines.len(), alloc);
-            defines.extend_from_slice(fast_defines.as_slice());
-            defines.sort_unstable_by_key(|(cell, _)| *cell);
+            let mut taken = Taken { alloc, facts, reads: fast_reads, defines: fast_defines, from_last: true };
+            taken.defines.sort_unstable_by_key(|(cell, _)| *cell);
             let has_grown = last_has_grown || self.work.by_file.contains_key(&name);
-            self.work.rows.insert(name, None);
-            return Ok(Some((Taken { facts, reads, defines, from_last: true }, has_grown)));
+            let _ = self.work.rows.try_insert(name, None).map_err(|refused| refused.why)?;
+            return Ok(Some((taken, has_grown)));
         }
         let Some(facts) = self.last_facts(task)? else { return Ok(None) };
-        let mut reads = Vec::new_in(alloc);
-        let mut stale_seen = guarded_column(0, cap);
+        let mut taken = Taken { alloc, facts, reads: CapVec::new(), defines: CapVec::new(), from_last: true };
+        let mut stale_seen = guard_column(CapVec::new(), cap);
         let has_seen = if self.plant != Plant::LinearSaw && !self.stale.is_empty() {
             if let Some(seen_iter) = self.last.seen(task) {
                 for (cell, seen) in seen_iter {
                     let id = self.id_of(cell, name)?;
                     if self.stale.contains_key(&id) {
-                        with alloc = cap { stale_seen.push((id, seen)) };
+                        with alloc = cap { stale_seen.try_push((id, seen)) }.map_err(|refused| refused.why)?;
                     }
-                    reads.push(id);
+                    with alloc = cap { taken.reads.try_push(id) }.map_err(|refused| refused.why)?;
                 }
                 true
             } else {
@@ -1222,25 +1239,24 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         if !has_seen {
             if let Some(cells) = self.last.reads(task) {
                 for cell in cells {
-                    reads.push(self.id_of(cell, name)?);
+                    with alloc = cap { taken.reads.try_push(self.id_of(cell, name)?) }.map_err(|refused| refused.why)?;
                 }
             }
         }
-        let mut defines = Vec::new_in(alloc);
         if let Some(cells) = self.last.defines(task) {
             for (cell, digest) in cells {
-                defines.push((self.id_of(cell, name)?.cell, digest));
+                with alloc = cap { taken.defines.try_push((self.id_of(cell, name)?.cell, digest)) }.map_err(|refused| refused.why)?;
             }
         }
         // By selector, as the engine's merge compares them (engine.rs `apply`): the last
         // answer lists a task's definitions by dense cell id, and a selector interned later can
         // sort before an older one while holding the larger id (lane A1).
-        defines.sort_unstable_by_key(|(cell, _)| *cell);
+        taken.defines.sort_unstable_by_key(|(cell, _)| *cell);
         // Its stale reads of counted cells leave the counts, asked while the row is still the
         // last answer's (the module's "Stale counts").
         if !self.stale.is_empty() {
             if self.plant == Plant::LinearSaw {
-                for id in reads.iter() {
+                for id in taken.reads.iter() {
                     if !self.stale.contains_key(id) {
                         continue;
                     }
@@ -1260,7 +1276,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
                 }
             } else {
                 let row_serial = Serial(facts.serial.0);
-                for id in reads.iter() {
+                for id in taken.reads.iter() {
                     if !self.stale.contains_key(id) {
                         continue;
                     }
@@ -1278,8 +1294,8 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
                 }
             }
         }
-        self.work.rows.insert(name, None);
-        Ok(Some((Taken { facts, reads, defines, from_last: true }, true)))
+        let _ = self.work.rows.try_insert(name, None).map_err(|refused| refused.why)?;
+        Ok(Some((taken, true)))
     }
 
     /// Puts `name`'s row as this request made it; its stale reads of counted cells join the
@@ -1363,8 +1379,8 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         let mut compared = 0u32;
         if reverse {
             let cap = self.work.alloc.local();
-            let mut all = guarded_column(0, cap);
-            with alloc = cap { all.extend_from_iter(reads) };
+            let mut all = guard_column(CapVec::new(), cap);
+            with alloc = cap { all.try_extend_from_iter(reads)? };
             for (cell, saw) in all.iter().rev() {
                 compared = compared.saturating_add(1);
                 if let Some(cause) = self.moved_read(name, serial, *cell, *saw)? {
@@ -1614,15 +1630,12 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
     /// The last answer's readers of `id`, pushed on `out` in the last answer's order: the first
     /// half of shadowing rule 3, which the engine completes with this request's writes
     /// (engine.rs `Engine::readers_into`).
-    pub fn last_readers_into(&self, id: CellId, out: &mut SVec<'a, Name>) -> Result<(), EngineError> {
-        self.visit_last_readers(id, |name| out.push(name))
-    }
-
-    pub(crate) fn visit_last_readers(&self, id: CellId, mut visit: impl FnMut(Name)) -> Result<(), EngineError> {
+    pub fn last_readers_into(&self, id: CellId, out: &mut CapVec<Name>) -> Result<(), EngineError> using alloc: Alloc<'_> {
         if let Some(cell) = self.last.cell(&id) {
-            let cap = self.work.alloc.local();
-            for task in guard_column(with alloc = cap { self.last.readers(cell)? }, cap).iter() {
-                visit(self.name_of(*task, id.of)?);
+            let readers = guard_column(self.last.readers(cell)?, alloc);
+            out.try_reserve(readers.len())?;
+            for task in readers.iter() {
+                out.push(self.name_of(*task, id.of)?);
             }
         }
         Ok(())
@@ -1655,33 +1668,26 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
     /// Filters a slice of candidate readers of `delta.id` using `ModBloom`, pushing every reader
     /// for which `delta.mask.is_none() || (reader_bloom & mask) != 0` (or which has no Bloom
     /// filter attached) onto `out`.
-    pub fn wake_with_mask_from_readers(&self, delta: CellDelta, candidates: &[Name], out: &mut SVec<'a, Name>) {
-        self.visit_woken_readers(delta, candidates, |reader| out.push(reader));
-    }
-
-    pub(crate) fn visit_woken_readers(&self, delta: CellDelta, candidates: &[Name], mut visit: impl FnMut(Name)) {
+    pub fn wake_with_mask_from_readers(&self, delta: CellDelta, candidates: &[Name], out: &mut CapVec<Name>) -> Result<(), EngineError> using alloc: Alloc<'_> {
         let effective = delta.with_plant(self.plant);
         if effective.mask.is_none() {
-            for &reader in candidates {
-                visit(reader);
-            }
-            return;
+            out.try_extend_from_slice(candidates)?;
+            return Ok(());
         }
         if candidates.len() <= 8 {
             for &reader in candidates.iter() {
                 let bloom = self.reader_bloom(&effective.id, reader);
                 if effective.wakes_bloom(bloom) {
-                    visit(reader);
+                    out.try_push(reader).map_err(|refused| refused.why)?;
                 }
             }
-            return;
+            return Ok(());
         }
-        let cap = self.work.alloc.local();
-        let mut blooms = guarded_column(candidates.len(), cap);
-        with alloc = cap { blooms.resize(candidates.len(), None) };
+        let mut blooms = guard_column(CapVec::new(), alloc);
+        blooms.try_resize(candidates.len(), None)?;
         if let Some(cell) = self.last.cell(&effective.id) {
-            let mut query_tasks = guarded_column(candidates.len(), cap);
-            let mut query_indices = guarded_column(candidates.len(), cap);
+            let mut query_tasks = try_guarded_column(candidates.len(), alloc)?;
+            let mut query_indices = try_guarded_column(candidates.len(), alloc)?;
             for (index, (&reader, slot)) in candidates.iter().zip(blooms.iter_mut()).enumerate() {
                 if let Some(&overridden) = self.work.reader_blooms.get(&(effective.id, reader)) {
                     *slot = overridden;
@@ -1691,8 +1697,8 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
                     continue;
                 }
                 if let Some(task) = self.last.task(&reader) {
-                    with alloc = cap { query_tasks.push(task) };
-                    with alloc = cap { query_indices.push(index) };
+                    query_tasks.push(task);
+                    query_indices.push(index);
                 }
             }
             if !query_tasks.is_empty() {
@@ -1711,30 +1717,27 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         }
         for (&reader, &bloom) in candidates.iter().zip(blooms.iter()) {
             if effective.wakes_bloom(bloom) {
-                visit(reader);
+                out.try_push(reader).map_err(|refused| refused.why)?;
             }
         }
+        Ok(())
     }
 
     /// Bloom-filtered forward wake over the last answer's readers of `delta.id` (combined with
     /// any finalized `work.readers` delta under shadowing rule 3): appends to `out` every live
     /// reader for which `delta.mask.is_none() || (reader_bloom & mask) != 0` (0% false negatives,
     /// ~96.5% filtering on unrelated module binding changes).
-    pub fn wake_with_mask(&self, delta: CellDelta, out: &mut SVec<'a, Name>) -> Result<(), EngineError> {
+    pub fn wake_with_mask(&self, delta: CellDelta, out: &mut CapVec<Name>) -> Result<(), EngineError> using alloc: Alloc<'_> {
         let effective = delta.with_plant(self.plant);
-        let cap = self.work.alloc.local();
-        let mut readers = guarded_column(0, cap);
-        self.visit_last_readers(effective.id, |name| with alloc = cap { readers.push(name) })?;
-        canonicalize(&mut readers, cap, |&name| name_order(name))?;
+        let mut readers = guard_column(CapVec::new(), alloc);
+        self.last_readers_into(effective.id, &mut readers)?;
+        canonicalize(&mut readers, alloc, |&name| name_order(name))?;
         readers.dedup();
         if let Some(edits) = self.work.readers.edits_of(effective.id) {
             let stale = self.plant == Plant::ReadersStale;
-            merge_readers(&mut *readers, edits.iter().filter(|&(_, added)| !stale || added), |v, len, name| {
-                with alloc = cap { v.resize(len, name) };
-            });
+            merge_readers(&mut readers, edits.iter().filter(|&(_, added)| !stale || added))?;
         }
-        self.wake_with_mask_from_readers(delta, &readers, out);
-        Ok(())
+        self.wake_with_mask_from_readers(delta, &readers, out)
     }
 
     /// The request's writes to the reverse index, at its end (the engine's finish).
@@ -1820,11 +1823,11 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
     /// when the last answer's single `Ask::File` lookup provides them.
     pub(crate) fn take_file_members(&mut self, file: Name) -> Result<TakenFile<'a>, EngineError> {
         let alloc = self.work.alloc;
-        if let Some(slot) = self.work.by_file.get_mut(&file) {
-            let names = slot.take().unwrap_or_else(|| Vec::new_in(alloc));
-            return Ok(TakenFile { names, standing: None });
+        let cap = alloc.local();
+        if self.work.by_file.contains_key(&file) {
+            let names = with alloc = cap { self.take_file(file) }?;
+            return Ok(TakenFile { alloc, names, standing: None });
         }
-        let cap = Alloc::from(alloc);
         let members = match self.last.task(&file) {
             Some(task) => with alloc = cap { self.last.file_member_keys(task)? },
             None => None,
@@ -1832,45 +1835,72 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         if let Some(members) = members {
             let members = guard_column(members, cap);
             let mut standing = Map::new(MapOpts { hasher: DigestState, alloc, capacity: None });
-            let mut names = Vec::with_capacity_in(members.len(), alloc);
+            let mut names = try_guarded_column(members.len(), cap)?;
             for &(one, key) in members.iter() {
                 let name = self.name_of(one, file)?;
-                names.push(name);
+                with alloc = cap { names.push(name) };
                 if let Some(key) = key {
-                    standing.insert(NameKey(name), key);
+                    standing.try_reserve(1)?;
+                    let _ = standing.insert(NameKey(name), key);
                 }
             }
             canonicalize(&mut names, Alloc::from(alloc), |&name| name_order(name))?;
-            self.work.by_file.insert(file, None);
-            return Ok(TakenFile { names, standing: Some(standing) });
+            let _ = self.work.by_file.try_insert(file, None).map_err(|refused| refused.why)?;
+            return Ok(TakenFile { alloc, names: LinearGuard::dismiss(names), standing: Some(standing) });
         }
-        let names = self.take_file(file)?;
-        Ok(TakenFile { names, standing: None })
+        let names = with alloc = cap { self.take_file(file) }?;
+        Ok(TakenFile { alloc, names, standing: None })
     }
 
     /// Takes `file`'s planned tasks out, sorted by name: this request's, or the last answer's.
-    pub fn take_file(&mut self, file: Name) -> Result<SVec<'a, Name>, EngineError> {
-        let alloc = self.work.alloc;
+    pub fn take_file(&mut self, file: Name) -> Result<CapVec<Name>, EngineError> using alloc: Alloc<'_> {
         if let Some(slot) = self.work.by_file.get_mut(&file) {
-            return Ok(slot.take().unwrap_or_else(|| Vec::new_in(alloc)));
+            let Some(names) = slot.as_ref() else { return Ok(CapVec::new()) };
+            let out = CapVec::try_from_slice(names)?;
+            *slot = None;
+            return Ok(out);
         }
-        let mut out: SVec<'a, Name> = Vec::new_in(alloc);
+        let mut out = guard_column(CapVec::new(), alloc);
         if let Some(task) = self.last.task(&file) {
-            let cap = Alloc::from(alloc);
-            for one in guard_column(with alloc = cap { self.last.file_tasks(task)? }, cap).iter() {
+            let tasks = guard_column(self.last.file_tasks(task)?, alloc);
+            out.try_reserve_exact(tasks.len())?;
+            for one in tasks.iter() {
                 out.push(self.name_of(*one, file)?);
             }
         }
-        canonicalize(&mut out, Alloc::from(alloc), |&name| name_order(name))?;
+        canonicalize(&mut out, alloc, |&name| name_order(name))?;
         if !out.is_empty() {
-            self.work.by_file.insert(file, None);
+            let _ = self.work.by_file.try_insert(file, None).map_err(|refused| refused.why)?;
         }
-        Ok(out)
+        Ok(LinearGuard::dismiss(out))
+    }
+
+    /// Materialize the inherited plan once before appending bodies at fold.
+    pub(crate) fn ensure_body_plan(&mut self, file: Name) -> Result<(), EngineError> {
+        if let Some(slot) = self.work.by_file.get(&file) {
+            return match slot {
+                Some(names) if !names.is_empty() => Ok(()),
+                Some(_) | None => Err(EngineError::FiledUnplanned { file }),
+            };
+        }
+        let alloc = self.work.alloc;
+        let task = self.last.task(&file).ok_or(EngineError::FiledUnplanned { file })?;
+        let tasks = guard_column(with alloc = alloc.local() { self.last.file_tasks(task) }?, alloc.local());
+        if tasks.is_empty() {
+            return Err(EngineError::FiledUnplanned { file });
+        }
+        let mut members = Vec::try_with_capacity_in(tasks.len(), alloc)?;
+        for one in tasks.iter() {
+            members.push(self.name_of(*one, file)?);
+        }
+        canonicalize(&mut members, alloc.local(), |&name| name_order(name))?;
+        self.put_file(file, members)
     }
 
     /// `file`'s planned tasks from now on, sorted.
-    pub fn put_file(&mut self, file: Name, names: SVec<'a, Name>) {
-        self.work.by_file.insert(file, Some(names));
+    pub fn put_file(&mut self, file: Name, names: SVec<'a, Name>) -> Result<(), EngineError> {
+        let _ = self.work.by_file.try_insert(file, Some(names)).map_err(|refused| refused.why)?;
+        Ok(())
     }
 
     // Findings.
@@ -1896,21 +1926,17 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
     }
 
     /// Every owed task, by name.
-    pub fn owed_tasks(&self) -> SVec<'a, Planned> {
-        let mut out = Vec::with_capacity_in(self.work.owed_tasks.len(), self.work.alloc);
-        for planned in self.work.owed_tasks.values() {
-            out.push(*planned);
-        }
-        out
+    pub fn owed_tasks(&self) -> Result<CapVec<Planned>, EngineError> using alloc: Alloc<'_> {
+        let mut out = guard_column(CapVec::new(), alloc);
+        out.try_extend_from_iter(self.work.owed_tasks.values().copied())?;
+        Ok(LinearGuard::dismiss(out))
     }
 
     /// Every owed cell, by id.
-    pub fn owed_cells(&self) -> SVec<'a, CellId> {
-        let mut out = Vec::with_capacity_in(self.work.owed_cells.len(), self.work.alloc);
-        for id in self.work.owed_cells.keys() {
-            out.push(*id);
-        }
-        out
+    pub fn owed_cells(&self) -> Result<CapVec<CellId>, EngineError> using alloc: Alloc<'_> {
+        let mut out = guard_column(CapVec::new(), alloc);
+        out.try_extend_from_iter(self.work.owed_cells.keys().copied())?;
+        Ok(LinearGuard::dismiss(out))
     }
 
     /// `id` moved at `at` while a reader of it may not have seen it.
@@ -2165,7 +2191,7 @@ mod cold_apply_tests {
             let mut ans_ref = Answer::new_in(alloc);
             let mut ans_cold = Answer::new_in(alloc);
             apply_reference(work_ref, &mut ans_ref);
-            work_cold.apply_to(&mut ans_cold);
+            work_cold.apply_to(&mut ans_cold).map_err(|e| broke_oracle(format_args!("cold fold: {e}")))?;
 
             let audit_ref = ans_ref.read_audit().map_err(|e| broke_harness(format_args!("ref audit failed: {e}")))?;
             let audit_cold = ans_cold.read_audit().map_err(|e| broke_oracle(format_args!("cold audit failed: {e}")))?;
@@ -2245,7 +2271,7 @@ mod cold_apply_tests {
                 let (mut answer, work) = overlay.into_parts();
                 answer.serial = Gen(target);
                 if direct {
-                    work.apply_to(&mut answer);
+                    assert!(work.apply_to(&mut answer).is_err());
                     assert!(answer.refusal().is_some());
                     assert_eq!(answer.serial, Gen(target));
                     assert!(answer.cells.is_empty());
@@ -2281,7 +2307,7 @@ mod cold_apply_tests {
             answer
         };
         let answer = fresh();
-        let view = crate::DeltaAnswerView::open(&answer, &[], Alloc::from(alloc));
+        let view = crate::DeltaAnswerView::open(&answer, &[], Alloc::from(alloc)).expect("delta view allocation");
         assert_eq!(view.refusal(), None);
         assert_eq!(view.stands(reader), None);
         blaze_own::DropWith::drop_with(view, Alloc::from(alloc));
@@ -2338,7 +2364,7 @@ mod cold_apply_tests {
         assert!(matches!(answer.read_audit(), Err(EngineError::MissingReadAudit { serial: Gen(0) })));
 
         let work = build_cold_work(7, true, alloc)?;
-        work.apply_to(&mut answer);
+        work.apply_to(&mut answer)?;
         assert!(matches!(answer.read_audit(), Err(EngineError::MissingReadAudit { serial: Gen(1) })));
         Ok(())
     }

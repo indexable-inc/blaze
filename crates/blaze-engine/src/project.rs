@@ -20,7 +20,7 @@ use blaze_id::ContentId;
 use blaze_own::{BTreeMap, SharedAlloc, Vec};
 
 use crate::engine::{Answer, Cause, CellId, Gen, Planned, Readers, SMap, SVec};
-use crate::last::guarded_column;
+use crate::last::try_guarded_column;
 use crate::last_mem::{Ask, StoredPages, compact_digest, compact_tasks};
 use crate::pages::PagesError;
 use crate::readers::NameKey;
@@ -128,34 +128,48 @@ pub fn project_kept_base<'a>(
         return Ok(ProjectedBase { answer, records, causes, stats });
     }
 
-    let mut kept_sorted = guarded_column(kept_files.len(), alloc.local());
+    let allocation = |why| PagesError::allocation(crate::pages::ROOT_PAGE, "base projection", why);
+    let mut kept_sorted = try_guarded_column(kept_files.len(), alloc.local()).map_err(allocation)?;
     with alloc = alloc.local() { kept_sorted.extend_from_slice(kept_files) };
     kept_sorted.sort_unstable();
     kept_sorted.dedup();
-    stats.kept_files = u32::try_from(kept_sorted.len())
-        .map_err(|_| PagesError::Total { page: crate::pages::ROOT_PAGE, field: "projected files" })?;
+    stats.kept_files = PagesError::wire_u32(crate::pages::ROOT_PAGE, "projected files", kept_sorted.len())?;
 
-    let mut visited: Set<NameKey, DigestState, SharedAlloc<'a>> = Set::new(SetOpts {
+    let mut visited: Set<NameKey, DigestState, SharedAlloc<'a>> = Set::try_new(SetOpts {
         hasher: DigestState,
         alloc,
         capacity: Some(kept_sorted.len()),
-    });
-    let mut kept_rows: Set<NameKey, DigestState, SharedAlloc<'a>> = Set::new(SetOpts {
+    }).map_err(allocation)?;
+    let mut kept_rows: Set<NameKey, DigestState, SharedAlloc<'a>> = Set::try_new(SetOpts {
         hasher: DigestState,
         alloc,
         capacity: Some(kept_sorted.len()),
-    });
-    let mut gen_reads_rows: Set<NameKey, DigestState, SharedAlloc<'a>> = Set::new(SetOpts {
+    }).map_err(allocation)?;
+    let mut gen_reads_rows: Set<NameKey, DigestState, SharedAlloc<'a>> = Set::try_new(SetOpts {
         hasher: DigestState,
         alloc,
         capacity: Some(kept_sorted.len()),
-    });
-    let mut checked_external: Set<NameKey, DigestState, SharedAlloc<'a>> = Set::new(SetOpts {
+    }).map_err(allocation)?;
+    let mut checked_external: Set<NameKey, DigestState, SharedAlloc<'a>> = Set::try_new(SetOpts {
         hasher: DigestState,
         alloc,
         capacity: None,
-    });
-    let mut worklist = guarded_column(kept_sorted.len(), alloc.local());
+    }).map_err(allocation)?;
+    let mut worklist = try_guarded_column(kept_sorted.len(), alloc.local()).map_err(allocation)?;
+
+    // Transfer each deduplicated column directly into Answer::by_file.
+    let file_members = |page: &crate::pages::VerifiedPage<'_>, file: Name, tasks: Option<&crate::TaskTable<'_>>|
+        -> Result<SVec<'a, Name>, PagesError> {
+        let mut members = Vec::new_in(alloc);
+        let mut add = |member| members.try_push(member).map_err(|r| allocation(r.why));
+        match tasks {
+            Some(table) => page.file_tasks_with_tasks(file, table).try_for_each(&mut add)?,
+            None => page.file_tasks(file).try_for_each(&mut add)?,
+        }
+        members.sort_unstable();
+        members.dedup();
+        Ok(members)
+    };
 
     // 1. Seed from `FILES` entries of every kept file.
     for &file in kept_sorted.iter() {
@@ -167,20 +181,14 @@ pub fn project_kept_base<'a>(
         } else {
             None
         };
-        let mut members: SVec<'a, Name> = Vec::new_in(alloc);
-        match tasks {
-            Some(t) => members.extend(page.file_tasks_with_tasks(file, t)),
-            None => members.extend(page.file_tasks(file)),
-        }
+        let members = file_members(page, file, tasks)?;
         if !members.is_empty() {
-            members.sort_unstable();
-            members.dedup();
             for &member in members.iter() {
-                if visited.insert(NameKey(member)) {
-                    with alloc = alloc.local() { worklist.push(member) };
+                if visited.try_replace(NameKey(member)).map_err(|r| allocation(r.why))?.is_none() {
+                    with alloc = alloc.local() { worklist.try_push(member) }.map_err(|r| allocation(r.why))?;
                 }
             }
-            answer.by_file.insert(file, members);
+            let _ = answer.by_file.try_insert(file, members).map_err(|r| allocation(r.why))?;
         }
     }
 
@@ -188,15 +196,15 @@ pub fn project_kept_base<'a>(
     // tasks marked owed before `Engine::new_in`, e.g. missing-head-unit wakeups).
     for (&name, &planned) in base.owed_tasks.iter() {
         if kept_sorted.binary_search(&planned.file).is_ok() || visited.contains(&NameKey(name)) {
-            answer.owed_tasks.insert(name, planned);
-            if visited.insert(NameKey(name)) {
-                with alloc = alloc.local() { worklist.push(name) };
+            let _ = answer.owed_tasks.try_insert(name, planned).map_err(|r| allocation(r.why))?;
+            if visited.try_replace(NameKey(name)).map_err(|r| allocation(r.why))?.is_none() {
+                with alloc = alloc.local() { worklist.try_push(name) }.map_err(|r| allocation(r.why))?;
             }
         }
     }
 
     // 2. Load kept rows, their grown tasks, and transitive surviving inline (`Made`) definers.
-    let mut scan_reads_queue = guarded_column(0, alloc.local());
+    let mut scan_reads_queue = try_guarded_column(0, alloc.local()).map_err(allocation)?;
     let mut total_reads = 0usize;
     loop {
         while let Some(name) = worklist.pop() {
@@ -218,21 +226,21 @@ pub fn project_kept_base<'a>(
                 return Err(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "projected row generation" });
             }
             if let Some(key) = page.try_record(name, tasks)? {
-                records.insert(name, key);
+                let _ = records.try_insert(name, key).map_err(|r| allocation(r.why))?;
             }
             let cause = match tasks {
                 Some(t) => page.cause_with_tasks(name, t)?,
                 None => page.cause(name)?,
             };
             if let Some(c) = cause {
-                causes.insert(name, c);
+                let _ = causes.try_insert(name, c).map_err(|r| allocation(r.why))?;
             }
             if row.findings > 0
                 || row.failed
                 || stored.finding(name).is_some()
                 || base.with_findings.contains(&name)
             {
-                answer.with_findings.insert(name);
+                let _ = answer.with_findings.try_insert(name).map_err(|r| allocation(r.why))?;
             }
             for &(cell, digest) in row.defines.iter() {
                 let cid = CellId { of: name, cell };
@@ -254,34 +262,28 @@ pub fn project_kept_base<'a>(
             // Grown tasks live in the `FILES` section on the same content page as `ROWS`
             // (`pages::page_for_ask` maps both `Ask::Row` and `Ask::File` to `content_page_of`).
             if row.file != name && page.has_file_with_tasks(name, tasks) {
-                let mut grown: SVec<'a, Name> = Vec::new_in(alloc);
-                match tasks {
-                    Some(t) => grown.extend(page.file_tasks_with_tasks(name, t)),
-                    None => grown.extend(page.file_tasks(name)),
-                }
+                let grown = file_members(page, name, tasks)?;
                 if !grown.is_empty() {
-                    grown.sort_unstable();
-                    grown.dedup();
                     for &child in grown.iter() {
-                        if visited.insert(NameKey(child)) {
+                        if visited.try_replace(NameKey(child)).map_err(|r| allocation(r.why))?.is_none() {
                             stats.grown_tasks = stats.grown_tasks.checked_add(1)
                                 .ok_or(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "grown_tasks" })?;
-                            with alloc = alloc.local() { worklist.push(child) };
+                            with alloc = alloc.local() { worklist.try_push(child) }.map_err(|r| allocation(r.why))?;
                         }
                     }
-                    answer.by_file.insert(name, grown);
+                    let _ = answer.by_file.try_insert(name, grown).map_err(|r| allocation(r.why))?;
                 }
             }
             if is_gen {
-                let _ = gen_reads_rows.insert(NameKey(name));
+                let _ = gen_reads_rows.try_replace(NameKey(name)).map_err(|r| allocation(r.why))?;
             }
-            let _ = kept_rows.insert(NameKey(name));
+            let _ = kept_rows.try_replace(NameKey(name)).map_err(|r| allocation(r.why))?;
             total_reads = total_reads.checked_add(row.reads.len())
                 .ok_or(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "projected reads" })?;
             stats.kept_tasks = stats.kept_tasks.checked_add(1)
                 .ok_or(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "kept_tasks" })?;
-            answer.rows.insert(name, row);
-            with alloc = alloc.local() { scan_reads_queue.push(name) };
+            let _ = answer.rows.try_insert(name, row).map_err(|r| allocation(r.why))?;
+            with alloc = alloc.local() { scan_reads_queue.try_push(name) }.map_err(|r| allocation(r.why))?;
         }
 
         // Inline (`Made`) closure: pull in any inline row outside `kept_files` read by a kept row.
@@ -297,7 +299,7 @@ pub fn project_kept_base<'a>(
                 }
                 prev_of = Some(cid.of);
                 let def_key = NameKey(cid.of);
-                if visited.contains(&def_key) || !checked_external.insert(def_key) {
+                if visited.contains(&def_key) || checked_external.try_replace(def_key).map_err(|r| allocation(r.why))?.is_some() {
                     continue;
                 }
                 let Some(page) = stored.page_for(cid.of, Ask::Row)? else {
@@ -309,10 +311,10 @@ pub fn project_kept_base<'a>(
                     None
                 };
                 let ext_row = page.try_row(cid.of, tasks)?;
-                if matches!(ext_row, Some(ext) if ext.facts.inline) && visited.insert(def_key) {
+                if matches!(ext_row, Some(ext) if ext.facts.inline) && visited.try_replace(def_key).map_err(|r| allocation(r.why))?.is_none() {
                     stats.inline_tasks = stats.inline_tasks.checked_add(1)
                         .ok_or(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "inline_tasks" })?;
-                    with alloc = alloc.local() { worklist.push(cid.of) };
+                    with alloc = alloc.local() { worklist.try_push(cid.of) }.map_err(|r| allocation(r.why))?;
                     found_inline = true;
                 }
             }
@@ -338,9 +340,7 @@ pub fn project_kept_base<'a>(
     // 3. Populate `seen` digests for generation-checked (`BEP9`) rows, collect cross-boundary
     //    `owed_cells` for reads whose definer was dropped, and build the CSR `Readers` index
     //    directly from kept rows' reads (ZERO `READERS` pages read!).
-    core::alloc::Layout::array::<(CellId, Name)>(total_reads)
-        .map_err(|_| PagesError::Total { page: crate::pages::ROOT_PAGE, field: "projected reader bytes" })?;
-    let mut reader_pairs = guarded_column(total_reads, alloc.local());
+    let mut reader_pairs = try_guarded_column(total_reads, alloc.local()).map_err(allocation)?;
     let mut dropped_cell_cache: Map<CellId, Option<(ContentId, Gen)>, DigestState, SharedAlloc<'a>> =
         Map::new(MapOpts { hasher: DigestState, alloc, capacity: None });
     let mut kept_absent_moved_cache: Map<CellId, Gen, DigestState, SharedAlloc<'a>> =

@@ -35,7 +35,7 @@ use core::fmt;
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{self, Key, Kind, Name};
 use blaze_id::ContentId;
-use blaze_own::{SharedAlloc, Vec, cap::Vec as CapVec};
+use blaze_own::{AllocFailure, SharedAlloc, Vec, cap::Vec as CapVec};
 
 use crate::engine::{CellId, Done, Made, Planned, SVec, Stage, Stands, Task};
 use crate::overlay::RowFacts;
@@ -73,6 +73,7 @@ pub enum Ask {
 /// request (rule 3). A task that fails on its input gives [`Outcome::failed`] instead.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Refusal {
+    Allocation { name: Name, error: AllocFailure },
     /// The kind has no task, or no grower, by this name.
     Unknown { name: Name },
     /// The kind cannot answer this ask (a kind that plans no files, or grows nothing).
@@ -99,6 +100,7 @@ pub enum Refusal {
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Refusal::Allocation { name, error } => write!(f, "{name:?} could not allocate task records: {error}"),
             Refusal::Unknown { name } => write!(f, "the kind has no task {name:?}"),
             Refusal::CannotPlan { kind, ask } => write!(f, "kind {} cannot plan {ask:?}", kind.name()),
             Refusal::DefinedTwice { name, cell } => write!(f, "K3: {name:?} defines {cell:?} twice"),
@@ -305,19 +307,21 @@ impl Drop for Needs<'_> {
 
 impl<'a> Needs<'a> {
     /// A need of `first`.
-    pub fn new(first: CellId, alloc: SharedAlloc<'a>) -> Needs<'a> {
+    pub fn new(first: CellId, alloc: SharedAlloc<'a>) -> Result<Needs<'a>, AllocFailure> {
         let mut needs = Needs { first, cells: CapVec::new(), alloc };
-        with alloc = alloc.local() { needs.cells.push(first) };
-        needs
+        with alloc = alloc.local() { needs.cells.try_push(first).map_err(|refused| refused.why)? };
+        Ok(needs)
     }
 
-    /// Adds `cell`; a cell already held is held once. `Err` when [`NEEDS_CAP`] are held.
-    pub fn add(&mut self, cell: CellId) -> Result<(), NeedsFull> {
+    /// Adds a distinct cell unless the cap or allocator refuses it.
+    pub fn add(&mut self, cell: CellId) -> Result<(), NeedError> {
         match self.cells.binary_search(&cell) {
             Ok(_) => Ok(()),
-            Err(_) if self.cells.len() >= NEEDS_CAP => Err(NeedsFull),
+            Err(_) if self.cells.len() >= NEEDS_CAP => Err(NeedError::Full),
             Err(at) => {
-                with alloc = self.alloc.local() { self.cells.insert_shift(at, cell) };
+                with alloc = self.alloc.local() {
+                    self.cells.try_insert_shift(at, cell).map_err(|refused| NeedError::Allocation(refused.why))?
+                };
                 if at == 0 {
                     self.first = cell;
                 }
@@ -336,9 +340,12 @@ impl<'a> Needs<'a> {
     }
 }
 
-/// [`Needs::add`] past [`NEEDS_CAP`].
+/// Why the run could not record another need.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct NeedsFull;
+pub enum NeedError {
+    Full,
+    Allocation(AllocFailure),
+}
 
 /// What a run gives back.
 #[derive(PartialEq, Eq, Debug)]
@@ -397,14 +404,19 @@ impl<'a> Out<'a> {
     /// A record made inline under `planned` and `key` (the key its kind's tool gives its
     /// source; the merge refuses another). Its read list comes from a host of its own
     /// ([`Recorded::record`]); the maker must read one of its cells (engine.rs invariant 12).
-    pub fn make(&mut self, planned: Planned, key: Key, outcome: Outcome<'a>, findings: u32) {
-        with alloc = self.alloc.local() { self.made.push(MadeRecord { planned, key, outcome, findings }) };
+    pub fn make(&mut self, planned: Planned, key: Key, outcome: Outcome<'a>, findings: u32) -> Result<(), Refusal> {
+        let name = planned.name;
+        with alloc = self.alloc.local() {
+            self.made.try_push(MadeRecord { planned, key, outcome, findings })
+                .map_err(|refused| Refusal::Allocation { name, error: refused.why })
+        }
     }
 
     /// The made records in the engine's form, made `by` the task this run was of. A record said
     /// to be owed is refused.
     pub(crate) fn into_made(mut self, by: Name, into: &mut SVec<'a, Made<'a>>) -> Result<u32, Refusal> {
         let findings = self.findings;
+        into.try_reserve_exact(self.made.len()).map_err(|error| Refusal::Allocation { name: by, error })?;
         // Visit in insertion order. A refusal drops the remaining records with Out.
         self.made.reverse();
         while let Some(one) = self.made.pop() {
@@ -476,7 +488,10 @@ impl<'r, 'a> Recorded<'r, 'a> {
         }
         let digest = self.source.digest(id);
         // ReadList::sorted checks conflicting observations before deduplicating.
-        self.log.borrow_mut().reads.push((*id, digest));
+        if self.read_made(*id, digest).is_err() {
+            // The allocation refusal stays on the log for reads() and the driver.
+            return Err(NotYet { read: *id });
+        }
         Ok(digest)
     }
 
@@ -534,7 +549,12 @@ impl<'r, 'a> Recorded<'r, 'a> {
                 return Err(refusal);
             }
         }
-        self.log.borrow_mut().reads.extend_from_slice(reads);
+        let mut log = self.log.borrow_mut();
+        if let Err(error) = log.reads.try_extend_from_slice(reads) {
+            let refusal = Refusal::Allocation { name: self.reader, error };
+            log.refusal = Some(refusal);
+            return Err(refusal);
+        }
         Ok(())
     }
 
@@ -544,11 +564,18 @@ impl<'r, 'a> Recorded<'r, 'a> {
         let mut guard = self.log.borrow_mut();
         let log = &mut *guard;
         if let Some(needs) = log.refused.as_mut() {
-            if needs.add(*id).is_err() {
-                log.refusal = Some(Refusal::NeedsTooMany { name: self.reader });
+            match needs.add(*id) {
+                Ok(()) => {}
+                Err(NeedError::Full) => {
+                    log.refusal.get_or_insert(Refusal::NeedsTooMany { name: self.reader });
+                }
+                Err(NeedError::Allocation(error)) => log.refusal = Some(Refusal::Allocation { name: self.reader, error }),
             }
         } else {
-            log.refused = Some(Needs::new(*id, self.alloc));
+            match Needs::new(*id, self.alloc) {
+                Ok(needs) => log.refused = Some(needs),
+                Err(error) => log.refusal = Some(Refusal::Allocation { name: self.reader, error }),
+            }
         }
         NotYet { read: *id }
     }
@@ -556,8 +583,22 @@ impl<'r, 'a> Recorded<'r, 'a> {
     /// Records the read of a cell of a record this run made inline ([`Out::make`]): the digest is
     /// the one the run made, so it is final by construction and asks the request nothing (K1:
     /// still the host's list).
-    pub fn read_made(&self, id: CellId, digest: ContentId) {
-        self.log.borrow_mut().reads.push((id, digest));
+    pub fn read_made(&self, id: CellId, digest: ContentId) -> Result<(), Refusal> {
+        let mut log = self.log.borrow_mut();
+        if let Err(refused) = log.reads.try_push((id, digest)) {
+            let refusal = Refusal::Allocation { name: self.reader, error: refused.why };
+            log.refusal = Some(refusal);
+            return Err(refusal);
+        }
+        Ok(())
+    }
+
+    /// Allocation failure must stop even a kind that returns early without taking its reads.
+    pub(crate) fn finish_run(&self, ran: Ran<'a>) -> Ran<'a> {
+        if let Some(refusal @ Refusal::Allocation { .. }) = self.log.borrow().refusal {
+            return Ran::Failed(refusal);
+        }
+        ran
     }
 
     /// The cells refused so far, taken: `Some` means the run must return [`Ran::Need`] with it.
@@ -571,6 +612,9 @@ impl<'r, 'a> Recorded<'r, 'a> {
     /// Take the run's complete read list once (K1). Refused after a refused read (K2).
     pub fn reads(&self) -> Result<ReadList<'a>, Refusal> {
         let mut log = self.log.borrow_mut();
+        if let Some(refusal @ Refusal::Allocation { .. }) = log.refusal {
+            return Err(refusal);
+        }
         if let Some(needs) = log.refused.as_ref() {
             return Err(Refusal::ResultAfterRefusal { name: self.reader, read: needs.first() });
         }

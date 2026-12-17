@@ -40,7 +40,7 @@ use blaze_id::ContentId;
 use blaze_own::brand::replace_linear;
 use blaze_own::cap::Vec;
 use blaze_own::planted::{NoPlant, Planted, Plants};
-use blaze_own::{Alloc, DropWith, LinearGuard, SharedAlloc};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, SharedAlloc};
 
 /// Default deterministic PRNG seed for victim selection when none is overridden.
 pub const DEFAULT_SCHED_SEED: u64 = 0x517C_C1B7_2722_0A95;
@@ -126,9 +126,12 @@ pub struct DeltaRef {
     pub entry_index: u32,
 }
 
-/// Typed non-zero failure code returned by [`ActionExecutor::execute`].
+/// Typed failure returned by [`ActionExecutor::execute`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ActionFailCode(pub u32);
+pub enum ActionFailCode {
+    Code(u32),
+    Allocation(AllocFailure),
+}
 
 /// Typed refusal returned by graph construction or scheduler execution (no panics in core).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,13 +155,25 @@ pub enum SchedError {
     /// Graph contains a dependency cycle; `remaining_nodes` could never reach `in_degree == 0`.
     CycleDetected { remaining_nodes: u32 },
     /// Worker payload slab exceeded `u32::MAX` bytes while recording `action`.
-    PayloadOverflow { action: ActionId },
+    PayloadOverflow { action: ActionId, bytes: usize },
     /// [`ActionExecutor::execute`] refused `action` with `code`.
     ActionFailed { action: ActionId, code: ActionFailCode },
     /// Bounded progress tripped: all workers idle with `remaining` actions still unfinished.
     Stalled { remaining: u32, executed: u64 },
     /// Allocator refused to allocate or grow scheduler state.
-    AllocFailed,
+    AllocFailed(AllocFailure),
+    /// Neither queue accepted this action.
+    QueueFull(ActionId),
+    /// The named count does not fit its scheduler representation.
+    CountOverflow { what: &'static str, count: usize },
+    /// The host cannot represent this action index.
+    InvalidIndex(ActionId),
+    /// The planted duplicate-claim decrement refused this remaining count.
+    RemainingUpdate(u32),
+}
+
+fn sched_count(count: usize, what: &'static str) -> Result<u32, SchedError> {
+    u32::try_from(count).map_err(|_| SchedError::CountOverflow { what, count })
 }
 
 /// Planted concurrency faults for Rule-43 (`dst-not-review`) negative controls.
@@ -273,11 +288,11 @@ impl ChaseLevDeque {
         let Ok(cap_i64) = i64::try_from(cap) else {
             return Err(SchedError::InvalidDequeCapacity { requested: min_capacity });
         };
-        let mut slots = Vec::try_with_capacity(cap).map_err(|_| SchedError::AllocFailed)?;
+        let mut slots = Vec::try_with_capacity(cap).map_err(SchedError::AllocFailed)?;
         for _ in 0..cap {
-            if slots.try_push(AtomicU32::new(0)).is_err() {
+            if let Err(refused) = slots.try_push(AtomicU32::new(0)) {
                 slots.drop_with(alloc);
-                return Err(SchedError::AllocFailed);
+                return Err(SchedError::AllocFailed(refused.why));
             }
         }
         Ok(Self {
@@ -464,15 +479,15 @@ impl GlobalInjector {
         let Ok(cap_u64) = u64::try_from(cap) else {
             return Err(SchedError::TooManyNodes);
         };
-        let mut slots = Vec::try_with_capacity(cap).map_err(|_| SchedError::AllocFailed)?;
+        let mut slots = Vec::try_with_capacity(cap).map_err(SchedError::AllocFailed)?;
         for i in 0..cap {
             let Ok(seq_init) = u64::try_from(i) else {
                 slots.drop_with(alloc);
                 return Err(SchedError::TooManyNodes);
             };
-            if slots.try_push(MpmcSlot { seq: AtomicU64::new(seq_init), val: AtomicU32::new(0) }).is_err() {
+            if let Err(refused) = slots.try_push(MpmcSlot { seq: AtomicU64::new(seq_init), val: AtomicU32::new(0) }) {
                 slots.drop_with(alloc);
-                return Err(SchedError::AllocFailed);
+                return Err(SchedError::AllocFailed(refused.why));
             }
         }
         Ok(Self {
@@ -602,8 +617,7 @@ impl ActionGraphBuilder {
         }
         let id = ActionId(raw_id);
         self.nodes
-            .try_push(ActionNode { id, kind, weight_bytes, payload_tag })
-            .map_err(|_| SchedError::AllocFailed)?;
+            .try_push(ActionNode { id, kind, weight_bytes, payload_tag }).map_err(|refused| SchedError::AllocFailed(refused.why))?;
         Ok(id)
     }
 
@@ -615,8 +629,7 @@ impl ActionGraphBuilder {
             return Err(SchedError::SelfLoop { action: producer });
         }
         self.raw_edges
-            .try_push((producer, consumer))
-            .map_err(|_| SchedError::AllocFailed)?;
+            .try_push((producer, consumer)).map_err(|refused| SchedError::AllocFailed(refused.why))?;
         Ok(())
     }
 
@@ -659,35 +672,35 @@ impl ActionGraphBuilder {
         let nodes = LinearGuard::new(nodes, |v: Vec<ActionNode>| v.drop_with(alloc));
         let raw_edges = LinearGuard::new(raw_edges, |v: Vec<(ActionId, ActionId)>| v.drop_with(alloc));
         let unique_edges = raw_edges.len();
-        let edge_count = u32::try_from(unique_edges).map_err(|_| SchedError::TooManyEdges)?;
+        let edge_count = sched_count(unique_edges, "edges")?;
 
         // 3. Emit one sorted row per producer, including producers without outgoing edges.
         let offsets_cap = node_count.checked_add(1).ok_or(SchedError::TooManyNodes)?;
-        let offsets = Vec::try_with_capacity(offsets_cap).map_err(|_| SchedError::AllocFailed)?;
+        let offsets = Vec::try_with_capacity(offsets_cap).map_err(SchedError::AllocFailed)?;
         let mut offsets = LinearGuard::new(offsets, |v: Vec<u32>| v.drop_with(alloc));
-        let edges = Vec::try_with_capacity(unique_edges).map_err(|_| SchedError::AllocFailed)?;
+        let edges = Vec::try_with_capacity(unique_edges).map_err(SchedError::AllocFailed)?;
         let mut edges = LinearGuard::new(edges, |v: Vec<ActionId>| v.drop_with(alloc));
-        let degrees = Vec::try_with_capacity(node_count).map_err(|_| SchedError::AllocFailed)?;
+        let degrees = Vec::try_with_capacity(node_count).map_err(SchedError::AllocFailed)?;
         let mut degrees = LinearGuard::new(degrees, |v: Vec<u32>| v.drop_with(alloc));
         for _ in 0..node_count {
-            degrees.try_push(0).map_err(|_| SchedError::AllocFailed)?;
+            degrees.try_push(0).map_err(|refused| SchedError::AllocFailed(refused.why))?;
         }
 
         let mut pending = raw_edges.as_slice();
         for producer in nodes.as_slice() {
             let start = edges.len();
-            let offset = u32::try_from(start).map_err(|_| SchedError::TooManyEdges)?;
-            offsets.try_push(offset).map_err(|_| SchedError::AllocFailed)?;
+            let offset = sched_count(start, "edge offset")?;
+            offsets.try_push(offset).map_err(|refused| SchedError::AllocFailed(refused.why))?;
             while let Some((&(id, consumer), rest)) = pending.split_first() {
                 if id != producer.id {
                     break;
                 }
-                let idx = usize::try_from(consumer.0).map_err(|_| SchedError::TooManyNodes)?;
+                let idx = usize::try_from(consumer.0).map_err(|_| SchedError::InvalidIndex(consumer))?;
                 let degree = degrees.get_mut_at(idx).ok_or(SchedError::InvalidEndpoint {
                     producer: id, consumer, node_count: node_count_u32,
                 })?;
                 *degree = degree.checked_add(1).ok_or(SchedError::TooManyEdges)?;
-                edges.try_push(consumer).map_err(|_| SchedError::AllocFailed)?;
+                edges.try_push(consumer).map_err(|refused| SchedError::AllocFailed(refused.why))?;
                 pending = rest;
             }
             // Push heaviest last so a local LIFO pop takes it first.
@@ -697,7 +710,7 @@ impl ActionGraphBuilder {
         if !pending.is_empty() {
             return Err(SchedError::TooManyEdges);
         }
-        offsets.try_push(edge_count).map_err(|_| SchedError::AllocFailed)?;
+        offsets.try_push(edge_count).map_err(|refused| SchedError::AllocFailed(refused.why))?;
         drop(raw_edges);
 
         // 4. Prevent-by-construction acyclicity proof via O(V + E) Kahn's walk.
@@ -748,14 +761,14 @@ fn verify_acyclic(
     initial_in_degree: &[u32],
 ) -> Result<(), SchedError>
 using alloc: Alloc<'_> {
-    let deg = Vec::try_from_slice(initial_in_degree).map_err(|_| SchedError::AllocFailed)?;
+    let deg = Vec::try_from_slice(initial_in_degree).map_err(SchedError::AllocFailed)?;
     let mut deg = LinearGuard::new(deg, |v: Vec<u32>| v.drop_with(alloc));
-    let queue = Vec::try_with_capacity(node_count).map_err(|_| SchedError::AllocFailed)?;
+    let queue = Vec::try_with_capacity(node_count).map_err(SchedError::AllocFailed)?;
     let mut queue = LinearGuard::new(queue, |v: Vec<ActionId>| v.drop_with(alloc));
     for (idx, &d) in deg.as_slice().iter().enumerate() {
         if d == 0 {
-            let id = u32::try_from(idx).map_err(|_| SchedError::TooManyNodes)?;
-            queue.try_push(ActionId(id)).map_err(|_| SchedError::AllocFailed)?;
+            let id = sched_count(idx, "node index")?;
+            queue.try_push(ActionId(id)).map_err(|refused| SchedError::AllocFailed(refused.why))?;
         }
     }
     let mut visited = 0usize;
@@ -763,16 +776,16 @@ using alloc: Alloc<'_> {
         visited += 1;
         let row = dependent_row(offsets, edges, u).ok_or(SchedError::TooManyEdges)?;
         for &dep in row {
-            let idx = usize::try_from(dep.0).map_err(|_| SchedError::TooManyNodes)?;
+            let idx = usize::try_from(dep.0).map_err(|_| SchedError::InvalidIndex(dep))?;
             let d = deg.get_mut_at(idx).ok_or(SchedError::TooManyNodes)?;
             *d = d.checked_sub(1).ok_or(SchedError::TooManyEdges)?;
             if *d == 0 {
-                queue.try_push(dep).map_err(|_| SchedError::AllocFailed)?;
+                queue.try_push(dep).map_err(|refused| SchedError::AllocFailed(refused.why))?;
             }
         }
     }
     if visited < node_count {
-        let remaining_nodes = u32::try_from(node_count - visited).map_err(|_| SchedError::TooManyNodes)?;
+        let remaining_nodes = sched_count(node_count - visited, "remaining nodes")?;
         return Err(SchedError::CycleDetected { remaining_nodes });
     }
     Ok(())
@@ -861,7 +874,7 @@ impl WorkerDeltaSlab {
     /// geometric growth during execution.
     fn try_with_entries_capacity(worker_id: u32, entries_cap: usize) -> Result<Self, SchedError>
     using alloc: Alloc<'_> {
-        let entries = Vec::try_with_capacity(entries_cap).map_err(|_| SchedError::AllocFailed)?;
+        let entries = Vec::try_with_capacity(entries_cap).map_err(SchedError::AllocFailed)?;
         Ok(Self { worker_id, entries, payload_bytes: Vec::new() })
     }
 
@@ -903,17 +916,17 @@ impl FinalizedDeltas {
         };
         let mut slab_offsets = match Vec::try_with_capacity(capacity) {
             Ok(v) => v,
-            Err(_) => {
+            Err(cause) => {
                 slabs.drop_with_alloc_elems(alloc);
-                return Err(SchedError::AllocFailed);
+                return Err(SchedError::AllocFailed(cause));
             }
         };
         let mut total: u32 = 0;
         for slab in slabs.as_slice() {
-            if slab_offsets.try_push(total).is_err() {
+            if let Err(refused) = slab_offsets.try_push(total) {
                 slabs.drop_with_alloc_elems(alloc);
                 slab_offsets.drop_with(alloc);
-                return Err(SchedError::AllocFailed);
+                return Err(SchedError::AllocFailed(refused.why));
             }
             let Ok(count) = u32::try_from(slab.entries.len()) else {
                 slabs.drop_with_alloc_elems(alloc);
@@ -927,10 +940,10 @@ impl FinalizedDeltas {
             };
             total = next_total;
         }
-        if slab_offsets.try_push(total).is_err() {
+        if let Err(refused) = slab_offsets.try_push(total) {
             slabs.drop_with_alloc_elems(alloc);
             slab_offsets.drop_with(alloc);
-            return Err(SchedError::AllocFailed);
+            return Err(SchedError::AllocFailed(refused.why));
         }
         let Ok(total_entries) = usize::try_from(total) else {
             slabs.drop_with_alloc_elems(alloc);
@@ -991,12 +1004,12 @@ impl FinalizedDeltas {
     /// O(N) pass without sorting.
     pub fn build_action_index(&self, action_count: usize) -> Result<Vec<Option<DeltaRef>>, SchedError>
     using alloc: Alloc<'_> {
-        u32::try_from(action_count).map_err(|_| SchedError::TooManyNodes)?;
-        let mut index = Vec::try_with_capacity(action_count).map_err(|_| SchedError::AllocFailed)?;
+        sched_count(action_count, "actions")?;
+        let mut index = Vec::try_with_capacity(action_count).map_err(SchedError::AllocFailed)?;
         for _ in 0..action_count {
-            if index.try_push(None).is_err() {
+            if let Err(refused) = index.try_push(None) {
                 index.drop_with(alloc);
-                return Err(SchedError::AllocFailed);
+                return Err(SchedError::AllocFailed(refused.why));
             }
         }
         for (w, slab) in self.slabs.as_slice().iter().enumerate() {
@@ -1587,7 +1600,7 @@ impl ActionScheduler {
 
         let exec_ctx = ExecCtx { graph, executor, clock, state, plant };
         let mut consecutive_misses: u64 = 0;
-        let workers = u64::try_from(p).map_err(|_| SchedError::TooManyNodes)?;
+        let workers = u64::try_from(p).map_err(|_| SchedError::CountOverflow { what: "workers", count: p })?;
         let stall_limit = cfg.max_idle_rounds.max(workers.saturating_mul(4));
 
         while !state.aborted.load(Ordering::Acquire)
@@ -1642,16 +1655,16 @@ impl ActionScheduler {
 
 fn init_rngs(p: usize, seed: u64) -> Result<Vec<u64>, SchedError>
 using alloc: Alloc<'_> {
-    let mut v = Vec::try_with_capacity(p).map_err(|_| SchedError::AllocFailed)?;
+    let mut v = Vec::try_with_capacity(p).map_err(SchedError::AllocFailed)?;
     for w in (0u64..).take(p) {
         let s = splitmix64(
             seed ^ w
                 .wrapping_add(1)
                 .wrapping_mul(0x9E37_79B9_7F4A_7C15),
         );
-        if v.try_push(s).is_err() {
+        if let Err(refused) = v.try_push(s) {
             v.drop_with(alloc);
-            return Err(SchedError::AllocFailed);
+            return Err(SchedError::AllocFailed(refused.why));
         }
     }
     Ok(v)
@@ -1661,10 +1674,10 @@ fn empty_run_output(workers: usize, wall_ns: u64) -> Result<RunOutput, SchedErro
 using alloc: Alloc<'_> {
     // Empty graphs bypass init_run_state. Reject unrepresentable worker counts
     // before reserving or touching a slab for each worker.
-    if u32::try_from(workers).map_err(|_| SchedError::TooManyNodes)? == u32::MAX {
+    if sched_count(workers, "workers")? == u32::MAX {
         return Err(SchedError::TooManyNodes);
     }
-    let mut slabs = Vec::try_with_capacity(workers).map_err(|_| SchedError::AllocFailed)?;
+    let mut slabs = Vec::try_with_capacity(workers).map_err(SchedError::AllocFailed)?;
     for w in 0..workers {
         let Ok(w_u32) = u32::try_from(w) else {
             slabs.drop_with_alloc_elems(alloc);
@@ -1673,7 +1686,7 @@ using alloc: Alloc<'_> {
         if let Err(refused) = slabs.try_push(WorkerDeltaSlab::new(w_u32)) {
             refused.value.drop_with(alloc);
             slabs.drop_with_alloc_elems(alloc);
-            return Err(SchedError::AllocFailed);
+            return Err(SchedError::AllocFailed(refused.why));
         }
     }
     let deltas = FinalizedDeltas::finalize(slabs)?;
@@ -1698,7 +1711,7 @@ fn init_run_state(
 ) -> Result<(SharedState, Vec<WorkerSlot>), SchedError>
 using alloc: Alloc<'_> {
     let p = cfg.workers;
-    if u32::try_from(p).map_err(|_| SchedError::TooManyNodes)? == u32::MAX {
+    if sched_count(p, "workers")? == u32::MAX {
         return Err(SchedError::TooManyNodes);
     }
     let n = graph.len();
@@ -1717,7 +1730,7 @@ using alloc: Alloc<'_> {
         cfg.deque_capacity.min(n.max(2))
     };
 
-    let mut deques = Vec::try_with_capacity(p).map_err(|_| SchedError::AllocFailed)?;
+    let mut deques = Vec::try_with_capacity(p).map_err(SchedError::AllocFailed)?;
     for _ in 0..p {
         let deque = match ChaseLevDeque::try_with_capacity(deque_cap) {
             Ok(d) => d,
@@ -1729,7 +1742,7 @@ using alloc: Alloc<'_> {
         if let Err(refused) = deques.try_push(deque) {
             refused.value.drop_with(alloc);
             deques.drop_with_alloc_elems(alloc);
-            return Err(SchedError::AllocFailed);
+            return Err(SchedError::AllocFailed(refused.why));
         }
     }
 
@@ -1743,18 +1756,18 @@ using alloc: Alloc<'_> {
 
     let mut in_degree = match Vec::try_with_capacity(n) {
         Ok(v) => v,
-        Err(_) => {
+        Err(cause) => {
             deques.drop_with_alloc_elems(alloc);
             global.drop_with(alloc);
-            return Err(SchedError::AllocFailed);
+            return Err(SchedError::AllocFailed(cause));
         }
     };
     for &deg in graph.initial_in_degrees() {
-        if in_degree.try_push(AtomicU32::new(deg)).is_err() {
+        if let Err(refused) = in_degree.try_push(AtomicU32::new(deg)) {
             deques.drop_with_alloc_elems(alloc);
             global.drop_with(alloc);
             in_degree.drop_with(alloc);
-            return Err(SchedError::AllocFailed);
+            return Err(SchedError::AllocFailed(refused.why));
         }
     }
 
@@ -1765,11 +1778,11 @@ using alloc: Alloc<'_> {
     // roots for thieves!
     let mut roots = match Vec::try_with_capacity(n) {
         Ok(v) => v,
-        Err(_) => {
+        Err(cause) => {
             deques.drop_with_alloc_elems(alloc);
             global.drop_with(alloc);
             in_degree.drop_with(alloc);
-            return Err(SchedError::AllocFailed);
+            return Err(SchedError::AllocFailed(cause));
         }
     };
     for (idx, &deg) in graph.initial_in_degrees().iter().enumerate() {
@@ -1781,12 +1794,12 @@ using alloc: Alloc<'_> {
                 in_degree.drop_with(alloc);
                 return Err(SchedError::TooManyNodes);
             };
-            if roots.try_push(ActionId(id_u32)).is_err() {
+            if let Err(refused) = roots.try_push(ActionId(id_u32)) {
                 roots.drop_with(alloc);
                 deques.drop_with_alloc_elems(alloc);
                 global.drop_with(alloc);
                 in_degree.drop_with(alloc);
-                return Err(SchedError::AllocFailed);
+                return Err(SchedError::AllocFailed(refused.why));
             }
         }
     }
@@ -1805,23 +1818,23 @@ using alloc: Alloc<'_> {
     let overflow = ordered.iter().skip(top_p).zip(queues.iter().cycle());
     let heaviest = ordered.iter().take(top_p).zip(queues.iter());
     for (&root, deque) in overflow.chain(heaviest) {
-        if deque.push(root).or_else(|id| global.try_push(id)).is_err() {
+        if let Err(action) = deque.push(root).or_else(|id| global.try_push(id)) {
             roots.drop_with(alloc);
             deques.drop_with_alloc_elems(alloc);
             global.drop_with(alloc);
             in_degree.drop_with(alloc);
-            return Err(SchedError::TooManyNodes);
+            return Err(SchedError::QueueFull(action));
         }
     }
     roots.drop_with(alloc);
 
     let mut slots = match Vec::try_with_capacity(p) {
         Ok(v) => v,
-        Err(_) => {
+        Err(cause) => {
             deques.drop_with_alloc_elems(alloc);
             global.drop_with(alloc);
             in_degree.drop_with(alloc);
-            return Err(SchedError::AllocFailed);
+            return Err(SchedError::AllocFailed(cause));
         }
     };
     let entries_hint = (n / p).saturating_add(16).min(n.max(1));
@@ -1861,7 +1874,7 @@ using alloc: Alloc<'_> {
             deques.drop_with_alloc_elems(alloc);
             global.drop_with(alloc);
             in_degree.drop_with(alloc);
-            return Err(SchedError::AllocFailed);
+            return Err(SchedError::AllocFailed(refused.why));
         }
     }
 
@@ -1976,7 +1989,7 @@ fn pick_other_worker(worker_id: usize, p: usize, rng: &mut u64) -> Option<usize>
 fn push_local_or_global(worker_id: usize, action: ActionId, state: &SharedState) -> Result<(), SchedError> {
     state.deques.as_slice().get(worker_id).ok_or(SchedError::TooManyNodes)?.push(action)
         .or_else(|id| state.global.try_push(id))
-        .map_err(|_| SchedError::TooManyNodes)
+        .map_err(SchedError::QueueFull)
 }
 
 /// Read-only shared execution context passed by reference to each worker step.
@@ -2007,8 +2020,8 @@ where
         return Err(SchedError::TooManyNodes);
     };
 
-    let payload_offset = u32::try_from(slot.slab.payload_bytes.len())
-        .map_err(|_| SchedError::PayloadOverflow { action })?;
+    let payload_size = |bytes: usize| u32::try_from(bytes).map_err(|_| SchedError::PayloadOverflow { action, bytes });
+    let payload_offset = payload_size(slot.slab.payload_bytes.len())?;
 
     let t0 = ctx.clock.now_ns();
     let digest = ctx
@@ -2017,10 +2030,9 @@ where
         .map_err(|code| SchedError::ActionFailed { action, code })?;
     let duration_ns = ctx.clock.now_ns().saturating_sub(t0);
 
-    let payload_end = u32::try_from(slot.slab.payload_bytes.len())
-        .map_err(|_| SchedError::PayloadOverflow { action })?;
+    let payload_end = payload_size(slot.slab.payload_bytes.len())?;
     let payload_len = payload_end.checked_sub(payload_offset)
-        .ok_or(SchedError::PayloadOverflow { action })?;
+        .ok_or(SchedError::PayloadOverflow { action, bytes: slot.slab.payload_bytes.len() })?;
 
     let entry = DeltaEntry {
         action,
@@ -2030,8 +2042,8 @@ where
         duration_ns,
     };
     let push_res = with alloc = alloc { slot.slab.entries.try_push(entry) };
-    if push_res.is_err() {
-        return Err(SchedError::AllocFailed);
+    if let Err(refused) = push_res {
+        return Err(SchedError::AllocFailed(refused.why));
     }
 
     slot.actions_executed = slot.actions_executed.saturating_add(1);
@@ -2072,11 +2084,11 @@ where
 
     if ctx.plant.has(SchedPlant::DuplicateClaim) {
         // Saturating decrement prevents underflow to `u32::MAX` under planted `DuplicateClaim`.
-        let _ = ctx
-            .state
+        ctx.state
             .remaining
             .value
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |rem| Some(rem.saturating_sub(1)));
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |rem| Some(rem.saturating_sub(1)))
+            .map_err(SchedError::RemainingUpdate)?;
     } else {
         // Direct atomic decrement instead of a `fetch_update` CAS loop on the shipped path
         // (single `ldaddal` instruction on AArch64 LSE / Apple Silicon).
@@ -2175,9 +2187,9 @@ using alloc: Alloc<'_> {
 
     let mut slabs = match Vec::try_with_capacity(workers) {
         Ok(v) => v,
-        Err(_) => {
+        Err(cause) => {
             slots.drop_with_alloc_elems(alloc);
-            return Err(SchedError::AllocFailed);
+            return Err(SchedError::AllocFailed(cause));
         }
     };
     for slot in slots.as_mut_slice() {
@@ -2187,7 +2199,7 @@ using alloc: Alloc<'_> {
             refused.value.drop_with(alloc);
             slabs.drop_with_alloc_elems(alloc);
             slots.drop_with_alloc_elems(alloc);
-            return Err(SchedError::AllocFailed);
+            return Err(SchedError::AllocFailed(refused.why));
         }
     }
     slots.drop_with_alloc_elems(alloc);
@@ -2381,7 +2393,7 @@ mod tests {
             with alloc = alloc {
                 payload_out.try_extend_from_slice(&digest.0[..8])
             }
-            .map_err(|_| ActionFailCode(1))?;
+            .map_err(ActionFailCode::Allocation)?;
             Ok(digest)
         }
     }
@@ -2538,7 +2550,7 @@ mod tests {
             with alloc = alloc {
                 payload_out.try_extend_from_slice(&digest.0[..4])
             }
-            .map_err(|_| ActionFailCode(2))?;
+            .map_err(ActionFailCode::Allocation)?;
             Ok(digest)
         }
     }
@@ -2795,7 +2807,7 @@ mod tests {
             with alloc = alloc {
                 payload_out.try_extend_from_slice(&digest.0[..4])
             }
-            .map_err(|_| ActionFailCode(3))?;
+            .map_err(ActionFailCode::Allocation)?;
             Ok(digest)
         }
     }

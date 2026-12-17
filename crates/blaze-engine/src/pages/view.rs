@@ -936,7 +936,7 @@ impl<'b> StoredRow<'b> {
     /// each read's digest with `ABSENT` since compact rows stand by generation), restoring
     /// canonical `CellId` sort order after BEP9 `CellNo` delta-varint decoding.
     pub fn to_owned_with_tasks<'a>(&self, tasks: &TaskTable<'_>, alloc: SharedAlloc<'a>) -> Row<'a> {
-        self.to_owned_with_tasks_inner(tasks, alloc, |_, _| {})
+        self.to_owned_with_blooms(Some(tasks), alloc, |_, _| {})
     }
 
     /// Materializes this row (compact or self-contained) into an owned [`Row`], reporting every
@@ -947,37 +947,20 @@ impl<'b> StoredRow<'b> {
         alloc: SharedAlloc<'a>,
         mut on_bloom: impl FnMut(CellId, ModBloom),
     ) -> Row<'a> {
-        if let Some(tasks) = tasks.filter(|_| self.global_delta || self.gen_reads) {
-            return self.to_owned_with_tasks_inner(tasks, alloc, on_bloom);
-        }
-        let row = self.to_owned(alloc);
-        for (read_idx, bloom) in self.bloom_runs() {
-            if let Some(&(cid, _)) = row.reads.get(usize::from(read_idx)) {
-                on_bloom(cid, bloom);
+        let Some(tasks) = tasks.filter(|_| self.global_delta) else {
+            // The validated wire positions already give the search order.
+            let row = self.to_owned(alloc);
+            for (read_idx, bloom) in self.bloom_runs() {
+                if let Some(&(cid, _)) = row.reads.get(usize::from(read_idx)) {
+                    on_bloom(cid, bloom);
+                }
             }
-        }
-        row
-    }
-
-    /// Materializes a compact generation-checked row into an owned [`Row`] and reports each
-    /// attached `bloom_runs` entry `(cid, bloom)` against wire-order reads BEFORE restoring
-    /// canonical `CellId` order.
-    fn to_owned_with_tasks_inner<'a>(
-        &self,
-        tasks: &TaskTable<'_>,
-        alloc: SharedAlloc<'a>,
-        mut on_bloom: impl FnMut(CellId, ModBloom),
-    ) -> Row<'a> {
+            return row;
+        };
         let f = self.facts;
         let mut reads_vec = SVec::with_capacity_in(wire_reserve::<(CellId, ContentId)>(self.reads_len()), alloc);
-        if self.global_delta {
-            for cid in self.gen_reads_with_tasks(tasks) {
-                reads_vec.push((cid, blaze_drive::key::ABSENT));
-            }
-        } else {
-            for read in self.reads() {
-                reads_vec.push(read);
-            }
+        for cid in self.gen_reads_with_tasks(tasks) {
+            reads_vec.push((cid, blaze_drive::key::ABSENT));
         }
         // `bloom_runs` indices refer to wire-order reads (sorted by `CellNo` in BEP9 delta mode),
         // so map them to `CellId` before restoring canonical `CellId` order.
@@ -989,10 +972,9 @@ impl<'b> StoredRow<'b> {
         // BEP9 delta-varint encodes `ROWS.reads` in ascending `CellNo(u32)` order; across
         // incremental commits append-only `CellNo` assignment does not match `CellId` order,
         // so restore canonical `CellId` order before building `by_cell`.
-        if self.global_delta {
-            reads_vec.sort_unstable_by_key(|&(cid, _)| cid);
-        }
-        let by_cell = crate::engine::by_cell(f.file, &reads_vec, alloc).unwrap_or_else(|_| SVec::new_in(alloc));
+        reads_vec.sort_unstable_by_key(|&(cid, _)| cid);
+        // The checked wire count fits u32. The sorted reads are their own index.
+        let by_cell = SVec::from_iter_in((0u32..).zip(reads_vec.iter()).map(|(at, _)| at), alloc);
         let defs = self.defines();
         let mut defines_vec = SVec::with_capacity_in(wire_reserve::<(Cell, ContentId)>(defs.len()), alloc);
         for def in defs {
@@ -1413,8 +1395,7 @@ impl<'b> VerifiedPage<'b> {
             .and_then(|n| HEAD_V7.checked_add(n))
             .ok_or(PagesError::Short { page: self.page, at: bep7::sat_u32(self.bytes.len()) })?;
         let raw = Rd { bytes: self.bytes, at: off, page: self.page }.u32()?;
-        usize::try_from(raw)
-            .map_err(|_| PagesError::Short { page: self.page, at: bep7::sat_u32(self.bytes.len()) })
+        PagesError::wire_index(self.page, raw)
     }
 
     fn entry(&self, j: usize) -> &'b [u8] {
@@ -2168,6 +2149,9 @@ impl<'b> VerifiedPage<'b> {
             Some(table) => stored.to_owned_with_tasks(table, alloc),
             None => stored.to_owned(alloc),
         };
+        if stored.global_delta && row.reads.iter().zip(row.reads.iter().skip(1)).any(|(a, b)| a.0 == b.0) {
+            return Err(PagesError::Total { page: self.page, field: "duplicate compact read" });
+        }
         if row.reads.len() != stored.reads_count || row.by_cell.len() != row.reads.len() {
             return Err(PagesError::Total { page: self.page, field: "stored row reads" });
         }
@@ -2474,10 +2458,10 @@ impl<'b> VerifiedPage<'b> {
         &self,
         delta: CellDelta,
         tasks: Option<&TaskTable<'_>>,
-        out: &mut SVec<'_, Name>,
-    ) {
+        out: &mut CapVec<Name>,
+    ) -> Result<(), blaze_own::AllocFailure> using alloc: Alloc<'_> {
         let Some(entry) = self.find_cell_with_tasks(READERS, &delta.id, tasks) else {
-            return;
+            return Ok(());
         };
         let (ids, blooms_opt) = Self::split_readers_entry(entry, self.is_global_delta());
         let resolve = |raw: u32| -> Option<Name> {
@@ -2492,7 +2476,7 @@ impl<'b> VerifiedPage<'b> {
                 for (raw_id, bloom) in ids.iter().zip(blooms.iter()) {
                     if bloom.intersects(mask) {
                         if let Some(name) = resolve(raw_id) {
-                            out.push(name);
+                            out.try_push(name).map_err(|refused| refused.why)?;
                         }
                     }
                 }
@@ -2500,11 +2484,12 @@ impl<'b> VerifiedPage<'b> {
             (None, Some(_)) | (None, None) | (Some(_), None) => {
                 for raw_id in ids.iter() {
                     if let Some(name) = resolve(raw_id) {
-                        out.push(name);
+                        out.try_push(name).map_err(|refused| refused.why)?;
                     }
                 }
             }
         }
+        Ok(())
     }
 
     pub fn file_tasks(&self, wanted: Name) -> StoredNames<'b> {

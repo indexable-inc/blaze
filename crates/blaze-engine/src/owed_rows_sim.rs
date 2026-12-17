@@ -243,7 +243,7 @@ fn seen(answer: &Answer<'_>) -> BTreeMap<Name, Seen> {
 /// The answer and its stored pages' root (pages.rs), the answer handed back for the next request.
 fn stored(answer: Answer<'static>, causes: &[Entered]) -> (Answer<'static>, Key) {
     let kept = Kept::after(blaze_own::BTreeMap::new_in(alloc()), answer, causes, blaze_own::BTreeMap::new_in(alloc()));
-    let root = crate::pages::encode(&kept, None, alloc()).root;
+    let root = crate::pages::encode(&kept, None, alloc()).expect("encode whole answer").root;
     (kept.answer, root)
 }
 

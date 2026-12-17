@@ -134,10 +134,7 @@ pub(super) fn put_varint(out: &mut Vec<u8>, mut v: u32) using alloc: Alloc<'_> {
 pub(crate) fn sat_u32(n: usize) -> u32 {
     match u32::try_from(n) {
         Ok(v) => v,
-        Err(overflow) => {
-            let _ = overflow;
-            u32::MAX
-        }
+        Err(_) => u32::MAX,
     }
 }
 
@@ -146,10 +143,7 @@ pub(crate) fn sat_u32(n: usize) -> u32 {
 pub(crate) fn sat_u16(n: usize) -> u16 {
     match u16::try_from(n) {
         Ok(v) => v,
-        Err(overflow) => {
-            let _ = overflow;
-            u16::MAX
-        }
+        Err(_) => u16::MAX,
     }
 }
 
@@ -158,10 +152,7 @@ pub(crate) fn sat_u16(n: usize) -> u16 {
 pub(crate) fn sat_u64(n: usize) -> u64 {
     match u64::try_from(n) {
         Ok(v) => v,
-        Err(overflow) => {
-            let _ = overflow;
-            u64::MAX
-        }
+        Err(_) => u64::MAX,
     }
 }
 
@@ -170,10 +161,7 @@ pub(crate) fn sat_u64(n: usize) -> u64 {
 pub(crate) fn sat_usize(n: u32) -> usize {
     match usize::try_from(n) {
         Ok(v) => v,
-        Err(overflow) => {
-            let _ = overflow;
-            usize::MAX
-        }
+        Err(_) => usize::MAX,
     }
 }
 
@@ -182,10 +170,7 @@ pub(crate) fn sat_usize(n: u32) -> usize {
 pub(crate) fn opt_u32(n: usize) -> Option<u32> {
     match u32::try_from(n) {
         Ok(v) => Some(v),
-        Err(overflow) => {
-            let _ = overflow;
-            None
-        }
+        Err(_) => None,
     }
 }
 
@@ -652,6 +637,26 @@ impl<'p, 'm> EntrySource<'p, 'm> {
     }
 }
 
+enum EntryError {
+    Invalid(&'static str),
+    Allocation(&'static str, blaze_own::AllocFailure),
+}
+
+impl From<&'static str> for EntryError {
+    fn from(field: &'static str) -> Self {
+        Self::Invalid(field)
+    }
+}
+
+impl EntryError {
+    fn at(self, page: u32) -> PagesError {
+        match self {
+            Self::Invalid(field) => PagesError::Total { page, field },
+            Self::Allocation(field, why) => PagesError::allocation(page, field, why),
+        }
+    }
+}
+
 #[expect(clippy::too_many_arguments, reason = "pre-encode scratch buffers passed as refs to stay zero-stored-alloc")]
 fn pre_encode_compact_row(
     name: Name,
@@ -662,7 +667,7 @@ fn pre_encode_compact_row(
     bloom_arena: &mut Vec<u8>,
     u32_buf: &mut Vec<u32>,
     pair_buf: &mut Vec<(u32, Option<ModBloom>)>,
-) -> Result<(usize, PreEncoded), &'static str> using alloc: Alloc<'_> {
+) -> Result<(usize, PreEncoded), EntryError> using alloc: Alloc<'_> {
     let reader_slice = match blooms {
         RowBlooms::ByReader(_) => blooms.slice_for_reader(name),
         RowBlooms::None | RowBlooms::Delta(_) => None,
@@ -688,7 +693,7 @@ fn pre_encode_compact_row(
     };
     let (v_start, v_end, b_start, b_count) = if !has_any_bloom {
         u32_buf.clear();
-        u32_buf.try_reserve(row.reads.len()).map_err(|_| "row read allocation")?;
+        u32_buf.try_reserve(row.reads.len()).map_err(|why| EntryError::Allocation("row read", why))?;
         let mut sorted = true;
         let mut prev = 0u32;
         for (i, &(cid, _)) in row.reads.iter().enumerate() {
@@ -706,7 +711,7 @@ fn pre_encode_compact_row(
         (vs, ve, 0usize, 0u16)
     } else {
         pair_buf.clear();
-        pair_buf.try_reserve(row.reads.len()).map_err(|_| "row bloom allocation")?;
+        pair_buf.try_reserve(row.reads.len()).map_err(|why| EntryError::Allocation("row bloom", why))?;
         let mut bc = 0usize;
         let mut sorted = true;
         let mut prev = 0u32;
@@ -772,12 +777,12 @@ fn pre_encode_compact_readers_names(
     bloom_arena: &mut Vec<u8>,
     u32_buf: &mut Vec<u32>,
     pair_buf: &mut Vec<(u32, Option<ModBloom>)>,
-) -> Result<(usize, PreEncoded), &'static str> using alloc: Alloc<'_> {
+) -> Result<(usize, PreEncoded), EntryError> using alloc: Alloc<'_> {
     let count = names.len();
     let (v_start, v_end, rflags, b_start, b_end) = match blooms {
         None => {
             u32_buf.clear();
-            u32_buf.try_reserve(count).map_err(|_| "reader ID allocation")?;
+            u32_buf.try_reserve(count).map_err(|why| EntryError::Allocation("reader ID", why))?;
             let mut sorted = true;
             let mut prev = 0u32;
             for (i, &name) in names.iter().enumerate() {
@@ -796,7 +801,7 @@ fn pre_encode_compact_readers_names(
         }
         Some(bs) => {
             pair_buf.clear();
-            pair_buf.try_reserve(count).map_err(|_| "reader bloom allocation")?;
+            pair_buf.try_reserve(count).map_err(|why| EntryError::Allocation("reader bloom", why))?;
             let mut non_all = 0usize;
             let mut sorted = true;
             let mut prev = 0u32;
@@ -858,7 +863,7 @@ fn pre_encode_compact_readers_ids(
     blooms: Option<&[ModBloom]>,
     varint_arena: &mut Vec<u8>,
     bloom_arena: &mut Vec<u8>,
-) -> Result<(usize, PreEncoded), &'static str> using alloc: Alloc<'_> {
+) -> Result<(usize, PreEncoded), EntryError> using alloc: Alloc<'_> {
     let count = ids.len();
     let (vs, ve) = encode_delta_u32(ids.iter().map(|id| id.0), varint_arena)?;
     let (rflags, b_start, b_end) = match blooms {
@@ -910,7 +915,7 @@ fn collect_entry_v8(
     bloom_arena: &mut Vec<u8>,
     u32_buf: &mut Vec<u32>,
     pair_buf: &mut Vec<(u32, Option<ModBloom>)>,
-) -> Result<(usize, PreEncoded), &'static str> using alloc: Alloc<'_> {
+) -> Result<(usize, PreEncoded), EntryError> using alloc: Alloc<'_> {
     let global_delta = (page_flags & PAGE_FLAG_GLOBAL_CELLS_DELTA) != 0;
     let gen_reads = (page_flags & PAGE_FLAG_GEN_READS) != 0;
     let cell_prefix16 = (page_flags & PAGE_FLAG_CELL_PREFIX16) != 0;
@@ -924,7 +929,7 @@ fn collect_entry_v8(
             let mut previous = None;
             for &(cell, digest) in row.defines.iter() {
                 if previous.map_or(false, |last| last >= cell) {
-                    return Err("strictly increasing row definitions");
+                    return Err(EntryError::Invalid("strictly increasing row definitions"));
                 }
                 previous = Some(cell);
                 if !global_delta {
@@ -948,13 +953,13 @@ fn collect_entry_v8(
             // A bad permutation can hide a dependency from binary search even
             // when the encoded read count and total byte length are correct.
             if row.by_cell.len() != row.reads.len() {
-                return Err("row index length");
+                return Err(EntryError::Invalid("row index length"));
             }
             let mut previous = None;
             for &at in row.by_cell.iter() {
                 let &(id, digest) = row.reads.get(sat_usize(at)).ok_or("row index")?;
                 if previous.map_or(false, |last| last >= id) {
-                    return Err("strictly increasing row index");
+                    return Err(EntryError::Invalid("strictly increasing row index"));
                 }
                 previous = Some(id);
                 dicts.add_cell(id);
@@ -993,7 +998,7 @@ fn collect_entry_v8(
             let members = b.get(NAME + 4..).ok_or("file header")?;
             let count = members.len() / FILE_MEMBER;
             if members.len() % FILE_MEMBER != 0 || sat_usize(view::word(b.get(NAME..).ok_or("file count")?)) != count {
-                return Err("file member count");
+                return Err(EntryError::Invalid("file member count"));
             }
             for m in members.chunks_exact(FILE_MEMBER) {
                 dicts.add_name(view::name(m).ok_or("file member name")?);
@@ -1020,7 +1025,7 @@ fn collect_entry_v8(
             (RECORD_V7, PreEncoded::None)
         }
         EntrySource::ReadersNames { id, names, blooms } => {
-            if blooms.map_or(false, |bs| bs.len() != names.len()) { return Err("reader bloom count"); }
+            if blooms.map_or(false, |bs| bs.len() != names.len()) { return Err(EntryError::Invalid("reader bloom count")); }
             if global_delta {
                 let t = tasks.ok_or("compact task table")?;
                 return pre_encode_compact_readers_names(
@@ -1040,20 +1045,20 @@ fn collect_entry_v8(
             (readers_len_v7(names.len(), blooms.is_some()), PreEncoded::None)
         }
         EntrySource::ReadersIds { ids, blooms, .. } => {
-            if blooms.map_or(false, |bs| bs.len() != ids.len()) { return Err("reader bloom count"); }
+            if blooms.map_or(false, |bs| bs.len() != ids.len()) { return Err(EntryError::Invalid("reader bloom count")); }
             // Raw TaskIds cannot index a page-local name dictionary.
-            if !global_delta { return Err("compact reader IDs"); }
+            if !global_delta { return Err(EntryError::Invalid("compact reader IDs")); }
             return pre_encode_compact_readers_ids(ids, blooms, varint_arena, bloom_arena);
         }
         EntrySource::Existing { dicts: old, page_flags: old_flags, bytes: b } => {
             // A carried entry uses either page-local dictionaries or global IDs.
             // Reinterpreting one layout as the other would change its references.
             if old_flags != page_flags {
-                return Err("carried page format");
+                return Err(EntryError::Invalid("carried page format"));
             }
             let len = collect_existing_entry(section, old, old_flags, b, page_flags, dicts)
                 .ok_or("invalid carried entry")?;
-            if len != b.len() { return Err("carried entry size"); }
+            if len != b.len() { return Err(EntryError::Invalid("carried entry size")); }
             (len, PreEncoded::None)
         }
     })
@@ -1070,14 +1075,14 @@ fn write_entry_v8(
     varint_arena: &[u8],
     bloom_arena: &[u8],
     out: &mut SVec<'_, u8>,
-) -> Result<Option<(Name, Key)>, &'static str> using alloc: Alloc<'_> {
+) -> Result<Option<(Name, Key)>, EntryError> using alloc: Alloc<'_> {
     let global_delta = (page_flags & PAGE_FLAG_GLOBAL_CELLS_DELTA) != 0;
     let gen_reads = (page_flags & PAGE_FLAG_GEN_READS) != 0;
     let cell_prefix16 = (page_flags & PAGE_FLAG_CELL_PREFIX16) != 0;
     Ok(match src {
         EntrySource::RowRef { name, row, blooms } => {
             if global_delta {
-                let PreEncoded::RowReads { varint_start, varint_end, bloom_start, bloom_count } = pre else { return Err("compact entry layout") };
+                let PreEncoded::RowReads { varint_start, varint_end, bloom_start, bloom_count } = pre else { return Err(EntryError::Invalid("compact entry layout")) };
                 put_idx(out, dicts.name_idx(name)?);
                 put_idx(out, dicts.id_idx(&row.key.0)?);
                 put_phase(out, row.phase);
@@ -1138,7 +1143,7 @@ fn write_entry_v8(
             put_u32(out, members.len() / FILE_MEMBER)?;
             if dicts.is_task_table() {
                 let mut rows = guard_column(
-                    Vec::try_with_capacity(members.len() / FILE_MEMBER).map_err(|_| "file member allocation")?,
+                    Vec::try_with_capacity(members.len() / FILE_MEMBER).map_err(|why| EntryError::Allocation("file member", why))?,
                     alloc,
                 );
                 for m in members.chunks_exact(FILE_MEMBER) {
@@ -1197,7 +1202,7 @@ fn write_entry_v8(
         }
         EntrySource::ReadersNames { id, names, blooms } => {
             if global_delta {
-                let PreEncoded::Readers { varint_start, varint_end, rflags, bloom_start, bloom_end } = pre else { return Err("compact entry layout") };
+                let PreEncoded::Readers { varint_start, varint_end, rflags, bloom_start, bloom_end } = pre else { return Err(EntryError::Invalid("compact entry layout")) };
                 put_idx(out, dicts.cell_idx(&id)?);
                 put_u32(out, names.len())?;
                 out.push(rflags);
@@ -1225,7 +1230,7 @@ fn write_entry_v8(
         }
         EntrySource::ReadersIds { id, ids, .. } => {
             let PreEncoded::Readers { varint_start, varint_end, rflags, bloom_start, bloom_end } = pre else {
-                return Err("compact entry layout");
+                return Err(EntryError::Invalid("compact entry layout"));
             };
             put_idx(out, dicts.cell_idx(&id)?);
             put_u32(out, ids.len())?;
@@ -1768,11 +1773,11 @@ pub(super) fn encode_page_from_sources<'a>(
     let mut u32_buf = guarded_column(0, alloc);
     let mut pair_buf = guarded_column(0, alloc);
     let mut lengths = guard_column(
-        Vec::try_with_capacity(entries).map_err(|_| invalid("page length allocation"))?,
+        Vec::try_with_capacity(entries).map_err(|why| PagesError::allocation(index, "page length", why))?,
         alloc,
     );
     let mut pre_encoded = guard_column(
-        Vec::try_with_capacity(entries).map_err(|_| invalid("page entry allocation"))?,
+        Vec::try_with_capacity(entries).map_err(|why| PagesError::allocation(index, "page entry", why))?,
         alloc,
     );
     let mut body_len = 0usize;
@@ -1793,7 +1798,7 @@ pub(super) fn encode_page_from_sources<'a>(
                 &mut bloom_arena,
                 &mut u32_buf,
                 &mut pair_buf,
-            ).map_err(invalid)?;
+            ).map_err(|why| why.at(index))?;
             lengths.push(len);
             pre_encoded.push(pre);
             body_len = body_len.checked_add(len).ok_or_else(|| invalid("page body size"))?;
@@ -1805,7 +1810,7 @@ pub(super) fn encode_page_from_sources<'a>(
         .ok_or_else(|| invalid("page byte count"))?;
     dicts.finalize().map_err(invalid)?;
     let mut page: SVec<'a, u8> = SVec::try_with_capacity_in(total_len, out_alloc)
-        .map_err(|_| invalid("page allocation"))?;
+        .map_err(|why| PagesError::allocation(index, "page", why))?;
     write_header_v7(&mut page, bits, index, page_flags, &dicts, counts).map_err(invalid)?;
     let mut at = body_at;
     for &len in lengths.iter() {
@@ -1817,7 +1822,7 @@ pub(super) fn encode_page_from_sources<'a>(
     let record_count = *counts.get(RECORDS).ok_or_else(|| invalid("record section"))?;
     let mut records = PageMetadata::empty(out_alloc);
     with alloc = out_alloc.local() {
-        records.rows.try_reserve_exact(record_count).map_err(|_| invalid("record allocation"))?;
+        records.rows.try_reserve_exact(record_count).map_err(|why| PagesError::allocation(index, "record", why))?;
     }
     let mut prepared = pre_encoded.iter().copied();
     for (section, items) in sections.iter().enumerate() {
@@ -1833,7 +1838,7 @@ pub(super) fn encode_page_from_sources<'a>(
                 &varint_arena,
                 &bloom_arena,
                 &mut page,
-            ).map_err(invalid)? {
+            ).map_err(|why| why.at(index))? {
                 with alloc = out_alloc.local() { records.rows.push(rec) };
             }
         }
