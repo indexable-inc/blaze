@@ -77,22 +77,6 @@ mod sequences;
 mod units;
 mod variants;
 
-// Keep each wave's dispatch order, registry IDs and trigger bits in lockstep.
-macro_rules! syntax_checks {
-    ($($check:ident => $name:literal @ $anchor:expr),+ $(,)?) => {
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        #[repr(u8)]
-        pub(super) enum Check { $($check),+ }
-
-        pub(super) const CHECKS: &[Check] = &[$(Check::$check),+];
-        pub(super) const IDS: &[blaze_lint_defs::LintId] = &[
-            $(blaze_lint_defs::LintId::named($name)),+
-        ];
-        pub(super) const MASKS: [u128; crate::wave1::OTHER_CLASS + 1] =
-            crate::wave1::class_masks(&[$($anchor),+]);
-    };
-}
-
 mod wave1;
 mod wave2;
 

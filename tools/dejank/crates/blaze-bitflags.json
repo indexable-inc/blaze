@@ -52,15 +52,26 @@
         "crates/blaze-bitflags/src/lib.rs",
         "crates/blaze-bitflags/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H503",
+      "severity": "P2",
+      "summary": "Remove bitflags! and its __private support module.",
+      "mechanism": "FlagBits supplies typed flag metadata for FlagSet<E, R>. An invariant marker prevents coercion between flag declarations. Implement const operations for all six unsigned widths and retain direct Flags implementations, including the non-Copy test case.",
+      "files": [
+        "crates/blaze-bitflags/src/lib.rs",
+        "crates/blaze-bitflags/src/tests.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Zero-dependency canonical bitflags! macro crate re-exported through blaze-std; H49 de-jank complete (#3909) and ledger synced in H75 (#3935)."
+    "notes": "Zero-dependency flag sets with a shared Flags interface for iteration and formatting."
   },
   "conclusions": [
+    "H503 static review only. No macro_rules! definitions remain. crates/blaze-std/src/lib.rs:923 re-exports Bits, Flags, iter and parser. Follow up outside this crate on the string rewrite in crates/blaze-bstd-convert/src/catalog.rs:473, which still targets the deleted blaze_bitflags::bitflags macro. The stale bitflags! package description in crates/blaze-bitflags/Cargo.toml also remains out of scope.",
     "H472 Static review only. Reviewed mask and unknown-bit semantics including cfg-disabled constants. No builds, checks or tests ran.",
     "Bitflags macro expansions including non-Copy BitAndAssign verified in H49 (#3909); zero P0/P1 defects remain (#3935).",
     "Wave-3 H188 audit verified bounded recursion, pre-allocation/complexity safety, Stage-0 mblaze hygiene, exhaustive enum matching, and unsafe/forbid(unsafe_code) invariants with zero P0/P1 findings (#4066).",
@@ -72,8 +83,6 @@
     "H408 Static review found no production Vec, Frame types or panicking entry points. crates/blaze-std/src/lib.rs re-exports bitflags! and __flags! through bstd::bitflags. crates/blaze-bstd-convert/src/catalog.rs rewrites bitflags::bitflags to blaze_bitflags::bitflags. Both expansion forms call $crate::__flags!. No private macros remain.",
     "H439 Static search found no external __flags! calls or direct workspace Rust invocations of bitflags! outside its crate. Converted source requires the public macro. No build script, separate tests or registry dependencies."
   ],
-  "edition_2026_11_ready": false,
-  "edition_blockers": [
-    "Exported bitflags! is the rewrite target for generated callers in crates/blaze-bstd-convert/src/catalog.rs:473 and is re-exported by crates/blaze-std/src/lib.rs:937."
-  ]
+  "edition_2026_11_ready": true,
+  "edition_blockers": []
 }

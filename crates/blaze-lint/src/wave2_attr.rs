@@ -2,33 +2,95 @@
 
 use crate::Span;
 use crate::engine::{K, NO_MATCH_POS};
-use crate::wave1::Tokens;
+use crate::wave1::{CheckSpec, Tokens, check_spec};
 use super::Anchor;
 
-syntax_checks! {
-    DeprecatedSemver => "clippy::deprecated_semver" @ Anchor::Punct(b'#'),
-    InlineFnWithoutBody => "clippy::inline_fn_without_body" @ Anchor::Punct(b'#'),
-    UselessAttribute => "clippy::useless_attribute" @ Anchor::Punct(b'#'),
-    DeprecatedCfgAttr => "clippy::deprecated_cfg_attr" @ Anchor::Punct(b'#'),
-    DeprecatedClippyCfgAttr => "clippy::deprecated_clippy_cfg_attr" @ Anchor::Punct(b'#'),
-    UnnecessaryClippyCfg => "clippy::unnecessary_clippy_cfg" @ Anchor::Punct(b'#'),
-    BlanketRestriction => "clippy::blanket_clippy_restriction_lints" @ Anchor::Punct(b'#'),
-    DuplicatedAttributes => "clippy::duplicated_attributes" @ Anchor::Punct(b'#'),
-    EmptyLineAfterOuterAttr => "clippy::empty_line_after_outer_attr" @ Anchor::Punct(b'#'),
-    ReprPackedWithoutAbi => "clippy::repr_packed_without_abi" @ Anchor::Punct(b'#'),
-    NonMinimalCfg => "clippy::non_minimal_cfg" @ Anchor::Punct(b'#'),
-    IgnoreWithoutReason => "clippy::ignore_without_reason" @ Anchor::Punct(b'#'),
-    ShouldPanicWithoutExpect => "clippy::should_panic_without_expect" @ Anchor::Punct(b'#'),
-    FormatInFormatArgs => "clippy::format_in_format_args" @ Anchor::Punct(b'!'),
-    PrintlnEmptyString => "clippy::println_empty_string" @ Anchor::Punct(b'!'),
-    WritelnEmptyString => "clippy::writeln_empty_string" @ Anchor::Punct(b'!'),
-    PrintLiteral => "clippy::print_literal" @ Anchor::Punct(b'!'),
-    WriteLiteral => "clippy::write_literal" @ Anchor::Punct(b'!'),
-    PrintWithNewline => "clippy::print_with_newline" @ Anchor::Punct(b'!'),
-    WriteWithNewline => "clippy::write_with_newline" @ Anchor::Punct(b'!'),
-    UselessFormat => "clippy::useless_format" @ Anchor::Punct(b'!'),
-    AssertionsOnConstants => "clippy::assertions_on_constants" @ Anchor::Punct(b'!'),
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum Check {
+    DeprecatedSemver,
+    InlineFnWithoutBody,
+    UselessAttribute,
+    DeprecatedCfgAttr,
+    DeprecatedClippyCfgAttr,
+    UnnecessaryClippyCfg,
+    BlanketRestriction,
+    DuplicatedAttributes,
+    EmptyLineAfterOuterAttr,
+    ReprPackedWithoutAbi,
+    NonMinimalCfg,
+    IgnoreWithoutReason,
+    ShouldPanicWithoutExpect,
+    FormatInFormatArgs,
+    PrintlnEmptyString,
+    WritelnEmptyString,
+    PrintLiteral,
+    WriteLiteral,
+    PrintWithNewline,
+    WriteWithNewline,
+    UselessFormat,
+    AssertionsOnConstants,
 }
+
+const SPECS: [CheckSpec<Check>; 22] = [
+    check_spec(Check::DeprecatedSemver, "clippy::deprecated_semver", Anchor::Punct(b'#')),
+    check_spec(Check::InlineFnWithoutBody, "clippy::inline_fn_without_body", Anchor::Punct(b'#')),
+    check_spec(Check::UselessAttribute, "clippy::useless_attribute", Anchor::Punct(b'#')),
+    check_spec(Check::DeprecatedCfgAttr, "clippy::deprecated_cfg_attr", Anchor::Punct(b'#')),
+    check_spec(
+        Check::DeprecatedClippyCfgAttr,
+        "clippy::deprecated_clippy_cfg_attr",
+        Anchor::Punct(b'#'),
+    ),
+    check_spec(Check::UnnecessaryClippyCfg, "clippy::unnecessary_clippy_cfg", Anchor::Punct(b'#')),
+    check_spec(
+        Check::BlanketRestriction,
+        "clippy::blanket_clippy_restriction_lints",
+        Anchor::Punct(b'#'),
+    ),
+    check_spec(Check::DuplicatedAttributes, "clippy::duplicated_attributes", Anchor::Punct(b'#')),
+    check_spec(
+        Check::EmptyLineAfterOuterAttr,
+        "clippy::empty_line_after_outer_attr",
+        Anchor::Punct(b'#'),
+    ),
+    check_spec(Check::ReprPackedWithoutAbi, "clippy::repr_packed_without_abi", Anchor::Punct(b'#')),
+    check_spec(Check::NonMinimalCfg, "clippy::non_minimal_cfg", Anchor::Punct(b'#')),
+    check_spec(Check::IgnoreWithoutReason, "clippy::ignore_without_reason", Anchor::Punct(b'#')),
+    check_spec(
+        Check::ShouldPanicWithoutExpect,
+        "clippy::should_panic_without_expect",
+        Anchor::Punct(b'#'),
+    ),
+    check_spec(Check::FormatInFormatArgs, "clippy::format_in_format_args", Anchor::Punct(b'!')),
+    check_spec(Check::PrintlnEmptyString, "clippy::println_empty_string", Anchor::Punct(b'!')),
+    check_spec(Check::WritelnEmptyString, "clippy::writeln_empty_string", Anchor::Punct(b'!')),
+    check_spec(Check::PrintLiteral, "clippy::print_literal", Anchor::Punct(b'!')),
+    check_spec(Check::WriteLiteral, "clippy::write_literal", Anchor::Punct(b'!')),
+    check_spec(Check::PrintWithNewline, "clippy::print_with_newline", Anchor::Punct(b'!')),
+    check_spec(Check::WriteWithNewline, "clippy::write_with_newline", Anchor::Punct(b'!')),
+    check_spec(Check::UselessFormat, "clippy::useless_format", Anchor::Punct(b'!')),
+    check_spec(
+        Check::AssertionsOnConstants,
+        "clippy::assertions_on_constants",
+        Anchor::Punct(b'!'),
+    ),
+];
+
+const _: () = {
+    let mut i = 0;
+    while i < SPECS.len() {
+        let tag = core::intrinsics::discriminant_value(&SPECS[i].check);
+        assert!(crate::sequences::byte_index(tag) == i);
+        i += 1;
+    }
+};
+
+const CHECK_LIST: [Check; SPECS.len()] = crate::wave1::spec_checks(&SPECS);
+const ID_LIST: [blaze_lint_defs::LintId; SPECS.len()] = crate::wave1::spec_ids(&SPECS);
+pub(super) const CHECKS: &[Check] = &CHECK_LIST;
+pub(super) const IDS: &[blaze_lint_defs::LintId] = &ID_LIST;
+pub(super) const MASKS: [u128; crate::wave1::OTHER_CLASS + 1] = crate::wave1::spec_masks(&SPECS);
 
 pub(super) fn check(
     check: Check,

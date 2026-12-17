@@ -10,7 +10,7 @@ use blaze_sim::{Broke, Config, Tape};
 
 use super::{Failing, Why, counted, ensure, no_leaks, planted, small, step, under_every_failure};
 use crate::{
-    Dict, Id,
+    Dict, Id, TypedId,
     codec::{CodecError, delta_decode, delta_encode, read_uleb128, unzigzag, write_uleb128, zigzag},
     plant::Plant,
 };
@@ -91,10 +91,8 @@ fn leb128_is_the_spec_and_refuses_overlong_values() {
     assert_eq!(delta_decode(&[7, 0x81, 0], &mut [0; 2]), Err(CodecError::Overlong { at: 1 }));
 }
 
-id! {
-    /// A dictionary code under test.
-    struct Code;
-}
+struct CodeTag;
+type Code = TypedId<CodeTag>;
 
 fn dict_case(tape: &Tape) -> Result<(), Broke> {
     let alloc = counted();

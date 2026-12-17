@@ -143,13 +143,23 @@
       "files": [
         "crates/blaze-lint-defs/src/lints.rs"
       ]
+    },
+    {
+      "lane": "H503",
+      "severity": "P2",
+      "summary": "Replace four blaze_phf::phf_table! invocations with explicit blaze_phf::Phf statics.",
+      "mechanism": "LEVEL_ATTRS, LINTS_BY_NAME (LINT_KEYS = &LINT_NAMES), OTHERS_BY_NAME and KNOWN_TOOLS use identical key slices, slots, buckets and Phf::new expressions, preserving bit-identical layout and lookups.",
+      "files": [
+        "crates/blaze-lint-defs/src/lib.rs",
+        "crates/blaze-lint-defs/src/index.rs"
+      ]
     }
   ],
   "open": [
     {
       "lane": "H450",
       "severity": "P2",
-      "summary": "The manifest already selects blaze-2026.11. Four blaze_phf::phf_table! invocations require an external Stage-0 replacement that preserves the frozen indexes. Const tables, group ranges and infallible LintId lookups still depend on construction-time bounds and invariant assertions. LintOptions::opts owns unbounded ordered alloc::vec::Vec storage. A fixed bound would reject valid repeated flags and cap::Vec requires an allocator and drop protocol. Dynamic reference tests also use alloc collections.",
+      "summary": "The manifest already selects blaze-2026.11. Const tables, group ranges and infallible LintId lookups still depend on construction-time bounds and invariant assertions. LintOptions::opts owns unbounded ordered alloc::vec::Vec storage. A fixed bound would reject valid repeated flags and cap::Vec requires an allocator and drop protocol. Dynamic reference tests also use alloc collections.",
       "files": [
         "crates/blaze-lint-defs/src/batteries.rs",
         "crates/blaze-lint-defs/src/clippy.rs",
@@ -167,6 +177,7 @@
     "notes": "Canonical #![no_std] lint metadata, PHF index, bitset, and group/level registry shared by blaze-lint, blaze-typeck, and blaze-audit; clean after H35 (#3910) and H76 lint/lint-defs seam alignment (#3932)."
   },
   "conclusions": [
+    "H503 static review only. No macro_rules! definitions or phf_table! calls remain. Lint identities, LINT_COUNT and WORDS are unchanged.",
     "LintId::from_bit bounds, PHF length arithmetic, and exhaustive finite-enum matching are enforced (#3910).",
     "All 109 registered blaze-lint item slugs (121 dense item-rule IDs, 344 Blaze definitions across 9 groups, 153 syntax-wave IDs) match blaze-lint-defs with zero orphan or unregistered tool lints (#3932).",
     "H101 registered 3 new deny-by-default Horde P0 prevention lints (112 item tool slugs, 124 dense item-rule IDs, 347 Blaze definitions, 123 blaze::general members, 1460 total lints within 23 bitset words and 4096 PHF slots) (#3985).",

@@ -3,32 +3,74 @@
 use super::Anchor;
 use crate::Span;
 use crate::engine::K;
-use crate::wave1::Tokens;
+use crate::wave1::{CheckSpec, Tokens, check_spec};
 
-syntax_checks! {
-    MissingAbi => "missing_abi" @ Anchor::Word("extern"),
-    UnsafeExtern => "missing_unsafe_on_extern" @ Anchor::Word("extern"),
-    UnsafeAttribute => "unsafe_attr_outside_unsafe" @ Anchor::Punct(b'#'),
-    MacroUse => "macro_use_extern_crate" @ Anchor::Punct(b'#'),
-    InvalidMacroExport => "invalid_macro_export_arguments" @ Anchor::Punct(b'#'),
-    NoMangleConst => "no_mangle_const_items" @ Anchor::Punct(b'#'),
-    UnstableFeatures => "unstable_features" @ Anchor::Punct(b'#'),
-    DocMasked => "invalid_doc_attributes" @ Anchor::Punct(b'#'),
-    ImportBraces => "unused_import_braces" @ Anchor::Punct(b'{'),
-    Ellipsis => "ellipsis_inclusive_range_patterns" @ Anchor::Punct(b'.'),
-    RawBorrow => "raw_borrows_via_references" @ Anchor::Word("as"),
-    NegativeLiteral => "ambiguous_negative_literals" @ Anchor::Punct(b'-'),
-    OverflowingLiteral => "overflowing_literals" @ Anchor::Int,
-    DefaultFnTypeParameter => "invalid_type_param_default" @ Anchor::Word("fn"),
-    BreakWithLabelAndLoop => "break_with_label_and_loop" @ Anchor::Word("break"),
-    IrrefutableLet => "irrefutable_let_patterns" @ Anchor::Word("let"),
-    VarargsWithoutPattern => "varargs_without_pattern" @ Anchor::Word("fn"),
-    InvalidNanComparisons => "invalid_nan_comparisons" @ Anchor::Word("std"),
-    DynDrop => "dyn_drop" @ Anchor::Word("std"),
-    DropBounds => "drop_bounds" @ Anchor::Word("std"),
-    ForLoopsOverFallibles => "for_loops_over_fallibles" @ Anchor::Word("for"),
-    UnusedUnsafe => "unused_unsafe" @ Anchor::Word("unsafe"),
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum Check {
+    MissingAbi,
+    UnsafeExtern,
+    UnsafeAttribute,
+    MacroUse,
+    InvalidMacroExport,
+    NoMangleConst,
+    UnstableFeatures,
+    DocMasked,
+    ImportBraces,
+    Ellipsis,
+    RawBorrow,
+    NegativeLiteral,
+    OverflowingLiteral,
+    DefaultFnTypeParameter,
+    BreakWithLabelAndLoop,
+    IrrefutableLet,
+    VarargsWithoutPattern,
+    InvalidNanComparisons,
+    DynDrop,
+    DropBounds,
+    ForLoopsOverFallibles,
+    UnusedUnsafe,
 }
+
+const SPECS: [CheckSpec<Check>; 22] = [
+    check_spec(Check::MissingAbi, "missing_abi", Anchor::Word("extern")),
+    check_spec(Check::UnsafeExtern, "missing_unsafe_on_extern", Anchor::Word("extern")),
+    check_spec(Check::UnsafeAttribute, "unsafe_attr_outside_unsafe", Anchor::Punct(b'#')),
+    check_spec(Check::MacroUse, "macro_use_extern_crate", Anchor::Punct(b'#')),
+    check_spec(Check::InvalidMacroExport, "invalid_macro_export_arguments", Anchor::Punct(b'#')),
+    check_spec(Check::NoMangleConst, "no_mangle_const_items", Anchor::Punct(b'#')),
+    check_spec(Check::UnstableFeatures, "unstable_features", Anchor::Punct(b'#')),
+    check_spec(Check::DocMasked, "invalid_doc_attributes", Anchor::Punct(b'#')),
+    check_spec(Check::ImportBraces, "unused_import_braces", Anchor::Punct(b'{')),
+    check_spec(Check::Ellipsis, "ellipsis_inclusive_range_patterns", Anchor::Punct(b'.')),
+    check_spec(Check::RawBorrow, "raw_borrows_via_references", Anchor::Word("as")),
+    check_spec(Check::NegativeLiteral, "ambiguous_negative_literals", Anchor::Punct(b'-')),
+    check_spec(Check::OverflowingLiteral, "overflowing_literals", Anchor::Int),
+    check_spec(Check::DefaultFnTypeParameter, "invalid_type_param_default", Anchor::Word("fn")),
+    check_spec(Check::BreakWithLabelAndLoop, "break_with_label_and_loop", Anchor::Word("break")),
+    check_spec(Check::IrrefutableLet, "irrefutable_let_patterns", Anchor::Word("let")),
+    check_spec(Check::VarargsWithoutPattern, "varargs_without_pattern", Anchor::Word("fn")),
+    check_spec(Check::InvalidNanComparisons, "invalid_nan_comparisons", Anchor::Word("std")),
+    check_spec(Check::DynDrop, "dyn_drop", Anchor::Word("std")),
+    check_spec(Check::DropBounds, "drop_bounds", Anchor::Word("std")),
+    check_spec(Check::ForLoopsOverFallibles, "for_loops_over_fallibles", Anchor::Word("for")),
+    check_spec(Check::UnusedUnsafe, "unused_unsafe", Anchor::Word("unsafe")),
+];
+
+const _: () = {
+    let mut i = 0;
+    while i < SPECS.len() {
+        let tag = core::intrinsics::discriminant_value(&SPECS[i].check);
+        assert!(crate::sequences::byte_index(tag) == i);
+        i += 1;
+    }
+};
+
+const CHECK_LIST: [Check; SPECS.len()] = crate::wave1::spec_checks(&SPECS);
+const ID_LIST: [blaze_lint_defs::LintId; SPECS.len()] = crate::wave1::spec_ids(&SPECS);
+pub(super) const CHECKS: &[Check] = &CHECK_LIST;
+pub(super) const IDS: &[blaze_lint_defs::LintId] = &ID_LIST;
+pub(super) const MASKS: [u128; crate::wave1::OTHER_CLASS + 1] = crate::wave1::spec_masks(&SPECS);
 
 pub(super) fn check(
     check: Check,

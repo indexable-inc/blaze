@@ -15,8 +15,10 @@
 //! the one key it can be.
 //!
 //! ```
+//! use blaze_phf::{Phf, buckets, slots};
+//!
 //! const KEYWORDS: &[&str] = &["fn", "let", "match"];
-//! blaze_phf::phf_table!(static TABLE = KEYWORDS;);
+//! static TABLE: Phf<{ slots(KEYWORDS.len()) }, { buckets(KEYWORDS.len()) }> = Phf::new(KEYWORDS);
 //! assert_eq!(TABLE.get("let"), Some(1));
 //! assert_eq!(TABLE.get("lot"), None);
 //! ```
@@ -134,7 +136,7 @@ const fn tail_word(mut rest: &[u8]) -> u64 {
     word
 }
 
-/// The hash a [`Phf`] made with [`name_phf_table!`](crate::name_phf_table) keys its names by,
+/// The hash a [`Phf`] made with [`Phf::new_by_name`] keys its names by,
 /// which the lexer computes while a name's bytes are in registers: FxHash's multiply-rotate over
 /// 8-byte words, the length first, then [`name_hash_finish`]. A name of 1 to 8 bytes is one
 /// word: `name_hash_finish(name_hash_word(name_hash_start(len), word))`.
@@ -234,17 +236,26 @@ pub const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     true
 }
 
-/// A perfect hash of the fixed set `keys`: each key's index in `keys` from its bytes. Declare
-/// one with [`phf_table!`](crate::phf_table), which sizes it, or with
-/// [`name_phf_table!`](crate::name_phf_table) for one keyed by [`name_hash`] (`BY_NAME`), which a
-/// caller that already has a name's `name_hash` looks up with no second hash of its bytes
-/// ([`Phf::index_by_name_hash`]).
+/// A perfect hash of a fixed set of keys, mapping each key's bytes to its index.
+/// Size the table with [`slots`] and [`buckets`]. Use [`Phf::new_by_name`] when the
+/// caller already has a [`name_hash`] for [`Phf::index_by_name_hash`].
 pub struct Phf<const SLOTS: usize, const BUCKETS: usize, const BY_NAME: bool = false> {
     keys: &'static [&'static str],
     seed: u64,
     pilots: [u16; BUCKETS],
     /// The index in `keys` of the key in each slot, or [`EMPTY`].
     slots: [u16; SLOTS],
+}
+
+/// A fixed-size [`Phf`] table with optional [`name_hash`] lookup.
+pub type PhfTable<const SLOTS: usize, const BUCKETS: usize, const BY_NAME: bool = false> =
+    Phf<SLOTS, BUCKETS, BY_NAME>;
+
+impl<const SLOTS: usize, const BUCKETS: usize> Phf<SLOTS, BUCKETS, true> {
+    /// Build a table keyed by [`name_hash`] with the same sizing requirements as [`Phf::new`].
+    pub const fn new_by_name(keys: &'static [&'static str]) -> Self {
+        Self::new(keys)
+    }
 }
 
 /// A [`name_hash`] mixed with a table's seed. A collision in the mix may separate on
@@ -522,14 +533,12 @@ mod tests {
         "match", "mod", "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct",
         "super", "trait", "true", "try", "type", "unsafe", "use", "where", "while", "yield", "gen",
     ];
-    // By the bare name (textual scope), not `crate::`: the crate-root tool attribute
-    // `#![blaze::sans_io]` makes the crate's contents macro-expanded, and rustc refuses an
-    // absolute path to a macro-expanded `#[macro_export]` macro of the same crate (#52234).
-    phf_table!(static TABLE = KEYWORDS;);
+    static TABLE: Phf<{ slots(KEYWORDS.len()) }, { buckets(KEYWORDS.len()) }> = Phf::new(KEYWORDS);
     const EMPTY_KEYS: &[&str] = &[];
-    phf_table!(static NONE = EMPTY_KEYS;);
+    static NONE: Phf<{ slots(EMPTY_KEYS.len()) }, { buckets(EMPTY_KEYS.len()) }> =
+        Phf::new(EMPTY_KEYS);
     const ONE_KEY: &[&str] = &[""];
-    phf_table!(static ONE = ONE_KEY;);
+    static ONE: Phf<{ slots(ONE_KEY.len()) }, { buckets(ONE_KEY.len()) }> = Phf::new(ONE_KEY);
 
     /// Every key lands on its own slot, and nothing else is found.
     fn check<const S: usize, const B: usize>(table: &Phf<S, B>, others: &[&str]) {
@@ -629,7 +638,8 @@ mod tests {
     const _: () =
         assert!(bytes_eq(b"lint", b"lint") && !bytes_eq(b"lint", b"lints") && bytes_eq(b"", b""));
 
-    name_phf_table!(static BY_NAME = KEYWORDS;);
+    static BY_NAME: Phf<{ slots(KEYWORDS.len()) }, { buckets(KEYWORDS.len()) }, true> =
+        Phf::new_by_name(KEYWORDS);
 
     #[test]
     fn runtime_placement_matches_static_tables() {

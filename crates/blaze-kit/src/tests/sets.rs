@@ -7,12 +7,10 @@ use std::{collections::BTreeSet, format, vec::Vec as StdVec};
 use blaze_sim::{Broke, Config, Tape};
 
 use super::{Failing, counted, ensure, no_leaks, planted, small, step, under_every_failure};
-use crate::{ChunkedBitSet, Id, IntervalSet, SparseSet, plant::Plant};
+use crate::{ChunkedBitSet, Id, IntervalSet, SparseSet, TypedId, plant::Plant};
 
-id! {
-    /// A member of the sets under test.
-    struct Point;
-}
+struct PointTag;
+type Point = TypedId<PointTag>;
 
 fn pt(raw: u32) -> Point {
     Point::from_u32(raw)

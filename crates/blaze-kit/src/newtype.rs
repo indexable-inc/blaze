@@ -21,56 +21,134 @@
 
 #![forbid(unsafe_code)]
 
+use core::cmp::Ordering;
+use core::fmt;
+use core::hash::{Hash, Hasher};
+use core::marker::PhantomData;
 use core::num::NonZeroUsize;
+use core::ops::{Add, AddAssign, Range, Sub, SubAssign};
 
-/// Declare explicit, zero-cost (`#[repr(transparent)]`) newtypes with sound algebra or
-/// Kotlin-style selective method delegation.
+/// A transparent value distinguished by its tag. The tag requires no trait implementations.
 ///
+/// ```
+/// use blaze_kit::Newtype;
+/// struct Customer;
+/// type CustomerNumber = Newtype<u32, Customer>;
+/// const FIRST: CustomerNumber = CustomerNumber::new(1);
+/// assert_eq!(FIRST.get(), 1);
+/// ```
+#[repr(transparent)]
+pub struct Newtype<T, Tag>(T, PhantomData<fn(Tag) -> Tag>);
+
+impl<T, Tag> Newtype<T, Tag> {
+    pub const fn new(value: T) -> Self {
+        Self(value, PhantomData)
+    }
+
+    pub const fn get(self) -> T
+    where
+        T: Copy,
+    {
+        self.0
+    }
+
+    pub const fn inner(&self) -> &T {
+        &self.0
+    }
+
+    pub fn into_inner(self) -> T {
+        self.0
+    }
+}
+
+impl<T: Clone, Tag> Clone for Newtype<T, Tag> {
+    fn clone(&self) -> Self {
+        Self::new(self.0.clone())
+    }
+}
+
+impl<T: Copy, Tag> Copy for Newtype<T, Tag> {}
+
+impl<T: PartialEq, Tag> PartialEq for Newtype<T, Tag> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl<T: Eq, Tag> Eq for Newtype<T, Tag> {}
+
+impl<T: PartialOrd, Tag> PartialOrd for Newtype<T, Tag> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        self.0.partial_cmp(&other.0)
+    }
+}
+
+impl<T: Ord, Tag> Ord for Newtype<T, Tag> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.cmp(&other.0)
+    }
+}
+
+impl<T: Hash, Tag> Hash for Newtype<T, Tag> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+impl<T: Default, Tag> Default for Newtype<T, Tag> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
+impl<T: fmt::Debug, Tag> fmt::Debug for Newtype<T, Tag> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+impl<T: fmt::Display, Tag> fmt::Display for Newtype<T, Tag> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+// Mixed-width affine arithmetic for external declarations. Keep the magnitude
+// unsigned until the destination range has been checked.
+#[doc(hidden)]
+pub mod affine {
+    const fn resize_le<const N: usize>(mut src: &[u8]) -> [u8; N] {
+        let mut bytes = [0; N];
+        let mut dst: &mut [u8] = &mut bytes;
+        while let (Some((byte, rest)), Some((slot, tail))) =
+            (src.split_first(), dst.split_first_mut())
+        {
+            *slot = *byte;
+            src = rest;
+            dst = tail;
+        }
+        bytes
+    }
+
+    pub const fn shifted<const N: usize>(
+        base: &[u8],
+        amount: &[u8],
+        room: &[u8],
+        down: bool,
+    ) -> Option<[u8; N]> {
+        let amount = u128::from_le_bytes(resize_le(amount));
+        if amount > u128::from_le_bytes(resize_le(room)) {
+            return None;
+        }
+        let base = u128::from_le_bytes(resize_le(base));
+        let bits = if down { base.wrapping_sub(amount) } else { base.wrapping_add(amount) };
+        Some(resize_le(&bits.to_le_bytes()))
+    }
+}
+
+/// Declare custom affine spaces, quantities, opaque values, delegating wrappers or views.
 /// Arithmetic operators saturate at the result type's bounds. Use the checked
-/// methods when overflow must be reported.
-///
-/// # Forms
-///
-/// 1. **Affine point + displacement + span** (`Point + Delta -> Point`, `Point - Point -> Delta`,
-///    `Point + Point` forbidden):
-///    ```ignore
-///    blaze_kit::newtype! {
-///        affine {
-///            pub struct FileOffset(u64);
-///            pub struct FileLen(u64);
-///            pub struct FileSpan;
-///        }
-///    }
-///    ```
-/// 2. **Additive quantity** (`new`/`get`/`ZERO`/`ONE`, checked & saturating ops, `Add`/`Sub`):
-///    ```ignore
-///    blaze_kit::newtype! {
-///        quantity pub struct Retries(u32);
-///    }
-///    ```
-/// 3. **Opaque non-arithmetic wrapper** (`new`/`get`, `Eq`/`Ord`/`Hash`/`Debug`/`Display`):
-///    ```ignore
-///    blaze_kit::newtype! {
-///        opaque pub struct Port(u16);
-///    }
-///    ```
-/// 4. **Wrapped type with explicit Kotlin-style method delegation** (no leaky `DerefMut`):
-///    ```ignore
-///    blaze_kit::newtype! {
-///        wrap pub struct Label(str_like) {
-///            delegate {
-///                pub fn len(&self) -> usize;
-///                pub fn is_empty(&self) -> bool;
-///            }
-///        }
-///    }
-///    ```
-/// 5. **Read-only transparent view** (implements `Deref<Target = Inner>`, never `DerefMut`):
-///    ```ignore
-///    blaze_kit::newtype! {
-///        view pub struct SortedBytes([u8]);
-///    }
-///    ```
+/// methods when overflow must be reported. For simple tags, see [`Newtype`].
 #[macro_export]
 macro_rules! newtype {
     // 1. Affine space: Point + Delta + Span (Offset vs Len).
@@ -116,37 +194,20 @@ macro_rules! newtype {
                 usize::try_from(self.0).ok()
             }
 
-            // Const conversions for mixed-width arithmetic. Zero-extend unsigned
-            // distances, or take the low bytes of an already range-checked result.
-            #[inline(always)]
-            const fn resize_le<const N: usize>(mut src: &[u8]) -> [u8; N] {
-                let mut bytes = [0; N];
-                let mut dst: &mut [u8] = &mut bytes;
-                while let (
-                    ::core::option::Option::Some((byte, rest)),
-                    ::core::option::Option::Some((slot, tail)),
-                ) = (src.split_first(), dst.split_first_mut()) {
-                    *slot = *byte;
-                    src = rest;
-                    dst = tail;
-                }
-                bytes
-            }
-
             #[inline(always)]
             const fn shifted(self, len: $delta, subtract: bool) -> ::core::option::Option<Self> {
-                let amount = u128::from_le_bytes(Self::resize_le(&len.0.abs_diff(0).to_le_bytes()));
                 let down = (len.0 < $delta::ZERO.0) != subtract;
                 let bound = if down { <$pty>::MIN } else { <$pty>::MAX };
-                let room = u128::from_le_bytes(Self::resize_le(&self.0.abs_diff(bound).to_le_bytes()));
-                if amount > room {
-                    return ::core::option::Option::None;
+                match $crate::newtype::affine::shifted(
+                    &self.0.to_le_bytes(),
+                    &len.0.abs_diff(0).to_le_bytes(),
+                    &self.0.abs_diff(bound).to_le_bytes(),
+                    down,
+                ) {
+                    ::core::option::Option::Some(bytes) =>
+                        ::core::option::Option::Some(Self(<$pty>::from_le_bytes(bytes))),
+                    ::core::option::Option::None => ::core::option::Option::None,
                 }
-                // Only the low point-width bits matter for two's-complement addition.
-                let base = u128::from_le_bytes(Self::resize_le(&self.0.to_le_bytes()));
-                let bits = if down { base.wrapping_sub(amount) } else { base.wrapping_add(amount) };
-                let bytes = Self::resize_le(&bits.to_le_bytes());
-                ::core::option::Option::Some(Self(<$pty>::from_le_bytes(bytes)))
             }
 
             #[inline(always)]
@@ -172,15 +233,16 @@ macro_rules! newtype {
             pub const fn checked_diff(self, earlier: Self) -> ::core::option::Option<$delta> {
                 let negative = self.0 < earlier.0;
                 let bound = if negative { <$dty>::MIN } else { <$dty>::MAX };
-                let room = u128::from_le_bytes(Self::resize_le(&bound.abs_diff(0).to_le_bytes()));
-                let distance = self.0.abs_diff(earlier.0);
-                let amount = u128::from_le_bytes(Self::resize_le(&distance.to_le_bytes()));
-                if amount > room {
-                    return ::core::option::Option::None;
+                match $crate::newtype::affine::shifted(
+                    &[],
+                    &self.0.abs_diff(earlier.0).to_le_bytes(),
+                    &bound.abs_diff(0).to_le_bytes(),
+                    negative,
+                ) {
+                    ::core::option::Option::Some(bytes) =>
+                        ::core::option::Option::Some($delta(<$dty>::from_le_bytes(bytes))),
+                    ::core::option::Option::None => ::core::option::Option::None,
                 }
-                let bits = if negative { amount.wrapping_neg() } else { amount };
-                let bytes = Self::resize_le(&bits.to_le_bytes());
-                ::core::option::Option::Some($delta(<$dty>::from_le_bytes(bytes)))
             }
 
             #[inline(always)]
@@ -642,62 +704,862 @@ macro_rules! newtype {
 
 // --- Built-in universal newtypes ---
 
-newtype! {
-    affine {
-        /// Byte offset from the start of a file, record, or buffer (`ByteOffset + ByteOffset` is forbidden).
-        pub struct ByteOffset(u64);
-        /// Byte length / displacement (`ByteOffset + ByteLen -> ByteOffset`, `ByteOffset - ByteOffset -> ByteLen`).
-        pub struct ByteLen(u64);
-        /// Half-open byte span `[start, start + len)`.
-        pub struct ByteSpan;
+/// Byte offset.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[repr(transparent)]
+pub struct ByteOffset(u64);
+
+impl ByteOffset {
+    pub const ZERO: Self = Self(0);
+
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    pub fn as_usize(self) -> Option<usize> {
+        match usize::try_from(self.0) {
+            Ok(value) => Some(value),
+            Err(_) => None,
+        }
+    }
+
+    pub const fn checked_add(self, rhs: ByteLen) -> Option<Self> {
+        match self.0.checked_add(rhs.0) {
+            Some(value) => Some(Self(value)),
+            None => None,
+        }
+    }
+
+    pub const fn saturating_add(self, rhs: ByteLen) -> Self {
+        Self(self.0.saturating_add(rhs.0))
+    }
+
+    pub const fn checked_sub(self, rhs: ByteLen) -> Option<Self> {
+        match self.0.checked_sub(rhs.0) {
+            Some(value) => Some(Self(value)),
+            None => None,
+        }
+    }
+
+    pub const fn checked_diff(self, earlier: Self) -> Option<ByteLen> {
+        match self.0.checked_sub(earlier.0) {
+            Some(value) => Some(ByteLen(value)),
+            None => None,
+        }
+    }
+
+    pub const fn span(self, len: ByteLen) -> ByteSpan {
+        ByteSpan::new(self, len)
     }
 }
 
-newtype! {
-    affine {
-        /// Item-relative UTF-8 byte offset within a source item (rule 71 `item-relative-positions`).
-        pub struct TextOffset(u32);
-        /// Item-relative UTF-8 byte length.
-        pub struct TextLen(u32);
-        /// Item-relative half-open text span `[start, start + len)`.
-        pub struct TextSpan;
+impl Add<ByteLen> for ByteOffset {
+    type Output = Self;
+
+    fn add(self, rhs: ByteLen) -> Self {
+        self.saturating_add(rhs)
     }
 }
 
-newtype! {
-    quantity
-    /// Non-negative item count.
-    pub struct Count(u64);
+impl AddAssign<ByteLen> for ByteOffset {
+    fn add_assign(&mut self, rhs: ByteLen) {
+        *self = *self + rhs;
+    }
 }
 
-newtype! {
-    quantity
-    /// Pre-allocated element capacity.
-    pub struct Capacity(usize);
+impl Sub<ByteLen> for ByteOffset {
+    type Output = Self;
+
+    fn sub(self, rhs: ByteLen) -> Self {
+        Self(self.0.saturating_sub(rhs.0))
+    }
 }
 
-newtype! {
-    quantity
-    /// Fixed element stride in bytes.
-    pub struct Stride(usize);
+impl SubAssign<ByteLen> for ByteOffset {
+    fn sub_assign(&mut self, rhs: ByteLen) {
+        *self = *self - rhs;
+    }
 }
 
-newtype! {
-    opaque
-    /// TCP/UDP network port number (distinct from lengths, counts, and indices).
-    pub struct Port(u16);
+impl Sub for ByteOffset {
+    type Output = ByteLen;
+
+    fn sub(self, earlier: Self) -> ByteLen {
+        ByteLen(self.0.saturating_sub(earlier.0))
+    }
 }
 
-newtype! {
-    opaque
-    /// 1-based source line number (printed only; never stored in item-relative keys).
-    pub struct LineNo(u32);
+impl fmt::Debug for ByteOffset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ByteOffset({})", self.0)
+    }
 }
 
-newtype! {
-    opaque
-    /// 1-based source column number (printed only; never stored in item-relative keys).
-    pub struct ColNo(u32);
+impl fmt::Display for ByteOffset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+/// Byte length.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[repr(transparent)]
+pub struct ByteLen(u64);
+
+impl ByteLen {
+    pub const ZERO: Self = Self(0);
+    pub const ONE: Self = Self(1);
+
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    pub fn as_usize(self) -> Option<usize> {
+        match usize::try_from(self.0) {
+            Ok(value) => Some(value),
+            Err(_) => None,
+        }
+    }
+
+    pub const fn is_zero(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn checked_add(self, rhs: Self) -> Option<Self> {
+        match self.0.checked_add(rhs.0) {
+            Some(value) => Some(Self(value)),
+            None => None,
+        }
+    }
+
+    pub const fn saturating_add(self, rhs: Self) -> Self {
+        Self(self.0.saturating_add(rhs.0))
+    }
+
+    pub const fn checked_sub(self, rhs: Self) -> Option<Self> {
+        match self.0.checked_sub(rhs.0) {
+            Some(value) => Some(Self(value)),
+            None => None,
+        }
+    }
+
+    pub const fn saturating_sub(self, rhs: Self) -> Self {
+        Self(self.0.saturating_sub(rhs.0))
+    }
+
+    pub const fn checked_mul(self, factor: u64) -> Option<Self> {
+        match self.0.checked_mul(factor) {
+            Some(value) => Some(Self(value)),
+            None => None,
+        }
+    }
+}
+
+impl Add for ByteLen {
+    type Output = Self;
+
+    fn add(self, rhs: Self) -> Self {
+        self.saturating_add(rhs)
+    }
+}
+
+impl AddAssign for ByteLen {
+    fn add_assign(&mut self, rhs: Self) {
+        *self = *self + rhs;
+    }
+}
+
+impl Sub for ByteLen {
+    type Output = Self;
+
+    fn sub(self, rhs: Self) -> Self {
+        self.saturating_sub(rhs)
+    }
+}
+
+impl SubAssign for ByteLen {
+    fn sub_assign(&mut self, rhs: Self) {
+        *self = *self - rhs;
+    }
+}
+
+impl fmt::Debug for ByteLen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ByteLen({})", self.0)
+    }
+}
+
+impl fmt::Display for ByteLen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+/// Half-open byte span `[start, start + len)`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct ByteSpan {
+    start: ByteOffset,
+    len: ByteLen,
+}
+
+impl ByteSpan {
+    pub const EMPTY: Self = Self::new(ByteOffset::ZERO, ByteLen::ZERO);
+
+    pub const fn new(start: ByteOffset, len: ByteLen) -> Self {
+        Self { start, len }
+    }
+
+    pub const fn between(start: ByteOffset, end: ByteOffset) -> Option<Self> {
+        match end.checked_diff(start) {
+            Some(len) => Some(Self::new(start, len)),
+            None => None,
+        }
+    }
+
+    pub const fn start(self) -> ByteOffset {
+        self.start
+    }
+
+    pub const fn len(self) -> ByteLen {
+        self.len
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.len.is_zero()
+    }
+
+    pub const fn end(self) -> Option<ByteOffset> {
+        self.start.checked_add(self.len)
+    }
+
+    pub const fn contains(self, pos: ByteOffset) -> bool {
+        match self.end() {
+            Some(end) => pos.0 >= self.start.0 && pos.0 < end.0,
+            None => false,
+        }
+    }
+
+    pub fn range(self) -> Option<Range<usize>> {
+        Some(self.start.as_usize()?..self.end()?.as_usize()?)
+    }
+
+    pub fn slice<T>(self, buf: &[T]) -> Option<&[T]> {
+        buf.get(self.range()?)
+    }
+}
+
+impl fmt::Debug for ByteSpan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ByteSpan({}..+{})", self.start.0, self.len.0)
+    }
+}
+
+/// Item-relative UTF-8 byte offset.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[repr(transparent)]
+pub struct TextOffset(u32);
+
+impl TextOffset {
+    pub const ZERO: Self = Self(0);
+
+    pub const fn new(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
+    pub fn as_usize(self) -> Option<usize> {
+        Some(blaze_int::idx(self.0))
+    }
+
+    pub const fn checked_add(self, rhs: TextLen) -> Option<Self> {
+        match self.0.checked_add(rhs.0) {
+            Some(value) => Some(Self(value)),
+            None => None,
+        }
+    }
+
+    pub const fn saturating_add(self, rhs: TextLen) -> Self {
+        Self(self.0.saturating_add(rhs.0))
+    }
+
+    pub const fn checked_sub(self, rhs: TextLen) -> Option<Self> {
+        match self.0.checked_sub(rhs.0) {
+            Some(value) => Some(Self(value)),
+            None => None,
+        }
+    }
+
+    pub const fn checked_diff(self, earlier: Self) -> Option<TextLen> {
+        match self.0.checked_sub(earlier.0) {
+            Some(value) => Some(TextLen(value)),
+            None => None,
+        }
+    }
+
+    pub const fn span(self, len: TextLen) -> TextSpan {
+        TextSpan::new(self, len)
+    }
+}
+
+impl Add<TextLen> for TextOffset {
+    type Output = Self;
+
+    fn add(self, rhs: TextLen) -> Self {
+        self.saturating_add(rhs)
+    }
+}
+
+impl AddAssign<TextLen> for TextOffset {
+    fn add_assign(&mut self, rhs: TextLen) {
+        *self = *self + rhs;
+    }
+}
+
+impl Sub<TextLen> for TextOffset {
+    type Output = Self;
+
+    fn sub(self, rhs: TextLen) -> Self {
+        Self(self.0.saturating_sub(rhs.0))
+    }
+}
+
+impl SubAssign<TextLen> for TextOffset {
+    fn sub_assign(&mut self, rhs: TextLen) {
+        *self = *self - rhs;
+    }
+}
+
+impl Sub for TextOffset {
+    type Output = TextLen;
+
+    fn sub(self, earlier: Self) -> TextLen {
+        TextLen(self.0.saturating_sub(earlier.0))
+    }
+}
+
+impl fmt::Debug for TextOffset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "TextOffset({})", self.0)
+    }
+}
+
+impl fmt::Display for TextOffset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+/// Item-relative UTF-8 byte length.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[repr(transparent)]
+pub struct TextLen(u32);
+
+impl TextLen {
+    pub const ZERO: Self = Self(0);
+    pub const ONE: Self = Self(1);
+
+    pub const fn new(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
+    pub fn as_usize(self) -> Option<usize> {
+        Some(blaze_int::idx(self.0))
+    }
+
+    pub const fn is_zero(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn checked_add(self, rhs: Self) -> Option<Self> {
+        match self.0.checked_add(rhs.0) {
+            Some(value) => Some(Self(value)),
+            None => None,
+        }
+    }
+
+    pub const fn saturating_add(self, rhs: Self) -> Self {
+        Self(self.0.saturating_add(rhs.0))
+    }
+
+    pub const fn checked_sub(self, rhs: Self) -> Option<Self> {
+        match self.0.checked_sub(rhs.0) {
+            Some(value) => Some(Self(value)),
+            None => None,
+        }
+    }
+
+    pub const fn saturating_sub(self, rhs: Self) -> Self {
+        Self(self.0.saturating_sub(rhs.0))
+    }
+
+    pub const fn checked_mul(self, factor: u32) -> Option<Self> {
+        match self.0.checked_mul(factor) {
+            Some(value) => Some(Self(value)),
+            None => None,
+        }
+    }
+}
+
+impl Add for TextLen {
+    type Output = Self;
+
+    fn add(self, rhs: Self) -> Self {
+        self.saturating_add(rhs)
+    }
+}
+
+impl AddAssign for TextLen {
+    fn add_assign(&mut self, rhs: Self) {
+        *self = *self + rhs;
+    }
+}
+
+impl Sub for TextLen {
+    type Output = Self;
+
+    fn sub(self, rhs: Self) -> Self {
+        self.saturating_sub(rhs)
+    }
+}
+
+impl SubAssign for TextLen {
+    fn sub_assign(&mut self, rhs: Self) {
+        *self = *self - rhs;
+    }
+}
+
+impl fmt::Debug for TextLen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "TextLen({})", self.0)
+    }
+}
+
+impl fmt::Display for TextLen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+/// Half-open text span `[start, start + len)`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct TextSpan {
+    start: TextOffset,
+    len: TextLen,
+}
+
+impl TextSpan {
+    pub const EMPTY: Self = Self::new(TextOffset::ZERO, TextLen::ZERO);
+
+    pub const fn new(start: TextOffset, len: TextLen) -> Self {
+        Self { start, len }
+    }
+
+    pub const fn between(start: TextOffset, end: TextOffset) -> Option<Self> {
+        match end.checked_diff(start) {
+            Some(len) => Some(Self::new(start, len)),
+            None => None,
+        }
+    }
+
+    pub const fn start(self) -> TextOffset {
+        self.start
+    }
+
+    pub const fn len(self) -> TextLen {
+        self.len
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.len.is_zero()
+    }
+
+    pub const fn end(self) -> Option<TextOffset> {
+        self.start.checked_add(self.len)
+    }
+
+    pub const fn contains(self, pos: TextOffset) -> bool {
+        match self.end() {
+            Some(end) => pos.0 >= self.start.0 && pos.0 < end.0,
+            None => false,
+        }
+    }
+
+    pub fn range(self) -> Option<Range<usize>> {
+        Some(self.start.as_usize()?..self.end()?.as_usize()?)
+    }
+
+    pub fn slice<T>(self, buf: &[T]) -> Option<&[T]> {
+        buf.get(self.range()?)
+    }
+}
+
+impl fmt::Debug for TextSpan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "TextSpan({}..+{})", self.start.0, self.len.0)
+    }
+}
+
+/// Non-negative item count.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[repr(transparent)]
+pub struct Count(u64);
+
+impl Count {
+    pub const ZERO: Self = Self(0);
+    pub const ONE: Self = Self(1);
+
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    pub fn as_usize(self) -> Option<usize> {
+        match usize::try_from(self.0) {
+            Ok(value) => Some(value),
+            Err(_) => None,
+        }
+    }
+
+    pub const fn is_zero(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn checked_add(self, rhs: Self) -> Option<Self> {
+        match self.0.checked_add(rhs.0) {
+            Some(value) => Some(Self(value)),
+            None => None,
+        }
+    }
+
+    pub const fn saturating_add(self, rhs: Self) -> Self {
+        Self(self.0.saturating_add(rhs.0))
+    }
+
+    pub const fn checked_sub(self, rhs: Self) -> Option<Self> {
+        match self.0.checked_sub(rhs.0) {
+            Some(value) => Some(Self(value)),
+            None => None,
+        }
+    }
+
+    pub const fn saturating_sub(self, rhs: Self) -> Self {
+        Self(self.0.saturating_sub(rhs.0))
+    }
+}
+
+impl Add for Count {
+    type Output = Self;
+
+    fn add(self, rhs: Self) -> Self {
+        self.saturating_add(rhs)
+    }
+}
+
+impl AddAssign for Count {
+    fn add_assign(&mut self, rhs: Self) {
+        *self = *self + rhs;
+    }
+}
+
+impl Sub for Count {
+    type Output = Self;
+
+    fn sub(self, rhs: Self) -> Self {
+        self.saturating_sub(rhs)
+    }
+}
+
+impl SubAssign for Count {
+    fn sub_assign(&mut self, rhs: Self) {
+        *self = *self - rhs;
+    }
+}
+
+impl fmt::Debug for Count {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Count({})", self.0)
+    }
+}
+
+impl fmt::Display for Count {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+/// Pre-allocated element capacity.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[repr(transparent)]
+pub struct Capacity(usize);
+
+impl Capacity {
+    pub const ZERO: Self = Self(0);
+    pub const ONE: Self = Self(1);
+
+    pub const fn new(raw: usize) -> Self {
+        Self(raw)
+    }
+
+    pub const fn get(self) -> usize {
+        self.0
+    }
+
+    pub fn as_usize(self) -> Option<usize> {
+        Some(self.0)
+    }
+
+    pub const fn is_zero(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn checked_add(self, rhs: Self) -> Option<Self> {
+        match self.0.checked_add(rhs.0) {
+            Some(value) => Some(Self(value)),
+            None => None,
+        }
+    }
+
+    pub const fn saturating_add(self, rhs: Self) -> Self {
+        Self(self.0.saturating_add(rhs.0))
+    }
+
+    pub const fn checked_sub(self, rhs: Self) -> Option<Self> {
+        match self.0.checked_sub(rhs.0) {
+            Some(value) => Some(Self(value)),
+            None => None,
+        }
+    }
+
+    pub const fn saturating_sub(self, rhs: Self) -> Self {
+        Self(self.0.saturating_sub(rhs.0))
+    }
+}
+
+impl Add for Capacity {
+    type Output = Self;
+
+    fn add(self, rhs: Self) -> Self {
+        self.saturating_add(rhs)
+    }
+}
+
+impl AddAssign for Capacity {
+    fn add_assign(&mut self, rhs: Self) {
+        *self = *self + rhs;
+    }
+}
+
+impl Sub for Capacity {
+    type Output = Self;
+
+    fn sub(self, rhs: Self) -> Self {
+        self.saturating_sub(rhs)
+    }
+}
+
+impl SubAssign for Capacity {
+    fn sub_assign(&mut self, rhs: Self) {
+        *self = *self - rhs;
+    }
+}
+
+impl fmt::Debug for Capacity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Capacity({})", self.0)
+    }
+}
+
+impl fmt::Display for Capacity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+/// Fixed element stride in bytes.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[repr(transparent)]
+pub struct Stride(usize);
+
+impl Stride {
+    pub const ZERO: Self = Self(0);
+    pub const ONE: Self = Self(1);
+
+    pub const fn new(raw: usize) -> Self {
+        Self(raw)
+    }
+
+    pub const fn get(self) -> usize {
+        self.0
+    }
+
+    pub fn as_usize(self) -> Option<usize> {
+        Some(self.0)
+    }
+
+    pub const fn is_zero(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn checked_add(self, rhs: Self) -> Option<Self> {
+        match self.0.checked_add(rhs.0) {
+            Some(value) => Some(Self(value)),
+            None => None,
+        }
+    }
+
+    pub const fn saturating_add(self, rhs: Self) -> Self {
+        Self(self.0.saturating_add(rhs.0))
+    }
+
+    pub const fn checked_sub(self, rhs: Self) -> Option<Self> {
+        match self.0.checked_sub(rhs.0) {
+            Some(value) => Some(Self(value)),
+            None => None,
+        }
+    }
+
+    pub const fn saturating_sub(self, rhs: Self) -> Self {
+        Self(self.0.saturating_sub(rhs.0))
+    }
+}
+
+impl Add for Stride {
+    type Output = Self;
+
+    fn add(self, rhs: Self) -> Self {
+        self.saturating_add(rhs)
+    }
+}
+
+impl AddAssign for Stride {
+    fn add_assign(&mut self, rhs: Self) {
+        *self = *self + rhs;
+    }
+}
+
+impl Sub for Stride {
+    type Output = Self;
+
+    fn sub(self, rhs: Self) -> Self {
+        self.saturating_sub(rhs)
+    }
+}
+
+impl SubAssign for Stride {
+    fn sub_assign(&mut self, rhs: Self) {
+        *self = *self - rhs;
+    }
+}
+
+impl fmt::Debug for Stride {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Stride({})", self.0)
+    }
+}
+
+impl fmt::Display for Stride {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+/// TCP/UDP network port number.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct Port(u16);
+
+impl Port {
+    pub const fn new(raw: u16) -> Self {
+        Self(raw)
+    }
+
+    pub const fn get(self) -> u16 {
+        self.0
+    }
+}
+
+impl fmt::Debug for Port {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Port({})", self.0)
+    }
+}
+
+impl fmt::Display for Port {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+/// One-based source line number for display.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct LineNo(u32);
+
+impl LineNo {
+    pub const fn new(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl fmt::Debug for LineNo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "LineNo({})", self.0)
+    }
+}
+
+impl fmt::Display for LineNo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+/// One-based source column number for display.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct ColNo(u32);
+
+impl ColNo {
+    pub const fn new(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl fmt::Debug for ColNo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ColNo({})", self.0)
+    }
+}
+
+impl fmt::Display for ColNo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
 }
 
 /// Power-of-two byte alignment, validated once at construction (`correct-by-construction`).
@@ -770,18 +1632,38 @@ mod tests {
 
     use super::*;
 
-    newtype! {
-        wrap struct NonEmptyLabel(&'static str) {
-            delegate {
-                fn len(&self) -> usize;
-                fn is_empty(&self) -> bool;
-                fn as_bytes(&self) -> &[u8];
-            }
+    struct Label;
+    type NonEmptyLabel = Newtype<&'static str, Label>;
+
+    impl Newtype<&'static str, Label> {
+        fn len(&self) -> usize {
+            self.inner().len()
+        }
+
+        fn is_empty(&self) -> bool {
+            self.inner().is_empty()
+        }
+
+        fn as_bytes(&self) -> &[u8] {
+            self.inner().as_bytes()
         }
     }
 
-    newtype! {
-        view struct ReadOnlyTag(&'static str);
+    struct ReadOnly;
+    type ReadOnlyTag = Newtype<&'static str, ReadOnly>;
+
+    impl core::ops::Deref for Newtype<&'static str, ReadOnly> {
+        type Target = &'static str;
+
+        fn deref(&self) -> &Self::Target {
+            self.inner()
+        }
+    }
+
+    impl AsRef<&'static str> for Newtype<&'static str, ReadOnly> {
+        fn as_ref(&self) -> &&'static str {
+            self.inner()
+        }
     }
 
     newtype! {
@@ -808,11 +1690,55 @@ mod tests {
         assert_eq!(p.checked_sub(large), None);
         assert_eq!(p.saturating_add(large), TinyOffset::new(255));
         assert_eq!(p.checked_add(WideDelta::new(-1)), Some(TinyOffset::ZERO));
+        assert_eq!(p.checked_add(WideDelta::new(i16::MIN)), None);
         assert_eq!(p.saturating_add(WideDelta::new(i16::MIN)), TinyOffset::ZERO);
         assert_eq!(p.span(large).slice(b"abc"), None);
         let low = WideOffset::new(-1);
         assert_eq!(WideOffset::new(254).checked_diff(low), Some(TinyDelta::new(255)));
         assert_eq!(WideSpan::between(low, WideOffset::new(255)), None);
+        assert_eq!(low.checked_diff(WideOffset::ZERO), None);
+    }
+
+    #[test]
+    fn transparent_tags_and_named_units() {
+        struct Other;
+        // These implementations would overlap if tags did not distinguish types.
+        trait Tagged {}
+        impl Tagged for Newtype<u64, Label> {}
+        impl Tagged for Newtype<u64, Other> {}
+        fn tagged(_: impl Tagged) {}
+        const VALUE: Newtype<u64, Label> = Newtype::new(9);
+        const RAW: u64 = VALUE.get();
+        tagged(VALUE);
+        tagged(Newtype::<u64, Other>::new(RAW));
+        assert_eq!(core::mem::size_of_val(&VALUE), core::mem::size_of::<u64>());
+        assert_eq!(VALUE.into_inner(), RAW);
+        assert_eq!(Count::ZERO - Count::ONE, Count::ZERO);
+        assert_eq!(ByteOffset::new(u64::MAX) + ByteLen::ONE, ByteOffset::new(u64::MAX));
+        assert_eq!(TextOffset::new(u32::MAX).span(TextLen::ONE).slice(b"abc"), None);
+    }
+
+    #[test]
+    fn named_unit_formatting() -> fmt::Result {
+        use core::fmt::Write;
+        struct Expected(&'static str);
+        impl Write for Expected {
+            fn write_str(&mut self, text: &str) -> fmt::Result {
+                self.0 = self.0.strip_prefix(text).ok_or(fmt::Error)?;
+                Ok(())
+            }
+        }
+        let mut expected = Expected("ByteOffset(10) 6 TextSpan(1..+1) Port(80)");
+        write!(
+            expected,
+            "{:?} {} {:?} {:?}",
+            ByteOffset::new(10),
+            ByteLen::new(6),
+            TextOffset::new(1).span(TextLen::ONE),
+            Port::new(80),
+        )?;
+        assert!(expected.0.is_empty());
+        Ok(())
     }
 
     #[test]
@@ -840,7 +1766,7 @@ mod tests {
     fn alignment_power_of_two_and_padding() {
         assert_eq!(Alignment::new(0), None);
         assert_eq!(Alignment::new(3), None);
-        let a8 = Alignment::new(8).expect("8 is power of two");
+        let Some(a8) = Alignment::new(8) else { panic!("8 is a power of two") };
         assert!(a8.is_aligned(ByteOffset::new(16)));
         assert!(!a8.is_aligned(ByteOffset::new(13)));
         assert_eq!(a8.align_up(ByteOffset::new(13)), Some(ByteOffset::new(16)));
