@@ -2912,7 +2912,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                                     &mut self.tys,
                                     self.alloc,
                                 )
-                                .ok();
+                                .map_err(|why| BootstrapError::Front(fmt_msg(
+                                    format_args!("associated type parameters for {m_tc:?}: {why:?}"), self.alloc,
+                                )))?;
                                 let bounds = crate::lower::lower_assoc_bounds(
                                     &m_view, m_info.module, &ctx, &mut m_scope, tc_key,
                                     m_name, m_tc, &mut self.tys, self.alloc,
@@ -3065,10 +3067,15 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 return Ok(None);
             };
             let ctx = head_ctx!(self, marks, tc_key, &[]);
-            collect_generic_params(&view, info.module, &ctx, &mut scope, &mut self.tys, self.alloc).ok();
+            collect_generic_params(&view, info.module, &ctx, &mut scope, &mut self.tys, self.alloc)
+                .map_err(|why| BootstrapError::Front(fmt_msg(
+                    format_args!("alias parameters for {tc_key:?}: {why:?}"), self.alloc,
+                )))?;
             let defaults =
                 lower_generic_defaults(&view, info.module, &ctx, &mut scope, &mut self.tys, self.alloc)
-                    .unwrap_or_else(|_| Buffer::new_in(self.alloc));
+                    .map_err(|why| BootstrapError::Front(fmt_msg(
+                        format_args!("alias defaults for {tc_key:?}: {why:?}"), self.alloc,
+                    )))?;
             // Shorthand projections in the RHS (such as T::Residual) use
             // the alias parameters’ bounds, not those of the call site.
             let mut bounds = Buffer::new_in(self.alloc);
@@ -3129,7 +3136,10 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         }
         let (defaults, missing) = {
             let ctx = head_ctx!(self, marks, tc_key, &[]);
-            collect_generic_params(view, info.module, &ctx, &mut scope, &mut self.tys, self.alloc).ok();
+            collect_generic_params(view, info.module, &ctx, &mut scope, &mut self.tys, self.alloc)
+                .map_err(|why| BootstrapError::Front(fmt_msg(
+                    format_args!("generic parameters for {tc_key:?}: {why:?}"), self.alloc,
+                )))?;
             let defaults = lower_generic_defaults(view, info.module, &ctx, &mut scope, &mut self.tys, self.alloc)
                 .map_err(|why| BootstrapError::Front(fmt_msg(
                     format_args!("generic defaults of {:?}: {why:?}", info.name), self.alloc,
@@ -3208,9 +3218,15 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             form::Vis::Private | form::Vis::SelfMod => ancestor(0)?,
             form::Vis::Super => ancestor(1)?,
             form::Vis::In(id) => {
-                let range = view.path_range(id).map_err(|_| invalid())?;
-                let text = view.text_at(range).map_err(|_| invalid())?;
-                let mark = view.mark_of_path(id).map_err(|_| invalid())?;
+                let range = view.path_range(id).map_err(|why| BootstrapError::Front(fmt_msg(
+                    format_args!("member visibility {vis:?} in {:?} (path range): {why:?}", info.name), self.alloc,
+                )))?;
+                let text = view.text_at(range).map_err(|why| BootstrapError::Front(fmt_msg(
+                    format_args!("member visibility {vis:?} in {:?} (path text): {why:?}", info.name), self.alloc,
+                )))?;
+                let mark = view.mark_of_path(id).map_err(|why| BootstrapError::Front(fmt_msg(
+                    format_args!("member visibility {vis:?} in {:?} (path mark): {why:?}", info.name), self.alloc,
+                )))?;
                 let path = blaze_scope::task::parse_path_marked(text, krate.key, &|_| mark, self.alloc)
                     .ok_or_else(invalid)?;
                 let alloc = self.alloc;
@@ -3323,7 +3339,10 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
 
         {
             let ctx = head_ctx!(self, marks, tc_key, &[]);
-            lower_predicates(&view, tc_key, info.module, &ctx, scope, &mut self.tys, &mut preds, self.alloc).ok();
+            lower_predicates(&view, tc_key, info.module, &ctx, scope, &mut self.tys, &mut preds, self.alloc)
+                .map_err(|why| BootstrapError::Front(fmt_msg(
+                    format_args!("ADT predicates for {tc_key:?}: {why:?}"), self.alloc,
+                )))?;
         }
         let ordinal = |index: usize| u32::try_from(index).map_err(|_| BootstrapError::Front(fmt_msg(
             format_args!("field or variant index {index} exceeds u32 in {tc_key:?}"), alloc,
@@ -3354,7 +3373,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                             &mut self.tys,
                             self.alloc,
                         )
-                        .unwrap_or_else(|_| self.tys.intern(PNode::Error).unwrap_or(PTy(0)))
+                        .map_err(|why| BootstrapError::Front(fmt_msg(
+                            format_args!("field type for {tc_key:?}: {why:?}"), self.alloc,
+                        )))?
                     };
                     if let Some(default) = f.default {
                         defaults.push((fields.len(), default));
@@ -3403,7 +3424,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                         continue;
                     };
                     let vi_u32 = ordinal(vi)?;
-                    let vname = view.name_text(var.name).unwrap_or("");
+                    let vname = view.name_text(var.name).map_err(|why| BootstrapError::Front(fmt_msg(
+                        format_args!("variant {vi} name in {tc_key:?}: {why:?}"), self.alloc,
+                    )))?;
                     let start = ordinal(fields.len())?;
                     if let Ok(vfields) = view.rows(var.fields) {
                         for (fi, &fnode) in vfields.iter().enumerate() {
@@ -3428,7 +3451,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                                     &mut self.tys,
                                     self.alloc,
                                 )
-                                .unwrap_or_else(|_| self.tys.intern(PNode::Error).unwrap_or(PTy(0)))
+                                .map_err(|why| BootstrapError::Front(fmt_msg(
+                                    format_args!("variant field type for {tc_key:?}: {why:?}"), self.alloc,
+                                )))?
                             };
                             if let Some(default) = f.default {
                                 defaults.push((fields.len(), default));
@@ -3451,8 +3476,26 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                         ctor_records.push((vkey, vi_u32, start, len));
                     }
                     // Register explicit discriminant anonymous constant (`Variant = expr`).
-                    let discriminant = var.discriminant.and_then(|cid| view.const_range(cid).ok());
-                    if let Some((br, raw_range)) = discriminant.and_then(|br| view.item_relative(br).map(|r| (br, r))) {
+                    let discriminant = match var.discriminant {
+                        None => None,
+                        Some(cid) => Some(view.const_range(cid).map_err(|why| BootstrapError::Front(fmt_msg(
+                            format_args!("discriminant range for {vname}: {why:?}"), self.alloc,
+                        )))?),
+                    };
+                    if let Some(br) = discriminant {
+                        let source = if br.in_expansion() {
+                            let marks = self.expansion_source(info, &view, br)?;
+                            let call = view.site(br).map_err(|why| BootstrapError::Front(fmt_msg(
+                                format_args!("discriminant site for {vname}: {why:?}"), self.alloc,
+                            )))?.start;
+                            AnonSource::Expanded {
+                                marks, range: blaze_surface::Range::new(0, br.len()), call, module: info.module,
+                            }
+                        } else {
+                            AnonSource::Written(view.item_relative(br).ok_or_else(|| BootstrapError::Front(fmt_msg(
+                                format_args!("invalid discriminant range {br:?} for {vname}"), self.alloc,
+                            )))?)
+                        };
                         let discr_key = anon_const_key(tc_key, 3, vi_u32);
                         self.const_store.explicit_discr_items.insert((tc_key, vi_u32), discr_key);
                         self.discriminant_items.insert(discr_key, (tc_key, vi_u32, repr.int));
@@ -3465,14 +3508,19 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                         let output = self.tys.intern(node).map_err(|err| BootstrapError::Front(
                             fmt_msg(format_args!("enum discriminant type: {err:?}"), self.alloc),
                         ))?;
-                        self.register_anon_const(discr_key, tc_key, AnonSource::Written(raw_range), output, 0)?;
-                        if let Ok(dtext) = view.text_at(br) {
-                            let trimmed = dtext.trim();
-                            let (neg, mag) = match trimmed.strip_prefix('-') {
-                                Some(rest) => (true, rest.trim()),
-                                None => (false, trimmed),
-                            };
-                            if let Some(signed) = parse_int_literal(mag).and_then(|val: u128| i128::try_from(val).ok()) {
+                        self.register_anon_const(discr_key, tc_key, source, output, 0)?;
+                        let trimmed = view.text_at(br).map_err(|why| BootstrapError::Front(fmt_msg(
+                            format_args!("discriminant text for {vname}: {why:?}"), self.alloc,
+                        )))?.trim();
+                        let (neg, mag) = match trimmed.strip_prefix('-') {
+                            Some(rest) => (true, rest.trim()),
+                            None => (false, trimmed),
+                        };
+                        if let Some(value) = parse_int_literal(mag) {
+                            // Larger unsigned values still go through the registered constant.
+                            if neg && value == (1u128 << 127) {
+                                self.const_store.discriminants.insert((tc_key, vi_u32), i128::MIN);
+                            } else if let Ok(signed) = i128::try_from(value) {
                                 let dval = if neg { -signed } else { signed };
                                 self.const_store.discriminants.insert((tc_key, vi_u32), dval);
                             }
@@ -3597,7 +3645,10 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         scope.signature_owner = Some(tc_key);
         let (self_ty, self_shape, trait_key, trait_args, preds) = {
             let ctx = head_ctx!(self, marks, tc_key, &[]);
-            collect_generic_params(&view, info.module, &ctx, &mut scope, &mut self.tys, self.alloc).ok();
+            collect_generic_params(&view, info.module, &ctx, &mut scope, &mut self.tys, self.alloc)
+                .map_err(|why| BootstrapError::Front(fmt_msg(
+                    format_args!("impl parameters for {tc_key:?}: {why:?}"), self.alloc,
+                )))?;
 
             // A receiver such as ControlFlow<R, R::Output> needs R's bounds
             // before Self exists. Rebuild the actual predicates below once
@@ -3658,7 +3709,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                     &mut full_args,
                     self.alloc,
                 )
-                .ok();
+                .map_err(|why| BootstrapError::Front(fmt_msg(
+                    format_args!("impl trait arguments for {tc_key:?}: {why:?}"), self.alloc,
+                )))?;
                 // Fill omitted trailing trait arguments from the trait's declared defaults
                 // (e.g. `impl Add for T` fills `Rhs = Self`).
                 if let Some(tr_def) = ctx.buckets.traits.get(&tr) {
@@ -3732,7 +3785,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                                     &mut self.tys,
                                     self.alloc,
                                 )
-                                .ok();
+                                .map_err(|why| BootstrapError::Front(fmt_msg(
+                                    format_args!("associated type parameters for {m_tc:?}: {why:?}"), self.alloc,
+                                )))?;
                                 if let Ok(rhs_ty) = lower_type_ref(
                                     &m_view,
                                     TypeId(rhs_tid),
@@ -3960,12 +4015,25 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             })?,
         };
         let meta = parse_fn_meta(&view, flags);
-        if let Some(name) = info.name.filter(|name| name.starts_with("__")).filter(|_| {
-            view.rows(view.list(head::ATTRS)).map_or(false, |attrs| attrs.iter().any(|&node| {
-                view.attr(node).ok().and_then(|attr| view.text_at(attr.path).ok())
-                    .map_or(false, |path| path.trim() == "rustc_std_internal_symbol")
-            }))
-        }) {
+        let mut internal_symbol = None;
+        if let Some(name) = info.name.filter(|name| name.starts_with("__")) {
+            let attrs = view.rows(view.list(head::ATTRS)).map_err(|why| BootstrapError::Front(fmt_msg(
+                format_args!("attributes of {name}: {why:?}"), self.alloc,
+            )))?;
+            for &node in attrs {
+                let attr = view.attr(node).map_err(|why| BootstrapError::Front(fmt_msg(
+                    format_args!("attribute of {name}: {why:?}"), self.alloc,
+                )))?;
+                let path = view.text_at(attr.path).map_err(|why| BootstrapError::Front(fmt_msg(
+                    format_args!("attribute path of {name}: {why:?}"), self.alloc,
+                )))?;
+                if path.trim() == "rustc_std_internal_symbol" {
+                    internal_symbol = Some(name);
+                    break;
+                }
+            }
+        }
+        if let Some(name) = internal_symbol {
             if has_body {
                 let panic_entry = matches!(name, "__rust_start_panic" | "__rust_panic_cleanup");
                 if (!panic_entry || self.names.krate(info.krate).name == "panic_abort")
@@ -3997,7 +4065,10 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         scope.signature_owner = Some(tc_key);
         let (inputs, using_params, self_param, receiver, output) = {
             let ctx = head_ctx!(self, marks, tc_key, self.declaration_imports(tc_key)?);
-            collect_generic_params(&view, info.module, &ctx, scope, &mut self.tys, self.alloc).ok();
+            collect_generic_params(&view, info.module, &ctx, scope, &mut self.tys, self.alloc)
+                .map_err(|why| BootstrapError::Front(fmt_msg(
+                    format_args!("function parameters for {tc_key:?}: {why:?}"), self.alloc,
+                )))?;
             // Resolve shorthand projections in the inputs and return type against the declared bounds.
             lower_predicates(
                 &view,
@@ -4009,7 +4080,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 &mut preds,
                 self.alloc,
             )
-            .ok();
+            .map_err(|why| BootstrapError::Front(fmt_msg(
+                format_args!("function predicates for {tc_key:?}: {why:?}"), self.alloc,
+            )))?;
 
             let (inputs, using_params, self_param, receiver) = lower_fn_params(
                 &view,
@@ -4350,7 +4423,10 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         scope.signature_owner = Some(tc_key);
         let value_ty = {
             let ctx = head_ctx!(self, marks, tc_key, self.declaration_imports(tc_key)?);
-            collect_generic_params(&view, info.module, &ctx, scope, &mut self.tys, self.alloc).ok();
+            collect_generic_params(&view, info.module, &ctx, scope, &mut self.tys, self.alloc)
+                .map_err(|why| BootstrapError::Front(fmt_msg(
+                    format_args!("constant parameters for {tc_key:?}: {why:?}"), self.alloc,
+                )))?;
             let vty = match view.head_opt(head::TY) {
                 Some(tid) => lower_type_ref(
                     &view,
@@ -4362,10 +4438,15 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                     &mut self.tys,
                     self.alloc,
                 )
-                .unwrap_or_else(|_| self.tys.intern(PNode::Error).unwrap_or(PTy(0))),
+                .map_err(|why| BootstrapError::Front(fmt_msg(
+                    format_args!("constant type for {tc_key:?}: {why:?}"), self.alloc,
+                )))?,
                 None => self.tys.intern(PNode::Error).unwrap_or(PTy(0)),
             };
-            lower_predicates(&view, tc_key, info.module, &ctx, scope, &mut self.tys, &mut preds, self.alloc).ok();
+            lower_predicates(&view, tc_key, info.module, &ctx, scope, &mut self.tys, &mut preds, self.alloc)
+                .map_err(|why| BootstrapError::Front(fmt_msg(
+                    format_args!("constant predicates for {tc_key:?}: {why:?}"), self.alloc,
+                )))?;
             vty
         };
         self.defer_signature_const(tc_key, scope)?;
@@ -4436,7 +4517,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                     &mut self.tys,
                     self.alloc,
                 )
-                .unwrap_or_else(|_| self.tys.intern(PNode::Error).unwrap_or(PTy(0))),
+                .map_err(|why| BootstrapError::Front(fmt_msg(
+                    format_args!("static type for {tc_key:?}: {why:?}"), self.alloc,
+                )))?,
                 None => self.tys.intern(PNode::Error).unwrap_or(PTy(0)),
             }
         };
@@ -4693,7 +4776,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let mut imports: Buffer<'n, &'n [BlockImport<'n>]> = Buffer::with_capacity_in(modules.len(), alloc);
         for (i, &site) in modules.iter().enumerate() {
             let id = ScopeId(u32::try_from(i).map_err(|_| invalid())?);
-            let block = view.scope(id).map_err(|_| invalid())?;
+            let block = view.scope(id).map_err(|why| BootstrapError::Front(fmt_msg(
+                format_args!("trait scope in {:?} (scope): {why:?}", info.name), alloc,
+            )))?;
             let inherited = match block.parent {
                 Some(p) => *sets.get(crate::index(p.0)).ok_or_else(invalid)?,
                 None => root,
@@ -4706,17 +4791,25 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             let mut declarations = Buffer::new_in(scratch);
             let mut named = Buffer::new_in(scratch);
             let mut globs = Buffer::new_in(scratch);
-            for &row in view.rows(block.items).map_err(|_| invalid())? {
-                let local = view.local_item(row).map_err(|_| invalid())?;
+            for &row in view.rows(block.items).map_err(|why| BootstrapError::Front(fmt_msg(
+                format_args!("trait scope in {:?} (items): {why:?}", info.name), alloc,
+            )))? {
+                let local = view.local_item(row).map_err(|why| BootstrapError::Front(fmt_msg(
+                    format_args!("trait scope in {:?} (local item): {why:?}", info.name), alloc,
+                )))?;
                 let syntax = blaze_zir::syntax_kind(local.syntax);
                 if declares_block_type(syntax) {
                     // A block module knows the declaration, but not the depth at
                     // which to prefer it over imports. Keep it in lexical order.
-                    let raw = view.name_text(local.name.ok_or_else(invalid)?).map_err(|_| invalid())?;
+                    let raw = view.name_text(local.name.ok_or_else(invalid)?).map_err(|why| BootstrapError::Front(fmt_msg(
+                        format_args!("trait scope in {:?} (name): {why:?}", info.name), alloc,
+                    )))?;
                     let name: &'n str = self.bump.alloc_str(blaze_scope::task::unraw(raw));
                     let path = Written { kind: PathKind::Plain, segments: &[name] };
                     let types_only = if syntax == parser::SyntaxKind::STRUCT {
-                        let ty = self.names.path(site, Namespace::Types, path, scratch).map_err(|_| invalid())?;
+                        let ty = self.names.path(site, Namespace::Types, path, scratch).map_err(|why| BootstrapError::Front(fmt_msg(
+                            format_args!("trait scope in {:?} (constructor path): {why:?}", info.name), alloc,
+                        )))?;
                         self.names.ctor(ty.def.key).is_none()
                     } else {
                         true
@@ -4726,14 +4819,18 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                         segments: self.bump.alloc_slice_copy(&[name]),
                     });
                     if syntax == parser::SyntaxKind::TRAIT {
-                        let tr = self.names.path(site, Namespace::Types, path, scratch).map_err(|_| invalid())?;
+                        let tr = self.names.path(site, Namespace::Types, path, scratch).map_err(|why| BootstrapError::Front(fmt_msg(
+                            format_args!("trait scope in {:?} (trait path): {why:?}", info.name), alloc,
+                        )))?;
                         if tr.def.kind != DefKind::Trait { return Err(invalid()); }
                         added.push(to_tc_key(tr.def.key));
                     }
                     continue;
                 }
                 if syntax != parser::SyntaxKind::USE { continue; }
-                let text = view.text_at(local.range).map_err(|_| invalid())?;
+                let text = view.text_at(local.range).map_err(|why| BootstrapError::Front(fmt_msg(
+                    format_args!("trait scope in {:?} (import text): {why:?}", info.name), alloc,
+                )))?;
                 for &(form, import) in uses.read(view, local.range, site).ok_or_else(invalid)? {
                     let import = uses.expand_head(view, id, Some(modules), import).ok_or_else(|| {
                         BootstrapError::Front(fmt_msg(
@@ -5149,8 +5246,12 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         ));
         use blaze_expand::origin_column::OriginsRef;
         use blaze_zir::body::mark_site::{column_of_copy, root_mark};
-        let source = view.text_at(range).map_err(|_| invalid("text"))?;
-        let mut marks = with alloc = alloc { view.marks_in(range) }.map_err(|_| invalid("marks"))?;
+        let source = view.text_at(range).map_err(|why| BootstrapError::Front(fmt_msg(
+            format_args!("expansion in {:?} at {range:?} (source): {why:?}", owner.name), alloc,
+        )))?;
+        let mut marks = with alloc = alloc { view.marks_in(range) }.map_err(|why| BootstrapError::Front(fmt_msg(
+            format_args!("expansion in {:?} at {range:?} (marks): {why:?}", owner.name), alloc,
+        )))?;
         // A body expansion spells $crate literally. A standalone item uses
         // the crate keyword with an opaque definition-site root mark. Keep
         // byte offsets unchanged for all following tokens.
@@ -5168,10 +5269,14 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         }
         rendered.push_str(source.get(from..).ok_or_else(|| invalid("mark end"))?);
         let text: &'n str = self.bump.alloc_str(rendered.as_str());
-        let bytes = with alloc = alloc { column_of_copy(text, &marks) }.map_err(|_| invalid("column"))?;
+        let bytes = with alloc = alloc { column_of_copy(text, &marks) }.map_err(|why| BootstrapError::Front(fmt_msg(
+            format_args!("expansion in {:?} at {range:?} (column): {why:?}", owner.name), alloc,
+        )))?;
         let stored = self.bump.alloc_slice_copy(&bytes);
         bytes.drop_with(alloc);
-        let (column, _) = OriginsRef::open(stored).map_err(|_| invalid("decode"))?;
+        let (column, _) = OriginsRef::open(stored).map_err(|why| BootstrapError::Front(fmt_msg(
+            format_args!("expansion in {:?} at {range:?} (decode): {why:?}", owner.name), alloc,
+        )))?;
         Ok(TextMarks { text, column })
     }
 
@@ -5225,7 +5330,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             .or_else(|| self.locations.locate(owner.krate, scope_key, owner.text));
         let local_location = match parent {
             Some((mut loc, false)) => {
-                let at = view.site(local.range).map_err(|_| invalid("caller site"))?;
+                let at = view.site(local.range).map_err(|why| BootstrapError::Front(fmt_msg(
+                    format_args!("local item in {:?} at {:?} (caller site): {why:?}", owner.name, local.range), alloc,
+                )))?;
                 loc.offset = loc.offset.checked_add(at.start).ok_or_else(|| invalid("location overflow"))?;
                 Some((loc, local.range.in_expansion()))
             }
@@ -5247,7 +5354,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         };
         // A rendered block already supplied this head during the module pass.
         // Its source occurrence and the module copy denote one definition.
-        let parent = view.scope(block).map_err(|_| invalid("block"))?.parent;
+        let parent = view.scope(block).map_err(|why| BootstrapError::Front(fmt_msg(
+            format_args!("local item in {:?} at {:?} (scope): {why:?}", owner.name, local.range), alloc,
+        )))?.parent;
         let inherited = match parent {
             Some(id) => *modules.get(crate::index(id.0)).ok_or_else(|| invalid("parent module"))?,
             None => owner.module,
@@ -5558,13 +5667,21 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             // Leave their trait lookup and expression diagnostics demand-driven.
             let mut candidate = false;
             for i in 0..view.scopes.len() {
-                let scope = view.scope(ScopeId(u32::try_from(i).map_err(|_| bad_block())?)).map_err(|_| bad_block())?;
-                for &row in view.rows(scope.items).map_err(|_| bad_block())? {
-                    let local = view.local_item(row).map_err(|_| bad_block())?;
+                let scope = view.scope(ScopeId(u32::try_from(i).map_err(|_| bad_block())?)).map_err(|why| BootstrapError::Front(fmt_msg(
+                    format_args!("block in {display_name} (scope): {why:?}"), alloc,
+                )))?;
+                for &row in view.rows(scope.items).map_err(|why| BootstrapError::Front(fmt_msg(
+                    format_args!("block in {display_name} (items): {why:?}"), alloc,
+                )))? {
+                    let local = view.local_item(row).map_err(|why| BootstrapError::Front(fmt_msg(
+                        format_args!("block in {display_name} (local item): {why:?}"), alloc,
+                    )))?;
                     if matches!(blaze_zir::syntax_kind(local.syntax),
                         parser::SyntaxKind::CONST | parser::SyntaxKind::FN | parser::SyntaxKind::STATIC)
                     {
-                        let value = view.text_at(local.range).map_err(|_| bad_block())?;
+                        let value = view.text_at(local.range).map_err(|why| BootstrapError::Front(fmt_msg(
+                            format_args!("block in {display_name} (item text): {why:?}"), alloc,
+                        )))?;
                         if export_spelling(value) || value.contains('!') {
                             candidate = true;
                             break;
@@ -5595,9 +5712,15 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let mut has_items = false;
         for (i, &site) in modules.iter().enumerate() {
             let id = ScopeId(u32::try_from(i).map_err(|_| bad_block())?);
-            let block = view.scope(id).map_err(|_| bad_block())?;
-            for &row in view.rows(block.items).map_err(|_| bad_block())? {
-                let local = view.local_item(row).map_err(|_| bad_block())?;
+            let block = view.scope(id).map_err(|why| BootstrapError::Front(fmt_msg(
+                format_args!("block in {display_name} (scope): {why:?}"), alloc,
+            )))?;
+            for &row in view.rows(block.items).map_err(|why| BootstrapError::Front(fmt_msg(
+                format_args!("block in {display_name} (items): {why:?}"), alloc,
+            )))? {
+                let local = view.local_item(row).map_err(|why| BootstrapError::Front(fmt_msg(
+                    format_args!("block in {display_name} (local item): {why:?}"), alloc,
+                )))?;
                 if blaze_zir::syntax_kind(local.syntax) == parser::SyntaxKind::USE {
                     has_items = true;
                     continue;
@@ -5617,7 +5740,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 {
                     continue;
                 }
-                let name = Name(view.name(idx).map_err(|_| bad_block())?);
+                let name = Name(view.name(idx).map_err(|why| BootstrapError::Front(fmt_msg(
+                    format_args!("block in {display_name} (item name): {why:?}"), alloc,
+                )))?);
                 let key = self.register_local_value(info, &view, item, id, &modules, local)?;
                 if let Some(pending) = &mut declarations {
                     pending.push(key);
@@ -5662,7 +5787,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                             let marks = self.expansion_source(info, &view, range)?;
                             let call = match inherited {
                                 Some((_, call)) => call,
-                                None => view.site(range).map_err(|_| bad_block())?.start,
+                                None => view.site(range).map_err(|why| BootstrapError::Front(fmt_msg(
+                                    format_args!("block in {display_name} (caller site): {why:?}"), alloc,
+                                )))?.start,
                             };
                             AnonSource::Expanded {
                                 marks, range: blaze_surface::Range::new(0, range.len()), call, module: site,

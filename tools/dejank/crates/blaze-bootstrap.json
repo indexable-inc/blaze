@@ -1,8 +1,8 @@
 {
   "crate": "blaze-bootstrap",
   "status": "clean",
-  "wave": 6,
-  "last_pr": 4188,
+  "wave": 7,
+  "last_pr": 4228,
   "fixed": [
     {
       "pr": 3871,
@@ -250,6 +250,10 @@
     "H311 reviewed Stage-0 core method lowering, macro diagnostics and bootstrap determinism and bounds. Static review only. No builds or tests ran.",
     "H355 counted 60 Stage-1 packages (root, 25 direct and 34 additional transitive dependencies) and 31 standalone blaze-typeck packages. Since #4143, blaze-lir added blaze-portable-pgo and blaze-emit added blaze-abi, blaze-enc-a64 and blaze-enc-x64. In #4220, blaze-emit added blaze-cfg-layout and blaze-ra, increasing only the bootstrap count from 58 to 60. The bootstrap closure excludes blaze-std.",
     "H355 migrated 10 internal vectors to cap::Vec. The blaze-build rpitit_opaques output parameter still requires blaze_own::Vec. Bootstrap has zero production as casts. The 12 native JIT test casts and one cast in embedded guest source are test-only. Static inspection only. No compiler, build or tests ran.",
-    "H355 extended Stage-0 manifest resolution for unified features, host target guards and inherited editions. Added support for Split<char>, volatile pointer access and black_box, with regression fixtures for the safety and secret modules."
+    "H355 extended Stage-0 manifest resolution for unified features, host target guards and inherited editions. Added support for Split<char>, volatile pointer access and black_box, with regression fixtures for the safety and secret modules.",
+    "H396 statically reviewed the seven changed bootstrap sources. main.rs uses cap::Vec with bump teardown for workspace and script traversal, cap::BTreeMap for driver lookup tables and cap::String for relative paths. main.rs and jit.rs use the cap::Vec-backed guarded::Buffer for argv, offline records, JIT code, relocations and pending state. graph.rs uses cap::String for temporary hash normalization.",
+    "H396 retained blaze_own::Vec where blaze_build::instance::rpitit_opaques and blaze_consteval::ConstRecord require it. Host filesystem and pack reads return std byte vectors. Arena strings handed out through into_bump_str, allocator-bound stage maps, host OS strings and the disjoint-field head_ctx! expansion remain intentional. No production panic macro, unwrap(), expect() or allow attribute was found.",
+    "H396 propagates generic, predicate and type lowering failures, retains ZIR, discriminant, symbol attribute and path diagnostics, and preserves checker errors during coroutine projection. CLI and graph diagnostics now include numeric, hex, cfg and manifest decoding causes. External error types still constrain some translations. No builds or tests ran.",
+    "H396 reviewed Pack 4 in 819af19c20 separately from the Stage-1 dependency graph. Stage 0 gained each_mut, chunk_by_mut, as_rchunks and as_rchunks_mut, postfix match and pipes. Changes also cover offset_of! parsing, pointer validation, chunk inference, const views, Unicode string patterns and DropGuard dismissal. Regression coverage lives in tools/mblaze/tests under test-engines, test-ladder and test-shards. Const raw pointer materialization and full FnOnce capture movement on guard expiry remain unverified."
   ]
 }

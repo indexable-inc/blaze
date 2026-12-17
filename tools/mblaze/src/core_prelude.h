@@ -303,6 +303,7 @@ typedef enum MbCoreTraitId {
     MB_CORE_TR_WRITE,
     MB_CORE_TR_ALLOCATOR,
     MB_CORE_TR_SLICE_INDEX,
+    MB_CORE_TR_FUSED_ITERATOR,
     MB_CORE_TR_COUNT
 } MbCoreTraitId;
 

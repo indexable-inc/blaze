@@ -28,7 +28,7 @@ impl<'a, T> Buffer<'a, T> {
     }
 
     #[inline]
-    pub(crate) fn from_slice_in(items: &[T], alloc: Alloc<'a>) -> Self
+    pub fn from_slice_in(items: &[T], alloc: Alloc<'a>) -> Self
     where
         T: Clone,
     {
@@ -37,7 +37,7 @@ impl<'a, T> Buffer<'a, T> {
     }
 
     #[inline]
-    pub(crate) fn from_elem_in(value: T, n: usize, alloc: Alloc<'a>) -> Self
+    pub fn from_elem_in(value: T, n: usize, alloc: Alloc<'a>) -> Self
     where
         T: Clone,
     {
@@ -74,7 +74,7 @@ impl<'a, T> Buffer<'a, T> {
     }
 
     #[inline]
-    pub(crate) fn new_in(alloc: Alloc<'a>) -> Self {
+    pub fn new_in(alloc: Alloc<'a>) -> Self {
         Self(Vec::new(), alloc)
     }
 
@@ -106,7 +106,7 @@ impl<'a, T> Buffer<'a, T> {
     }
 
     #[inline]
-    pub(crate) fn pop(&mut self) -> Option<T> {
+    pub fn pop(&mut self) -> Option<T> {
         self.0.pop()
     }
 
@@ -116,7 +116,7 @@ impl<'a, T> Buffer<'a, T> {
     }
 
     #[inline]
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.0.clear();
     }
 
@@ -126,7 +126,7 @@ impl<'a, T> Buffer<'a, T> {
     }
 
     #[inline]
-    pub(crate) fn extend_from_slice(&mut self, values: &[T])
+    pub fn extend_from_slice(&mut self, values: &[T])
     where
         T: Clone,
     {
@@ -134,7 +134,7 @@ impl<'a, T> Buffer<'a, T> {
     }
 
     #[inline]
-    pub(crate) fn resize(&mut self, len: usize, value: T)
+    pub fn resize(&mut self, len: usize, value: T)
     where
         T: Clone,
     {

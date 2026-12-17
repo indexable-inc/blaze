@@ -12,7 +12,7 @@ use blaze_code::record::{OWN_CODE, Space, Symbol, Target};
 use blaze_code::tls;
 use blaze_export::Tier;
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::{Alloc, HeapArena, LinearGuard};
+use blaze_own::{Alloc, Heap, HeapArena, LinearGuard};
 use blaze_tier::record::{RelocKind, place, read};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -123,7 +123,7 @@ pub(super) fn environment_absent(name: &str) -> Result<bool> {
     if address == 0 {
         return Err("host getenv unavailable".to_owned());
     }
-    let mut key: Vec<u8> = name.as_bytes().to_vec();
+    let mut key = Buffer::from_slice_in(name.as_bytes(), Heap::process().alloc());
     key.push(0);
     // SAFETY: on LP64 AAPCS64 and SysV AMD64 all object pointers pass in GP
     // registers identically; Stage-0's C99 indirect call uses *const u8 / *mut u8
@@ -159,7 +159,7 @@ pub(super) fn stage_is_directory(path: &str) -> Result<bool> {
     if address == 0 {
         return Err("host lstat unavailable".to_owned());
     }
-    let mut key = name.as_bytes().to_vec();
+    let mut key = Buffer::from_slice_in(name.as_bytes(), Heap::process().alloc());
     key.push(0);
     let mut stat = [0u64; 32];
     // SAFETY: both lstat symbols take (const char *, struct stat *) -> int.
@@ -196,7 +196,7 @@ fn lookup(name: &str) -> usize {
     if name.contains('\0') {
         return 0;
     }
-    let mut bytes = name.as_bytes().to_vec();
+    let mut bytes = Buffer::from_slice_in(name.as_bytes(), Heap::process().alloc());
     bytes.push(0);
     // SAFETY: bytes remains NUL terminated and live throughout dlsym.
     unsafe {
@@ -530,8 +530,8 @@ impl Drop for Slab {
 }
 
 #[cfg(target_arch = "aarch64")]
-fn words(insns: &[u32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(insns.len() * 4);
+fn words(insns: &[u32]) -> Buffer<'static, u8> {
+    let mut out = Buffer::with_capacity_in(insns.len() * 4, Heap::process().alloc());
     for word in insns {
         out.extend_from_slice(&word.to_le_bytes());
     }
@@ -550,7 +550,7 @@ fn branch(from: usize, to: usize) -> Result<u32> {
 }
 
 #[cfg(target_arch = "aarch64")]
-fn dispatch(ctx: usize, resolver: usize) -> Vec<u8> {
+fn dispatch(ctx: usize, resolver: usize) -> Buffer<'static, u8> {
     // [sp, +80) x0..x9 (including indirect result x8), +80 fp/lr,
     // [+96, +224) q0..q7. Pair immediates are in register-sized units.
     let mut out = words(&[
@@ -578,7 +578,7 @@ const SLOW_ENTRY: usize = 20;
 const SLOW_ENTRY: usize = 16;
 
 #[cfg(target_arch = "aarch64")]
-fn stub(at: usize, slot: usize, common: usize, id: u32) -> Result<Vec<u8>> {
+fn stub(at: usize, slot: usize, common: usize, id: u32) -> Result<Buffer<'static, u8>> {
     // Only Darwin patches a running stub. Reserve a NOP for the B so the
     // exchange never replaces an ADRP while another core is executing it.
     let slow = at.checked_add(SLOW_ENTRY).ok_or_else(|| "JIT stub overflow".to_owned())?;
@@ -599,10 +599,10 @@ fn stub(at: usize, slot: usize, common: usize, id: u32) -> Result<Vec<u8>> {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn dispatch(ctx: usize, resolver: usize) -> Vec<u8> {
+fn dispatch(ctx: usize, resolver: usize) -> Buffer<'static, u8> {
     // SysV: seven pushes align rsp before call, including variadic AL.
-    let mut out = vec![0x50,0x57,0x56,0x52,0x51,0x41,0x50,0x41,0x51,
-        0x48,0x81,0xec,128,0,0,0];
+    let mut out = Buffer::from_slice_in(&[0x50,0x57,0x56,0x52,0x51,0x41,0x50,0x41,0x51,
+        0x48,0x81,0xec,128,0,0,0], Heap::process().alloc());
     for i in 0..8u8 {
         out.extend_from_slice(&[0xf3,0x0f,0x7f,0x44 | (i << 3),0x24,i * 16]);
     }
@@ -620,12 +620,12 @@ fn dispatch(ctx: usize, resolver: usize) -> Vec<u8> {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn stub(at: usize, slot: usize, common: usize, id: u32) -> Result<Vec<u8>> {
+fn stub(at: usize, slot: usize, common: usize, id: u32) -> Result<Buffer<'static, u8>> {
     let disp = i32::try_from(i128::from(crate::len64(slot)) - i128::from(crate::len64(at)) - 6)
         .map_err(|_| "JIT GOT beyond RIP-relative range".to_owned())?;
     let jump = i32::try_from(i128::from(crate::len64(common)) - i128::from(crate::len64(at)) - 27)
         .map_err(|_| "JIT dispatcher beyond RIP-relative range".to_owned())?;
-    let mut out = Vec::with_capacity(32);
+    let mut out = Buffer::with_capacity_in(32, Heap::process().alloc());
     out.extend_from_slice(&[0xff,0x25]); // jmp [rip+disp32]
     out.extend_from_slice(&disp.to_le_bytes());
     out.resize(SLOW_ENTRY, 0x90);
@@ -637,11 +637,11 @@ fn stub(at: usize, slot: usize, common: usize, id: u32) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn veneer(target: usize) -> Vec<u8> {
+fn veneer(target: usize) -> Buffer<'static, u8> {
     #[cfg(target_arch = "aarch64")]
     let mut out = words(&[0x58000050, 0xd61f0200]);
     #[cfg(target_arch = "x86_64")]
-    let mut out = vec![0xff,0x25,2,0,0,0,0x90,0x90];
+    let mut out = Buffer::from_slice_in(&[0xff,0x25,2,0,0,0,0x90,0x90], Heap::process().alloc());
     out.extend_from_slice(&target.to_le_bytes());
     out
 }
@@ -700,11 +700,11 @@ impl Binding {
 
 struct Imports<'a> {
     bindings: Map<Target, Binding, FixedState, Alloc<'a>>,
-    added: Vec<Target>,
+    added: Buffer<'a, Target>,
     // Tier requests one value per non-local direct relocation in record
     // order, followed by relro words. A target can be both called and taken
     // by address, so never substitute a veneer for every use of a symbol.
-    branches: Vec<(usize, Target, usize)>,
+    branches: Buffer<'a, (usize, Target, usize)>,
     ordinal: usize,
 }
 
@@ -758,10 +758,10 @@ struct JitSession<'s, 'a> {
     code: Slab,
     data: Slab,
     common: usize,
-    functions: Vec<Function>,
+    functions: Buffer<'a, Function>,
     // Discovered static batches not yet materialized, retained across failed
     // prepare() batches so front-end discovery never desynchronizes on retry.
-    pending_statics: Vec<Buffer<'a, CompiledStatic<'a>>>,
+    pending_statics: Buffer<'a, Buffer<'a, CompiledStatic<'a>>>,
     imports: Imports<'a>,
     stats: Stats,
 }
@@ -948,8 +948,9 @@ impl<'s, 'a> JitSession<'s, 'a> {
             ordinal += 1;
         }
         self.imports.branches.reverse();
-        let mut text = vec![0u8; view.code().len()];
-        let mut data = vec![0u8; view.relro().len()];
+        let scratch = Heap::process().alloc();
+        let mut text = Buffer::from_elem_in(0u8, view.code().len(), scratch);
+        let mut data = Buffer::from_elem_in(0u8, view.relro().len(), scratch);
         place(&view, symbol, At { code: crate::len64(code), relro: crate::len64(relro) },
             &mut self.imports, &mut text, &mut data).map_err(|err| format!("{err}"))?;
         if !self.imports.branches.is_empty() {
@@ -965,7 +966,7 @@ impl<'s, 'a> JitSession<'s, 'a> {
         for batch in batches {
             total = total.checked_add(batch.len()).ok_or_else(|| "JIT static count overflow".to_owned())?;
         }
-        let mut addresses = Vec::with_capacity(total);
+        let mut addresses = Buffer::with_capacity_in(total, Heap::process().alloc());
         // Assign every address first, including cyclic static initializers.
         for batch in batches {
             for row in batch.as_slice() {
@@ -1054,7 +1055,8 @@ impl<'s, 'a> JitSession<'s, 'a> {
         // A static initializer may create callable stubs or TLS helpers.
         // Publish that batch before any other resolver can see the bindings.
         if !self.pending_statics.is_empty() {
-            let pending = core::mem::replace(&mut self.pending_statics, Vec::new());
+            let empty = Buffer::new_in(*self.imports.bindings.allocator());
+            let pending = core::mem::replace(&mut self.pending_statics, empty);
             let materialized = self.batch(|s: &mut Self| s.materialize(&pending));
             if materialized.is_err() {
                 self.pending_statics = pending;
@@ -1381,10 +1383,10 @@ pub(super) fn run<'a>(
             entry: kind,
             tier: if opt { Tier::Optimized } else { Tier::Fast },
             front, cache, code: Slab::new(CODE_BYTES, true)?, data: Slab::new(DATA_BYTES, false)?,
-            common: 0, functions: Vec::new(), pending_statics: Vec::new(), stats: Stats::default(), tls: None,
+            common: 0, functions: Buffer::new_in(alloc), pending_statics: Buffer::new_in(alloc), stats: Stats::default(), tls: None,
             imports: Imports {
                 bindings: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
-                added: Vec::new(), branches: Vec::new(), ordinal: 0,
+                added: Buffer::new_in(alloc), branches: Buffer::new_in(alloc), ordinal: 0,
             },
         };
         // SAFETY: on both supported LP64 ABIs the dispatcher embeds a
@@ -1409,14 +1411,14 @@ pub(super) fn run<'a>(
         }?;
         let count = args.len().checked_add(1).ok_or_else(|| "guest argument count overflow".to_owned())?;
         let argc = i32::try_from(count).map_err(|_| "too many guest arguments".to_owned())?;
-        let mut strings = Vec::with_capacity(count);
+        let mut strings = Buffer::with_capacity_in(count, alloc);
         for arg in core::iter::once(bin).chain(args.iter().map(|arg| arg.as_str())) {
             if arg.as_bytes().contains(&0) { return Err("NUL in guest argument".to_owned()); }
-            let mut bytes = arg.as_bytes().to_vec();
+            let mut bytes = Buffer::from_slice_in(arg.as_bytes(), alloc);
             bytes.push(0);
             strings.push(bytes);
         }
-        let mut argv: Vec<*mut u8> = Vec::with_capacity(count + 1);
+        let mut argv: Buffer<'_, *mut u8> = Buffer::with_capacity_in(count + 1, alloc);
         for string in strings.iter_mut() {
             argv.push(string.as_mut_ptr());
         }
@@ -1592,10 +1594,10 @@ mod tests {
         let mut session = JitSession {
             entry: EntryKind::RustMain, front: &mut front, cache: Some(&cache), tier: Tier::Fast,
             code: Slab::new(1 << 20, true).unwrap(), data: Slab::new(1 << 20, false).unwrap(),
-            common: 0, functions: Vec::new(), pending_statics: Vec::new(), stats: Stats::default(), tls: None,
+            common: 0, functions: Buffer::new_in(alloc), pending_statics: Buffer::new_in(alloc), stats: Stats::default(), tls: None,
             imports: Imports {
                 bindings: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
-                added: Vec::new(), branches: Vec::new(), ordinal: 0,
+                added: Buffer::new_in(alloc), branches: Buffer::new_in(alloc), ordinal: 0,
             },
         };
         session.common = session.code.reserve(160, 16).unwrap();
@@ -1731,10 +1733,10 @@ mod tests {
         let mut session = JitSession {
             entry: EntryKind::RustMain, front: &mut front, cache: None, tier: Tier::Fast,
             code: Slab::new(1 << 20, true).unwrap(), data: Slab::new(1 << 20, false).unwrap(),
-            common: 0, functions: Vec::new(), pending_statics: Vec::new(), stats: Stats::default(), tls: None,
+            common: 0, functions: Buffer::new_in(alloc), pending_statics: Buffer::new_in(alloc), stats: Stats::default(), tls: None,
             imports: Imports {
                 bindings: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
-                added: Vec::new(), branches: Vec::new(), ordinal: 0,
+                added: Buffer::new_in(alloc), branches: Buffer::new_in(alloc), ordinal: 0,
             },
         };
         let first = session.code.next;
@@ -1749,7 +1751,7 @@ mod tests {
         assert!(used <= count * stride);
         // No fragmented VMAs or writable alias survive publication.
         let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
-        let mut ranges: Vec<(usize, usize, &str)> = Vec::new();
+        let mut ranges = Buffer::new_in(alloc);
         let writer_end = code.writer + (code.end - code.base);
         for row in maps.lines() {
             let mut fields = row.split_whitespace();

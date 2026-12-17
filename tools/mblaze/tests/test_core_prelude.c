@@ -277,13 +277,13 @@ static void test_trait_registry(void) {
         "Ord", "Hash", "Hasher", "From", "Into", "TryFrom", "TryInto",
         "AsRef", "AsMut", "Borrow", "BorrowMut", "Deref", "DerefMut",
         "Index", "IndexMut", "Iterator", "IntoIterator",
-        "DoubleEndedIterator", "ExactSizeIterator", "FromIterator",
+        "DoubleEndedIterator", "ExactSizeIterator", "FromIterator", "FusedIterator",
         "Extend", "Try", "FromResidual", "Error", "Fn", "FnMut",
         "FnOnce", "Add", "Sub", "Mul", "Div", "Rem", "Neg", "Not",
         "BitAnd", "BitOr", "BitXor", "Shl", "Shr", "AddAssign",
         "SubAssign", "MulAssign", "DivAssign", "RemAssign",
         "BitAndAssign", "BitOrAssign", "BitXorAssign", "ShlAssign",
-        "ShrAssign", "Write", "Allocator"
+        "ShrAssign", "Write", "Allocator", "BuildHasher", "FromStr", "SliceIndex"
     };
     const size_t req_count = sizeof(k_required_traits) / sizeof(k_required_traits[0]);
     const size_t total = mb_core_trait_count();
@@ -292,7 +292,7 @@ static void test_trait_registry(void) {
     const MbCoreTraitInfo *tr;
 
     CHECK(total == (size_t)MB_CORE_TR_COUNT);
-    CHECK(total == 69u);
+    CHECK(total == req_count);
     CHECK(mb_core_trait_at(total) == NULL);
     CHECK(mb_core_trait_by_id(MB_CORE_TR_COUNT) == NULL);
 
@@ -419,6 +419,8 @@ static void test_method_registry(void) {
         "len", "is_empty", "as_ptr", "get", "get_unchecked",
         "first", "last", "split_first", "split_last", "split_at",
         "split_at_checked", "first_chunk", "last_chunk", "split_first_chunk",
+        "split_last_chunk", "chunk_by", "as_rchunks",
+        "trim_ascii", "trim_ascii_start", "trim_ascii_end",
         "chunks", "chunks_exact", "rchunks", "rchunks_exact", "windows",
         "iter", "starts_with", "ends_with", "contains",
         "binary_search", "binary_search_by", "binary_search_by_key",
@@ -428,6 +430,8 @@ static void test_method_registry(void) {
         "as_mut_ptr", "get_mut", "get_unchecked_mut",
         "first_mut", "last_mut", "split_at_mut", "chunks_exact_mut",
         "split_at_mut_checked", "first_chunk_mut", "as_chunks_mut",
+        "last_chunk_mut", "split_first_chunk_mut", "split_last_chunk_mut",
+        "chunk_by_mut", "as_rchunks_mut",
         "iter_mut", "copy_from_slice", "copy_within", "fill", "fill_with",
         "sort_unstable", "sort_unstable_by", "sort_unstable_by_key",
         "reverse", "swap",
@@ -439,6 +443,8 @@ static void test_method_registry(void) {
         "len", "is_empty", "as_bytes", "as_ptr", "chars", "bytes",
         "char_indices", "lines", "split", "split_once", "rsplit_once",
         "trim", "trim_start", "trim_end", "starts_with", "ends_with",
+        "trim_ascii", "trim_ascii_start", "trim_ascii_end",
+        "floor_char_boundary", "ceil_char_boundary",
         "strip_prefix", "strip_suffix", "find", "rfind", "contains",
         "split_at", "is_char_boundary", "get", "parse",
         "eq_ignore_ascii_case", "is_ascii"
@@ -459,6 +465,7 @@ static void test_method_registry(void) {
         "copied", "cloned", "transpose", "flatten", "filter"
     };
     static const char *const k_result_methods[] = {
+        "is_ok_and", "is_err_and",
         "is_ok", "is_err", "unwrap", "expect", "unwrap_or",
         "unwrap_or_else", "unwrap_or_default", "unwrap_unchecked",
         "map", "map_or", "map_or_else", "map_err", "and_then", "or_else",
@@ -487,6 +494,7 @@ static void test_method_registry(void) {
         "to_ascii_lowercase", "to_ascii_uppercase"
     };
     static const char *const k_char_methods[] = {
+        "is_control", "is_whitespace",
         "is_ascii", "is_ascii_digit", "is_ascii_hexdigit",
         "is_ascii_alphabetic", "is_ascii_alphanumeric", "is_ascii_whitespace",
         "is_ascii_graphic", "is_ascii_control", "is_ascii_punctuation",

@@ -67,6 +67,16 @@ fn main() {
     let second = Alloc { id: &y };
     let using alloc: Alloc<'_> = first;
     let using mut count = 0u32;
+    let above = |b: u32| x | b > y;
+    assert!(above(8u32));
+    assert!(!above(4u32));
+    let mut calls = 0u32;
+    let composed = mark(&mut calls) + read() |> digits(4u32) |> digits(5u32, _);
+    assert_eq!(calls, 1u32);
+    assert_eq!(composed, 84u32);
+    let matched = read().match { 2 => 1u32, _ => 0u32 }
+        |> match { 1 => read(), _ => 0u32 };
+    assert_eq!(matched, 2u32);
     closures(second);
     {
         let using alloc = second;

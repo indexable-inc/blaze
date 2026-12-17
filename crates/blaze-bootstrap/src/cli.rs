@@ -124,8 +124,12 @@ pub fn parse_changes<'a>(
         if start.starts_with('+') || count.starts_with('+') {
             return Err(invalid("start and count must be unsigned decimal integers"));
         }
-        let start = start.parse::<u32>().map_err(|_| invalid("expected a decimal u32 start"))?;
-        let count = count.parse::<u32>().map_err(|_| invalid("expected a decimal u32 count"))?;
+        let start = start.parse::<u32>().map_err(|why| BootstrapError::Cli(fmt_msg(
+            format_args!("--check-changes {manifest}:{line}: invalid decimal u32 start {start}: {why:?}"), alloc,
+        )))?;
+        let count = count.parse::<u32>().map_err(|why| BootstrapError::Cli(fmt_msg(
+            format_args!("--check-changes {manifest}:{line}: invalid decimal u32 count {count}: {why:?}"), alloc,
+        )))?;
         if count != 0 && start == 0 {
             return Err(invalid("start is one-based except for deletions"));
         }
@@ -229,7 +233,9 @@ impl<'a> CheckItem<'a> {
                 name: Text::from_str_in(name, alloc),
             })
         } else {
-            let bytes = blaze_hex::decode_array::<16>(selector.as_bytes()).map_err(|_| malformed())?;
+            let bytes = blaze_hex::decode_array::<16>(selector.as_bytes()).map_err(|why| BootstrapError::Cli(fmt_msg(
+                format_args!("--check-item expects 32 hex digits or crate::function, got `{selector}`: {why:?}"), alloc,
+            )))?;
             Ok(CheckItem::Key(ItemKey(u128::from_be_bytes(bytes))))
         }
     }
@@ -610,6 +616,13 @@ mod tests {
         let Err(BootstrapError::Cli(msg)) = parse_changes("changes.tsv", "a.rs\t1\t1\nbad", arena.alloc())
             else { panic!("expected a malformed second row") };
         assert!(msg.as_str().contains("changes.tsv:2:"));
+        let Err(BootstrapError::Cli(msg)) = parse_changes("changes.tsv", "a.rs\t1\tx", arena.alloc())
+            else { panic!("expected a malformed count") };
+        assert!(msg.as_str().contains("changes.tsv:1: invalid decimal u32 count x:"));
+        let Err(BootstrapError::Cli(msg)) = parse_args(&["build", "--check-item", "abcd"], arena.alloc())
+            else { panic!("expected a short hex key") };
+        assert!(msg.as_str().contains("abcd"));
+        assert!(msg.as_str().contains("Length"));
     }
 
     #[test]

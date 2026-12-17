@@ -26,6 +26,24 @@ fn shadows() {
     let _guard = DropGuard::new(3u8, |n| assert_eq!(n, 3u8));
 }
 
+struct Capture<'a> {
+    drops: &'a mut u32,
+    expected: u8,
+}
+
+impl<'a> Drop for Capture<'a> {
+    fn drop(&mut self) {
+        *self.drops += 1;
+    }
+}
+
+fn dismiss_owned(drops: &mut u32) {
+    let owned = Capture { drops, expected: 3u8 };
+    let guard = DropGuard::new(7u8, move |n| assert_eq!(n, owned.expected));
+    let value = DropGuard::dismiss(guard);
+    assert_eq!(value, 7u8);
+}
+
 fn explicit_operator_len(byte: u8, mut at: usize) -> usize {
     let explicit = match byte {
         b'>' => Some((true, 2)),
@@ -52,6 +70,9 @@ fn ordering_predicates(order: Ordering, expected: [bool; 6]) {
 
 fn main() {
     shadows();
+    let mut drops = 0u32;
+    dismiss_owned(&mut drops);
+    assert_eq!(drops, 1u32);
     let flags = Flags::Mode { signed: true };
     match flags {
         Flags::Mode { signed } => assert!(signed),

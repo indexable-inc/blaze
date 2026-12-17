@@ -935,7 +935,10 @@ static bool match_fragment(
                 p = cl + 1u;
                 continue;
             }
-            if (k == MB_TOK_LT) { angle += 1u; }
+            if (k == MB_TOK_LT || k == MB_TOK_SHL) {
+                /* Container<<T as Trait>::Item, U> has two opens in one token. */
+                angle += k == MB_TOK_SHL ? 2u : 1u;
+            }
             else if (k == MB_TOK_GT) {
                 if (angle == 0u) { break; }
                 angle -= 1u;
@@ -2042,28 +2045,60 @@ static bool expand_builtin_macro(
 
     /* offset_of!(Type, field) -> __mb_offset_of::<Type>("field") */
     if (mb_str_eq_cstr(name, "offset_of")) {
-        size_t s[4], e[4];
-        size_t n = split_top_commas(args, arg_len, s, e, 4u);
+        size_t pos = 0u, start, comma, k;
+        size_t end = arg_len;
+        bool want_field = true;
+        MbStrBuf fsb;
         *handled_out = true;
-        if (n >= 2u && e[0] > s[0] && e[1] > s[1]) {
-            MbStrBuf fsb;
-            size_t k;
-            mb_strbuf_init(&fsb);
-            for (k = s[1]; k < e[1]; k += 1u) {
-                mb_strbuf_push_str(&fsb, args[k].text);
-            }
-            tv_push(out, make_syn_tok(MB_TOK_IDENT, "__mb_offset_of", span));
-            tv_push(out, make_syn_tok(MB_TOK_COLONCOLON, "::", span));
-            tv_push(out, make_syn_tok(MB_TOK_LT, "<", span));
-            tv_push_slice(out, args + s[0], e[0] - s[0]);
-            tv_push(out, make_syn_tok(MB_TOK_GT, ">", span));
-            tv_push(out, make_syn_tok(MB_TOK_LPAREN, "(", span));
-            tv_push(out, make_str_tok(arena, mb_strbuf_as_str(&fsb), span));
-            tv_push(out, make_syn_tok(MB_TOK_RPAREN, ")", span));
-            mb_strbuf_free(&fsb);
-            return true;
+        if (end > 0u && args[end - 1u].kind == MB_TOK_COMMA) { end -= 1u; }
+        /* Type arguments can contain commas without a leading turbofish. */
+        if (!match_fragment(mb_str_from_cstr("ty"), args, end, &pos,
+                            MB_TOK_COMMA, true, &start, &comma) ||
+            comma >= end || args[comma].kind != MB_TOK_COMMA) {
+            m_diag_report(err_out, filename, &span, "offset_of! expects a type and a field path");
+            return false;
         }
-        tv_push(out, make_syn_tok(MB_TOK_INT, "0", span));
+        for (k = comma + 1u; k < end; k += 1u) {
+            MbTokKind kind = args[k].kind;
+            /* The lexer may combine adjacent tuple indices as a float. */
+            if (want_field ? !(tok_is_ident_like(kind) || kind == MB_TOK_INT || kind == MB_TOK_FLOAT)
+                           : kind != MB_TOK_DOT) {
+                m_diag_report(err_out, filename, &args[k].span, "invalid field path in offset_of!");
+                return false;
+            }
+            if (kind == MB_TOK_INT || kind == MB_TOK_FLOAT) {
+                MbStr index = args[k].text;
+                size_t j;
+                for (j = 0u; j < index.len; j += 1u) {
+                    char c = index.ptr[j];
+                    if (c == '.' && j > 0u && j + 1u < index.len) { continue; }
+                    if (c < '0' || c > '9' ||
+                        (c == '0' && (j == 0u || index.ptr[j - 1u] == '.') &&
+                         j + 1u < index.len && index.ptr[j + 1u] != '.')) {
+                        m_diag_report(err_out, filename, &args[k].span, "invalid tuple index in offset_of!");
+                        return false;
+                    }
+                }
+            }
+            want_field = !want_field;
+        }
+        if (want_field) {
+            m_diag_report(err_out, filename, &span, "missing field in offset_of!");
+            return false;
+        }
+        mb_strbuf_init(&fsb);
+        for (k = comma + 1u; k < end; k += 1u) {
+            mb_strbuf_push_str(&fsb, args[k].text);
+        }
+        tv_push(out, make_syn_tok(MB_TOK_IDENT, "__mb_offset_of", span));
+        tv_push(out, make_syn_tok(MB_TOK_COLONCOLON, "::", span));
+        tv_push(out, make_syn_tok(MB_TOK_LT, "<", span));
+        tv_push_slice(out, args + start, comma - start);
+        tv_push(out, make_syn_tok(MB_TOK_GT, ">", span));
+        tv_push(out, make_syn_tok(MB_TOK_LPAREN, "(", span));
+        tv_push(out, make_str_tok(arena, mb_strbuf_as_str(&fsb), span));
+        tv_push(out, make_syn_tok(MB_TOK_RPAREN, ")", span));
+        mb_strbuf_free(&fsb);
         return true;
     }
 

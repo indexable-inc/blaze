@@ -386,6 +386,12 @@ static const Stage0Case CASES[] = {
         "tests/83_using_provide_drop.rs",
         "",
         0
+    },
+    {
+        "85_core_views",
+        "tests/85_core_views.rs",
+        "",
+        0
     }
 };
 
