@@ -1557,18 +1557,17 @@ fn tensor_storage(ty: AirGpuTy) -> Result<TensorStorage, LowerGpuError> {
             what: "AIR->GPU: tensor storage exceeds 32-bit indexing",
         });
     };
+    let [rows, cols, _, _] = shape.dims;
     let len = if let Some(t) = tile {
-        if shape.rank != 2
-            || t.layout.rank != 2
-            || t.layout.shape[0] != shape.dims[0]
-            || t.layout.shape[1] != shape.dims[1]
-        {
+        let [tile_rows, tile_cols, _, _] = t.layout.shape;
+        if shape.rank != 2 || t.layout.rank != 2 || tile_rows != rows || tile_cols != cols {
             return Err(LowerGpuError::UnsupportedOperation {
                 what: "AIR->GPU: CuTe tensor storage requires a matching rank-two layout",
             });
         }
-        let max_offset = (shape.dims[0] - 1).checked_mul(t.layout.stride[0]).and_then(|r| {
-            (shape.dims[1] - 1).checked_mul(t.layout.stride[1]).and_then(|c| r.checked_add(c))
+        let [rs, cs, _, _] = t.layout.stride;
+        let max_offset = (rows - 1).checked_mul(rs).and_then(|r| {
+            (cols - 1).checked_mul(cs).and_then(|c| r.checked_add(c))
         });
         let Some(mut max_offset) = max_offset else {
             return Err(LowerGpuError::UnsupportedOperation {
@@ -1589,7 +1588,7 @@ fn tensor_storage(ty: AirGpuTy) -> Result<TensorStorage, LowerGpuError> {
     } else {
         dense_len
     };
-    Ok(TensorStorage { elem, len, cols: shape.dims[1], tile })
+    Ok(TensorStorage { elem, len, cols, tile })
 }
 
 fn matrix_storage(
@@ -1664,8 +1663,10 @@ fn emit_matrix_offset(
     row: TensorCoord<'_>,
     col: TensorCoord<'_>,
 ) using alloc: Alloc<'_> {
-    let (rs, cs) =
-        storage.tile.map_or((storage.cols, 1), |t| (t.layout.stride[0], t.layout.stride[1]));
+    let (rs, cs) = storage.tile.map_or((storage.cols, 1), |t| {
+        let [rs, cs, _, _] = t.layout.stride;
+        (rs, cs)
+    });
     out.push_str("(");
     emit_tensor_coord(out, row);
     out.push_str(" * ");
@@ -1720,8 +1721,8 @@ fn emit_tensor_output(
     let storage = tensor_storage(ty)?;
 
     if let Some(t) = storage.tile {
-        let (rs, cs) = (t.layout.stride[0], t.layout.stride[1]);
-        let (rows, cols) = (shape.dims[0], shape.dims[1]);
+        let [rs, cs, _, _] = t.layout.stride;
+        let [rows, cols, _, _] = shape.dims;
         let mut a = rs;
         let mut b = cs;
         while b != 0 {
@@ -3340,7 +3341,7 @@ fn lang_value_ty(lang: GpuLang, ty: AirGpuTy) -> Result<&'static str, LowerGpuEr
         }
     };
     // Metal and WGSL native arithmetic vectors have 2, 3 or 4 lanes.
-    let names = match lang {
+    let [vec2, vec3, vec4] = match lang {
         GpuLang::Msl => match elem {
             ScalarTy::Bool => ["bool2", "bool3", "bool4"],
             ScalarTy::I8 => ["char2", "char3", "char4"],
@@ -3376,9 +3377,9 @@ fn lang_value_ty(lang: GpuLang, ty: AirGpuTy) -> Result<&'static str, LowerGpuEr
         },
     };
     match lanes {
-        2 => Ok(names[0]),
-        3 => Ok(names[1]),
-        4 => Ok(names[2]),
+        2 => Ok(vec2),
+        3 => Ok(vec3),
+        4 => Ok(vec4),
         _ => Err(LowerGpuError::UnsupportedOperation {
             what: "AIR->GPU: native arithmetic vectors require 2, 3 or 4 lanes",
         }),

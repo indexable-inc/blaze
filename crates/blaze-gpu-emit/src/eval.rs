@@ -176,7 +176,8 @@ fn eval_graph(
             ComputeOp::Map { inputs: [a_id, b_id], arity, kind, .. } => {
                 let a = operand(a_id)?;
                 let b = if arity == 2 { operand(b_id)? } else { a };
-                eval_map(a, b, kind, u32_to_usize(node.shape.dims[1]), node.ty)?
+                let [_, cols, ..] = node.shape.dims;
+                eval_map(a, b, kind, u32_to_usize(cols), node.ty)?
             }
             ComputeOp::MatMul { lhs, rhs, n, k, transpose_rhs, .. } => eval_matmul(
                 operand(lhs)?,
@@ -194,17 +195,16 @@ fn eval_graph(
             )?,
             ComputeOp::Reduce { input, op, axis } => {
                 let in_shape = graph.node(input).ok_or(EvalError::ProofGraphMismatch)?.shape;
-                eval_reduce(operand(input)?, in_shape, op, axis)?
+                eval_reduce(operand(input)?, in_shape, op, axis, None)?
             }
             ComputeOp::FusedMapReduce { input, map_op, reduce_op, axis } => {
                 let in_shape = graph.node(input).ok_or(EvalError::ProofGraphMismatch)?.shape;
-                eval_fused_map_reduce(
+                eval_reduce(
                     operand(input)?,
                     in_shape,
-                    map_op,
                     reduce_op,
                     axis,
-                    node.ty,
+                    Some((map_op, node.ty)),
                 )?
             }
             ComputeOp::FusedFlashAttention {
@@ -445,57 +445,32 @@ fn eval_reduce(
     in_shape: Shape,
     op: MonoidOp,
     axis: u8,
+    fused_map: Option<(ElemOp, ScalarTy)>,
 ) -> Result<Vec<f32>, EvalError> using alloc: Alloc<'_> {
     let (outer, axis_len, inner) = reduce_strides(in_shape, axis)?;
-    let mut out = Vec::try_from_elem(0.0_f32, outer * inner).map_err(EvalError::Allocation)?;
-
-    for o in 0..outer {
-        for inn in 0..inner {
-            let mut acc = op.identity_f32();
-            for a in 0..axis_len {
-                let idx = (o * axis_len + a) * inner + inn;
-                acc = op.combine_f32(acc, input[idx]);
-            }
-            out[o * inner + inn] = acc;
-        }
+    let count = outer.checked_mul(inner).ok_or(EvalError::ProofGraphMismatch)?;
+    if count.checked_mul(axis_len) != Some(input.len()) {
+        return Err(EvalError::ProofGraphMismatch);
     }
-    Ok(out)
-}
+    let mut out = Vec::try_from_elem(op.identity_f32(), count).map_err(EvalError::Allocation)?;
+    if input.is_empty() {
+        return Ok(out);
+    }
 
-fn eval_fused_map_reduce(
-    input: &[f32],
-    in_shape: Shape,
-    map_op: ElemOp,
-    reduce_op: MonoidOp,
-    axis: u8,
-    target_ty: ScalarTy,
-) -> Result<Vec<f32>, EvalError> using alloc: Alloc<'_> {
-    let (outer, axis_len, inner) = reduce_strides(in_shape, axis)?;
-    let cols_2d = u32_to_usize(in_shape.dims[1]).max(1);
-    let mut out = Vec::try_from_elem(0.0_f32, outer * inner).map_err(EvalError::Allocation)?;
-
-    for o in 0..outer {
-        for inn in 0..inner {
-            let mut acc = reduce_op.identity_f32();
-            for a in 0..axis_len {
-                let idx = (o * axis_len + a) * inner + inn;
-                let x = input[idx];
-                let mapped = match map_op {
-                    ElemOp::Add => x + x,
-                    ElemOp::Sub => x - x,
-                    ElemOp::Mul => x * x,
-                    ElemOp::Scale(bits) => x * f32::from_bits(bits),
-                    ElemOp::Exp => exp_f32(x),
-                    ElemOp::NegInfMask => {
-                        let row = idx / cols_2d;
-                        let col = idx % cols_2d;
-                        if col > row { f32::NEG_INFINITY } else { x }
-                    }
-                    ElemOp::Cast => cast_f32(x, target_ty),
+    // Non-empty verified input proves both chunk lengths are positive.
+    let [_, cols, ..] = in_shape.dims;
+    let cols = u32_to_usize(cols).max(1);
+    let mut idx = 0usize;
+    for (block, dst) in input.chunks_exact(axis_len * inner).zip(out.chunks_exact_mut(inner)) {
+        for row in block.chunks_exact(inner) {
+            for (acc, &x) in dst.iter_mut().zip(row) {
+                let value = match fused_map {
+                    Some((kind, ty)) => apply_unary_elem_f32(x, kind, idx / cols, idx % cols, ty),
+                    None => x,
                 };
-                acc = reduce_op.combine_f32(acc, mapped);
+                *acc = op.combine_f32(*acc, value);
+                idx += 1;
             }
-            out[o * inner + inn] = acc;
         }
     }
     Ok(out)
@@ -735,17 +710,24 @@ fn sin_cos_f64(theta: f64) -> (f64, f64) {
 }
 
 /// In-place Radix-2 Cooley-Tukey 1D FFT in `f64` (power-of-two `re.len() == im.len()`).
-fn fft_1d_inplace(re: &mut [f64], im: &mut [f64], inverse: bool) {
+fn fft_1d_inplace(re: &mut [f64], im: &mut [f64], inverse: bool) -> Result<(), EvalError> {
     let n = re.len();
-    if n <= 1 {
-        return;
+    if !n.is_power_of_two() || im.len() != n {
+        return Err(EvalError::ProofGraphMismatch);
+    }
+    if n == 1 {
+        return Ok(());
     }
     let log2_n = n.trailing_zeros();
     for i in 0..n {
         let j = i.reverse_bits() >> (usize::BITS - log2_n);
         if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
+            for plane in [&mut *re, &mut *im] {
+                let (left, right) = plane.split_at_mut_checked(j).ok_or(EvalError::ProofGraphMismatch)?;
+                let a = left.get_mut(i).ok_or(EvalError::ProofGraphMismatch)?;
+                let b = right.first_mut().ok_or(EvalError::ProofGraphMismatch)?;
+                core::mem::swap(a, b);
+            }
         }
     }
 
@@ -754,22 +736,20 @@ fn fft_1d_inplace(re: &mut [f64], im: &mut [f64], inverse: bool) {
     while len <= n {
         let half = len >> 1;
         let angle_step = sign * core::f64::consts::TAU / u64_to_f64(usize_to_u64(len));
-        let mut base = 0usize;
-        while base < n {
-            for k in 0..half {
+        for (real, imag) in re.chunks_exact_mut(len).zip(im.chunks_exact_mut(len)) {
+            let (r0, r1) = real.split_at_mut_checked(half).ok_or(EvalError::ProofGraphMismatch)?;
+            let (i0, i1) = imag.split_at_mut_checked(half).ok_or(EvalError::ProofGraphMismatch)?;
+            let low = r0.iter_mut().zip(i0);
+            let high = r1.iter_mut().zip(i1);
+            for (k, ((ar, ai), (br, bi))) in low.zip(high).enumerate() {
                 let (ws, wc) = sin_cos_f64(angle_step * u64_to_f64(usize_to_u64(k)));
-                let idx0 = base + k;
-                let idx1 = idx0 + half;
-                let u_re = re[idx0];
-                let u_im = im[idx0];
-                let v_re = re[idx1] * wc - im[idx1] * ws;
-                let v_im = re[idx1] * ws + im[idx1] * wc;
-                re[idx0] = u_re + v_re;
-                im[idx0] = u_im + v_im;
-                re[idx1] = u_re - v_re;
-                im[idx1] = u_im - v_im;
+                let v_re = *br * wc - *bi * ws;
+                let v_im = *br * ws + *bi * wc;
+                *br = *ar - v_re;
+                *bi = *ai - v_im;
+                *ar += v_re;
+                *ai += v_im;
             }
-            base += len;
         }
         len <<= 1;
     }
@@ -781,6 +761,7 @@ fn fft_1d_inplace(re: &mut [f64], im: &mut [f64], inverse: bool) {
             *i *= inv_n;
         }
     }
+    Ok(())
 }
 
 /// Deterministic `#![no_std]` 2D Radix-2 FFT reference oracle over `[height, width]` (real) or
@@ -792,8 +773,13 @@ fn eval_fft2d(
     height: usize,
     inverse: bool,
 ) -> Result<Vec<f32>, EvalError> using alloc: Alloc<'_> {
-    let is_complex = shape.rank == 3 && shape.dims[2] == 2;
-    let total = width * height;
+    let is_complex = shape.rank == 3 && shape.dim(2) == Some(2);
+    let total = width.checked_mul(height).ok_or(EvalError::AuxSizeOverflow { shape })?;
+    if !width.is_power_of_two() || !height.is_power_of_two()
+        || total.checked_mul(if is_complex { 2 } else { 1 }) != Some(input.len())
+    {
+        return Err(EvalError::ProofGraphMismatch);
+    }
     let mut re = LinearGuard::new(
         Vec::try_from_elem(0.0_f64, total).map_err(EvalError::Allocation)?,
         move |v: Vec<f64>| v.drop_with(alloc),
@@ -804,19 +790,20 @@ fn eval_fft2d(
     );
 
     if is_complex {
-        for i in 0..total {
-            re[i] = f64::from(input[i * 2]);
-            im[i] = f64::from(input[i * 2 + 1]);
+        for ((r, i), pair) in re.iter_mut().zip(im.iter_mut()).zip(input.chunks_exact(2)) {
+            let &[real, imag] = pair else { return Err(EvalError::ProofGraphMismatch) };
+            *r = f64::from(real);
+            *i = f64::from(imag);
         }
     } else {
-        for i in 0..total {
-            re[i] = f64::from(input[i]);
+        for (r, &sample) in re.iter_mut().zip(input) {
+            *r = f64::from(sample);
         }
     }
 
     // Row pass.
     for (real, imag) in re.chunks_exact_mut(width).zip(im.chunks_exact_mut(width)) {
-        fft_1d_inplace(real, imag, inverse);
+        fft_1d_inplace(real, imag, inverse)?;
     }
 
     // Column pass.
@@ -829,32 +816,27 @@ fn eval_fft2d(
         move |v: Vec<f64>| v.drop_with(alloc),
     );
     for x in 0..width {
-        for y in 0..height {
-            col_re[y] = re[y * width + x];
-            col_im[y] = im[y * width + x];
+        let column = re.iter().zip(im.iter()).skip(x).step_by(width);
+        for ((r, i), (&real, &imag)) in col_re.iter_mut().zip(col_im.iter_mut()).zip(column) {
+            *r = real;
+            *i = imag;
         }
-        fft_1d_inplace(col_re.as_mut_slice(), col_im.as_mut_slice(), inverse);
-        for y in 0..height {
-            re[y * width + x] = col_re[y];
-            im[y * width + x] = col_im[y];
+        fft_1d_inplace(col_re.as_mut_slice(), col_im.as_mut_slice(), inverse)?;
+        let column = re.iter_mut().zip(im.iter_mut()).skip(x).step_by(width);
+        for ((r, i), (&real, &imag)) in column.zip(col_re.iter().zip(col_im.iter())) {
+            *r = real;
+            *i = imag;
         }
     }
 
-    let output = if is_complex {
-        let mut out = Vec::try_with_capacity(total * 2).map_err(EvalError::Allocation)?;
-        for i in 0..total {
-            out.push(f64_to_f32(re[i]));
-            out.push(f64_to_f32(im[i]));
+    let mut out = Vec::try_with_capacity(input.len()).map_err(EvalError::Allocation)?;
+    for (&r, &i) in re.iter().zip(im.iter()) {
+        out.push(f64_to_f32(r));
+        if is_complex {
+            out.push(f64_to_f32(i));
         }
-        out
-    } else {
-        let mut out = Vec::try_with_capacity(total).map_err(EvalError::Allocation)?;
-        for i in 0..total {
-            out.push(f64_to_f32(re[i]));
-        }
-        out
-    };
-    Ok(output)
+    }
+    Ok(out)
 }
 
 #[inline]
@@ -892,11 +874,17 @@ fn eval_stencil2d(
     boundary: BoundaryMode,
     fused_map: Option<(ElemOp, ScalarTy)>,
 ) -> Result<Vec<f32>, EvalError> using alloc: Alloc<'_> {
-    let mut out = Vec::try_from_elem(0.0_f32, input.len()).map_err(EvalError::Allocation)?;
+    let stride = u32_to_usize(width);
+    if stride.checked_mul(u32_to_usize(height)) != Some(input.len()) {
+        return Err(EvalError::ProofGraphMismatch);
+    }
+    let mut out = LinearGuard::new(
+        Vec::try_with_capacity(input.len()).map_err(EvalError::Allocation)?,
+        move |v: Vec<f32>| v.drop_with(alloc),
+    );
     let r = i64::from(radius);
     let diam = 2 * u64::from(radius) + 1;
     let inv_area = 1.0_f32 / u64_to_f32(diam * diam);
-    let stride = u32_to_usize(width);
 
     for y in 0..height {
         let row = i64::from(y);
@@ -909,7 +897,7 @@ fn eval_stencil2d(
                 let mut dx = -r;
                 while dx <= r {
                     let sx = boundary.resolve_index_wide(col + dx, width);
-                    let raw = input[sy * stride + sx];
+                    let raw = *input.get(sy * stride + sx).ok_or(EvalError::ProofGraphMismatch)?;
                     let v = match fused_map {
                         Some((op, ty)) => apply_unary_elem_f32(raw, op, sy, sx, ty),
                         None => raw,
@@ -919,8 +907,8 @@ fn eval_stencil2d(
                 }
                 dy += 1;
             }
-            out[u32_to_usize(y) * stride + u32_to_usize(x)] = acc * inv_area;
+            out.push(acc * inv_area);
         }
     }
-    Ok(out)
+    Ok(LinearGuard::dismiss(out))
 }

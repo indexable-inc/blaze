@@ -501,7 +501,7 @@ fn write_rows(
         for byte in (0..32).rev() {
             let mut next = [0usize; 256];
             for &(key, _) in rows.iter() {
-                next[usize::from(key.0[byte])] += 1;
+                *next.get_mut(usize::from(*key.0.get(byte)?))? += 1;
             }
             let mut start = 0;
             for n in &mut next {
@@ -510,7 +510,7 @@ fn write_rows(
                 start += count;
             }
             for &(key, value) in rows.iter() {
-                let at = &mut next[usize::from(key.0[byte])];
+                let at = next.get_mut(usize::from(*key.0.get(byte)?))?;
                 *scratch.get_mut_at(*at)? = (key, value);
                 *at += 1;
             }

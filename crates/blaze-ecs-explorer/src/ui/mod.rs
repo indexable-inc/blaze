@@ -227,17 +227,12 @@ impl<'a> ExplorerApp<'a> {
         let same_entity = |slot: u32| {
             let old = self.snapshot_index.as_slice();
             let new = index.0.as_slice();
-            let Ok(i) = old.binary_search_by_key(&slot, |p| p.0) else { return false };
-            let Ok(j) = new.binary_search_by_key(&slot, |p| p.0) else { return false };
-            old[i].2 == new[j].2
+            let Some(previous) = lookup_sorted(old, slot, |p| p.0) else { return false };
+            lookup_sorted(new, slot, |p| p.0).is_some_and(|current| previous.2 == current.2)
         };
         self.selected_slot = self.selected_slot.filter(|&slot| same_entity(slot));
         self.hovered_slot = self.hovered_slot.filter(|&slot| same_entity(slot));
-        for i in (0..self.collapsed_tree.len()).rev() {
-            if !same_entity(self.collapsed_tree.as_slice()[i]) {
-                let _ = self.collapsed_tree.remove_swap(i);
-            }
-        }
+        self.collapsed_tree.retain_mut(|slot| same_entity(*slot));
         let initial = self.snapshot_index.is_empty();
         swap_linear(&mut self.snapshot_index, &mut index.0);
         self.query_result = None;
@@ -420,8 +415,7 @@ impl<'a> ExplorerApp<'a> {
                 let Some((slot, Some(generation))) = snapshot_identity(response)
                 else { return false };
                 let index = self.snapshot_index.as_slice();
-                let Ok(i) = index.binary_search_by_key(&slot, |p| p.0) else { return false };
-                let (_, row, current) = index[i];
+                let Some((_, row, current)) = lookup_sorted(index, slot, |p| p.0) else { return false };
                 if current != Some(generation) { return false; }
                 let spatial = extract_spatial(response);
                 let Some(values) = response.get_mut("components") else { return false };
@@ -499,8 +493,7 @@ impl<'a> ExplorerApp<'a> {
         let mut prev_pos = guard(CapVec::<((u32, Option<u32>), GraphNode)>::new(), alloc);
         for e in self.entries.as_slice() {
             if let Some(gb) = self.world.get::<GraphNode>(e.entity)? {
-                if let Ok(i) = self.snapshot_index.as_slice().binary_search_by_key(&e.slot, |p| p.0) {
-                    let generation = self.snapshot_index.as_slice()[i].2;
+                if let Some((_, _, generation)) = lookup_sorted(self.snapshot_index.as_slice(), e.slot, |p| p.0) {
                     prev_pos.0.try_push(((e.slot, generation), *gb)).map_err(|r| r.why)?;
                 }
             }
@@ -539,13 +532,10 @@ impl<'a> ExplorerApp<'a> {
                     .and_then(val_u32);
 
                 let ent = new_world.0.spawn()?;
-                let (x, y, vx, vy, pinned) = prev_pos
-                    .0
-                    .as_slice()
-                    .binary_search_by_key(&(slot, map_u32(em, "gen")), |p| p.0)
-                    .map(|i| prev_pos.0.as_slice()[i].1)
-                    .map(|g| (g.x, g.y, g.vx, g.vy, g.pinned))
-                    .unwrap_or_else(|_| {
+                let identity = (slot, map_u32(em, "gen"));
+                let (x, y, vx, vy, pinned) = lookup_sorted(prev_pos.0.as_slice(), identity, |p| p.0)
+                    .map(|(_, g)| (g.x, g.y, g.vx, g.vy, g.pinned))
+                    .unwrap_or_else(|| {
                         let (sx, sy) = graph::initial_spiral_pos(vis_idx);
                         (sx, sy, 0.0, 0.0, false)
                     });
@@ -602,14 +592,12 @@ impl<'a> ExplorerApp<'a> {
             for ev in ents {
                 let Some(row) = ev.as_map() else { continue };
                 let Some(source) = map_u32(row, "slot") else { continue };
-                let Ok(j) = visible.0.as_slice().binary_search_by_key(&source, |p| p.0) else { continue };
-                let entity = visible.0.as_slice()[j].1;
+                let Some((_, entity)) = lookup_sorted(visible.0.as_slice(), source, |p| p.0) else { continue };
                 for (key, rel) in [("parents", child_of), ("prefabs", is_a)] {
                     let Some(targets) = row.get(key).and_then(Value::as_list) else { continue };
                     for (k, slot) in targets.iter().filter_map(val_u32).enumerate() {
                         // A builtin target can be hidden from the client mirror.
-                        if let Ok(i) = visible.0.as_slice().binary_search_by_key(&slot, |p| p.0) {
-                            let target = visible.0.as_slice()[i].1;
+                        if let Some((_, target)) = lookup_sorted(visible.0.as_slice(), slot, |p| p.0) {
                             if rel == child_of && k > 0 {
                                 // A component-backed Parent follows the exclusive ChildOf pair.
                                 new_world.0.set_parent(entity, target)?;
@@ -863,13 +851,15 @@ impl<'a> ExplorerApp<'a> {
         seen.0.as_mut_slice().fill(0);
         for slot in self.collapsed_tree.as_slice() {
             if let Ok(i) = vis_slots.0.as_slice().binary_search(slot) {
-                seen.0.as_mut_slice()[i] |= COLLAPSED;
+                let Some(flags) = seen.0.as_mut_slice().get_mut(i) else { return };
+                *flags |= COLLAPSED;
             }
         }
         if self.find_open {
             for m in self.find_matches.as_slice() {
                 if let Ok(i) = vis_slots.0.as_slice().binary_search(&m.slot) {
-                    seen.0.as_mut_slice()[i] |= HIT;
+                    let Some(flags) = seen.0.as_mut_slice().get_mut(i) else { return };
+                    *flags |= HIT;
                 }
             }
         }
@@ -2016,10 +2006,7 @@ impl<'a> ExplorerApp<'a> {
     }
 
     fn entity_map_by_slot(&self, slot: u32) -> Option<&Map<Alloc<'a>>> {
-        let Ok(i) = self.snapshot_index.as_slice().binary_search_by_key(&slot, |p| p.0) else {
-            return None;
-        };
-        let row = self.snapshot_index.as_slice().get(i)?.1;
+        let (_, row, _) = lookup_sorted(self.snapshot_index.as_slice(), slot, |p| p.0)?;
         self.snapshot_list("entities")?.get(row)?.as_map()
     }
 
@@ -2101,6 +2088,11 @@ impl<'a, C: ReleaseIn<'a>> DropWith<C> for ExplorerApp<'a> {
         gpu.drop_with(cx);
         cx.buffer(out_buf.into_bytes());
     }
+}
+
+fn lookup_sorted<T: Copy, K: Ord>(rows: &[T], key: K, by: impl FnMut(&T) -> K) -> Option<T> {
+    let Ok(i) = rows.binary_search_by_key(&key, by) else { return None };
+    rows.get(i).copied()
 }
 
 fn extract_spatial<'a>(em: &Map<Alloc<'a>>) -> SpatialBody {

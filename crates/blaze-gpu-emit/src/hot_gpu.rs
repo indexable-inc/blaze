@@ -99,7 +99,9 @@ impl fmt::Display for EmitError {
                 f.write_str("SPIR-V validation failed: ")?;
                 f.write_str(e.describe())
             }
-            Self::PtxLoopFuelRequired => f.write_str(self.describe()),
+            Self::PtxLoopFuelRequired | Self::InvalidUniformLayout { .. } => {
+                f.write_str(self.describe())
+            }
         }
     }
 }
@@ -122,11 +124,9 @@ pub const UNIFORM_LAYOUT_DOMAIN: &str = "blaze hot uniform layout 1";
 pub const BINARY_ARCHIVE_KEY_DOMAIN: &str = "blaze gpu binary archive key 1";
 
 #[inline]
-const fn digest_to_u128(d: [u8; 32]) -> u128 {
-    u128::from_le_bytes([
-        d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13],
-        d[14], d[15],
-    ])
+const fn digest_to_u128(digest: [u8; 32]) -> u128 {
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, ..] = digest;
+    u128::from_le_bytes([a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p])
 }
 
 #[inline]
@@ -300,7 +300,7 @@ impl UniformLayoutSpec<'_> {
                 what: "invalid uniform struct alignment or tail padding",
             });
         }
-        let mut ranges = Vec::with_capacity(self.fields.len());
+        let mut ranges = Vec::with_capacity(self.fields.len().min(4096));
         for field in self.fields {
             if !field.align.is_power_of_two()
                 || field.align > self.align
@@ -321,7 +321,8 @@ impl UniformLayoutSpec<'_> {
             ranges.push((field.offset, end, field.name));
         }
         ranges.as_mut_slice().sort_unstable_by_key(|range| range.0);
-        let overlap = ranges.as_slice().windows(2).any(|pair| pair[0].1 > pair[1].0);
+        let sorted = ranges.as_slice();
+        let overlap = sorted.iter().zip(sorted.iter().skip(1)).any(|(a, b)| a.1 > b.0);
         if overlap {
             ranges.free();
             return Err(EmitError::InvalidUniformLayout { what: "overlapping uniform fields" });
@@ -329,7 +330,8 @@ impl UniformLayoutSpec<'_> {
         // Snapshot diffs identify fields by name, so two disjoint ranges must
         // not resolve to the same field during a hot reload.
         ranges.as_mut_slice().sort_unstable_by_key(|range| range.2);
-        let duplicate = ranges.as_slice().windows(2).any(|pair| pair[0].2 == pair[1].2);
+        let sorted = ranges.as_slice();
+        let duplicate = sorted.iter().zip(sorted.iter().skip(1)).any(|(a, b)| a.2 == b.2);
         ranges.free();
         if duplicate {
             return Err(EmitError::InvalidUniformLayout { what: "duplicate uniform field name" });
@@ -382,7 +384,7 @@ pub struct UniformLayoutSnapshot {
 impl UniformLayoutSnapshot {
     /// Clones a borrowed [`UniformLayoutSpec`] into owned storage.
     pub fn from_spec(spec: &UniformLayoutSpec<'_>) -> Self using alloc: Alloc<'_> {
-        let mut fields = Vec::with_capacity(spec.fields.len());
+        let mut fields = Vec::with_capacity(spec.fields.len().min(4096));
         for f in spec.fields {
             let name = String::from_str(f.name);
             fields.push(UniformFieldOwned {
@@ -516,9 +518,10 @@ pub fn compile_shader_blob(
     }
     let safe = verify_safe_gpu_air(module, verified, func_idx, opts.safety_policy)?;
     let safety_cert = *safe.cert();
+    let [x, y, z] = opts.workgroup_size;
     let emit_opts = GpuEmitOpts::new()
         .with_entry_name(opts.entry_point)
-        .with_workgroup_size(opts.workgroup_size[0], opts.workgroup_size[1], opts.workgroup_size[2])
+        .with_workgroup_size(x, y, z)
         .with_loop_fuel(safety_cert.loop_fuel);
 
     let source_bytes = match opts.target {
@@ -534,7 +537,7 @@ pub fn compile_shader_blob(
                 spv.free();
                 return Err(err.into());
             }
-            let mut bytes = Vec::with_capacity(core::mem::size_of_val(spv.as_words()));
+            let mut bytes = Vec::with_capacity(core::mem::size_of_val(spv.as_words()).min(65536));
             for &word in spv.as_words() {
                 bytes.extend_from_slice(&word.to_le_bytes());
             }
@@ -548,11 +551,7 @@ pub fn compile_shader_blob(
             let ptx_opts = PtxEmitOpts::new()
                 .with_entry_name(opts.entry_point)
                 .with_target(opts.ptx_target)
-                .with_workgroup_size(
-                    opts.workgroup_size[0],
-                    opts.workgroup_size[1],
-                    opts.workgroup_size[2],
-                );
+                .with_workgroup_size(x, y, z);
             emit_ptx(module, safe.verified(), safe.func_idx(), ptx_opts)?.into_bytes()
         }
     };
@@ -824,7 +823,7 @@ fn pair_snapshots<'a, T, K: Copy + Ord>(
     new: &'a [T],
     key: impl Fn(&'a T) -> K,
 ) -> Vec<SnapshotPair<(usize, &'a T)>> using alloc: Alloc<'_> {
-    let mut keys = Vec::with_capacity(old.len().saturating_add(new.len()));
+    let mut keys = Vec::with_capacity(old.len().saturating_add(new.len()).min(4096));
     for (index, item) in old.iter().enumerate() {
         keys.push((key(item), false, (index, item)));
     }
@@ -832,7 +831,7 @@ fn pair_snapshots<'a, T, K: Copy + Ord>(
         keys.push((key(item), true, (index, item)));
     }
     keys.as_mut_slice().sort_unstable_by_key(|row| (row.0, row.1, (row.2).0));
-    let mut pairs = Vec::with_capacity(keys.len());
+    let mut pairs = Vec::with_capacity(keys.len().min(4096));
     let mut remaining = keys.as_slice();
     while let Some((first, tail)) = remaining.split_first() {
         let len = 1 + tail.iter().take_while(|row| row.0 == first.0).count();

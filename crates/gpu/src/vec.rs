@@ -10,6 +10,7 @@
 //! Integer lanes follow WGSL runtime arithmetic. They wrap modulo 2^32, mask shift
 //! counts to five bits and return the dividend for zero or overflowing division.
 
+use crate::math::{to_f32, to_u32};
 use core::ops::{
     Add, AddAssign, BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Div, DivAssign, Mul, MulAssign,
     Neg, Not, Shl, ShlAssign, Shr, ShrAssign, Sub, SubAssign,
@@ -346,6 +347,22 @@ signed_int_vector!(IVec2, x, y);
 signed_int_vector!(IVec3, x, y, z);
 signed_int_vector!(IVec4, x, y, z, w);
 
+#[inline]
+fn to_i32(x: f32) -> i32 {
+    let magnitude = to_u32(crate::math::abs(x));
+    if x.is_sign_negative() {
+        i32::try_from(-i64::from(magnitude)).unwrap_or(i32::MIN)
+    } else {
+        i32::try_from(magnitude).unwrap_or(i32::MAX)
+    }
+}
+
+#[inline]
+fn signed_to_f32(x: i32) -> f32 {
+    let magnitude = to_f32(x.unsigned_abs());
+    if x < 0 { -magnitude } else { magnitude }
+}
+
 impl Vec2 {
     /// It with a third component (`float3(v.xy, z)`); `.extend(z).extend(w)` is
     /// `float4(v.xy, z, w)`.
@@ -354,17 +371,17 @@ impl Vec2 {
         vec3(self.x, self.y, z)
     }
 
-    /// Each component converted to `i32`, toward zero (`int2(v)`). Out of range, Rust's `as`
-    /// saturates and NaN is 0, where a GPU leaves it undefined.
+    /// Each component converted to `i32`, toward zero (`int2(v)`). The host saturates
+    /// out-of-range values and maps NaN to 0, where a GPU leaves it undefined.
     #[inline]
     pub fn as_ivec2(self) -> IVec2 {
-        ivec2(self.x as i32, self.y as i32)
+        ivec2(to_i32(self.x), to_i32(self.y))
     }
 
     /// Each component converted to `u32`, toward zero.
     #[inline]
     pub fn as_uvec2(self) -> UVec2 {
-        uvec2(self.x as u32, self.y as u32)
+        uvec2(to_u32(self.x), to_u32(self.y))
     }
 }
 
@@ -372,7 +389,7 @@ impl IVec2 {
     /// Each component converted to `f32` (`float2(v)`).
     #[inline]
     pub fn as_vec2(self) -> Vec2 {
-        vec2(self.x as f32, self.y as f32)
+        vec2(signed_to_f32(self.x), signed_to_f32(self.y))
     }
 
     #[inline]
@@ -399,7 +416,7 @@ impl IVec3 {
 
     #[inline]
     pub fn as_vec3(self) -> Vec3 {
-        vec3(self.x as f32, self.y as f32, self.z as f32)
+        vec3(signed_to_f32(self.x), signed_to_f32(self.y), signed_to_f32(self.z))
     }
 }
 
@@ -407,7 +424,7 @@ impl UVec2 {
     /// Each component converted to `f32` (`float2(v)`).
     #[inline]
     pub fn as_vec2(self) -> Vec2 {
-        vec2(self.x as f32, self.y as f32)
+        vec2(to_f32(self.x), to_f32(self.y))
     }
 
     #[inline]
@@ -429,7 +446,7 @@ impl UVec3 {
 
     #[inline]
     pub fn as_vec3(self) -> Vec3 {
-        vec3(self.x as f32, self.y as f32, self.z as f32)
+        vec3(to_f32(self.x), to_f32(self.y), to_f32(self.z))
     }
 }
 
@@ -486,7 +503,7 @@ impl Vec3 {
 
     #[inline]
     pub fn as_ivec3(self) -> IVec3 {
-        ivec3(self.x as i32, self.y as i32, self.z as i32)
+        ivec3(to_i32(self.x), to_i32(self.y), to_i32(self.z))
     }
 }
 

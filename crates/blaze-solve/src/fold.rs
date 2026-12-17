@@ -45,7 +45,8 @@ fn hash_u64(mut x: u64) -> usize {
     x ^= x >> 33;
     x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
     x ^= x >> 33;
-    x as usize
+    // A probe uses only the low, addressable bits of the mixed hash.
+    usize::try_from(x & (usize::MAX as u64)).unwrap_or(0)
 }
 
 /// An O(1)-clear generation-stamped flat open-addressed hash table mapping `(Ty, u32)` to `Ty`.
@@ -86,7 +87,7 @@ impl<'a> TermMemo<'a> {
         let mask = self.slots.len() - 1;
         let mut at = hash_u64(key) & mask;
         loop {
-            let s = self.slots[at];
+            let s = self.slots.get(at)?;
             if s.generation != self.gen_now {
                 return None;
             }
@@ -106,7 +107,7 @@ impl<'a> TermMemo<'a> {
         let mask = self.slots.len() - 1;
         let mut at = hash_u64(key) & mask;
         loop {
-            let s = &mut self.slots[at];
+            let Some(s) = self.slots.get_mut(at) else { return false };
             if s.generation != self.gen_now {
                 *s = MemoSlot { key, val, generation: self.gen_now };
                 self.len += 1;
@@ -136,11 +137,14 @@ impl<'a> TermMemo<'a> {
                 continue;
             }
             let mut at = hash_u64(s.key) & mask;
-            while self.slots[at].generation == self.gen_now {
+            while let Some(slot) = self.slots.get_mut(at) {
+                if slot.generation != self.gen_now {
+                    *slot = MemoSlot { key: s.key, val: s.val, generation: self.gen_now };
+                    self.len += 1;
+                    break;
+                }
                 at = (at + 1) & mask;
             }
-            self.slots[at] = MemoSlot { key: s.key, val: s.val, generation: self.gen_now };
-            self.len += 1;
         }
     }
 }
@@ -329,6 +333,8 @@ pub fn rebuild<T: Tys>(tys: &mut T, k: TyKind, kids: &[Ty]) -> Result<Ty, SolveE
     if n != arity(children(k)) as usize || (n == 0 && matches!(k, TyKind::FnPtr(..))) {
         return Err(SolveError::Malformed(crate::error::bad_pred()));
     }
+    let malformed = || SolveError::Malformed(crate::error::bad_pred());
+    let kid = |i: usize| kids.get(i).copied().ok_or_else(malformed);
     let k2 = match k {
         TyKind::Tuple(_) => TyKind::Tuple(tys.mk_list(kids)?),
         TyKind::Record(s, d, _) => TyKind::Record(s, d, tys.mk_list(kids)?),
@@ -340,14 +346,23 @@ pub fn rebuild<T: Tys>(tys: &mut T, k: TyKind, kids: &[Ty]) -> Result<Ty, SolveE
         TyKind::Coroutine(d, _) => TyKind::Coroutine(d, tys.mk_list(kids)?),
         TyKind::Alias(r, a, d, _) => TyKind::Alias(r, a, d, tys.mk_list(kids)?),
         TyKind::ExTrait(d, _) => TyKind::ExTrait(d, tys.mk_list(kids)?),
-        TyKind::Ref(_, _, m) => TyKind::Ref(kids[0], kids[1], m),
-        TyKind::OutRef(..) => TyKind::OutRef(kids[0], kids[1]),
-        TyKind::Array(..) => TyKind::Array(kids[0], kids[1]),
-        TyKind::RawPtr(_, m) => TyKind::RawPtr(kids[0], m),
-        TyKind::Slice(_) => TyKind::Slice(kids[0]),
-        TyKind::Pat(..) => TyKind::Pat(kids[n - 1], tys.mk_list(&kids[..n - 1])?),
-        TyKind::Dynamic(..) => TyKind::Dynamic(tys.mk_list(&kids[..n - 1])?, kids[n - 1]),
-        TyKind::ExProj(d, ..) => TyKind::ExProj(d, tys.mk_list(&kids[..n - 1])?, kids[n - 1]),
+        TyKind::Ref(_, _, m) => TyKind::Ref(kid(0)?, kid(1)?, m),
+        TyKind::OutRef(..) => TyKind::OutRef(kid(0)?, kid(1)?),
+        TyKind::Array(..) => TyKind::Array(kid(0)?, kid(1)?),
+        TyKind::RawPtr(_, m) => TyKind::RawPtr(kid(0)?, m),
+        TyKind::Slice(_) => TyKind::Slice(kid(0)?),
+        TyKind::Pat(..) => {
+            let (&base, ranges) = kids.split_last().ok_or_else(malformed)?;
+            TyKind::Pat(base, tys.mk_list(ranges)?)
+        }
+        TyKind::Dynamic(..) => {
+            let (&region, predicates) = kids.split_last().ok_or_else(malformed)?;
+            TyKind::Dynamic(tys.mk_list(predicates)?, region)
+        }
+        TyKind::ExProj(d, ..) => {
+            let (&term, args) = kids.split_last().ok_or_else(malformed)?;
+            TyKind::ExProj(d, tys.mk_list(args)?, term)
+        }
         TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_)
         | TyKind::Str | TyKind::Never | TyKind::Foreign(_) | TyKind::Param(_) | TyKind::Placeholder(..)
         | TyKind::Bound(..) | TyKind::Canonical(_) | TyKind::Infer(_) | TyKind::Error | TyKind::ReStatic
@@ -404,7 +419,7 @@ fn fold_walk<const RESOLVE: bool, T: Tys>(
     fuel.charge(1)?;
     s.work.push((root, 0, u32::MAX));
     while s.work.len() > base_work {
-        let (t, depth, state) = s.work[s.work.len() - 1];
+        let (t, depth, state) = *s.work.last().ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))?;
         if state == u32::MAX {
             let t = if RESOLVE {
                 let resolved = tys.shallow_resolve(t);
@@ -431,8 +446,8 @@ fn fold_walk<const RESOLVE: bool, T: Tys>(
                 s.out.push(t);
                 continue;
             }
-            let last = s.work.len() - 1;
-            s.work[last] = (t, depth, s.out.len() as u32);
+            let last = s.work.last_mut().ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))?;
+            *last = (t, depth, crate::error::row(s.out.len())?);
             let next_depth = child_depth(k, depth)?;
             for i in (0..n).rev() {
                 let ch = child(c, i, |l, j| tys.list_get(l, j));
@@ -446,8 +461,8 @@ fn fold_walk<const RESOLVE: bool, T: Tys>(
             let n = arity(c);
             let kids = s.out.get(start..).filter(|tail| tail.len() == n as usize)
                 .ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))?;
-            let same = kids.iter().enumerate().all(|(i, &kid)| {
-                kid == child(c, i as u32, |l, j| tys.list_get(l, j))
+            let same = (0..n).zip(kids).all(|(i, &kid)| {
+                kid == child(c, i, |l, j| tys.list_get(l, j))
             });
             let r = if same {
                 t
@@ -535,10 +550,10 @@ fn import_args<'i, T: Tys>(
         let (mut r, mut v) = (0, count);
         for &arg in args {
             let j = if is_region(tys.kind(arg)) { &mut r } else { &mut v };
-            ordered[*j] = arg;
+            *ordered.get_mut(*j).ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))? = arg;
             *j += 1;
         }
-        &ordered[..]
+        ordered.as_slice()
     } else {
         args
     };
@@ -565,7 +580,7 @@ fn import_zero_arity<T: Tys>(
     }
     if let TyKind::Param(i) | TyKind::ConstParam(i) | TyKind::ReParam(i) = k {
         let slots = if is_region(k) { inst.regions } else { inst.values };
-        let arg = *slots.get(i as usize).ok_or_else(|| missing(i, slots.len() as u32))?;
+        let arg = *slots.get(i as usize).ok_or_else(|| missing(i, u32::try_from(slots.len()).unwrap_or(u32::MAX)))?;
         let actual = tys.kind(arg);
         if actual != TyKind::Error && argument_sort(actual) != argument_sort(k) {
             return Err(SolveError::Malformed(Malformed::Sort {
@@ -578,7 +593,7 @@ fn import_zero_arity<T: Tys>(
         if !inst.bound.is_empty() {
             if d == depth {
                 let index = if is_const(k) { x & !CONST_SLOT } else { x };
-                let arg = *inst.bound.get(index as usize).ok_or_else(|| missing(index, inst.bound.len() as u32))?;
+                let arg = *inst.bound.get(index as usize).ok_or_else(|| missing(index, u32::try_from(inst.bound.len()).unwrap_or(u32::MAX)))?;
                 return land_slot(tys, s, arg, depth, k, at);
             }
             // Removing the enclosing binder moves outer variables one level closer.
@@ -625,13 +640,12 @@ pub fn import_at<T: Tys>(
     inst: Inst<'_>,
     at: &'static core::panic::Location<'static>,
 ) -> Result<Ty, SolveError> {
-    let len = p.nodes.len() as u32;
-    if root.0 >= len {
-        return Err(SolveError::Malformed(Malformed::PortableIndex { node: root.0, len }));
-    }
+    let k = *p.nodes.get(root.0 as usize).ok_or_else(|| SolveError::Malformed(Malformed::PortableIndex {
+        node: root.0, len: u32::try_from(p.nodes.len()).unwrap_or(u32::MAX),
+    }))?;
     let mut ordered = Vec::new_in(*s.work.allocator());
     let inst = import_args(tys, inst, &mut ordered)?;
-    if let Some(r) = import_leaf(tys, s, p.nodes[root.0 as usize], inst, at) {
+    if let Some(r) = import_leaf(tys, s, k, inst, at) {
         return r;
     }
     // A post-order walk of the nodes `root` reaches (a record's table may hold other terms,
@@ -658,8 +672,8 @@ pub fn import_slice<T: Tys>(
 ) -> Result<(), SolveError> {
     if roots.len() != out.len() {
         return Err(SolveError::Malformed(Malformed::PortableIndex {
-            node: roots.len().min(out.len()) as u32,
-            len: out.len() as u32,
+            node: u32::try_from(roots.len().min(out.len())).unwrap_or(u32::MAX),
+            len: u32::try_from(out.len()).unwrap_or(u32::MAX),
         }));
     }
     let wb = s.work.len();
@@ -684,12 +698,10 @@ fn import_slice_inner<T: Tys>(
     at: &'static core::panic::Location<'static>,
     memo_started: &mut bool,
 ) -> Result<(), SolveError> {
-    let len = p.nodes.len() as u32;
+    let len = u32::try_from(p.nodes.len()).unwrap_or(u32::MAX);
     for (dst, &root) in out.iter_mut().zip(roots.iter()) {
-        if root.0 >= len {
-            return Err(SolveError::Malformed(Malformed::PortableIndex { node: root.0, len }));
-        }
-        let k = p.nodes[root.0 as usize];
+        let k = *p.nodes.get(root.0 as usize)
+            .ok_or(SolveError::Malformed(Malformed::PortableIndex { node: root.0, len }))?;
         if let Some(res) = import_leaf(tys, s, k, inst, at) {
             *dst = res?;
             continue;
@@ -721,24 +733,20 @@ pub fn import_list_at<T: Tys>(
     }
     let start = l.start as usize;
     let len = l.len as usize;
-    let end = match start.checked_add(len) {
-        Some(e) if e <= p.lists.len() => e,
-        None | Some(_) => {
-            let bad = if start < p.lists.len() { p.lists.len() as u32 } else { l.start };
-            return Err(SolveError::Malformed(Malformed::PortableIndex {
-                node: bad,
-                len: p.lists.len() as u32,
-            }));
-        }
-    };
-    let roots = &p.lists[start..end];
-    if len <= 8 {
-        let mut buf = [Ty::NONE; 8];
-        import_slice(tys, s, p, roots, inst, &mut buf[..len], at)?;
-        tys.mk_list(&buf[..len])
+    let roots = p.lists.get(start..).and_then(|tail| tail.get(..len)).ok_or_else(|| {
+        let available = u32::try_from(p.lists.len()).unwrap_or(u32::MAX);
+        SolveError::Malformed(Malformed::PortableIndex { node: l.start.max(available), len: available })
+    })?;
+    let mut buf = [Ty::NONE; 8];
+    if let Some(out) = buf.get_mut(..len) {
+        import_slice(tys, s, p, roots, inst, out, at)?;
+        tys.mk_list(out)
     } else {
-        let mut out: Vec<Ty, Alloc<'_>> = Vec::with_capacity_in(len, *s.work.allocator());
-        out.resize(len, Ty::NONE);
+        // Walk fuel bounds each root independently, not the number of roots.
+        let mut out = Vec::with_capacity_in(roots.len().min(256), *s.work.allocator());
+        for _ in roots {
+            out.push(Ty::NONE);
+        }
         import_slice(tys, s, p, roots, inst, &mut out, at)?;
         tys.mk_list(&out)
     }
@@ -752,9 +760,10 @@ fn import_walk<T: Tys>(
     inst: ImportArgs<'_>,
     at: &'static core::panic::Location<'static>,
 ) -> Result<Ty, SolveError> {
-    // Every node's list is checked to lie inside `p.lists` (below, `PortableIndex`) before any
-    // child of it is read, so this index is in range.
-    let get = |l: List, x: u32| p.lists[l.start as usize + x as usize];
+    // An absent slot yields the reserved handle, rejected by the child-before-parent check.
+    let get = |l: List, x: u32| {
+        p.lists.get(l.start as usize..).and_then(|tail| tail.get(x as usize)).copied().unwrap_or(Ty::NONE)
+    };
     let base = s.work.len();
     let mut fuel = WalkFuel(MAX_WALK);
     fuel.charge(1)?;
@@ -764,7 +773,9 @@ fn import_walk<T: Tys>(
         if exit == 0 && s.memo.get(t, depth).is_some() {
             continue;
         }
-        let k = p.nodes[t.0 as usize];
+        let k = *p.nodes.get(t.0 as usize).ok_or_else(|| SolveError::Malformed(Malformed::PortableIndex {
+            node: t.0, len: u32::try_from(p.nodes.len()).unwrap_or(u32::MAX),
+        }))?;
         let c = children(k);
         let n = arity(c);
         let next_depth = child_depth(k, depth)?;
@@ -773,7 +784,7 @@ fn import_walk<T: Tys>(
                 if (l.start as usize).checked_add(l.len as usize).map_or(true, |end| end > p.lists.len()) {
                     return Err(SolveError::Malformed(Malformed::PortableIndex {
                         node: l.start,
-                        len: p.lists.len() as u32,
+                        len: u32::try_from(p.lists.len()).unwrap_or(u32::MAX),
                     }));
                 }
             }
@@ -807,12 +818,12 @@ fn import_walk<T: Tys>(
             let ch = child(c, j, get);
             memo.get(ch, next_depth).ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))
         };
-        let made = if (n as usize) <= 8 {
-            let mut kids = [Ty::NONE; 8];
-            for j in 0..n {
-                kids[j as usize] = memo_child(j)?;
+        let mut buf = [Ty::NONE; 8];
+        let made = if let Some(kids) = buf.get_mut(..n as usize) {
+            for (j, kid) in (0..n).zip(kids.iter_mut()) {
+                *kid = memo_child(j)?;
             }
-            rebuild(tys, k, &kids[..n as usize])?
+            rebuild(tys, k, kids)?
         } else {
             s.kids.clear();
             for j in 0..n {

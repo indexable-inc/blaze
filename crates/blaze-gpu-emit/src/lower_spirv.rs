@@ -1733,12 +1733,14 @@ pub fn emit_spirv(
                         });
                     }
                     NodeKind::GpuThreadId { .. } => {
-                        used_builtins[0] = true;
+                        let [global_id, _, _, _] = &mut used_builtins;
+                        *global_id = true;
                     }
                     NodeKind::GpuBuiltin { kind: bk, .. } => {
-                        if let Some(slot) = used_builtins.get_mut(gpu_builtin_slot(bk)) {
-                            *slot = true;
-                        }
+                        let slot = used_builtins
+                            .get_mut(gpu_builtin_slot(bk))
+                            .ok_or(LowerGpuError::ProofMismatch)?;
+                        *slot = true;
                     }
                     NodeKind::If { then_region, else_region, .. } => {
                         scan_stack.push(then_region);
@@ -2123,7 +2125,8 @@ pub fn emit_spirv(
                         );
                     } else {
                         let arm = arm_slice.first().ok_or(LowerGpuError::ProofMismatch)?;
-                        emit_inst(ctx.sec_body, OP_LABEL, &[arm_lbls[0]]);
+                        let label = arm_lbls.first().ok_or(LowerGpuError::ProofMismatch)?;
+                        emit_inst(ctx.sec_body, OP_LABEL, &[*label]);
                         ctx.copy_vals(
                             module.region_params(arm.region),
                             module.val_slice(inputs),

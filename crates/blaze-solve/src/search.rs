@@ -71,9 +71,9 @@ impl Heads {
 
     /// The highest index in the set.
     pub fn highest(&self) -> Option<u32> {
-        for (w, &bits) in self.0.iter().enumerate().rev() {
+        for (w, &bits) in (0..MAX_DEPTH / 64).zip(self.0.iter()).rev() {
             if bits != 0 {
-                return Some(w as u32 * 64 + 63 - bits.leading_zeros());
+                return Some(w * 64 + 63 - bits.leading_zeros());
             }
         }
         None
@@ -82,12 +82,12 @@ impl Heads {
     /// The set without every index at or above `n` (heads deeper than a stack of `n`).
     pub fn below(&self, n: u32) -> Heads {
         let mut h = *self;
-        for i in 0..MAX_DEPTH / 64 {
+        for (i, word) in (0..MAX_DEPTH / 64).zip(h.0.iter_mut()) {
             let lo = i * 64;
             if lo >= n {
-                h.0[i as usize] = 0;
+                *word = 0;
             } else if lo + 64 > n {
-                h.0[i as usize] &= (1u64 << (n - lo)) - 1;
+                *word &= (1u64 << (n - lo)) - 1;
             }
         }
         h
@@ -248,13 +248,14 @@ impl<'a> Inputs<'a> {
             if self.words_of(at) == w {
                 return Ok(at);
             }
-            at = self.next[at as usize];
+            at = *self.next.get(at as usize)
+                .ok_or(SolveError::Malformed(crate::error::Malformed::Canonical { at }))?;
         }
         let id = crate::error::row(self.rows.len())?;
         let start = crate::error::row(self.words.len())?;
-        crate::error::row(self.words.len().saturating_add(w.len()))?;
+        let end = crate::error::row(self.words.len().saturating_add(w.len()))?;
         self.words.extend_from_slice(w);
-        self.rows.push((start, w.len() as u32));
+        self.rows.push((start, end - start));
         let head = self.map.insert(h, id).unwrap_or(NONE);
         self.next.push(head);
         self.success.push(None);
@@ -308,7 +309,9 @@ impl<'a> Inputs<'a> {
         big: bool,
         reads: &[u32],
     ) -> Result<Entry, SolveError> {
-        if input as usize >= self.answer_epoch.len() || input as usize >= self.success.len() {
+        let (Some(epoch), Some(success)) =
+            (self.answer_epoch.get_mut(input as usize), self.success.get_mut(input as usize))
+        else {
             return Err(SolveError::Malformed(crate::error::Malformed::Canonical { at: input }));
         }
         // The overflow rows are public. Validate the indexed slot before growing either pool.
@@ -324,17 +327,17 @@ impl<'a> Inputs<'a> {
         // Both ranges are addressed by u32 offsets. Validate their ends before
         // extending either pool, including when replacing an overflow entry.
         let rs = crate::error::row(self.reads_pool.len())?;
-        crate::error::row(self.reads_pool.len().saturating_add(reads.len()))?;
+        let reads_end = crate::error::row(self.reads_pool.len().saturating_add(reads.len()))?;
         let nested_range = if big || nested.len() > MAX_NESTED {
             (0, u32::MAX)
         } else {
             let s = crate::error::row(self.nested_pool.len())?;
-            crate::error::row(self.nested_pool.len().saturating_add(nested.len()))?;
+            let end = crate::error::row(self.nested_pool.len().saturating_add(nested.len()))?;
             self.nested_pool.extend_from_slice(nested);
-            (s, nested.len() as u32)
+            (s, end - s)
         };
         self.reads_pool.extend_from_slice(reads);
-        let entry = Entry { ans, required_depth, nested: nested_range, reads: (rs, reads.len() as u32), overflow };
+        let entry = Entry { ans, required_depth, nested: nested_range, reads: (rs, reads_end - rs), overflow };
         if overflow {
             let row = OverflowEntry { input, depth, entry };
             if let Some(slot) = replacement {
@@ -345,8 +348,8 @@ impl<'a> Inputs<'a> {
                 self.overflow_index.insert((input, depth), at);
             }
         } else {
-            self.success[input as usize] = Some(entry);
-            self.answer_epoch[input as usize] = self.epoch;
+            *success = Some(entry);
+            *epoch = self.epoch;
         }
         Ok(entry)
     }
@@ -403,31 +406,33 @@ impl<'a> Inputs<'a> {
     }
 
     pub(crate) fn push_at_depth(&mut self, p: Prov, depth: u32, required: u32) {
-        if p.input as usize >= self.prov_ends.len() || p.highest >= MAX_DEPTH || self.prov.len() >= NONE as usize {
+        let Some((head, tail)) = self.prov_ends.get_mut(p.input as usize) else { return };
+        let Ok(idx) = u32::try_from(self.prov.len()) else { return };
+        if p.highest >= MAX_DEPTH || idx == NONE {
             return;
         }
-        let idx = self.prov.len() as u32;
+        if *head == NONE {
+            *head = idx;
+        } else {
+            let Some(next) = self.prov_next.get_mut(*tail as usize) else { return };
+            *next = idx;
+        }
+        *tail = idx;
         if self.prov.is_empty() || p.highest > self.prov_max_highest {
             self.prov_max_highest = p.highest;
         }
         self.prov.push(p);
         self.prov_depth.push((depth, required));
         self.prov_next.push(NONE);
-        let inp = p.input as usize;
-        let (head, tail) = self.prov_ends[inp];
-        if head == NONE {
-            self.prov_ends[inp] = (idx, idx);
-        } else {
-            self.prov_next[tail as usize] = idx;
-            self.prov_ends[inp] = (head, idx);
-        }
     }
 
     /// Clears all provisional entries and unlinks their per-input heads/tails.
     #[blaze::max_complexity(O(N))]
     pub fn clear_provisional(&mut self) {
         for p in self.prov.iter() {
-            self.prov_ends[p.input as usize] = (NONE, NONE);
+            if let Some(ends) = self.prov_ends.get_mut(p.input as usize) {
+                *ends = (NONE, NONE);
+            }
         }
         self.prov.clear();
         self.prov_depth.clear();
@@ -460,7 +465,7 @@ impl<'a> Inputs<'a> {
         if self.seed_max >= head && !self.seeded.is_empty() {
             let mut max = 0;
             for &input in self.seeded.iter() {
-                let scope = &mut self.seed_scope[input as usize];
+                let Some(scope) = self.seed_scope.get_mut(input as usize) else { return };
                 if *scope == head {
                     *scope = new_highest;
                 }
@@ -497,38 +502,28 @@ impl<'a> Inputs<'a> {
         if self.prov.is_empty() || self.prov_max_highest < head {
             return;
         }
-        for p in self.prov.iter() {
-            self.prov_ends[p.input as usize] = (NONE, NONE);
-        }
-        let mut write = 0usize;
-        let mut max_h = 0u32;
-        for read in 0..self.prov.len() {
-            let p = self.prov[read];
-            if p.highest < head {
-                self.prov[write] = p;
-                self.prov_depth[write] = self.prov_depth[read];
-                if write == 0 || p.highest > max_h {
-                    max_h = p.highest;
-                }
-                write += 1;
+        // Keep each depth paired with its original row during stable compaction.
+        let mut rows = self.prov.iter();
+        self.prov_depth.retain(|_| rows.next().is_some_and(|p| p.highest < head));
+        let ends = &mut self.prov_ends;
+        self.prov.retain(|p| {
+            if let Some(pair) = ends.get_mut(p.input as usize) {
+                *pair = (NONE, NONE);
             }
-        }
-        self.prov.truncate(write);
-        self.prov_depth.truncate(write);
-        self.prov_next.truncate(write);
-        self.prov_max_highest = max_h;
-        // Relink forward so each input's `(head, tail)` chain stays in exact FIFO order (`0..write`).
-        for idx in 0..write {
-            let inp = self.prov[idx].input as usize;
-            let idx_u32 = idx as u32;
-            self.prov_next[idx] = NONE;
-            let (chain_head, chain_tail) = self.prov_ends[inp];
-            if chain_head == NONE {
-                self.prov_ends[inp] = (idx_u32, idx_u32);
-            } else {
-                self.prov_next[chain_tail as usize] = idx_u32;
-                self.prov_ends[inp] = (chain_head, idx_u32);
+            p.highest < head
+        });
+        self.prov_next.truncate(self.prov.len());
+        self.prov_max_highest = 0;
+        // Prepend in reverse order to restore each input's FIFO chain.
+        let Ok(len) = u32::try_from(self.prov.len()) else { return };
+        for ((idx, p), next) in (0..len).zip(self.prov.iter()).zip(self.prov_next.iter_mut()).rev() {
+            let Some((first, last)) = ends.get_mut(p.input as usize) else { return };
+            *next = *first;
+            if *last == NONE {
+                *last = idx;
             }
+            *first = idx;
+            self.prov_max_highest = self.prov_max_highest.max(p.highest);
         }
     }
 
@@ -539,24 +534,25 @@ impl<'a> Inputs<'a> {
     }
 
     pub(crate) fn seed_owner(&self, input: u32) -> Option<u32> {
-        self.seed_of(input).map(|_| self.seed_scope[input as usize])
+        self.seed_of(input).and_then(|_| self.seed_scope.get(input as usize).copied())
     }
 
     /// Records `ans` as the next-iteration provisional seed for inner cycle head `input`, scoped
     /// to enclosing cycle-head stack index `scope`.
     pub fn set_seed(&mut self, input: u32, scope: u32, ans: Ans) {
         let idx = input as usize;
-        if idx >= self.seed_val.len() || scope >= MAX_DEPTH {
+        if scope >= MAX_DEPTH {
             return;
         }
-        if self.seed_val[idx].is_none() {
+        let (Some(value), Some(owner)) = (self.seed_val.get_mut(idx), self.seed_scope.get_mut(idx)) else { return };
+        if value.is_none() {
             self.seeded.push(input);
-            self.seed_scope[idx] = scope;
-        } else if scope < self.seed_scope[idx] {
-            self.seed_scope[idx] = scope;
+            *owner = scope;
+        } else if scope < *owner {
+            *owner = scope;
         }
-        self.seed_val[idx] = Some(ans);
-        self.seed_max = self.seed_max.max(self.seed_scope[idx]);
+        *value = Some(ans);
+        self.seed_max = self.seed_max.max(*owner);
     }
 
     /// Drops all SCC fixpoint seeds scoped at or above `head` (called when an SCC root at `head`
@@ -566,29 +562,23 @@ impl<'a> Inputs<'a> {
             return;
         }
         self.seed_max = 0;
-        let mut write = 0usize;
-        for read in 0..self.seeded.len() {
-            let inp = self.seeded[read];
-            if self.seed_scope[inp as usize] >= head {
-                self.seed_val[inp as usize] = None;
-                self.seed_scope[inp as usize] = NONE;
+        self.seeded.retain(|&inp| {
+            let idx = inp as usize;
+            let (Some(scope), Some(value)) = (self.seed_scope.get_mut(idx), self.seed_val.get_mut(idx)) else { return false };
+            if *scope >= head {
+                *value = None;
+                *scope = NONE;
+                false
             } else {
-                self.seeded[write] = inp;
-                self.seed_max = self.seed_max.max(self.seed_scope[inp as usize]);
-                write += 1;
+                self.seed_max = self.seed_max.max(*scope);
+                true
             }
-        }
-        self.seeded.truncate(write);
+        });
     }
 
     /// Clears all SCC fixpoint seeds (called on unwind).
     pub fn clear_seeds(&mut self) {
-        for &inp in self.seeded.iter() {
-            self.seed_val[inp as usize] = None;
-            self.seed_scope[inp as usize] = NONE;
-        }
-        self.seeded.clear();
-        self.seed_max = 0;
+        self.drop_seeds(0);
     }
 }
 

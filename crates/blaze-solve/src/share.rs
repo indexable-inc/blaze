@@ -437,25 +437,22 @@ impl OwnedGoal {
         LinearGuard::dismiss(entry)
     }
 
-    fn check(&self, key: GoalKey<'_>) -> Result<(), ShareRefused> {
-        if &self.words[..self.key_len] != key.words {
+    fn borrowed(&self, key: GoalKey<'_>) -> Result<SharedGoal<'_>, ShareRefused> {
+        if self.words.get(..self.key_len) != Some(key.words) {
             return Err(ShareRefused::Collision { digest: key.digest });
         }
-        Ok(())
-    }
-
-    fn borrowed(&self) -> SharedGoal<'_> {
-        SharedGoal {
+        let words = self.words.get(self.key_len..).ok_or(ShareRefused::Collision { digest: key.digest })?;
+        Ok(SharedGoal {
             ans: self.ans.map(|(certainty, via)| SharedAns {
                 certainty,
                 via,
-                words: &self.words[self.key_len..],
+                words,
             }),
             required_depth: self.required_depth,
             overflow: self.overflow,
             reads: self.reads.as_slice(),
             reads_digest: self.reads_digest,
-        }
+        })
     }
 }
 
@@ -484,10 +481,9 @@ struct DbspGoalTable<'storage> {
 }
 
 impl<'storage> DbspGoalTable<'storage> {
-    fn checked(&self, key: GoalKey<'_>) -> Result<Option<&OwnedGoal>, ShareRefused> {
+    fn checked(&self, key: GoalKey<'_>) -> Result<Option<SharedGoal<'_>>, ShareRefused> {
         let Some(entry) = self.entries.get(&key.digest) else { return Ok(None) };
-        entry.0.check(key)?;
-        Ok(Some(&entry.0))
+        entry.0.borrowed(key).map(Some)
     }
 
     fn record(
@@ -519,7 +515,7 @@ impl GoalShare for DbspGoalTable<'_> {
 
     fn get(&self, key: GoalKey<'_>, see: &mut dyn FnMut(SharedGoal<'_>)) -> Result<bool, ShareRefused> {
         let Some(entry) = self.checked(key)? else { return Ok(false) };
-        see(entry.borrowed());
+        see(entry);
         Ok(true)
     }
 

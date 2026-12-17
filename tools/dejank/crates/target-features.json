@@ -49,6 +49,16 @@
         "crates/target-features/src/multiversion.rs",
         "crates/target-features/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H321",
+      "severity": "P1",
+      "summary": "Remove unchecked feature table access and the explicit panic on missing constant names.",
+      "mechanism": "Destructure index bytes, construct the lookup, restriction and implication tables together with checked slice walks, and validate names and complete walks at compile time. Check runtime names and implication rows and refuse missing clone restrictions.",
+      "files": [
+        "crates/target-features/src/lib.rs",
+        "crates/target-features/src/multiversion.rs"
+      ]
     }
   ],
   "open": [],
@@ -63,6 +73,7 @@
     "H213 source audit — Finite monotone implication unions terminate on cycles. Levels are additive, repeated names are idempotent and signed switches are rejected. Last supported level wins. Added regression tests without compiling or running them.",
     "H237 source audit — Replaced three is_sorted_by calls in CPU table tests with strict adjacent comparisons for Stage-0. Source inspection confirmed strict ordering and valid set indices across 13 targets, 1096 CPU rows and 438 feature sets. Workspace signatures matched. Feature output follows bit order independently of hash iteration. Static review only. No compilation or tests ran.",
     "H265 after #4098. Replaced one const div_ceil with blaze_ids::bits::words_for, replaced two lint expectations and imported core::mem::size_of for two uses. No mismatch found in BitArray, hashing, perfect hash tables, allocator-backed multiversion plans or simulation APIs. Static source review against origin/main only. No compilation or tests ran.",
-    "H298 static review. Feature iteration follows bit indices. CPU tables and multiversion preferences retain declaration order. Test hash sets are compared through ordered sets. No PHF API mismatch or listed Stage-0 trap found. No compilation or tests ran."
+    "H298 static review. Feature iteration follows bit indices. CPU tables and multiversion preferences retain declaration order. Test hash sets are compared through ordered sets. No PHF API mismatch or listed Stage-0 trap found. No compilation or tests ran.",
+    "H321 after H298 (#4152). Audited all four production sources. MOST_LEVELS bounds both plan allocations. Keys follow bit and level order. The remaining wildcard matches architecture strings. No partial comparison unwraps or listed Stage-0 traps found. Static inspection only, without compilation or tests."
   ]
 }

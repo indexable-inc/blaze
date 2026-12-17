@@ -188,7 +188,9 @@ impl<K: Copy + Eq + Hash> ZSet<K> {
         }
         for entry in delta.entries() {
             let sum = i64::from(self.weight(&entry.key)) + sign * i64::from(entry.weight);
-            self.set_weight(entry.key, sum as ZWeight);
+            let weight = ZWeight::try_from(sum)
+                .map_err(|cause| ZSetError::WeightOutOfRange { value: i128::from(sum), cause })?;
+            self.set_weight(entry.key, weight);
         }
         Ok(())
     }
@@ -283,7 +285,7 @@ pub fn bilinear_join(
             for head in core::iter::once(b.key.head).chain(blanket) {
                 let mut link = first.0.get(&(b.key.trait_id, head)).copied();
                 while let Some(i) = link {
-                    let (a, prev) = links.0[i];
+                    let &(a, prev) = links.0.as_slice().get(i).ok_or(ZSetError::DeltaCountOverflow)?;
                     // Each pair occurs at most once per product, so three i32
                     // products fit even when the final weight needs cancellation.
                     ZSet::add_wide(&mut wide.0, (a.key, b.key), i128::from(a.weight) * i128::from(b.weight))?;
@@ -334,7 +336,11 @@ impl Bucket {
             columns: if self.stride == 0 {
                 Columns::EMPTY
             } else {
-                Columns { bytes: self.columns.as_slice(), stride: self.stride, len: self.impls.len() as u32 }
+                Columns {
+                    bytes: self.columns.as_slice(),
+                    stride: self.stride,
+                    len: u32::try_from(self.impls.len()).unwrap_or(u32::MAX),
+                }
             },
             digest: self.digest,
         }

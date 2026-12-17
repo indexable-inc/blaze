@@ -92,7 +92,8 @@ impl<const N: usize> Chunks<N> {
     pub const fn range_for(&self, t: &Thread) -> Option<Range<usize>> {
         let g = t.global();
         if N == 0 || g.y != 0 || g.z != 0 { return None; }
-        let Some(start) = (g.x as usize).checked_mul(N) else { return None };
+        let Some(x) = host_index(g.x as u64) else { return None };
+        let Some(start) = x.checked_mul(N) else { return None };
         let Some(end) = start.checked_add(N) else { return None };
         Some(start..end)
     }
@@ -102,7 +103,8 @@ impl<const N: usize> Chunks<N> {
     pub const fn required_len(&self, grid: Grid) -> Option<usize> {
         if N == 0 { return None; }
         let Some(total) = grid.total_threads() else { return None };
-        (total.x as usize).checked_mul(N)
+        let Some(x) = host_index(total.x as u64) else { return None };
+        x.checked_mul(N)
     }
 }
 
@@ -144,7 +146,7 @@ impl<const W: u32, const H: u32> Tiles<W, H> {
     #[inline]
     pub const fn required_len(&self, width: u32, height: u32) -> Option<usize> {
         if W == 0 || H == 0 { return None; }
-        (width as usize).checked_mul(height as usize)
+        host_index(width as u64 * height as u64)
     }
 }
 
@@ -153,7 +155,12 @@ const fn pixel_index(x: u64, y: u64, width: u32, height: u32) -> Option<usize> {
     if x >= width as u64 || y >= height as u64 {
         return None;
     }
-    let index = y * width as u64 + x;
+    host_index(y * width as u64 + x)
+}
+
+// TryFrom is not const. Guard the narrowing conversion on every host.
+#[inline]
+const fn host_index(index: u64) -> Option<usize> {
     if index > usize::MAX as u64 {
         return None;
     }
@@ -221,13 +228,9 @@ impl LaunchProof {
         if g.x >= tot.x || g.y >= tot.y || g.z >= tot.z {
             return None;
         }
-        let row = g.z as u64 * tot.y as u64 + g.y as u64;
-        let idx = row * tot.x as u64 + g.x as u64;
-        if idx < self.item_count as u64 {
-            Some(idx as usize)
-        } else {
-            None
-        }
+        let row = u64::from(g.z) * u64::from(tot.y) + u64::from(g.y);
+        let idx = host_index(row * u64::from(tot.x) + u64::from(g.x))?;
+        (idx < self.item_count).then_some(idx)
     }
 }
 
@@ -274,11 +277,13 @@ pub const fn check_launch_grid(grid: Grid, output_len: usize) -> Result<LaunchPr
         Ok(count) => count,
         Err(e) => return Err(e),
     };
-    if (output_len as u64) < required {
-        let required = if required > usize::MAX as u64 { usize::MAX } else { required as usize };
-        return Err(LaunchError::OutputTooSmall { required, actual: output_len });
+    let Some(item_count) = host_index(required) else {
+        return Err(LaunchError::OutputTooSmall { required: usize::MAX, actual: output_len });
+    };
+    if output_len < item_count {
+        return Err(LaunchError::OutputTooSmall { required: item_count, actual: output_len });
     }
-    Ok(LaunchProof { grid, item_count: required as usize, output_len, threads: required })
+    Ok(LaunchProof { grid, item_count, output_len, threads: required })
 }
 
 /// Verifies a tail-guarded covered launch: `grid` is valid (`threads` non-zero, `<= MAX_THREADS`),
@@ -361,7 +366,7 @@ impl<'a, T: Pod> Out<'a, T> {
     #[inline]
     pub fn try_write(&self, t: &Thread, value: T) -> bool {
         let g = t.global();
-        let i = g.x as usize;
+        let Some(i) = host_index(u64::from(g.x)) else { return false };
         if g.y != 0 || g.z != 0 || i >= self.raw.len() {
             return false;
         }
@@ -374,7 +379,7 @@ impl<'a, T: Pod> Out<'a, T> {
     #[inline]
     pub fn read(&self, t: &Thread) -> Option<T> {
         let g = t.global();
-        let i = g.x as usize;
+        let i = host_index(u64::from(g.x))?;
         if g.y != 0 || g.z != 0 || i >= self.raw.len() {
             return None;
         }
@@ -390,7 +395,7 @@ impl<'a, T: Pod> Out<'a, T> {
         if g.z != 0 {
             return false;
         }
-        let Some(idx) = pixel_index(g.x as u64, g.y as u64, width, height) else {
+        let Some(idx) = pixel_index(u64::from(g.x), u64::from(g.y), width, height) else {
             return false;
         };
         if idx >= self.raw.len() {
@@ -601,7 +606,8 @@ impl<'a, T: Copy, const N: usize> SharedWrite<'a, T, N> {
         if local.y != 0 || local.z != 0 {
             return false;
         }
-        let Some(slot) = self.mem.slots.get(local.x as usize) else { return false };
+        let Ok(index) = usize::try_from(local.x) else { return false };
+        let Some(slot) = self.mem.slots.get(index) else { return false };
         slot.set(val);
         true
     }

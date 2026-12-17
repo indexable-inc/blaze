@@ -15,6 +15,17 @@
         "crates/blaze-ecs-explorer/src/tests.rs",
         "crates/blaze-ecs-explorer/src/ui/graph.rs"
       ]
+    },
+    {
+      "lane": "H321",
+      "severity": "P1",
+      "summary": "Remove unchecked indexing in HTTP trimming, snapshot lookups and graph rendering.",
+      "mechanism": "Trim with slice splits, check sorted lookups and hierarchy flag writes, retain collapsed slots by generation and compare adjacent graph hits with iterators.",
+      "files": [
+        "crates/blaze-ecs-explorer/src/explorer.rs",
+        "crates/blaze-ecs-explorer/src/ui/graph.rs",
+        "crates/blaze-ecs-explorer/src/ui/mod.rs"
+      ]
     }
   ],
   "open": [
@@ -39,6 +50,7 @@
     "Ten tests moved with the API, including HTTP framing, generation checks, reflection and WebGPU buffer coverage. Two more tests moved with ui/graph.rs.",
     "H237 reviewed blaze-data, blaze-ecs, blaze-hex, blaze-int, blaze-json, blaze-math, blaze-own and blaze-tab calls. Query results sort by entity slot and reflected maps retain insertion order. Source review only. No compilation or tests ran.",
     "H265 after #4098. Replaced two graph lint expectations and one slice trim_ascii call. Both ends use the same ASCII whitespace predicate, including the empty-body case. No mismatch found in ECS query and reflection APIs, JSON, data, formatting, UI, math or allocation contracts. Static source review against origin/main only. No compilation or tests ran.",
-    "H298 static review. Query results sort by entity slot. Reflection maps, graph buffers and UI output showed no hash-order leak. No mismatch found with public ECS APIs or listed Stage-0 trap. No compilation or tests ran."
+    "H298 static review. Query results sort by entity slot. Reflection maps, graph buffers and UI output showed no hash-order leak. No mismatch found with public ECS APIs or listed Stage-0 trap. No compilation or tests ran.",
+    "H321 after H298 (#4152). Wildcard arms match strings, string pairs or HTTP status codes. Fallible capacity requests use existing data lengths. No remaining listed panic constructs at runtime, narrowing casts, unordered hash iteration, partial comparison unwraps or listed Stage-0 traps found in production Rust. Static review only. No compilation or tests ran."
   ]
 }

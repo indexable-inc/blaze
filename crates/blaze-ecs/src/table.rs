@@ -101,7 +101,7 @@ impl<'a> Table<'a> {
     ) -> Result<Self, EcsError>
     using alloc: Alloc<'a> {
         let arch = guard(archetype, alloc);
-        if arch.0.as_slice().windows(2).any(|pair| pair[0] >= pair[1]) {
+        if arch.0.as_slice().windows(2).any(|pair| matches!(pair, [a, b] if a >= b)) {
             return Err(EcsError::InvalidTable(id));
         }
         let mut columns = guard(CapVec::<TableColumn<'a>>::new(), alloc);

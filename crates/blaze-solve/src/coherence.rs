@@ -132,15 +132,13 @@ pub fn is_coherent_or_intrinsic<F: Facts, L: Log + ?Sized>(
     trait_: Def,
 ) -> Result<bool, Stop> {
     const MAX_SUPERTRAITS: usize = 64;
-    let mut stack = [Def(0); MAX_SUPERTRAITS];
-    let mut seen = [Def(0); MAX_SUPERTRAITS];
-    stack[0] = trait_;
-    seen[0] = trait_;
+    let mut stack = [trait_; MAX_SUPERTRAITS];
+    let mut seen = [trait_; MAX_SUPERTRAITS];
     let mut sp = 1usize;
     let mut seen_len = 1usize;
     while sp > 0 {
         sp -= 1;
-        let cur = stack[sp];
+        let cur = *stack.get(sp).ok_or(SolveError::Limit(Limit::Walk))?;
         let def = ask.trait_def(reads, cur)?;
         if def.flags.has(TraitFlags::COHERENT) || def.flags.has(TraitFlags::AUTO) {
             return Ok(true);
@@ -177,23 +175,21 @@ pub fn is_coherent_or_intrinsic<F: Facts, L: Log + ?Sized>(
                 .and_then(|args| args.first())
             else {
                 return Err(Stop::Error(SolveError::Malformed(Malformed::PortableIndex {
-                    node: args.start.saturating_add(args.len - 1), len: p.lists.len() as u32,
+                    node: args.start.saturating_add(args.len - 1), len: u32::try_from(p.lists.len()).unwrap_or(u32::MAX),
                 })));
             };
             let Some(&kind) = p.nodes.get(self_ty.0 as usize) else {
                 return Err(Stop::Error(SolveError::Malformed(Malformed::PortableIndex {
-                    node: self_ty.0, len: p.nodes.len() as u32,
+                    node: self_ty.0, len: u32::try_from(p.nodes.len()).unwrap_or(u32::MAX),
                 })));
             };
-            if kind != TyKind::Param(0) || seen[..seen_len].contains(&sup_tr) {
+            let visited = seen.get(..seen_len).ok_or(SolveError::Limit(Limit::Walk))?;
+            if kind != TyKind::Param(0) || visited.contains(&sup_tr) {
                 continue;
             }
-            if seen_len >= MAX_SUPERTRAITS || sp >= MAX_SUPERTRAITS {
-                return Err(Stop::Error(SolveError::Limit(Limit::Walk)));
-            }
-            seen[seen_len] = sup_tr;
+            *seen.get_mut(seen_len).ok_or(SolveError::Limit(Limit::Walk))? = sup_tr;
             seen_len += 1;
-            stack[sp] = sup_tr;
+            *stack.get_mut(sp).ok_or(SolveError::Limit(Limit::Walk))? = sup_tr;
             sp += 1;
         }
     }
@@ -451,7 +447,7 @@ pub fn step<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, rule: 
                 return Ok(Step::Done(Certainty::Ambiguous));
             }
             let mut items = cx.list_small(args);
-            items[0] = cand.a;
+            *items.first_mut().ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))? = cand.a;
             let args = cx.mk_list(&items)?;
             let root = Pred::Trait { trait_: cand.d, args, polarity };
             let mut seen: Set<Pred, FixedState, Alloc<'_>> =
@@ -460,8 +456,7 @@ pub fn step<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, rule: 
             seen.insert(root);
             queue.push(root);
             let mut i = 0;
-            while i < queue.len() {
-                let p = queue[i];
+            while let Some(&p) = queue.get(i) {
                 i += 1;
                 let Pred::Trait { trait_, args, polarity: Polarity::Positive } = p else { continue };
                 let def = cx.trait_def(trait_)?;
@@ -476,7 +471,7 @@ pub fn step<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, rule: 
                     queue.push(q);
                 }
             }
-            for &q in &queue[1..] {
+            for &q in queue.iter().skip(1) {
                 cx.add(GoalSource::Misc, q);
             }
             Ok(Step::Done(Certainty::Ambiguous))
@@ -496,7 +491,7 @@ pub fn step<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, rule: 
 /// what was checked before it (tests/front2_order.rs in blaze-ladder).
 pub fn fresh_for<'a, T: Tys>(tys: &mut T, s: &mut Scratch<'_>, h: &ImplHeader<'_>, alloc: Alloc<'a>) -> Result<Vec<Ty, Alloc<'a>>, SolveError> {
     let (regions, is_const) = impl_params(s, h, alloc)?;
-    let mut v = Vec::with_capacity_in(h.generics as usize, alloc);
+    let mut v = Vec::with_capacity_in(h.generics.min(crate::canon::MAX_VARS) as usize, alloc);
     for _ in 0..regions {
         v.push(tys.fresh(VarKind::Region)?);
     }
@@ -573,8 +568,9 @@ fn impl_params<'a>(s: &mut Scratch<'_>, h: &ImplHeader<'_>, alloc: Alloc<'a>) ->
             return Ok(());
         }
         room(roots.len(), l.len as usize)?;
+        let len = u32::try_from(p.lists.len()).unwrap_or(u32::MAX);
         let bad = || SolveError::Malformed(Malformed::PortableIndex {
-            node: l.start.max(p.lists.len() as u32), len: p.lists.len() as u32,
+            node: l.start.max(len), len,
         });
         let end = l.start.checked_add(l.len).ok_or_else(bad)?;
         let slice = p.lists.get(l.start as usize..end as usize).ok_or_else(bad)?;
@@ -639,7 +635,7 @@ fn impl_params<'a>(s: &mut Scratch<'_>, h: &ImplHeader<'_>, alloc: Alloc<'a>) ->
             if let TyKind::ConstParam(i) = k { Some(i) } else { None }
         };
         crate::builtin::params_reached(p, xs, classify, marks, work)?;
-        check(marks.len() as u32, lifetimes, terms)?;
+        check(crate::error::row(marks.len())?, lifetimes, terms)?;
         regions = regions.max(lifetimes.saturating_sub(own));
         required = required.max(terms.saturating_sub(own));
         Ok::<(), SolveError>(())
@@ -655,7 +651,8 @@ fn impl_params<'a>(s: &mut Scratch<'_>, h: &ImplHeader<'_>, alloc: Alloc<'a>) ->
         if arity > is_const.len() {
             is_const.resize(arity, false);
         }
-        scan(&[item.value], item.own_generics, &mut is_const[..arity])?;
+        let marks = is_const.get_mut(..arity).ok_or(SolveError::Limit(Limit::Arena))?;
+        scan(&[item.value], item.own_generics, marks)?;
     }
     let available = check(h.generics, regions, required)?;
     is_const.truncate(available as usize);
@@ -742,23 +739,23 @@ fn orphan_check_inner<T: Tys, F: Facts>(
             // Param(i) counts type and const arguments only, even when the
             // impl's fresh substitutions begin with lifetime variables.
             let prefix = vars.partition_point(|&v| crate::term::is_region(tys.kind(v)));
-            let params = &vars[prefix..];
-            let mut first: Option<u32> = None;
+            let params = vars.get(prefix..).ok_or(SolveError::Limit(Limit::Arena))?;
+            let mut first = None;
             fold::visit(&*tys, &mut work, t, |x, k| {
                 if first.is_some() {
                     return false;
                 }
                 if let TyKind::Infer(Var { kind: VarKind::Ty | VarKind::Int | VarKind::Float, .. }) = k {
-                    first = params.iter().position(|&v| v == x).map(|i| i as u32);
+                    first = params.iter().position(|&v| v == x);
                 }
                 true
             })?;
             match first {
-                Some(i) => Ok(Orphan::UncoveredParam(i)),
+                Some(i) => Ok(Orphan::UncoveredParam(crate::error::row(i)?)),
                 // An uncovered term holds a variable, and the only variables are the impl's.
                 None => Err(Stop::Error(SolveError::Malformed(Malformed::Param {
                     index: u32::MAX,
-                    args: params.len() as u32,
+                    args: crate::error::row(params.len())?,
                     head: None,
                     at: core::panic::Location::caller(),
                     goal: None,

@@ -106,7 +106,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let t = self.pop_r(cc)?;
                 self.emit(code, cc, Op::Move { dst, src: t });
                 let end = self.jump(code, cc);
-                self.patch(code, cc, fail);
+                self.patch(code, cc, fail)?;
                 match else_ {
                     Some(x) => {
                         cc.tasks.push(C::IfElse { e, dst, jump: end });
@@ -114,7 +114,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     }
                     None => {
                         self.emit_unit(code, cc, dst)?;
-                        self.patch_one(code, end);
+                        self.patch_one(code, end)?;
                         cc.rs.push(dst);
                     }
                 }

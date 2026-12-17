@@ -84,6 +84,18 @@
         "crates/blaze-ecs/src/tests.rs",
         "crates/blaze-ecs/src/world.rs"
       ]
+    },
+    {
+      "lane": "H321",
+      "severity": "P1",
+      "summary": "Remove unchecked indexing in query synchronization, archetype validation and world traversal.",
+      "mechanism": "Skip scanned tables, check dense pair ranges and destructure adjacent IDs. Use checked registry, entity, table and monitor access while preserving cascade order.",
+      "files": [
+        "crates/blaze-ecs/src/query.rs",
+        "crates/blaze-ecs/src/query_dsl.rs",
+        "crates/blaze-ecs/src/table.rs",
+        "crates/blaze-ecs/src/world.rs"
+      ]
     }
   ],
   "open": [
@@ -127,6 +139,7 @@
     "H193 moved ten reflection, HTTP and UI tests plus two graph tests to blaze-ecs-explorer.",
     "H237 reviewed blaze-comptime, blaze-data, blaze-int, blaze-json, blaze-own and test-only blaze-sim calls. No unordered hash iteration was found in archetype, query or snapshot output. Source review only. No compilation or tests ran.",
     "H265 after #4098. Replaced one query DSL lint expectation. No listed method calls. No mismatch found in reflection, data and JSON types, integer conversions, allocation and teardown, or simulation APIs. Static source review against origin/main only. No compilation or tests ran.",
-    "H298 static review. Snapshot and reflection maps preserve insertion order. Query, observer, pipeline, prefab and reactive traversal showed no hash-order leak. No ECS dependency mismatch or listed Stage-0 trap found. No compilation or tests ran."
+    "H298 static review. Snapshot and reflection maps preserve insertion order. Query, observer, pipeline, prefab and reactive traversal showed no hash-order leak. No ECS dependency mismatch or listed Stage-0 trap found. No compilation or tests ran.",
+    "H321 after H298 (#4152). Fetch arity assertions run at compile time. Wildcard arms match integers or bytes. Fallible capacity requests use existing data lengths. No remaining listed panic constructs at runtime, narrowing casts, unordered hash iteration, partial comparison unwraps or listed Stage-0 traps found in production Rust. Static review only. No compilation or tests ran."
   ]
 }

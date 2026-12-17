@@ -206,7 +206,7 @@ fn import_ty<A: Allocator + Copy>(
 
 // Kind numbers follow portable::hash_node. All edges use remappable pool
 // handles, including the item of a nominal node. Enum tags fit in one word.
-// The u32 casts below extract successive low-to-high words, retaining every
+// The byte conversions extract successive low-to-high words, retaining every
 // bit of the u64 names, schema hashes and defaults tags and u128 constants.
 fn intern_node<A: Allocator + Copy>(
     pool: &mut InternPool<A>, tys: PTys<'_>, t: PTy, n: PNode, children: &[PoolTyId],
@@ -217,6 +217,10 @@ fn intern_node<A: Allocator + Copy>(
         let item = pool.intern_ty_item(item_key(item.0), args);
         pool.intern_ty_node(kind, &[item], data)
     }
+    let words = |value: u64| {
+        let [a, b, c, d, e, f, g, h] = value.to_le_bytes();
+        [u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h])]
+    };
     match n {
         PNode::Bool => pool.intern_ty_primitive(0),
         PNode::Char => pool.intern_ty_primitive(1),
@@ -235,25 +239,30 @@ fn intern_node<A: Allocator + Copy>(
         PNode::FnPtr(_, header) => pool.intern_ty_node(14, children, &[u32::from(header.bits())]),
         PNode::Closure { owner, ordinal, args: _ } => nominal(pool, 15, owner, children, &[ordinal]),
         PNode::Param(i) => pool.intern_ty_node(16, children, &[i]),
-        PNode::Alias { trait_, name, args: _ } => nominal(pool, 17, trait_, children, &[name.0 as u32, (name.0 >> 32) as u32]),
+        PNode::Alias { trait_, name, args: _ } => nominal(pool, 17, trait_, children, &words(name.0)),
         PNode::Opaque(k, _) => nominal(pool, 18, k, children, &[]),
         PNode::Infer => pool.intern_ty_primitive(19),
         PNode::Error => pool.intern_ty_primitive(20),
         PNode::Future(e, _, _) => pool.intern_ty_node(21, children, &[e.0]),
-        PNode::ConstValue { ty: _, bits } => pool.intern_ty_node(22, children, &[
-            bits as u32, (bits >> 32) as u32, (bits >> 64) as u32, (bits >> 96) as u32,
-        ]),
+        PNode::ConstValue { ty: _, bits } => {
+            let (lo, hi) = super::scalar_words(bits);
+            let [a, b] = words(lo);
+            let [c, d] = words(hi);
+            pool.intern_ty_node(22, children, &[a, b, c, d])
+        }
         PNode::ConstParam(i) => pool.intern_ty_node(23, children, &[i]),
         PNode::Pat(_, _) => pool.intern_ty_node(24, children, &[]),
         PNode::Dynamic(_) => pool.intern_ty_node(25, children, &[]),
         PNode::ExTrait(k, _) => nominal(pool, 26, k, children, &[]),
-        PNode::ExProj { trait_, name, args: _, term: _ } => nominal(pool, 27, trait_, children, &[name.0 as u32, (name.0 >> 32) as u32]),
+        PNode::ExProj { trait_, name, args: _, term: _ } => nominal(pool, 27, trait_, children, &words(name.0)),
         PNode::ExAuto(k) => nominal(pool, 28, k, children, &[]),
         PNode::Coroutine { owner, ordinal, args: _ } => nominal(pool, 29, owner, children, &[ordinal]),
         PNode::Foreign(k) => nominal(pool, 30, k, children, &[]),
         PNode::Record(schema, _) => {
             let tag = tys.record_defaults_tag(t);
-            pool.intern_ty_node(31, children, &[schema.0 as u32, (schema.0 >> 32) as u32, tag as u32, (tag >> 32) as u32])
+            let [a, b] = words(schema.0);
+            let [c, d] = words(tag);
+            pool.intern_ty_node(31, children, &[a, b, c, d])
         }
         PNode::Union(_) => pool.intern_ty_node(32, children, &[]),
         PNode::OutRef(_) => pool.intern_ty_node(33, children, &[]),

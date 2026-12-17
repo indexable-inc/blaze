@@ -244,8 +244,7 @@ pub fn step_and_pack(
             (world.isa_dependents_slice(target.entity), true),
         ] {
             for source in sources {
-                if let Ok(k) = index.0.as_slice().binary_search_by_key(source, |p| p.0) {
-                    let i = index.0.as_slice()[k].1;
+                if let Some((_, i)) = super::lookup_sorted(index.0.as_slice(), *source, |p| p.0) {
                     if i != j && rel_edges.0.try_push((i, j, isa)).is_err() {
                         return;
                     }
@@ -437,7 +436,7 @@ pub fn step_and_pack(
 
     // Pack WebGPU node instances + JSON labels
     let mut sorted_hits = guard(CapVec::<u32>::new(), alloc);
-    let hits = if find_hits.windows(2).all(|pair| pair[0] <= pair[1]) {
+    let hits = if find_hits.iter().zip(find_hits.iter().skip(1)).all(|(a, b)| a <= b) {
         find_hits
     } else {
         if sorted_hits.0.try_extend_from_slice(find_hits).is_err() {

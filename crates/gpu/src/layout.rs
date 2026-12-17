@@ -396,36 +396,48 @@ fn push_mode(buf: &mut [Mode; MAX_MODES], len: &mut usize, mode: Mode) -> Result
 /// d_{i+1}` modes), returning `(modes, rank)`.
 fn coalesce_slice(modes: &[Mode]) -> ([Mode; MAX_MODES], u8) {
     let mut out = [Mode::UNIT; MAX_MODES];
-    let mut len = 0usize;
+    let mut len = 0u8;
 
     for &m in modes {
         if m.shape == 0 {
-            out[0] = m;
+            let [first, ..] = &mut out;
+            *first = m;
             return (out, 1);
         }
         if m.shape == 1 {
             continue;
         }
-        if len > 0 {
-            let prev = out[len - 1];
+        if let Some(prev) = out.get_mut(..usize::from(len)).and_then(|prefix| prefix.last_mut()) {
             if prev.shape.checked_mul(prev.stride) == Some(m.stride) {
                 if let Some(merged_shape) = prev.shape.checked_mul(m.shape) {
-                    out[len - 1] = Mode { shape: merged_shape, stride: prev.stride };
+                    prev.shape = merged_shape;
                     continue;
                 }
             }
         }
-        if len < MAX_MODES {
-            out[len] = m;
+        if let Some(slot) = out.get_mut(usize::from(len)) {
+            *slot = m;
             len += 1;
         }
     }
+    (out, len.max(1))
+}
 
-    if len == 0 {
-        out[0] = Mode::UNIT;
-        return (out, 1);
+// Slice::get and get_mut are not const on the bootstrap toolchain.
+#[inline]
+pub(crate) const fn const_get<T>(slice: &[T], index: usize) -> Option<&T> {
+    match slice.split_at_checked(index) {
+        Some((_, [item, ..])) => Some(item),
+        Some((_, [])) | None => None,
     }
-    (out, len as u8)
+}
+
+#[inline]
+const fn const_get_mut<T>(slice: &mut [T], index: usize) -> Option<&mut T> {
+    match slice.split_at_mut_checked(index) {
+        Some((_, [item, ..])) => Some(item),
+        Some((_, [])) | None => None,
+    }
 }
 
 /// Evaluates the worst shared-memory bank conflict for a single warp transaction across `count`
@@ -435,110 +447,79 @@ const fn check_bank_transaction_offsets(
     count: usize,
     elem_bytes: u32,
     cfg: BankConfig,
-) -> (u32, u32) {
-    // Both the validated maximum offset and element size fit u32. XOR only
-    // moves bits downward, so a u64 product covers byte offsets on 32-bit hosts too.
+) -> Result<(u32, u32), BankConflict> {
+    // The caller checks nonzero bank geometry and bounds each offset by u32.
     let banks = cfg.banks as u64;
     let word_bytes = cfg.word_bytes as u64;
     let elem_bytes = elem_bytes as u64;
-    let count = if count < 64 { count } else { 64 };
-
-    if cfg.banks <= 64 {
-        let mut seen_banks: u64 = 0;
-        let mut bank_first_word = [0u64; 64];
-        let mut bank_count = [0u32; 64];
-        let mut words = [0u64; 64];
-        let mut banks_hit = [0u32; 64];
-        let mut worst_way = 1u32;
-        let mut worst_bank = 0u32;
-
-        let mut idx = 0usize;
-        while idx < count {
-            let elem_off = offsets[idx];
-            let word = (elem_off as u64) * elem_bytes / word_bytes;
-            let bank = (word % banks) as u32;
-            words[idx] = word;
-            banks_hit[idx] = bank;
-
-            let bit = 1u64 << bank;
-            let b = bank as usize;
-            if (seen_banks & bit) == 0 {
-                seen_banks |= bit;
-                bank_first_word[b] = word;
-                bank_count[b] = 1;
-            } else if bank_first_word[b] != word {
-                let mut duplicate = false;
-                let mut prev = 0usize;
-                while prev < idx {
-                    if banks_hit[prev] == bank && words[prev] == word {
-                        duplicate = true;
-                        break;
-                    }
-                    prev += 1;
-                }
-                if !duplicate {
-                    bank_count[b] += 1;
-                    if bank_count[b] > worst_way {
-                        worst_way = bank_count[b];
-                        worst_bank = bank;
-                    }
-                }
-            }
-            idx += 1;
-        }
-        return (worst_way, worst_bank);
-    }
-
+    let Some((mut lanes, _)) = offsets.split_at_checked(count) else {
+        return Err(BankConflict::INVALID);
+    };
     let mut worst_way = 1u32;
     let mut worst_bank = 0u32;
-    let mut i = 0usize;
-    while i < count {
-        let word_i = (offsets[i] as u64) * elem_bytes / word_bytes;
-        let bank_i = (word_i % banks) as u32;
+    let mut worst_first = 0usize;
+    let mut words = [0u64; 64];
+    let mut counts = [0u32; 64];
+    let mut used = 0usize;
 
-        let mut seen_earlier = false;
-        let mut k = 0usize;
-        while k < i {
-            let bank_k = (((offsets[k] as u64) * elem_bytes / word_bytes) % banks) as u32;
-            if bank_k == bank_i {
-                seen_earlier = true;
+    while let Some((&offset, rest)) = lanes.split_first() {
+        lanes = rest;
+        let word = (offset as u64) * elem_bytes / word_bytes;
+        // The remainder is strictly smaller than the u32 bank count.
+        let [a, b, c, d, 0, 0, 0, 0] = (word % banks).to_le_bytes() else {
+            return Err(BankConflict::INVALID);
+        };
+        let bank = u32::from_le_bytes([a, b, c, d]);
+        let Some((previous, [slot, ..])) = words.split_at_mut_checked(used) else {
+            return Err(BankConflict::INVALID);
+        };
+        let mut way = 1u32;
+        let mut duplicate = false;
+        let mut first = used;
+        // For small bank sets a first hit needs no scan. Larger sets count
+        // previous distinct words in the same bank without a bank-sized table.
+        let mut seen: &[u64] = previous;
+        let bank_count = if banks <= 64 {
+            let Some(count) = const_get_mut(&mut counts, bank as usize) else {
+                return Err(BankConflict::INVALID);
+            };
+            way = *count + 1;
+            if way == 1 {
+                seen = &[];
+            }
+            Some(count)
+        } else {
+            None
+        };
+        while let Some((&old, rest)) = seen.split_first() {
+            if old == word {
+                duplicate = true;
                 break;
             }
-            k += 1;
+            if banks > 64 && old % banks == bank as u64 {
+                if way == 1 {
+                    first = used - seen.len();
+                }
+                way += 1;
+            }
+            seen = rest;
         }
-        if seen_earlier {
-            i += 1;
+        if duplicate {
             continue;
         }
-
-        let mut way = 1u32;
-        let mut j = i + 1;
-        while j < count {
-            let word_j = (offsets[j] as u64) * elem_bytes / word_bytes;
-            let bank_j = (word_j % banks) as u32;
-            if bank_j == bank_i {
-                let mut dup = false;
-                let mut m = i;
-                while m < j {
-                    if (offsets[m] as u64) * elem_bytes / word_bytes == word_j {
-                        dup = true;
-                        break;
-                    }
-                    m += 1;
-                }
-                if !dup {
-                    way += 1;
-                }
-            }
-            j += 1;
+        *slot = word;
+        used += 1;
+        if let Some(count) = bank_count {
+            *count = way;
         }
-        if way > worst_way {
+        // Large bank sets break ties by the first lane to touch a bank.
+        if way > worst_way || (banks > 64 && way == worst_way && first < worst_first) {
             worst_way = way;
-            worst_bank = bank_i;
+            worst_bank = bank;
+            worst_first = first;
         }
-        i += 1;
     }
-    (worst_way, worst_bank)
+    Ok((worst_way, worst_bank))
 }
 
 impl CuteLayout {
@@ -558,8 +539,9 @@ impl CuteLayout {
     #[inline]
     pub const fn strided_2d(rows: u32, cols: u32, row_stride: u32, col_stride: u32) -> Self {
         let mut modes = [Mode::UNIT; MAX_MODES];
-        modes[0] = Mode { shape: rows, stride: row_stride };
-        modes[1] = Mode { shape: cols, stride: col_stride };
+        let [row, col, ..] = &mut modes;
+        *row = Mode { shape: rows, stride: row_stride };
+        *col = Mode { shape: cols, stride: col_stride };
         Self { modes, rank: 2, swizzle: Swizzle::NONE, group_split: 1 }
     }
 
@@ -601,26 +583,14 @@ impl CuteLayout {
     /// Active modes slice `self.modes[..self.rank as usize]`.
     #[inline]
     pub fn active_modes(&self) -> &[Mode] {
-        let len = (self.rank as usize).min(MAX_MODES);
-        &self.modes[..len]
+        self.modes.get(..usize::from(self.rank)).unwrap_or(&self.modes)
     }
 
     /// Total number of logical coordinates in the domain (`prod_i shape_i`; `1` for rank 0, `0`
     /// if any mode has shape `0`).
     #[inline]
     pub const fn size(&self) -> u32 {
-        let len = if (self.rank as usize) < MAX_MODES { self.rank as usize } else { MAX_MODES };
-        let mut prod = 1u32;
-        let mut i = 0usize;
-        while i < len {
-            let s = self.modes[i].shape;
-            if s == 0 {
-                return 0;
-            }
-            prod = prod.saturating_mul(s);
-            i += 1;
-        }
-        prod
+        self.group_extent(0, self.rank as usize)
     }
 
     /// Codomain extent (`1 + sum_i (shape_i - 1) * stride_i`, or `0` if empty).
@@ -630,7 +600,7 @@ impl CuteLayout {
         let mut max_off = 0u32;
         let mut i = 0usize;
         while i < len {
-            let m = self.modes[i];
+            let Some(m) = const_get(&self.modes, i) else { break };
             if m.shape == 0 {
                 return 0;
             }
@@ -659,7 +629,7 @@ impl CuteLayout {
         let mut extent = 1u32;
         let mut i = 0;
         while i < self.rank as usize {
-            let mode = self.modes[i];
+            let Some(mode) = const_get(&self.modes, i) else { return None };
             if mode.shape == 0 {
                 return Some(0);
             }
@@ -713,7 +683,8 @@ impl CuteLayout {
         let mut prod = 1u32;
         let mut i = start;
         while i < end {
-            let s = self.modes[i].shape;
+            let Some(mode) = const_get(&self.modes, i) else { break };
+            let s = mode.shape;
             if s == 0 {
                 return 0;
             }
@@ -729,7 +700,7 @@ impl CuteLayout {
         let mut acc = 0usize;
         let mut i = start;
         while i < end {
-            let m = self.modes[i];
+            let Some(m) = const_get(&self.modes, i) else { return None };
             if m.shape == 0 {
                 return None;
             }
@@ -756,7 +727,7 @@ impl CuteLayout {
         if let Some((split, _rank)) = self.split_2d() {
             self.group_extent(0, split)
         } else if self.rank == 1 {
-            if self.modes[0].shape == 0 { 0 } else { 1 }
+            if self.cols() == 0 { 0 } else { 1 }
         } else {
             0
         }
@@ -768,7 +739,8 @@ impl CuteLayout {
         if let Some((split, rank)) = self.split_2d() {
             self.group_extent(split, rank)
         } else if self.rank == 1 {
-            self.modes[0].shape
+            let [first, ..] = &self.modes;
+            first.shape
         } else {
             0
         }
@@ -809,8 +781,8 @@ impl CuteLayout {
         let mut acc = 0usize;
         let mut i = 0usize;
         while i < rank {
-            let c = coords[i];
-            let m = self.modes[i];
+            let Some(&c) = const_get(coords, i) else { return None };
+            let Some(m) = const_get(&self.modes, i) else { return None };
             if c >= m.shape {
                 return None;
             }
@@ -1036,27 +1008,18 @@ impl CuteLayout {
                 return Err(LayoutAlgebraError::ZeroShape);
             }
             if m.shape > 1 && m.stride > 0 {
-                active[active_len] = m;
-                active_len += 1;
+                push_mode(&mut active, &mut active_len, m)?;
             }
         }
 
-        // Insertion sort by ascending stride (small fixed buffer <= MAX_MODES).
-        for i in 1..active_len {
-            let key = active[i];
-            let mut j = i;
-            while j > 0 && active[j - 1].stride > key.stride {
-                active[j] = active[j - 1];
-                j -= 1;
-            }
-            active[j] = key;
-        }
+        let active = active.get_mut(..active_len).ok_or(LayoutAlgebraError::TooManyModes)?;
+        active.sort_unstable_by_key(|mode| mode.stride);
 
         let mut out = [Mode::UNIT; MAX_MODES];
         let mut out_len = 0usize;
         let mut curr_stride = 1u64;
 
-        for &m in &active[..active_len] {
+        for &m in active.iter() {
             let d = u64::from(m.stride);
             if d < curr_stride {
                 return Err(LayoutAlgebraError::NonInjective);
@@ -1122,33 +1085,24 @@ impl CuteLayout {
                 return Err(LayoutAlgebraError::ZeroShape);
             }
             if m.shape > 1 && m.stride > 0 {
-                items[count] = (m.shape, m.stride, pre);
+                *items.get_mut(count).ok_or(LayoutAlgebraError::TooManyModes)? =
+                    (m.shape, m.stride, pre);
                 count += 1;
             }
             pre = pre.checked_mul(m.shape).ok_or(LayoutAlgebraError::Overflow)?;
         }
 
-        // Insertion sort by ascending stride.
-        for i in 1..count {
-            let key = items[i];
-            let mut j = i;
-            while j > 0 && items[j - 1].1 > key.1 {
-                items[j] = items[j - 1];
-                j -= 1;
-            }
-            items[j] = key;
-        }
+        let items = items.get_mut(..count).ok_or(LayoutAlgebraError::TooManyModes)?;
+        // Prefix strides increase in input order, preserving equal-stride order.
+        items.sort_unstable_by_key(|&(_, stride, prefix)| (stride, prefix));
 
         let mut out = [Mode::UNIT; MAX_MODES];
         let mut out_len = 0usize;
         let mut curr_offset = 1u64;
 
-        let mut idx = 0usize;
-        while idx < count {
-            let (s, d, r) = items[idx];
+        for &(s, d, r) in items.iter() {
             let d64 = u64::from(d);
             if d64 < curr_offset {
-                idx += 1;
                 continue;
             }
             if d64 > curr_offset {
@@ -1156,7 +1110,6 @@ impl CuteLayout {
             }
             push_mode(&mut out, &mut out_len, Mode { shape: s, stride: r })?;
             curr_offset = curr_offset.checked_mul(u64::from(s)).ok_or(LayoutAlgebraError::Overflow)?;
-            idx += 1;
         }
 
         if out_len == 0 {
@@ -1190,7 +1143,8 @@ impl CuteLayout {
                 if m.stride == 0 {
                     return Err(LayoutAlgebraError::NonInjective);
                 }
-                items[count] = (m.shape, m.stride, pre);
+                *items.get_mut(count).ok_or(LayoutAlgebraError::TooManyModes)? =
+                    (m.shape, m.stride, pre);
                 count += 1;
             }
             pre = pre.checked_mul(m.shape).ok_or(LayoutAlgebraError::Overflow)?;
@@ -1200,22 +1154,15 @@ impl CuteLayout {
             return Ok(CuteLayout::default());
         }
 
-        // Insertion sort by ascending stride.
-        for i in 1..count {
-            let key = items[i];
-            let mut j = i;
-            while j > 0 && items[j - 1].1 > key.1 {
-                items[j] = items[j - 1];
-                j -= 1;
-            }
-            items[j] = key;
-        }
+        let items = items.get_mut(..count).ok_or(LayoutAlgebraError::TooManyModes)?;
+        // Prefix strides increase in input order, preserving equal-stride order.
+        items.sort_unstable_by_key(|&(_, stride, prefix)| (stride, prefix));
 
         let mut out = [Mode::UNIT; MAX_MODES];
         let mut out_len = 0usize;
         let mut curr_offset = 1u64;
 
-        for &(s, d, r) in &items[..count] {
+        for &(s, d, r) in items.iter() {
             let d64 = u64::from(d);
             if d64 < curr_offset {
                 return Err(LayoutAlgebraError::NonInjective);
@@ -1247,36 +1194,27 @@ impl CuteLayout {
         if self.group_split > self.rank {
             return Err(LayoutAlgebraError::IncompatibleTarget);
         }
-        if rank == 2 {
-            let mut modes = [Mode::UNIT; MAX_MODES];
-            modes[0] = self.modes[1];
-            modes[1] = self.modes[0];
-            return Ok(CuteLayout {
-                modes,
-                rank: 2,
-                swizzle: self.swizzle,
-                group_split: self.group_split,
-            });
-        }
-        let split = self.group_split as usize;
+        let split = if rank == 2 { 1 } else { self.group_split as usize };
         if split > 0 && split < rank {
             let mut modes = [Mode::UNIT; MAX_MODES];
             let right_len = rank - split;
             let mut i = 0usize;
-            while i < right_len {
-                modes[i] = self.modes[split + i];
+            while i < rank {
+                let src = if i < right_len { split + i } else { i - right_len };
+                let Some(mode) = const_get(&self.modes, src) else {
+                    return Err(LayoutAlgebraError::TooManyModes);
+                };
+                let Some(dst) = const_get_mut(&mut modes, i) else {
+                    return Err(LayoutAlgebraError::TooManyModes);
+                };
+                *dst = *mode;
                 i += 1;
-            }
-            let mut j = 0usize;
-            while j < split {
-                modes[right_len + j] = self.modes[j];
-                j += 1;
             }
             return Ok(CuteLayout {
                 modes,
                 rank: self.rank,
                 swizzle: self.swizzle,
-                group_split: right_len as u8,
+                group_split: if rank == 2 { self.group_split } else { self.rank - self.group_split },
             });
         }
         Err(LayoutAlgebraError::IncompatibleTarget)
@@ -1373,11 +1311,17 @@ impl CuteLayout {
                     let Some(off) = self.offset(r, c) else {
                         return Err(BankConflict::INVALID);
                     };
-                    offsets[filled] = off;
+                    let Some(slot) = const_get_mut(&mut offsets, filled) else {
+                        return Err(BankConflict::INVALID);
+                    };
+                    *slot = off;
                     filled += 1;
                     lane += 1;
                 }
-                let (way, bank) = check_bank_transaction_offsets(&offsets, filled, elem_bytes, cfg);
+                let (way, bank) = match check_bank_transaction_offsets(&offsets, filled, elem_bytes, cfg) {
+                    Ok(result) => result,
+                    Err(err) => return Err(err),
+                };
                 if way > worst_way {
                     worst_way = way;
                     worst_bank = bank;
@@ -1445,7 +1389,10 @@ impl CuteLayout {
 
         let mut axis_idx = 0usize;
         while axis_idx < rank {
-            let dim = self.modes[axis_idx].shape;
+            let Some(axis) = const_get(&self.modes, axis_idx) else {
+                return Err(BankConflict::INVALID);
+            };
+            let dim = axis.shape;
             if dim <= 1 {
                 axis_idx += 1;
                 continue;
@@ -1460,12 +1407,15 @@ impl CuteLayout {
                 let mut rem = outer;
                 let mut m_idx = 0usize;
                 while m_idx < rank {
-                    if m_idx == axis_idx {
-                        coords[m_idx] = 0;
-                    } else {
-                        let shape = self.modes[m_idx].shape;
-                        coords[m_idx] = rem % shape;
-                        rem /= shape;
+                    if m_idx != axis_idx {
+                        let Some(mode) = const_get(&self.modes, m_idx) else {
+                            return Err(BankConflict::INVALID);
+                        };
+                        let Some(coord) = const_get_mut(&mut coords, m_idx) else {
+                            return Err(BankConflict::INVALID);
+                        };
+                        *coord = rem % mode.shape;
+                        rem /= mode.shape;
                     }
                     m_idx += 1;
                 }
@@ -1473,17 +1423,27 @@ impl CuteLayout {
                 let mut start = 0u32;
                 while start < dim {
                     let remaining = dim - start;
-                    let count = (if remaining < lanes { remaining } else { lanes }) as usize;
-                    let mut lane = 0usize;
+                    let count = if remaining < lanes { remaining } else { lanes };
+                    let mut lane = 0u32;
                     while lane < count {
-                        coords[axis_idx] = start + lane as u32;
-                        offsets[lane] = match self.eval_nd_buf(&coords, rank) {
+                        let Some(coord) = const_get_mut(&mut coords, axis_idx) else {
+                            return Err(BankConflict::INVALID);
+                        };
+                        *coord = start + lane;
+                        let Some(slot) = const_get_mut(&mut offsets, lane as usize) else {
+                            return Err(BankConflict::INVALID);
+                        };
+                        *slot = match self.eval_nd_buf(&coords, rank) {
                             Some(off) => off,
                             None => return Err(BankConflict::INVALID),
                         };
                         lane += 1;
                     }
-                    let (way, bank) = check_bank_transaction_offsets(&offsets, count, elem_bytes, cfg);
+                    let (way, bank) =
+                        match check_bank_transaction_offsets(&offsets, count as usize, elem_bytes, cfg) {
+                            Ok(result) => result,
+                            Err(err) => return Err(err),
+                        };
                     if way > 1 {
                         return Err(BankConflict { access_axis: axis_tag, worst_way: way, bank });
                     }
@@ -1650,13 +1610,10 @@ impl LayoutGraph {
 
     /// Appends `node` to the graph and returns its dense node index.
     pub fn add_node(&mut self, node: LayoutNode) -> Result<u8, LayoutInferError> {
-        let idx = self.num_nodes as usize;
-        if idx >= MAX_NODES {
-            return Err(LayoutInferError::TooManyNodes);
-        }
-        self.nodes[idx] = Some(node);
+        let idx = self.num_nodes;
+        *self.nodes.get_mut(usize::from(idx)).ok_or(LayoutInferError::TooManyNodes)? = Some(node);
         self.num_nodes += 1;
-        Ok(idx as u8)
+        Ok(idx)
     }
 
     /// Appends an edge `from -> to` of `kind` to the graph and returns its edge index.
@@ -1667,13 +1624,11 @@ impl LayoutGraph {
         if to >= self.num_nodes {
             return Err(LayoutInferError::InvalidNodeIndex(to));
         }
-        let idx = self.num_edges as usize;
-        if idx >= MAX_EDGES {
-            return Err(LayoutInferError::TooManyEdges);
-        }
-        self.edges[idx] = Some(LayoutEdge { from, to, kind });
+        let idx = self.num_edges;
+        *self.edges.get_mut(usize::from(idx)).ok_or(LayoutInferError::TooManyEdges)? =
+            Some(LayoutEdge { from, to, kind });
         self.num_edges += 1;
-        Ok(idx as u8)
+        Ok(idx)
     }
 }
 
@@ -1690,11 +1645,12 @@ impl LayoutSolution {
     /// Returns the inferred [`CuteLayout`] for `node`, if `node < self.num_nodes`.
     #[inline]
     pub const fn layout(&self, node: u8) -> Option<CuteLayout> {
-        let idx = node as usize;
-        if idx < self.num_nodes as usize && idx < MAX_NODES {
-            self.layouts[idx]
-        } else {
-            None
+        if node >= self.num_nodes {
+            return None;
+        }
+        match const_get(&self.layouts, node as usize) {
+            Some(slot) => *slot,
+            None => None,
         }
     }
 }
@@ -1806,9 +1762,11 @@ fn synthesize_free_layout(
 
         // 2. Search bijective XOR swizzles (`shift >= bits`) that preserve exact SRAM footprint.
         let elems_per_word = (cfg.word_bytes / node.elem_bytes.max(1)).max(1);
-        let default_base = elems_per_word.trailing_zeros().min(3) as u8;
+        let default_base = u8::try_from(elems_per_word.trailing_zeros().min(3))
+            .map_err(|_| LayoutInferError::CannotSynthesize { node: node_idx })?;
         let base_candidates = [default_base, 0u8, 1u8, 2u8, 3u8];
-        let max_bits = cfg.banks.trailing_zeros().min(6) as u8;
+        let max_bits = u8::try_from(cfg.banks.trailing_zeros().min(6))
+            .map_err(|_| LayoutInferError::CannotSynthesize { node: node_idx })?;
 
         for &base in &base_candidates {
             let mut bits = max_bits;
@@ -1856,7 +1814,8 @@ fn synthesize_free_layout(
             .map_err(|err| LayoutInferError::Algebra { node: node_idx, err })?;
         // Group (lane, block) as the entity row and leave field as the column.
         // Preserve the physical strides of the native (lane, field, block) layout.
-        blocked.modes.swap(1, 2);
+        let [_, field, block, ..] = &mut blocked.modes;
+        core::mem::swap(field, block);
         blocked
     };
 
@@ -1873,30 +1832,33 @@ fn propagate_common(
     resolved: &mut [Option<CuteLayout>; MAX_NODES],
     check_conflicts: bool,
 ) -> Result<(), LayoutInferError> {
-    let n = graph.num_nodes as usize;
-    let m = graph.num_edges as usize;
+    let edges = graph.edges.get(..usize::from(graph.num_edges)).ok_or(LayoutInferError::TooManyEdges)?;
 
-    for _ in 0..=n {
+    for _ in 0..=graph.num_nodes {
         let mut changed = false;
-        for edge_idx in 0..m {
-            let Some(edge) = graph.edges[edge_idx] else {
+        for (edge_idx, &slot) in (0..graph.num_edges).zip(edges) {
+            let Some(edge) = slot else {
                 continue;
             };
-            let u = edge.from as usize;
-            let v = edge.to as usize;
-            let Some(node_u) = graph.nodes[u].as_ref() else {
+            let u = usize::from(edge.from);
+            let v = usize::from(edge.to);
+            let Some(Some(node_u)) = graph.nodes.get(u) else {
                 return Err(LayoutInferError::InvalidNodeIndex(edge.from));
             };
-            let Some(node_v) = graph.nodes[v].as_ref() else {
+            let Some(Some(node_v)) = graph.nodes.get(v) else {
                 return Err(LayoutInferError::InvalidNodeIndex(edge.to));
             };
+            let endpoints = (
+                *resolved.get(u).ok_or(LayoutInferError::InvalidNodeIndex(edge.from))?,
+                *resolved.get(v).ok_or(LayoutInferError::InvalidNodeIndex(edge.to))?,
+            );
 
             match edge.kind {
-                LayoutEdgeKind::Copy | LayoutEdgeKind::Elementwise => match (resolved[u], resolved[v]) {
+                LayoutEdgeKind::Copy | LayoutEdgeKind::Elementwise => match endpoints {
                     (Some(lu), Some(lv)) => {
                         if check_conflicts && lu != lv {
                             return Err(LayoutInferError::StrictConflict {
-                                edge: edge_idx as u8,
+                                edge: edge_idx,
                                 from: edge.from,
                                 to: edge.to,
                             });
@@ -1905,20 +1867,20 @@ fn propagate_common(
                     (Some(lu), None) => {
                         if matches!(node_v.constraint, LayoutConstraintKind::Common) {
                             validate_node_layout(edge.to, node_v, &lu, target)?;
-                            resolved[v] = Some(lu);
+                            *resolved.get_mut(v).ok_or(LayoutInferError::InvalidNodeIndex(edge.to))? = Some(lu);
                             changed = true;
                         }
                     }
                     (None, Some(lv)) => {
                         if matches!(node_u.constraint, LayoutConstraintKind::Common) {
                             validate_node_layout(edge.from, node_u, &lv, target)?;
-                            resolved[u] = Some(lv);
+                            *resolved.get_mut(u).ok_or(LayoutInferError::InvalidNodeIndex(edge.from))? = Some(lv);
                             changed = true;
                         }
                     }
                     (None, None) => {}
                 },
-                LayoutEdgeKind::Transpose => match (resolved[u], resolved[v]) {
+                LayoutEdgeKind::Transpose => match endpoints {
                     (Some(lu), Some(lv)) => {
                         if check_conflicts {
                             let expected = lu
@@ -1926,7 +1888,7 @@ fn propagate_common(
                                 .map_err(|err| LayoutInferError::Algebra { node: edge.from, err })?;
                             if expected != lv {
                                 return Err(LayoutInferError::StrictConflict {
-                                    edge: edge_idx as u8,
+                                    edge: edge_idx,
                                     from: edge.from,
                                     to: edge.to,
                                 });
@@ -1939,7 +1901,7 @@ fn propagate_common(
                                 .transpose_2d()
                                 .map_err(|err| LayoutInferError::Algebra { node: edge.from, err })?;
                             validate_node_layout(edge.to, node_v, &lv, target)?;
-                            resolved[v] = Some(lv);
+                            *resolved.get_mut(v).ok_or(LayoutInferError::InvalidNodeIndex(edge.to))? = Some(lv);
                             changed = true;
                         }
                     }
@@ -1949,7 +1911,7 @@ fn propagate_common(
                                 .transpose_2d()
                                 .map_err(|err| LayoutInferError::Algebra { node: edge.to, err })?;
                             validate_node_layout(edge.from, node_u, &lu, target)?;
-                            resolved[u] = Some(lu);
+                            *resolved.get_mut(u).ok_or(LayoutInferError::InvalidNodeIndex(edge.from))? = Some(lu);
                             changed = true;
                         }
                     }
@@ -1980,41 +1942,30 @@ pub fn infer_tile_layouts(
     graph: &LayoutGraph,
     target: &TargetModel,
 ) -> Result<LayoutSolution, LayoutInferError> {
-    let n = graph.num_nodes as usize;
-    let m = graph.num_edges as usize;
-    if n > MAX_NODES {
-        return Err(LayoutInferError::TooManyNodes);
-    }
-    if m > MAX_EDGES {
-        return Err(LayoutInferError::TooManyEdges);
-    }
-
+    let nodes = graph.nodes.get(..usize::from(graph.num_nodes)).ok_or(LayoutInferError::TooManyNodes)?;
+    let edges = graph.edges.get(..usize::from(graph.num_edges)).ok_or(LayoutInferError::TooManyEdges)?;
+    let indexed = (0..graph.num_nodes).zip(nodes);
     let mut resolved = [None; MAX_NODES];
 
     // Validate graph structure + Stage 1 (`Strict`).
-    for i in 0..n {
-        let Some(node) = graph.nodes[i].as_ref() else {
-            return Err(LayoutInferError::InvalidNodeIndex(i as u8));
-        };
+    for ((i, node), slot) in indexed.clone().zip(&mut resolved) {
+        let node = node.as_ref().ok_or(LayoutInferError::InvalidNodeIndex(i))?;
         if node.rows == 0 || node.cols == 0 || node.elem_bytes == 0 {
-            return Err(LayoutInferError::InvalidNodeShape { node: i as u8 });
+            return Err(LayoutInferError::InvalidNodeShape { node: i });
         }
         if node.rows.checked_mul(node.cols).is_none() {
-            return Err(LayoutInferError::Algebra { node: i as u8, err: LayoutAlgebraError::Overflow });
+            return Err(LayoutInferError::Algebra { node: i, err: LayoutAlgebraError::Overflow });
         }
         if let LayoutConstraintKind::Strict(layout) = node.constraint {
-            validate_node_layout(i as u8, node, &layout, target)?;
-            resolved[i] = Some(layout);
+            validate_node_layout(i, node, &layout, target)?;
+            *slot = Some(layout);
         }
     }
-    for &edge_opt in graph.edges.get(..m).ok_or(LayoutInferError::TooManyEdges)? {
-        let Some(edge) = edge_opt else {
-            continue;
-        };
-        if edge.from as usize >= n {
+    for edge in edges.iter().flatten() {
+        if edge.from >= graph.num_nodes {
             return Err(LayoutInferError::InvalidNodeIndex(edge.from));
         }
-        if edge.to as usize >= n {
+        if edge.to >= graph.num_nodes {
             return Err(LayoutInferError::InvalidNodeIndex(edge.to));
         }
     }
@@ -2024,43 +1975,36 @@ pub fn infer_tile_layouts(
 
     // Stage 3a (`Free`): synthesize all `Free` nodes and propagate into any unresolved `Common`
     // neighbors.
-    for i in 0..n {
-        if resolved[i].is_some() {
+    for ((i, node), slot) in indexed.clone().zip(&mut resolved) {
+        if slot.is_some() {
             continue;
         }
-        let Some(node) = graph.nodes[i].as_ref() else {
-            return Err(LayoutInferError::InvalidNodeIndex(i as u8));
-        };
+        let node = node.as_ref().ok_or(LayoutInferError::InvalidNodeIndex(i))?;
         if matches!(node.constraint, LayoutConstraintKind::Free) {
-            let (layout, _proof) = synthesize_free_layout(i as u8, node, target)?;
-            resolved[i] = Some(layout);
+            let (layout, _proof) = synthesize_free_layout(i, node, target)?;
+            *slot = Some(layout);
         }
     }
     propagate_common(graph, target, &mut resolved, false)?;
 
     // Stage 3b: synthesize any remaining isolated `Common` components and propagate within them.
-    for i in 0..n {
-        if resolved[i].is_some() {
+    for (i, node) in indexed.clone() {
+        let slot = resolved.get_mut(usize::from(i)).ok_or(LayoutInferError::InvalidNodeIndex(i))?;
+        if slot.is_some() {
             continue;
         }
-        let Some(node) = graph.nodes[i].as_ref() else {
-            return Err(LayoutInferError::InvalidNodeIndex(i as u8));
-        };
-        let (layout, _proof) = synthesize_free_layout(i as u8, node, target)?;
-        resolved[i] = Some(layout);
+        let node = node.as_ref().ok_or(LayoutInferError::InvalidNodeIndex(i))?;
+        let (layout, _proof) = synthesize_free_layout(i, node, target)?;
+        *slot = Some(layout);
         propagate_common(graph, target, &mut resolved, false)?;
     }
 
     // Final verification: prove every resolved tile satisfies target space and SRAM bank rules.
     let mut bank_proof = ConflictFreeProof { _private: () };
-    for i in 0..n {
-        let Some(node) = graph.nodes[i].as_ref() else {
-            return Err(LayoutInferError::InvalidNodeIndex(i as u8));
-        };
-        let Some(layout) = resolved[i] else {
-            return Err(LayoutInferError::CannotSynthesize { node: i as u8 });
-        };
-        bank_proof = validate_node_layout(i as u8, node, &layout, target)?;
+    for ((i, node), slot) in indexed.zip(&resolved) {
+        let node = node.as_ref().ok_or(LayoutInferError::InvalidNodeIndex(i))?;
+        let layout = slot.as_ref().ok_or(LayoutInferError::CannotSynthesize { node: i })?;
+        bank_proof = validate_node_layout(i, node, layout, target)?;
     }
 
     Ok(LayoutSolution { layouts: resolved, num_nodes: graph.num_nodes, bank_proof })

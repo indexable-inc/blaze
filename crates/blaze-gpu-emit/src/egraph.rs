@@ -70,22 +70,30 @@ impl EGraph {
         if u32::try_from(n).is_err() {
             return None;
         }
-        let mut parent = Vec::with_capacity(n);
-        let mut best_node = Vec::with_capacity(n);
-        let mut best_cost = Vec::with_capacity(n);
+        let mut classes = LinearGuard::new(
+            Self { parent: Vec::new(), best_node: Vec::new(), best_cost: Vec::new() },
+            move |e: Self| e.drop_with(alloc),
+        );
+        if classes.parent.try_reserve(n).is_err()
+            || classes.best_node.try_reserve(n).is_err()
+            || classes.best_cost.try_reserve(n).is_err()
+        {
+            return None;
+        }
 
         for (idx, &node) in graph.nodes().iter().enumerate() {
-            parent.push(crate::numeric::usize_low_u32(idx));
-            best_node.push(node);
-            let cost = if graph.is_dead(ComputeNodeId(crate::numeric::usize_low_u32(idx))) {
+            let id = crate::numeric::usize_low_u32(idx);
+            classes.parent.push(id);
+            classes.best_node.push(node);
+            let cost = if graph.is_dead(ComputeNodeId(id)) {
                 0
             } else {
                 graph.node_hbm_bytes(&node)
             };
-            best_cost.push(cost);
+            classes.best_cost.push(cost);
         }
 
-        Some(Self { parent, best_node, best_cost })
+        Some(LinearGuard::dismiss(classes))
     }
 
     /// Finds the canonical [`EClassId`] representative with path compression.
@@ -171,7 +179,10 @@ pub fn optimize_graph(graph: &mut ComputeGraph) -> RewriteStats using alloc: All
     }
 
     let Some(mut egraph) = EGraph::from_graph(graph) else { return stats };
-    let mut refused_seen = Vec::from_elem(false, n);
+    let Ok(mut refused_seen) = Vec::try_from_elem(false, n) else {
+        egraph.free();
+        return stats;
+    };
 
     for _round in 0..MAX_SATURATION_ROUNDS {
         let mut changed = false;
@@ -253,9 +264,10 @@ pub fn optimize_graph(graph: &mut ComputeGraph) -> RewriteStats using alloc: All
     }
 
     // Rule 3: Dead Intermediate Elimination (backward reachability from graph outputs).
+    // Extraction is complete. Reuse its per-node storage for the reachability walk.
+    eliminate_dead_intermediates(graph, refused_seen.as_mut_slice(), &mut egraph.parent);
     refused_seen.free();
     egraph.free();
-    eliminate_dead_intermediates(graph);
 
     let hbm_after = graph.estimated_hbm_bytes();
     stats.hbm_bytes_saved = hbm_before.saturating_sub(hbm_after);
@@ -491,36 +503,37 @@ fn match_map_stencil(
 }
 
 /// Marks every node not reachable from [`ComputeGraph::outputs`] as dead.
-fn eliminate_dead_intermediates(graph: &mut ComputeGraph) using alloc: Alloc<'_> {
-    let n = graph.nodes().len();
-    let mut reachable = Vec::from_elem(false, n);
-    let mut stack = Vec::with_capacity(n);
+fn eliminate_dead_intermediates(
+    graph: &mut ComputeGraph,
+    reachable: &mut [bool],
+    stack: &mut Vec<u32>,
+) using alloc: Alloc<'_> {
+    reachable.fill(false);
+    stack.clear();
 
     for &out in graph.outputs() {
         let idx = out.index();
         if let Some(seen) = reachable.get_mut(idx).filter(|v| !**v) {
             *seen = true;
-            stack.push(out);
+            stack.push(out.0);
         }
     }
 
     while let Some(id) = stack.pop() {
-        let Some(&node) = graph.nodes().get(id.index()) else { continue };
+        let Some(&node) = graph.nodes().get(ComputeNodeId(id).index()) else { continue };
         let op = node.op;
         op.for_each_input(|dep| {
             let idx = dep.index();
             if let Some(seen) = reachable.get_mut(idx).filter(|v| !**v) {
                 *seen = true;
-                stack.push(dep);
+                stack.push(dep.0);
             }
         });
     }
 
-    stack.free();
     for (idx, &is_live) in reachable.iter().enumerate() {
         graph.set_dead(ComputeNodeId(crate::numeric::usize_low_u32(idx)), !is_live);
     }
-    reachable.free();
 }
 
 /// Returns `true` when `graph` is compact enough to run inline finite-field LAX pre-filtering
@@ -1399,7 +1412,8 @@ fn eval_abstract_expr_iter(
                 }
                 AbstractExpr::Mask(_) => {
                     let (sa, va) = results.pop().ok_or(LaxEvalError::InvalidGraph)?;
-                    let cols = u32_to_usize(sa.dims[1])?.max(1);
+                    let [_, width, ..] = sa.dims;
+                    let cols = u32_to_usize(width)?.max(1);
                     let mut out = buffer(va.len())?;
                     for (i, &x) in va.iter().enumerate() {
                         out.push(if (i % cols) > (i / cols) { LaxVal::NEG_INF } else { x });
@@ -1412,12 +1426,14 @@ fn eval_abstract_expr_iter(
                     if sl.rank != 2 || sr.rank != 2 {
                         return Err(LaxEvalError::InvalidGraph);
                     }
-                    let m = u32_to_usize(sl.dims[0])?;
-                    let k = u32_to_usize(sl.dims[1])?;
+                    let [lhs_rows, lhs_cols, ..] = sl.dims;
+                    let [rhs_rows, rhs_cols, ..] = sr.dims;
+                    let m = u32_to_usize(lhs_rows)?;
+                    let k = u32_to_usize(lhs_cols)?;
                     let (n, rk) = if transpose_rhs {
-                        (u32_to_usize(sr.dims[0])?, u32_to_usize(sr.dims[1])?)
+                        (u32_to_usize(rhs_rows)?, u32_to_usize(rhs_cols)?)
                     } else {
-                        (u32_to_usize(sr.dims[1])?, u32_to_usize(sr.dims[0])?)
+                        (u32_to_usize(rhs_cols)?, u32_to_usize(rhs_rows)?)
                     };
                     if k != rk {
                         return Err(LaxEvalError::InvalidGraph);
@@ -1427,10 +1443,11 @@ fn eval_abstract_expr_iter(
                 }
                 AbstractExpr::Softmax { axis, .. } => {
                     let (si, vi) = results.pop().ok_or(LaxEvalError::InvalidGraph)?;
+                    let [first, second, ..] = si.dims;
                     let (rows, cols) = if si.rank == 2 {
-                        (u32_to_usize(si.dims[0])?, u32_to_usize(si.dims[1])?)
+                        (u32_to_usize(first)?, u32_to_usize(second)?)
                     } else {
-                        (1usize, u32_to_usize(si.dims[0])?)
+                        (1usize, u32_to_usize(first)?)
                     };
                     let out = guard(eval_lax_softmax(&vi, rows, cols, axis)?);
                     results.push((si, out));
@@ -1447,10 +1464,12 @@ fn eval_abstract_expr_iter(
                     if sl.rank != 2 || sr.rank != 2 {
                         return Err(LaxEvalError::InvalidGraph);
                     }
-                    let r1 = u32_to_usize(sl.dims[0])?;
-                    let c1 = u32_to_usize(sl.dims[1])?;
-                    let r2 = u32_to_usize(sr.dims[0])?;
-                    let c2 = u32_to_usize(sr.dims[1])?;
+                    let [lhs_rows, lhs_cols, ..] = sl.dims;
+                    let [rhs_rows, rhs_cols, ..] = sr.dims;
+                    let r1 = u32_to_usize(lhs_rows)?;
+                    let c1 = u32_to_usize(lhs_cols)?;
+                    let r2 = u32_to_usize(rhs_rows)?;
+                    let c2 = u32_to_usize(rhs_cols)?;
                     if r1.checked_mul(c1) != Some(vl.len()) || r2.checked_mul(c2) != Some(vr.len()) {
                         return Err(LaxEvalError::InvalidGraph);
                     }
@@ -1462,7 +1481,7 @@ fn eval_abstract_expr_iter(
                             return Err(LaxEvalError::InvalidGraph);
                         }
                         let rows =
-                            sl.dims[0].checked_add(sr.dims[0]).ok_or(LaxEvalError::InvalidGraph)?;
+                            lhs_rows.checked_add(rhs_rows).ok_or(LaxEvalError::InvalidGraph)?;
                         let mut out = buffer(total)?;
                         for &x in vl.iter() {
                             out.push(x);
@@ -1470,13 +1489,13 @@ fn eval_abstract_expr_iter(
                         for &x in vr.iter() {
                             out.push(x);
                         }
-                        results.push((Shape::d2(rows, sl.dims[1]), out));
+                        results.push((Shape::d2(rows, lhs_cols), out));
                     } else {
                         if r1 != r2 {
                             return Err(LaxEvalError::InvalidGraph);
                         }
                         let cols =
-                            sl.dims[1].checked_add(sr.dims[1]).ok_or(LaxEvalError::InvalidGraph)?;
+                            lhs_cols.checked_add(rhs_cols).ok_or(LaxEvalError::InvalidGraph)?;
                         let mut out = buffer(total)?;
                         for i in 0..r1 {
                             let l_row =
@@ -1490,15 +1509,16 @@ fn eval_abstract_expr_iter(
                                 out.push(x);
                             }
                         }
-                        results.push((Shape::d2(sl.dims[0], cols), out));
+                        results.push((Shape::d2(lhs_rows, cols), out));
                     }
                 }
                 AbstractExpr::RmsNorm(_) => {
                     let (sa, va) = results.pop().ok_or(LaxEvalError::InvalidGraph)?;
+                    let [first, second, ..] = sa.dims;
                     let (rows, cols) = if sa.rank == 2 {
-                        (u32_to_usize(sa.dims[0])?, u32_to_usize(sa.dims[1])?)
+                        (u32_to_usize(first)?, u32_to_usize(second)?)
                     } else {
-                        (1usize, u32_to_usize(sa.dims[0])?)
+                        (1usize, u32_to_usize(first)?)
                     };
                     if rows.checked_mul(cols) != Some(va.len()) {
                         return Err(LaxEvalError::InvalidGraph);
@@ -1626,7 +1646,8 @@ fn eval_lax_node(
             if a.len() != b.len() {
                 return Err(LaxEvalError::InvalidGraph);
             }
-            let cols = u32_to_usize(node.shape.dims[1])?.max(1);
+            let [_, width, ..] = node.shape.dims;
+            let cols = u32_to_usize(width)?.max(1);
             let mut out = LinearGuard::new(
                 Vec::try_with_capacity(a.len()).map_err(LaxEvalError::Allocation)?,
                 move |v: Vec<LaxVal>| v.drop_with(alloc),
@@ -1814,7 +1835,8 @@ fn eval_lax_reduce(
     if total.checked_mul(axis_len).ok_or(LaxEvalError::InvalidGraph)? > src.len() {
         return Err(LaxEvalError::InvalidGraph);
     }
-    let cols_2d = u32_to_usize(in_shape.dims[1])?.max(1);
+    let [_, width, ..] = in_shape.dims;
+    let cols_2d = u32_to_usize(width)?.max(1);
     let mut out = LinearGuard::new(
         Vec::try_from_elem(LaxVal::ZERO, total).map_err(LaxEvalError::Allocation)?,
         move |v: Vec<LaxVal>| v.drop_with(alloc),

@@ -334,7 +334,8 @@ impl ScalarTy {
 
     #[inline]
     pub const fn align_log2(self) -> u8 {
-        self.byte_width().trailing_zeros().to_le_bytes()[0]
+        let [log2, ..] = self.byte_width().trailing_zeros().to_le_bytes();
+        log2
     }
 
     /// Scalar formats accepted by the ANE tensor lowering, including formats it converts to FP16.
@@ -509,11 +510,10 @@ impl Shape {
     /// Total number of elements in this shape (1 for a scalar).
     #[inline]
     pub const fn elem_count(self) -> u64 {
-        let rank = if self.rank <= 4 { u8_to_usize(self.rank) } else { 4 };
         let mut total: u64 = 1;
         let mut i = 0;
-        while i < rank {
-            total = total.saturating_mul(u64_from_u32(self.dims[i]));
+        while let Some(extent) = self.dim(i) {
+            total = total.saturating_mul(u64_from_u32(extent));
             i += 1;
         }
         total
@@ -522,26 +522,36 @@ impl Shape {
     /// Extent along `axis`, or `None` if `axis >= self.rank`.
     #[inline]
     pub const fn dim(self, axis: u8) -> Option<u32> {
-        if axis < self.rank && axis < 4 { Some(self.dims[u8_to_usize(axis)]) } else { None }
+        if axis >= self.rank {
+            return None;
+        }
+        let [a, b, c, d] = self.dims;
+        match axis {
+            0 => Some(a),
+            1 => Some(b),
+            2 => Some(c),
+            3 => Some(d),
+            _ => None,
+        }
     }
 
     /// Returns the shape obtained by reducing away `axis`, or `None` if `axis >= self.rank`.
     #[inline]
     pub const fn reduce_axis(self, axis: u8) -> Option<Self> {
-        if axis >= self.rank || self.rank > 4 {
-            return None;
+        let [a, b, c, d] = self.dims;
+        match (self.rank, axis) {
+            (1, 0) => Some(Self::scalar()),
+            (2, 0) => Some(Self::d1(b)),
+            (2, 1) => Some(Self::d1(a)),
+            (3, 0) => Some(Self::d2(b, c)),
+            (3, 1) => Some(Self::d2(a, c)),
+            (3, 2) => Some(Self::d2(a, b)),
+            (4, 0) => Some(Self::d3(b, c, d)),
+            (4, 1) => Some(Self::d3(a, c, d)),
+            (4, 2) => Some(Self::d3(a, b, d)),
+            (4, 3) => Some(Self::d3(a, b, c)),
+            _ => None,
         }
-        let mut out_dims = [1u32; 4];
-        let mut dst = 0usize;
-        let mut src = 0usize;
-        while src < u8_to_usize(self.rank) {
-            if src != u8_to_usize(axis) {
-                out_dims[dst] = self.dims[src];
-                dst += 1;
-            }
-            src += 1;
-        }
-        Some(Self { dims: out_dims, rank: self.rank - 1 })
     }
 
     #[inline]
@@ -762,22 +772,23 @@ impl CuteLayoutAnnotation {
     /// Evaluates a 2D coordinate in element units; the caller supplies in-bounds coordinates.
     #[inline]
     pub const fn eval_2d(self, row: u32, col: u32) -> u32 {
-        row.saturating_mul(self.stride[0]).saturating_add(col.saturating_mul(self.stride[1]))
+        let [row_stride, col_stride, ..] = self.stride;
+        row.saturating_mul(row_stride).saturating_add(col.saturating_mul(col_stride))
     }
 
     /// Codomain extent: `1 + sum((shape[i] - 1) * stride[i])`, or zero for an empty domain.
     /// A rank-zero scalar has cosize one.
     #[inline]
     pub const fn cosize(self) -> u32 {
-        let rank = if self.rank <= 4 { u8_to_usize(self.rank) } else { 4 };
+        let shape = Shape { dims: self.shape, rank: self.rank };
+        let strides = Shape { dims: self.stride, rank: self.rank };
         let mut max_offset = 0u32;
         let mut i = 0;
-        while i < rank {
-            if self.shape[i] == 0 {
+        while let (Some(extent), Some(stride)) = (shape.dim(i), strides.dim(i)) {
+            if extent == 0 {
                 return 0;
             }
-            max_offset =
-                max_offset.saturating_add((self.shape[i] - 1).saturating_mul(self.stride[i]));
+            max_offset = max_offset.saturating_add((extent - 1).saturating_mul(stride));
             i += 1;
         }
         max_offset.saturating_add(1)

@@ -10,7 +10,7 @@
 
 use crate::compute::{DpsOut, Grid, IndexSet, IxSlice, LaunchError, SharedMem, SharedRead, SharedWrite, check_grid_shape};
 use crate::entry::{InstanceIndex, Position, Thread, VertexIndex};
-use crate::math::{abs, ceil, floor};
+use crate::math::{abs, ceil, floor, to_f32, to_u32};
 use crate::schedule::{BoundKernel, FlattenVersion, ScheduleError};
 use crate::vec::{Vec2, Vec3, Vec4, uvec3, vec3, vec4};
 use crate::worklist::{Monoid, reduce_seq, reduce_tree};
@@ -222,30 +222,28 @@ impl<T: QuadDeriv> Quad<T> {
     /// Fine horizontal derivative (`TR - TL` on top row, `BR - BL` on bottom row).
     #[inline]
     pub fn dpdx(self) -> Self {
-        let dx_top = self.0[1].sub_deriv(self.0[0]);
-        let dx_bot = self.0[3].sub_deriv(self.0[2]);
+        let [tl, tr, bl, br] = self.0;
+        let dx_top = tr.sub_deriv(tl);
+        let dx_bot = br.sub_deriv(bl);
         Self([dx_top, dx_top, dx_bot, dx_bot])
     }
 
     /// Fine vertical derivative (`BL - TL` on left column, `BR - TR` on right column).
     #[inline]
     pub fn dpdy(self) -> Self {
-        let dy_left = self.0[2].sub_deriv(self.0[0]);
-        let dy_right = self.0[3].sub_deriv(self.0[1]);
+        let [tl, tr, bl, br] = self.0;
+        let dy_left = bl.sub_deriv(tl);
+        let dy_right = br.sub_deriv(tr);
         Self([dy_left, dy_right, dy_left, dy_right])
     }
 
     /// Screen-space filter width: `abs(dpdx) + abs(dpdy)`.
     #[inline]
     pub fn fwidth(self) -> Self {
-        let dx = self.dpdx();
-        let dy = self.dpdy();
-        Self([
-            dx.0[0].abs_deriv().add_deriv(dy.0[0].abs_deriv()),
-            dx.0[1].abs_deriv().add_deriv(dy.0[1].abs_deriv()),
-            dx.0[2].abs_deriv().add_deriv(dy.0[2].abs_deriv()),
-            dx.0[3].abs_deriv().add_deriv(dy.0[3].abs_deriv()),
-        ])
+        let [x0, x1, x2, x3] = self.dpdx().0;
+        let [y0, y1, y2, y3] = self.dpdy().0;
+        let width = |x: T, y: T| x.abs_deriv().add_deriv(y.abs_deriv());
+        Self([width(x0, y0), width(x1, y1), width(x2, y2), width(x3, y3)])
     }
 }
 
@@ -273,23 +271,29 @@ impl<'a, V> QuadCtx<'a, V> {
     /// This lane's interpolated varying payload.
     #[inline]
     pub fn value(&self) -> &'a V {
-        &self.lanes[self.lane]
+        let [tl, tr, bl, br] = self.lanes;
+        match self.lane {
+            0 => tl,
+            1 => tr,
+            2 => bl,
+            _ => br,
+        }
     }
 
     /// Fine horizontal derivative (`ddx`) of an expression evaluated over the quad's lanes.
     #[inline]
     pub fn dpdx<T: QuadDeriv>(&self, f: impl Fn(&V) -> T) -> T {
-        let left = self.lane & !1;
-        let right = self.lane | 1;
-        f(&self.lanes[right]).sub_deriv(f(&self.lanes[left]))
+        let [tl, tr, bl, br] = self.lanes;
+        let (left, right) = if self.lane < 2 { (tl, tr) } else { (bl, br) };
+        f(right).sub_deriv(f(left))
     }
 
     /// Fine vertical derivative (`ddy`) of an expression evaluated over the quad's lanes.
     #[inline]
     pub fn dpdy<T: QuadDeriv>(&self, f: impl Fn(&V) -> T) -> T {
-        let top = self.lane & !2;
-        let bot = self.lane | 2;
-        f(&self.lanes[bot]).sub_deriv(f(&self.lanes[top]))
+        let [tl, tr, bl, br] = self.lanes;
+        let (top, bot) = if self.lane & 1 == 0 { (tl, bl) } else { (tr, br) };
+        f(bot).sub_deriv(f(top))
     }
 
     /// `abs(dpdx(f)) + abs(dpdy(f))` across the 2×2 quad.
@@ -360,13 +364,14 @@ pub fn rasterize_triangles<V: Copy>(
     if width == 0 || height == 0 || instance_count == 0 || triangle_count > u32::MAX / 3 {
         return;
     }
-    let Some(pixel_count) = (width as usize).checked_mul(height as usize) else { return };
+    let (Ok(stride), Ok(rows)) = (usize::try_from(width), usize::try_from(height)) else { return };
+    let Some(pixel_count) = stride.checked_mul(rows) else { return };
     if color.len() < pixel_count || depth.as_ref().is_some_and(|d| d.len() < pixel_count) {
         return;
     }
 
-    let fw = width as f32;
-    let fh = height as f32;
+    let fw = to_f32(width);
+    let fh = to_f32(height);
 
     for inst in 0..instance_count {
         let iid = InstanceIndex(inst);
@@ -395,37 +400,29 @@ pub fn rasterize_triangles<V: Copy>(
             }
             let inv_area = 1.0 / area;
 
-            // The final two-pixel step can pass the edge by one on odd framebuffers.
-            let min_x = (floor(s0.x.min(s1.x).min(s2.x)) as i64).clamp(0, i64::from(width) - 1) & !1;
-            let max_x = (ceil(s0.x.max(s1.x).max(s2.x)) as i64).clamp(0, i64::from(width));
-            let min_y = (floor(s0.y.min(s1.y).min(s2.y)) as i64).clamp(0, i64::from(height) - 1) & !1;
-            let max_y = (ceil(s0.y.max(s1.y).max(s2.y)) as i64).clamp(0, i64::from(height));
+            let min_x = to_u32(floor(s0.x.min(s1.x).min(s2.x))).min(width - 1) & !1;
+            let max_x = to_u32(ceil(s0.x.max(s1.x).max(s2.x))).min(width);
+            let min_y = to_u32(floor(s0.y.min(s1.y).min(s2.y))).min(height - 1) & !1;
+            let max_y = to_u32(ceil(s0.y.max(s1.y).max(s2.y))).min(height);
 
-            let mut qy = min_y;
-            while qy < max_y {
-                let mut qx = min_x;
-                while qx < max_x {
+            // Exclusive u32 bounds leave room for the helper lane at +1.
+            for qy in (min_y..max_y).step_by(2) {
+                for qx in (min_x..max_x).step_by(2) {
                     let coords = [
                         (qx, qy),
                         (qx + 1, qy),
                         (qx, qy + 1),
                         (qx + 1, qy + 1),
                     ];
-                    let mut covered = [false; 4];
-                    let mut frag_pos = [Vec4::default(); 4];
-                    let mut bary_persp = [vec3(1.0, 0.0, 0.0); 4];
-                    let mut any_covered = false;
-
-                    for lane in 0..4 {
-                        let (px, py) = coords[lane];
-                        let fx = px as f32 + 0.5;
-                        let fy = py as f32 + 0.5;
+                    let fragments = coords.map(|(px, py)| {
+                        let fx = to_f32(px) + 0.5;
+                        let fy = to_f32(py) + 0.5;
                         let l0 = edge_fn(s1.x, s1.y, s2.x, s2.y, fx, fy) * inv_area;
                         let l1 = edge_fn(s2.x, s2.y, s0.x, s0.y, fx, fy) * inv_area;
                         let l2 = edge_fn(s0.x, s0.y, s1.x, s1.y, fx, fy) * inv_area;
 
                         let inside = l0 >= 0.0 && l1 >= 0.0 && l2 >= 0.0;
-                        let in_vp = px < i64::from(width) && py < i64::from(height);
+                        let in_vp = px < width && py < height;
                         let z = l0 * s0.z + l1 * s1.z + l2 * s2.z;
                         let inv_w = l0 * inv_w0 + l1 * inv_w1 + l2 * inv_w2;
                         let p_bary = if inv_w.is_finite() && inv_w != 0.0 {
@@ -434,32 +431,24 @@ pub fn rasterize_triangles<V: Copy>(
                             vec3(l0, l1, l2)
                         };
 
-                        frag_pos[lane] = vec4(fx, fy, z, inv_w);
-                        bary_persp[lane] = p_bary;
-                        if inside && in_vp && inv_w.is_finite() && inv_w > 0.0 && (0.0..=1.0).contains(&z) {
-                            covered[lane] = true;
-                            any_covered = true;
-                        }
-                    }
+                        let covered = inside && in_vp && inv_w.is_finite() && inv_w > 0.0
+                            && (0.0..=1.0).contains(&z);
+                        (vec4(fx, fy, z, inv_w), p_bary, covered)
+                    });
 
-                    if any_covered {
-                        let lane_vals = [
-                            interp(&v0, &v1, &v2, bary_persp[0]),
-                            interp(&v0, &v1, &v2, bary_persp[1]),
-                            interp(&v0, &v1, &v2, bary_persp[2]),
-                            interp(&v0, &v1, &v2, bary_persp[3]),
-                        ];
-                        for lane in 0..4 {
-                            if !covered[lane] {
+                    if fragments.iter().any(|&(_, _, covered)| covered) {
+                        let lane_vals = fragments.map(|(_, bary, _)| interp(&v0, &v1, &v2, bary));
+                        for (lane, ((pos, _, covered), (px, py))) in fragments.into_iter().zip(coords).enumerate() {
+                            if !covered {
                                 continue;
                             }
                             let ctx = QuadCtx { lanes: &lane_vals, lane };
-                            if let FragOutcome::Keep(c) = fs(frag_pos[lane], &ctx) {
-                                let (px, py) = coords[lane];
+                            if let FragOutcome::Keep(c) = fs(pos, &ctx) {
                                 // Covered pixels are inside the checked width × height product.
-                                let idx = (py as usize) * (width as usize) + (px as usize);
+                                let (Ok(x), Ok(y)) = (usize::try_from(px), usize::try_from(py)) else { return };
+                                let idx = y * stride + x;
                                 let Some(pixel) = color.get_mut(idx) else { return };
-                                let z = frag_pos[lane].z;
+                                let z = pos.z;
                                 let pass = match depth.as_deref_mut() {
                                     Some(db) => {
                                         let Some(old_z) = db.get_mut(idx) else { return };
@@ -478,9 +467,7 @@ pub fn rasterize_triangles<V: Copy>(
                             }
                         }
                     }
-                    qx += 2;
                 }
-                qy += 2;
             }
         }
     }
@@ -535,9 +522,9 @@ pub fn execute_scheduled_gemm(
     k: usize,
 ) -> Result<(), ScheduleError> {
     let cfg = kernel.config();
-    let tm = cfg.tile_m as usize;
-    let tn = cfg.tile_n as usize;
-    let tk = cfg.tile_k as usize;
+    let tm = usize::try_from(cfg.tile_m).unwrap_or(usize::MAX);
+    let tn = usize::try_from(cfg.tile_n).unwrap_or(usize::MAX);
+    let tk = usize::try_from(cfg.tile_k).unwrap_or(usize::MAX);
     if tm == 0 || tn == 0 || tk == 0 {
         return Err(ScheduleError::ZeroTileDim);
     }

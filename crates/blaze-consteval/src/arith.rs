@@ -132,11 +132,11 @@ pub fn int_binop<'a>(op: BinOp, a: u128, b: u128, bits: u32, signed: bool, rhs: 
         }
         BinOp::Shl | BinOp::Shr => {
             let (rbits, rsigned) = rhs;
-            let amount: i128 = if rsigned { sext(b, rbits) } else if b > i128::MAX as u128 { i128::MAX } else { b as i128 };
-            if amount < 0 || amount >= i128::from(bits) {
+            let amount = if rsigned { sext(b, rbits) } else { i128::try_from(b).unwrap_or(i128::MAX) };
+            let s = u32::try_from(amount).map_err(|_| Refusal::ShiftTooFar { amount, bits })?;
+            if s >= bits {
                 return Err(Refusal::ShiftTooFar { amount, bits });
             }
-            let s = amount as u32; // 0 <= amount < bits <= 128
             if op == BinOp::Shl {
                 mask(a << s, bits)
             } else if signed {

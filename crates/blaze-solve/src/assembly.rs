@@ -199,7 +199,7 @@ impl<'a> SmallTys<'a> {
         if len <= SMALL_TYS {
             SmallTys::Inline { buf: [Ty::NONE; SMALL_TYS], len }
         } else {
-            let mut v = Vec::with_capacity_in(len, alloc);
+            let mut v = Vec::with_capacity_in(len.min(crate::fold::MAX_WALK), alloc);
             v.resize(len, Ty::NONE);
             SmallTys::Heap(v)
         }
@@ -211,12 +211,12 @@ impl<'a> SmallTys<'a> {
         let len = to.saturating_sub(from) as usize;
         if len <= SMALL_TYS {
             let mut buf = [Ty::NONE; SMALL_TYS];
-            for i in 0..len {
-                buf[i] = tys.list_get(l, from + i as u32);
+            for (slot, i) in buf.iter_mut().zip(from..to) {
+                *slot = tys.list_get(l, i);
             }
             SmallTys::Inline { buf, len }
         } else {
-            let mut v = Vec::with_capacity_in(len, alloc);
+            let mut v = Vec::with_capacity_in(len.min(crate::fold::MAX_WALK), alloc);
             for i in from..to {
                 v.push(tys.list_get(l, i));
             }
@@ -232,7 +232,7 @@ impl<'a> SmallTys<'a> {
     #[inline]
     pub(crate) fn as_slice(&self) -> &[Ty] {
         match self {
-            SmallTys::Inline { buf, len } => &buf[..*len],
+            SmallTys::Inline { buf, len } => buf.get(..*len).unwrap_or_default(),
             SmallTys::Heap(v) => v.as_slice(),
         }
     }
@@ -240,7 +240,7 @@ impl<'a> SmallTys<'a> {
     #[inline]
     pub(crate) fn as_mut_slice(&mut self) -> &mut [Ty] {
         match self {
-            SmallTys::Inline { buf, len } => &mut buf[..*len],
+            SmallTys::Inline { buf, len } => buf.get_mut(..*len).unwrap_or_default(),
             SmallTys::Heap(v) => v.as_mut_slice(),
         }
     }
@@ -313,7 +313,7 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
     /// not a range to do arithmetic on: a sublist is read element by element and interned.
     pub fn list_range(&self, l: List, from: u32, to: u32) -> Vec<Ty, Alloc<'a>> {
         let to = to.min(l.len);
-        let mut v = Vec::with_capacity_in(to.saturating_sub(from) as usize, self.alloc);
+        let mut v = Vec::with_capacity_in((to.saturating_sub(from) as usize).min(crate::fold::MAX_WALK), self.alloc);
         for i in from..to {
             v.push(self.tys.list_get(l, i));
         }
@@ -383,8 +383,8 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
         *self.universe = self.universe.checked_add(1).ok_or(SolveError::Limit(crate::error::Limit::Arena))?;
         let u = *self.universe;
         let mut buf = SmallTys::new_with_len(n as usize, self.alloc);
-        for (i, slot) in buf.iter_mut().enumerate() {
-            *slot = self.tys.mk(TyKind::Placeholder(u, i as u32))?;
+        for (i, slot) in (0..n).zip(buf.iter_mut()) {
+            *slot = self.tys.mk(TyKind::Placeholder(u, i))?;
         }
         self.mk_list(&buf)
     }
@@ -522,7 +522,7 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
                 VarKind::Ty
             };
             let fresh = self.tys.fresh(kind)?;
-            let reach = Reach::Nth(self.added.len() as u32);
+            let reach = Reach::Nth(u32::try_from(self.added.len()).unwrap_or(u32::MAX));
             self.added.push(Added {
                 source: GoalSource::TypeRelating,
                 pred: Pred::Projection { alias, term: fresh },
@@ -563,7 +563,7 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
 
     /// Adds a nested goal of the frame's param env.
     pub fn add(&mut self, source: GoalSource, pred: Pred) {
-        let reach = Reach::Nth(self.added.len() as u32);
+        let reach = Reach::Nth(u32::try_from(self.added.len()).unwrap_or(u32::MAX));
         self.added.push(Added { source, pred, bound: 0, via_only: false, reach });
     }
 
@@ -580,7 +580,7 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
 
     /// Adds a nested goal under `bound` bound variables.
     pub fn add_bound(&mut self, source: GoalSource, pred: Pred, bound: u32) {
-        let reach = Reach::Nth(self.added.len() as u32);
+        let reach = Reach::Nth(u32::try_from(self.added.len()).unwrap_or(u32::MAX));
         self.added.push(Added { source, pred, bound, via_only: false, reach });
     }
 
@@ -588,7 +588,7 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
     /// [`Cx::via`] says (the reference computes the trait goal in a probe for its
     /// `TraitGoalProvenVia`).
     pub fn add_via(&mut self, pred: Pred) {
-        let reach = Reach::Nth(self.added.len() as u32);
+        let reach = Reach::Nth(u32::try_from(self.added.len()).unwrap_or(u32::MAX));
         self.added.push(Added { source: GoalSource::Misc, pred, bound: 0, via_only: true, reach });
     }
 
@@ -654,15 +654,18 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
     /// The lang item `l`'s def, if the crates in scope define it.
     pub fn lang(&mut self, l: Lang) -> Result<Option<Def>, Stop> {
         let i = l as usize;
-        match self.langs.state[i] {
+        let bad = || SolveError::Malformed(crate::error::bad_pred());
+        let state = self.langs.state.get_mut(i).ok_or_else(bad)?;
+        let digest = self.langs.digests.get_mut(i).ok_or_else(bad)?;
+        match *state {
             Some(d) => {
-                crate::facts::Log::note(self.reads, Read { question: crate::facts::Question::Lang(l), digest: self.langs.digests[i] })?;
+                crate::facts::Log::note(self.reads, Read { question: crate::facts::Question::Lang(l), digest: *digest })?;
                 Ok(d)
             }
             None => {
                 let d = self.ask.lang(self.reads, l)?;
-                self.langs.state[i] = Some(d);
-                self.langs.digests[i] = crate::facts::lang_digest(d);
+                *state = Some(d);
+                *digest = crate::facts::lang_digest(d);
                 Ok(d)
             }
         }
@@ -787,12 +790,14 @@ pub fn filter_specialized_impls(
         return Ok(());
     }
     for (i, row) in cands.iter().enumerate() {
-        keep.push(true);
-        let Source::Impl(a) = row.cand.source else { continue };
+        let Source::Impl(a) = row.cand.source else {
+            keep.push(true);
+            continue;
+        };
+        let mut retain = true;
         let mut j = 0;
-        while j < maximal.len() {
-            let (k, b) = maximal[j];
-            let other = &cands[k];
+        while let Some(&(k, b)) = maximal.get(j) {
+            let other = cands.get(k).ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))?;
             let can_ab = may_drop(row, other);
             let can_ba = may_drop(other, row);
             if a != b && (can_ab || can_ba) {
@@ -804,26 +809,24 @@ pub fn filter_specialized_impls(
                     (ba && specializes(a, b)?, ba)
                 };
                 if ab && !ba && can_ab {
-                    keep[k] = false;
+                    *keep.get_mut(k).ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))? = false;
                     maximal.remove_swap(j);
                     continue;
                 }
                 if ba && !ab && can_ba {
-                    keep[i] = false;
+                    retain = false;
                     break;
                 }
             }
             j += 1;
         }
-        if keep[i] {
+        keep.push(retain);
+        if retain {
             maximal.push((i, a));
         }
     }
-    let mut i = 0;
-    cands.retain(|_| {
-        i += 1;
-        keep[i - 1]
-    });
+    let mut flags = keep.iter();
+    cands.retain(|_| flags.next().copied().unwrap_or(true));
     Ok(())
 }
 
@@ -867,16 +870,14 @@ impl Merger<'_, '_> {
 
     /// `try_merge_candidates` (solve/mod.rs).
     pub fn try_merge(&self, cands: &[Done]) -> Option<(crate::canon::RespId, MergeInfo)> {
-        if cands.is_empty() {
-            return None;
-        }
-        if let Some(i) =
-            cands.iter().position(|c| self.certainty(c.resp) == Certainty::Yes && self.no_constraints(c.resp))
+        let (first, rest) = cands.split_first()?;
+        if let Some((i, candidate)) =
+            cands.iter().enumerate().find(|(_, c)| self.certainty(c.resp) == Certainty::Yes && self.no_constraints(c.resp))
         {
-            return Some((cands[i].resp, MergeInfo::AlwaysApplicable(i)));
+            return Some((candidate.resp, MergeInfo::AlwaysApplicable(i)));
         }
-        let one = cands[0].resp;
-        if cands[1..].iter().all(|c| self.equal(one, c.resp)) {
+        let one = first.resp;
+        if rest.iter().all(|c| self.equal(one, c.resp)) {
             return Some((one, MergeInfo::EqualResponse));
         }
         None

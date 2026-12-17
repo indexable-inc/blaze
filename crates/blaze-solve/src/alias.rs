@@ -223,7 +223,7 @@ fn args_with_self<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, args: List, self_
         return Ok(args);
     }
     let mut v = cx.list_small(args);
-    v[0] = self_ty;
+    *v.first_mut().ok_or_else(malformed)? = self_ty;
     cx.mk_list(&v)
 }
 
@@ -406,7 +406,7 @@ fn assemble_normalizes_to<T: Tys, F: Facts>(
                     | Flags::HAS_FREE_REGION
                     | Flags::HAS_BOUND,
             );
-        out.push(cand(Source::ParamEnv { global }, Rule::Env(i as u32), self_ty));
+        out.push(cand(Source::ParamEnv { global }, Rule::Env(crate::error::row(i)?), self_ty));
     }
 
     match via {
@@ -532,7 +532,7 @@ fn push_alias_bounds<T: Tys, F: Facts>(
             TyKind::Alias(_, k @ (AliasKind::Projection | AliasKind::Opaque), d, largs) => {
                 let (bounds, portable) = item_bounds(cx, k, d, largs)?;
                 for (index, &p) in bounds.iter().enumerate() {
-                    let i = index as u32;
+                    let i = crate::error::row(index)?;
                     let wanted = match want {
                         Want::Trait(tr, pol) => matches!(p, Pred::Trait { trait_, polarity, .. }
                             if tr == trait_ && pol == polarity),
@@ -596,7 +596,7 @@ pub(crate) fn alias_has_item_bound_trait<T: Tys, F: Facts>(
 ) -> Result<bool, Stop> {
     let (bounds, portable) = item_bounds(cx, k, d, largs)?;
     for (index, &p) in bounds.iter().enumerate() {
-        let i = index as u32;
+        let i = crate::error::row(index)?;
         let Pred::Trait { trait_, polarity: Polarity::Positive, .. } = p else { continue };
         if trait_ != wanted_trait {
             continue;

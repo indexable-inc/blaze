@@ -316,12 +316,12 @@ impl EntryDesc {
 
     /// The parameter named `name`, if there is one.
     pub const fn param(&self, name: &str) -> Option<&ParamDesc> {
-        let mut i = 0;
-        while i < self.params.len() {
-            if str_eq(self.params[i].name, name) {
-                return Some(&self.params[i]);
+        let mut params = self.params;
+        while let Some((param, rest)) = params.split_first() {
+            if str_eq(param.name, name) {
+                return Some(param);
             }
-            i += 1;
+            params = rest;
         }
         None
     }
@@ -330,13 +330,12 @@ impl EntryDesc {
     /// sequentially `0, 1, 2, ...` in group `0` in parameter order, while built-ins and varyings
     /// return `None`.
     pub const fn wgsl_binding(&self, param_index: usize) -> Option<(u32, u32)> {
-        if param_index >= self.params.len() {
+        let Some((before, tail)) = self.params.split_at_checked(param_index) else { return None };
+        let Some(param) = tail.first() else { return None };
+        if matches!(param.slot.table, Table::None) {
             return None;
         }
-        if matches!(self.params[param_index].slot.table, Table::None) {
-            return None;
-        }
-        self.binding_before(param_index)
+        Self::binding_before(before)
     }
 
     /// Flat Vulkan/WGSL `(group, binding)` for the storage-buffer sizes table, immediately after
@@ -345,18 +344,17 @@ impl EntryDesc {
         if self.sizes.is_none() {
             return None;
         }
-        self.binding_before(self.params.len())
+        Self::binding_before(self.params)
     }
 
-    const fn binding_before(&self, end: usize) -> Option<(u32, u32)> {
+    const fn binding_before(mut params: &[ParamDesc]) -> Option<(u32, u32)> {
         let mut binding = 0u32;
-        let mut i = 0usize;
-        while i < end && i < self.params.len() {
-            if !matches!(self.params[i].slot.table, Table::None) {
+        while let Some((param, rest)) = params.split_first() {
+            if !matches!(param.slot.table, Table::None) {
                 let Some(next) = binding.checked_add(1) else { return None };
                 binding = next;
             }
-            i += 1;
+            params = rest;
         }
         Some((0, binding))
     }
@@ -385,10 +383,11 @@ pub const fn check(e: &EntryDesc) -> Result<(), &'static str> {
             return Err(reason);
         }
     }
-    let mut i = 0;
+    let mut params = e.params;
     let mut storage = false;
-    while i < e.params.len() {
-        let kind = e.params[i].kind;
+    while let Some((param, rest)) = params.split_first() {
+        params = rest;
+        let kind = param.kind;
         if matches!(kind, Kind::Uniform { size: 0 } | Kind::Storage { stride: 0 } | Kind::RawOut { stride: 0 }) {
             return Err("GPU element size must fit a nonzero u32");
         }
@@ -416,7 +415,6 @@ pub const fn check(e: &EntryDesc) -> Result<(), &'static str> {
             | (Stage::Vertex | Stage::Fragment | Stage::Compute { .. },
                Kind::Uniform { .. } | Kind::Storage { .. } | Kind::Texture2d | Kind::Sampler | Kind::Tlas) => {}
         }
-        i += 1;
     }
     if storage {
         let (Some(slot), Some(Slot { table: Table::Buffer, index })) = (sizes_slot(e.params), e.sizes) else {
@@ -427,13 +425,13 @@ pub const fn check(e: &EntryDesc) -> Result<(), &'static str> {
         }
     }
     match (e.stage, e.out) {
-        (Stage::Vertex, Out::Varyings(fields)) => {
-            let (mut i, mut positions) = (0, 0usize);
-            while i < fields.len() {
-                if let FieldKind::Position = fields[i].kind {
+        (Stage::Vertex, Out::Varyings(mut fields)) => {
+            let mut positions = 0usize;
+            while let Some((field, rest)) = fields.split_first() {
+                if let FieldKind::Position = field.kind {
                     positions += 1;
                 }
-                i += 1;
+                fields = rest;
             }
             if positions != 1 {
                 return Err("a vertex stage's varyings need exactly one Position field");
@@ -452,16 +450,16 @@ pub const fn check(e: &EntryDesc) -> Result<(), &'static str> {
 }
 
 const fn str_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
     if a.len() != b.len() {
         return false;
     }
-    let mut i = 0;
-    while i < a.len() {
-        if a[i] != b[i] {
+    while let (Some((&x, xs)), Some((&y, ys))) = (a.split_first(), b.split_first()) {
+        if x != y {
             return false;
         }
-        i += 1;
+        a = xs;
+        b = ys;
     }
     true
 }
@@ -483,9 +481,13 @@ pub const fn layout<const N: usize>(
     let none = Slot { table: Table::None, index: 0 };
     let mut out = [ParamDesc { name: "", kind: Kind::VertexIndex, slot: none }; N];
     let (mut buffers, mut textures, mut samplers) = (0u32, 0u32, 0u32);
-    let mut i = 0;
-    while i < N {
-        let slot = match kinds[i] {
+    let mut names = names.as_slice();
+    let mut kinds = kinds.as_slice();
+    let mut slots = out.as_mut_slice();
+    while let Some((dest, rest)) = slots.split_first_mut() {
+        let (Some((&name, more_names)), Some((&kind, more_kinds))) = (names.split_first(), kinds.split_first())
+        else { return Err("incomplete parameter layout") };
+        let slot = match kind {
             Kind::Uniform { size: 0 } | Kind::Storage { stride: 0 } | Kind::RawOut { stride: 0 } => {
                 return Err("GPU element size must fit a nonzero u32");
             }
@@ -514,8 +516,10 @@ pub const fn layout<const N: usize>(
                 Slot { table: Table::Sampler, index: samplers - 1 }
             }
         };
-        out[i] = ParamDesc { name: names[i], kind: kinds[i], slot };
-        i += 1;
+        *dest = ParamDesc { name, kind, slot };
+        slots = rest;
+        names = more_names;
+        kinds = more_kinds;
     }
     Ok(out)
 }
@@ -527,13 +531,13 @@ pub const fn layout<const N: usize>(
 /// gives a shader no buffer's size, so the host passes them.
 pub const fn sizes_slot(params: &[ParamDesc]) -> Option<Slot> {
     let (mut storage, mut next) = (false, 0u32);
-    let mut i = 0;
-    while i < params.len() {
-        if let Kind::Storage { .. } | Kind::RawOut { .. } = params[i].kind {
+    let mut params = params;
+    while let Some((param, rest)) = params.split_first() {
+        if let Kind::Storage { .. } | Kind::RawOut { .. } = param.kind {
             storage = true;
         }
-        if let Table::Buffer = params[i].slot.table {
-            let index = params[i].slot.index;
+        if let Table::Buffer = param.slot.table {
+            let index = param.slot.index;
             if index >= MAX_BUFFERS {
                 return None;
             }
@@ -541,7 +545,7 @@ pub const fn sizes_slot(params: &[ParamDesc]) -> Option<Slot> {
                 next = index + 1;
             }
         }
-        i += 1;
+        params = rest;
     }
     if !storage || next >= MAX_BUFFERS {
         return None;
@@ -557,9 +561,13 @@ pub const fn layout_fields<const N: usize>(
 ) -> Result<[Field; N], &'static str> {
     let mut out = [Field { name: "", kind: FieldKind::Position, location: None }; N];
     let (mut next, mut positions) = (0u32, 0u32);
-    let mut i = 0;
-    while i < N {
-        let location = match kinds[i] {
+    let mut names = names.as_slice();
+    let mut kinds = kinds.as_slice();
+    let mut fields = out.as_mut_slice();
+    while let Some((dest, rest)) = fields.split_first_mut() {
+        let (Some((&name, more_names)), Some((&kind, more_kinds))) = (names.split_first(), kinds.split_first())
+        else { return Err("incomplete varying layout") };
+        let location = match kind {
             FieldKind::Position => {
                 positions += 1;
                 if positions > 1 {
@@ -580,8 +588,10 @@ pub const fn layout_fields<const N: usize>(
                 Some(location)
             }
         };
-        out[i] = Field { name: names[i], kind: kinds[i], location };
-        i += 1;
+        *dest = Field { name, kind, location };
+        fields = rest;
+        names = more_names;
+        kinds = more_kinds;
     }
     Ok(out)
 }

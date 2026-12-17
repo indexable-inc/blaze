@@ -107,9 +107,10 @@ pub(crate) fn write_columns<'a>(fps: impl IntoIterator<Item = &'a Fingerprint>, 
         return;
     }
     let stride = stride as usize;
-    for (i, fp) in fps.into_iter().enumerate() {
-        for (p, &byte) in fp.iter().enumerate() {
-            out[p * stride + i] = byte;
+    for (i, fp) in fps.into_iter().take(stride).enumerate() {
+        for (column, &byte) in out.chunks_exact_mut(stride).zip(fp) {
+            let Some(slot) = column.get_mut(i) else { return };
+            *slot = byte;
         }
     }
 }
@@ -126,6 +127,10 @@ pub(crate) fn bucket_digest<'a>(rows: impl IntoIterator<Item = (Def, u64, &'a Fi
 
 /// A byte of `k`'s head: `None` for a wildcard.
 fn head(k: TyKind, impl_side: bool) -> Option<u64> {
+    let wide = |tag: u64, value: u128| {
+        let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = value.to_le_bytes();
+        (tag, u64::from_le_bytes([a, b, c, d, e, f, g, h]), u64::from_le_bytes([i, j, k, l, m, n, o, p]))
+    };
     let (tag, a, b): (u64, u64, u64) = match k {
         TyKind::Bool => (1, 0, 0),
         TyKind::Char => (2, 0, 0),
@@ -143,17 +148,20 @@ fn head(k: TyKind, impl_side: bool) -> Option<u64> {
         TyKind::Array(..) => (11, 0, 0),
         TyKind::Slice(_) => (12, 0, 0),
         TyKind::Pat(_, l) => (34, u64::from(l.len), 0),
-        TyKind::Adt(d, _) => (13, d.0 as u64, (d.0 >> 64) as u64),
-        TyKind::Foreign(d) => (14, d.0 as u64, (d.0 >> 64) as u64),
-        TyKind::FnDef(d, _) => (15, d.0 as u64, (d.0 >> 64) as u64),
+        TyKind::Adt(d, _) => wide(13, d.0),
+        TyKind::Foreign(d) => wide(14, d.0),
+        TyKind::FnDef(d, _) => wide(15, d.0),
         TyKind::FnPtr(l, h) => (16, u64::from(l.len), u64::from(h.bits())),
-        TyKind::Closure(d, _) => (17, d.0 as u64, (d.0 >> 64) as u64),
-        TyKind::Coroutine(d, _) => (23, d.0 as u64, (d.0 >> 64) as u64),
+        TyKind::Closure(d, _) => wide(17, d.0),
+        TyKind::Coroutine(d, _) => wide(23, d.0),
         TyKind::Dynamic(..) => (18, 0, 0),
         // Bits and type folded: a collision only lets a candidate through to unification.
-        TyKind::ConstValue(t, v) => (19, v as u64, (v >> 64) as u64 ^ u64::from(t.code())),
+        TyKind::ConstValue(t, v) => {
+            let (tag, lo, hi) = wide(19, v);
+            (tag, lo, hi ^ u64::from(t.code()))
+        }
         // A rigid alias is rigid on the goal side; in an impl header every alias may normalize.
-        TyKind::Alias(Rigid::Yes, _, d, _) if !impl_side => (20, d.0 as u64, (d.0 >> 64) as u64),
+        TyKind::Alias(Rigid::Yes, _, d, _) if !impl_side => wide(20, d.0),
         TyKind::Param(i) | TyKind::ConstParam(i) if !impl_side => (21, u64::from(i), 0),
         TyKind::Placeholder(u, i) => (22, u64::from(u), u64::from(i)),
         TyKind::Infer(_) | TyKind::Alias(..) | TyKind::Param(_) | TyKind::ConstParam(_)
@@ -222,13 +230,8 @@ fn deep_lane(h: u64, shift: u32) -> u8 {
 /// become `0` (wildcard) so the prefilter never drops a matching impl.
 #[inline]
 pub fn write_deep_bytes(fp: &mut Fingerprint, deep: Option<u64>) {
-    if let Some(h) = deep {
-        fp[16] = deep_lane(h, 0);
-        fp[17] = deep_lane(h, 16);
-        fp[18] = deep_lane(h, 32);
-        fp[19] = deep_lane(h, 48);
-    } else {
-        fp[16..].fill(0);
+    for (slot, shift) in fp.iter_mut().skip(16).zip([0, 16, 32, 48]) {
+        *slot = deep.map_or(0, |h| deep_lane(h, shift));
     }
 }
 
@@ -240,12 +243,12 @@ fn deep_hash(
 ) -> Option<u64> {
     let mut stack = [(Ty::NONE, 0u32); DEEP_STACK_CAP];
     let mut sp = 1usize;
-    stack[0] = (root, 0);
+    *stack.first_mut()? = (root, 0);
     let mut acc = DEEP_SEED;
     let mut nodes = 0u32;
     while sp > 0 {
         sp -= 1;
-        let (t, depth) = stack[sp];
+        let (t, depth) = *stack.get(sp)?;
         if nodes >= MAX_DEEP_NODES || depth > MAX_DEEP_DEPTH {
             return None;
         }
@@ -268,18 +271,12 @@ fn deep_hash(
             | TyKind::ConstParam(_)
             | TyKind::Placeholder(..) => {}
             TyKind::Ref(_, pointee, _) | TyKind::OutRef(_, pointee) | TyKind::RawPtr(pointee, _) | TyKind::Slice(pointee) => {
-                if sp >= DEEP_STACK_CAP {
-                    return None;
-                }
-                stack[sp] = (pointee, next_depth);
+                *stack.get_mut(sp)? = (pointee, next_depth);
                 sp += 1;
             }
             TyKind::Array(elem, len) => {
-                if sp + 2 > DEEP_STACK_CAP {
-                    return None;
-                }
-                stack[sp] = (len, next_depth);
-                stack[sp + 1] = (elem, next_depth);
+                *stack.get_mut(sp)? = (len, next_depth);
+                *stack.get_mut(sp + 1)? = (elem, next_depth);
                 sp += 2;
             }
             TyKind::Tuple(l) | TyKind::Record(_, _, l) | TyKind::Union(l) | TyKind::Adt(_, l) | TyKind::FnDef(_, l) => {
@@ -289,7 +286,7 @@ fn deep_hash(
                     return None;
                 }
                 for i in (0..l.len).rev() {
-                    stack[sp] = (get(l, i)?, next_depth);
+                    *stack.get_mut(sp)? = (get(l, i)?, next_depth);
                     sp += 1;
                 }
             }
@@ -299,10 +296,10 @@ fn deep_hash(
                 if len >= DEEP_STACK_CAP - sp {
                     return None;
                 }
-                stack[sp] = (base, next_depth);
+                *stack.get_mut(sp)? = (base, next_depth);
                 sp += 1;
                 for i in (0..ranges.len).rev() {
-                    stack[sp] = (get(ranges, i)?, next_depth);
+                    *stack.get_mut(sp)? = (get(ranges, i)?, next_depth);
                     sp += 1;
                 }
             }
@@ -318,28 +315,17 @@ fn deep_hash(
 
 /// The first 3 children of `k`, in `children` order, read with `get`.
 fn first_children(k: TyKind, get: impl Fn(List, u32) -> Ty) -> [Ty; 3] {
+    let (list, tail) = match children(k) {
+        Children::None => return [Ty::NONE; 3],
+        Children::One(a) => return [a, Ty::NONE, Ty::NONE],
+        Children::Two(a, b) => return [a, b, Ty::NONE],
+        Children::List(l) => (l, Ty::NONE),
+        Children::ListThen(l, t) => (l, t),
+    };
     let mut out = [Ty::NONE; 3];
-    match children(k) {
-        Children::None => {}
-        Children::One(a) => out[0] = a,
-        Children::Two(a, b) => {
-            out[0] = a;
-            out[1] = b;
-        }
-        Children::List(l) => {
-            for i in 0..l.len.min(3) {
-                out[i as usize] = get(l, i);
-            }
-        }
-        Children::ListThen(l, t) => {
-            let n = l.len.min(3);
-            for i in 0..n {
-                out[i as usize] = get(l, i);
-            }
-            if n < 3 {
-                out[n as usize] = t;
-            }
-        }
+    let terms = (0..list.len).map(|i| get(list, i)).chain(core::iter::once(tail));
+    for (slot, ty) in out.iter_mut().zip(terms) {
+        *slot = ty;
     }
     out
 }
@@ -347,19 +333,20 @@ fn first_children(k: TyKind, get: impl Fn(List, u32) -> Ty) -> [Ty; 3] {
 /// A goal's fingerprint over its trait arguments `args`, resolving variables.
 pub fn fingerprint_goal<T: Tys>(tys: &T, args: List) -> Fingerprint {
     let mut fp = [0u8; WIDTH];
-    for a in 0..args.len.min(4) {
+    for (a, row) in (0..args.len.min(4)).zip(fp.chunks_exact_mut(4)) {
+        let Some((first, rest)) = row.split_first_mut() else { break };
         let t = tys.shallow_resolve(tys.list_get(args, a));
         let k = tys.kind(t);
         let h = head(k, false);
-        fp[a as usize * 4] = byte(h);
+        *first = byte(h);
         if h.is_none() {
             continue;
         }
         let kids = first_children(k, |l, i| tys.list_get(l, i));
-        for (j, &c) in kids.iter().enumerate() {
+        for (slot, &c) in rest.iter_mut().zip(&kids) {
             if c != Ty::NONE {
                 let ck = tys.kind(tys.shallow_resolve(c));
-                fp[a as usize * 4 + 1 + j] = byte(head(ck, false));
+                *slot = byte(head(ck, false));
             }
         }
     }
@@ -382,17 +369,18 @@ pub fn fingerprint_impl(p: Portable<'_>, args: List) -> Fingerprint {
     let get = |l, i| slot(l, i).unwrap_or(Ty::NONE);
     let kind = |t: Ty| -> Option<TyKind> { p.nodes.get(t.0 as usize).copied() };
     let mut fp = [0u8; WIDTH];
-    for a in 0..args.len.min(4) {
+    for (a, row) in (0..args.len.min(4)).zip(fp.chunks_exact_mut(4)) {
+        let Some((first, rest)) = row.split_first_mut() else { break };
         let Some(k) = kind(get(args, a)) else { continue };
         let h = head(k, true);
-        fp[a as usize * 4] = byte(h);
+        *first = byte(h);
         if h.is_none() {
             continue;
         }
         let kids = first_children(k, get);
-        for (j, &c) in kids.iter().enumerate() {
+        for (slot, &c) in rest.iter_mut().zip(&kids) {
             if let Some(ck) = kind(c) {
-                fp[a as usize * 4 + 1 + j] = byte(head(ck, true));
+                *slot = byte(head(ck, true));
             }
         }
     }
@@ -422,11 +410,12 @@ pub fn header_may_match<T: Tys>(
         return Ok(false);
     }
     let pget = |l: List, i: u32| -> Result<Ty, SolveError> {
+        let len = u32::try_from(p.lists.len()).unwrap_or(u32::MAX);
         let at = l.start.checked_add(i).ok_or(SolveError::Malformed(Malformed::PortableIndex {
-            node: l.start, len: p.lists.len() as u32,
+            node: l.start, len,
         }))?;
         p.lists.get(at as usize).copied().ok_or(SolveError::Malformed(Malformed::PortableIndex {
-            node: at, len: p.lists.len() as u32,
+            node: at, len,
         }))
     };
     work.clear();
@@ -449,7 +438,7 @@ pub fn header_may_match<T: Tys>(
             continue;
         }
         let hk = *p.nodes.get(h.0 as usize).ok_or(SolveError::Malformed(Malformed::PortableIndex {
-            node: h.0, len: p.nodes.len() as u32,
+            node: h.0, len: u32::try_from(p.nodes.len()).unwrap_or(u32::MAX),
         }))?;
         let Some(hh) = head(hk, true) else { continue };
         let gk = tys.kind(g);
@@ -520,17 +509,18 @@ pub fn filter_scalar(g: &Fingerprint, cols: Columns<'_>, out: &mut Vec<u32, Allo
         return;
     }
     let drop_wild = drops_wildcard();
-    'impls: for i in 0..cols.len as usize {
+    'impls: for i in 0..cols.len {
         for (p, &gb) in g.iter().enumerate() {
             if gb == 0 {
                 continue;
             }
-            let b = cols.bytes[p * cols.stride as usize + i];
+            // A missing comparison cannot rule out an impl.
+            let Some(&b) = cols.bytes.get(p * cols.stride as usize + i as usize) else { continue };
             if b != gb && (b != 0 || drop_wild) {
                 continue 'impls;
             }
         }
-        out.push(i as u32);
+        out.push(i);
     }
 }
 
@@ -542,16 +532,16 @@ fn filter_n<const N: usize>(g: &Fingerprint, cols: Columns<'_>, out: &mut Vec<u3
     let stride = cols.stride as usize;
     let zero = Simd::<u8, N>::splat(0);
     let full: u64 = if N == 64 { u64::MAX } else { (1u64 << N) - 1 };
-    let mut chunk = 0usize;
-    while chunk * N < cols.len as usize {
-        let base = chunk * N;
+    for base in (0..cols.len).step_by(N) {
         let mut mask = full;
         for (p, &gb) in g.iter().enumerate() {
             if gb == 0 {
                 continue;
             }
-            let at = p * stride + base;
-            let v = Simd::<u8, N>::from_slice(&cols.bytes[at..at + N]);
+            let at = p * stride + base as usize;
+            // As in the scalar filter, reject only on a known mismatch.
+            let Some(lanes) = cols.bytes.get(at..at + N) else { continue };
+            let v = Simd::<u8, N>::from_slice(lanes);
             let eq = v.simd_eq(Simd::splat(gb));
             let m = if drop_wild { eq } else { eq | v.simd_eq(zero) };
             mask &= m.to_bitmask();
@@ -559,16 +549,15 @@ fn filter_n<const N: usize>(g: &Fingerprint, cols: Columns<'_>, out: &mut Vec<u3
                 break;
             }
         }
-        let rest = cols.len as usize - base;
+        let rest = (cols.len - base) as usize;
         if rest < N {
             mask &= (1u64 << rest) - 1;
         }
         while mask != 0 {
             let bit = mask.trailing_zeros();
-            out.push((base + bit as usize) as u32);
+            out.push(base + bit);
             mask &= mask - 1;
         }
-        chunk += 1;
     }
 }
 

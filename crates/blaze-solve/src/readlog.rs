@@ -58,14 +58,15 @@ impl<'a> SegLog<'a> {
         if i >= self.last.len() {
             self.last.resize(i + 1, NONE);
         }
-        let p = self.last[i];
+        let last = self.last.get_mut(i).ok_or(SolveError::Limit(crate::error::Limit::Table))?;
+        let p = *last;
         if p != NONE && p >= lo {
             return Ok(());
         }
         let at = crate::error::row(self.log.len())?;
         self.log.push(id);
         self.prev.push(p);
-        self.last[i] = at;
+        *last = at;
         Ok(())
     }
 
@@ -81,7 +82,8 @@ impl<'a> SegLog<'a> {
     pub fn truncate(&mut self, to: usize) {
         while self.log.len() > to {
             let (Some(id), Some(p)) = (self.log.pop(), self.prev.pop()) else { break };
-            self.last[id as usize] = p;
+            let Some(last) = self.last.get_mut(id as usize) else { return };
+            *last = p;
         }
     }
 
@@ -89,22 +91,24 @@ impl<'a> SegLog<'a> {
     /// (`parent_lo <= child_lo`): an id of the child's segment whose previous occurrence is in
     /// the parent's own part is dropped. Both segments are sets before, the parent's is after.
     pub fn close(&mut self, parent_lo: u32, child_lo: u32) {
-        let mut w = child_lo as usize;
+        let mut w = child_lo;
         for r in child_lo as usize..self.log.len() {
-            let id = self.log[r];
-            let p = self.prev[r];
+            let (Some(&id), Some(&p)) = (self.log.get(r), self.prev.get(r)) else { return };
+            let Some(last) = self.last.get_mut(id as usize) else { return };
             if p != NONE && p >= parent_lo {
                 // The parent holds it: its latest occurrence is that one again.
-                self.last[id as usize] = p;
+                *last = p;
                 continue;
             }
-            self.log[w] = id;
-            self.prev[w] = p;
-            self.last[id as usize] = w as u32;
+            let (Some(dst), Some(prev)) = (self.log.get_mut(w as usize), self.prev.get_mut(w as usize)) else { return };
+            *dst = id;
+            *prev = p;
+            *last = w;
+            // push bounds the log with row(), and w never passes r.
             w += 1;
         }
-        self.log.truncate(w);
-        self.prev.truncate(w);
+        self.log.truncate(w as usize);
+        self.prev.truncate(w as usize);
     }
 }
 
@@ -146,7 +150,8 @@ impl<'a> ReadLog<'a> {
     /// Appends the reads of the open segment from `lo` to `out`, as reads.
     pub fn export(&self, lo: usize, out: &mut Vec<Read, Alloc<'_>>) {
         for &id in self.seg.from(lo) {
-            out.push(self.rows[id as usize]);
+            let Some(read) = self.read(id) else { return };
+            out.push(read);
         }
     }
 }

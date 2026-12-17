@@ -356,8 +356,9 @@ fn step_auto_in<T: Tys, F: Facts>(
                 // Every field, in the ADT's order (`adt_fields`).
                 let lo = tys.len();
                 adt_fields(cx, d, args, tys)?;
-                for j in 0..(tys.len() - lo) {
-                    reach.push(Reach::Field(j as u32));
+                let added = tys.len().checked_sub(lo).ok_or_else(malformed)?;
+                for j in 0..crate::error::row(added)? {
+                    reach.push(Reach::Field(j));
                 }
             }
         }

@@ -220,8 +220,9 @@ impl From<SolveError> for Stop {
 
 /// A table's next row index, or the `Table` limit.
 pub(crate) fn row(len: usize) -> Result<u32, SolveError> {
-    if len >= (u32::MAX / 2) as usize {
+    let len = u32::try_from(len).map_err(|_| SolveError::Limit(Limit::Table))?;
+    if len >= u32::MAX / 2 {
         return Err(SolveError::Limit(Limit::Table));
     }
-    Ok(len as u32)
+    Ok(len)
 }
