@@ -22,7 +22,10 @@
 
 use blaze_surface::ItemFlags;
 use blaze_surface::tool_attrs::TOOLS;
-use parser::SyntaxKind::{self, *};
+use parser::SyntaxKind::{
+    self, BANG, COLON, COLON2, COMMA, CRATE_KW, EXTERN_KW, FN_KW, IDENT, L_BRACK, L_CURLY, L_PAREN,
+    MUT_KW, POUND, R_BRACK, R_CURLY, R_PAREN, SELF_KW, STATIC_KW, STRING, SUPER_KW, UNSAFE_KW,
+};
 
 /// The attributes that make code foreign.
 #[inline]

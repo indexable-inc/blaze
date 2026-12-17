@@ -117,14 +117,23 @@ impl TableIndices {
                     }
                 }
                 // Widen before publishing the new control byte.
-                let wide = CapVec::try_with_capacity(indices.len()).map_err(TableError::Alloc)?;
-                let mut wide = LinearGuard::new(wide, |v: CapVec<usize>| v.drop_with(alloc));
+                let mut wide = CapVec::try_with_capacity(indices.len()).map_err(TableError::Alloc)?;
                 for &index in indices.iter() {
-                    let Ok(index) = usize::try_from(index) else { return Err(TableError::Capacity) };
-                    wide.try_push(index).map_err(|error| TableError::Alloc(error.why))?;
+                    let Ok(index) = usize::try_from(index) else {
+                        wide.drop_with(alloc);
+                        return Err(TableError::Capacity);
+                    };
+                    if let Err(error) = wide.try_push(index) {
+                        wide.drop_with(alloc);
+                        return Err(TableError::Alloc(error.why));
+                    }
                 }
-                *wide.get_mut(bucket).ok_or(TableError::Inconsistent)? = entry;
-                replace_linear(self, Self::Usize(LinearGuard::dismiss(wide))).drop_with(alloc);
+                let Some(slot) = wide.get_mut(bucket) else {
+                    wide.drop_with(alloc);
+                    return Err(TableError::Inconsistent);
+                };
+                *slot = entry;
+                replace_linear(self, Self::Usize(wide)).drop_with(alloc);
             }
             Self::Usize(indices) => *indices.get_mut(bucket).ok_or(TableError::Inconsistent)? = entry,
         }
@@ -292,15 +301,20 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
             self.entries.try_reserve(additional).map_err(TableError::Alloc)?;
             self.buckets.shifts.try_reserve(target_entries).map_err(TableError::Alloc)?;
         }
-        let ctrl = with alloc = alloc { CapVec::try_from_elem(EMPTY, size) }.map_err(TableError::Alloc)?;
-        let mut ctrl = LinearGuard::new(ctrl, |v: CapVec<u8>| v.drop_with(alloc));
+        // The same bucket owner handles refused growth and unwinding from a key's hash.
+        let mut next = Buckets {
+            ctrl: with alloc = alloc { CapVec::try_from_elem(EMPTY, size) }.map_err(TableError::Alloc)?,
+            indices: TableIndices::U32(CapVec::new()),
+            shifts: CapVec::new(),
+            alloc: &self.buckets.alloc,
+        };
         let indices = with alloc = alloc {
             match &self.buckets.indices {
                 TableIndices::U32(_) => TableIndices::U32(CapVec::try_from_elem(0, size).map_err(TableError::Alloc)?),
                 TableIndices::Usize(_) => TableIndices::Usize(CapVec::try_from_elem(0, size).map_err(TableError::Alloc)?),
             }
         };
-        let mut indices = LinearGuard::new(indices, |v: TableIndices| v.drop_with(alloc));
+        replace_linear(&mut next.indices, indices).drop_with(alloc);
         let mask = size - 1;
         // Re-index existing entries in place without moving any `(K, V)` values.
         for (idx, (key, _)) in self.entries.iter().enumerate() {
@@ -310,14 +324,14 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
                 self.tick();
                 let bucket = at;
                 at = at.wrapping_add(1) & mask;
-                (ctrl.get(bucket) == Some(&EMPTY)).then_some(bucket)
+                (next.ctrl.get(bucket) == Some(&EMPTY)).then_some(bucket)
             }).ok_or(TableError::Inconsistent)?;
-            *ctrl.get_mut(bucket).ok_or(TableError::Inconsistent)? = h2(h);
-            with alloc = alloc { indices.set(bucket, idx) }?;
+            *next.ctrl.get_mut(bucket).ok_or(TableError::Inconsistent)? = h2(h);
+            with alloc = alloc { next.indices.set(bucket, idx) }?;
         }
-        // The guards now own the old arrays. Both swaps precede teardown.
-        swap_linear(&mut self.buckets.ctrl, &mut *ctrl);
-        swap_linear(&mut self.buckets.indices, &mut *indices);
+        // Both swaps precede teardown of the old arrays.
+        swap_linear(&mut self.buckets.ctrl, &mut next.ctrl);
+        swap_linear(&mut self.buckets.indices, &mut next.indices);
         Ok(())
     }
 
@@ -455,25 +469,27 @@ mod tests {
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn widening_preserves_bucket_indices() -> Result<(), core::num::TryFromIntError> {
-        use blaze_own::{DropWith, LinearGuard};
+        use blaze_own::DropWith;
 
         let alloc = blaze_own::testing::heap().alloc();
         let limit = usize::try_from(u32::MAX)?;
         with alloc = alloc {
-            let mut indices = LinearGuard::new(
-                TableIndices::U32(blaze_own::cap::Vec::from_elem(0, 3)),
-                |v: TableIndices| v.drop_with(alloc),
-            );
-            assert_eq!(indices.set(0, limit - 1), Ok(()));
-            assert!(matches!(&*indices, TableIndices::U32(_)));
-            assert_eq!(indices.set(1, limit), Ok(()));
-            assert!(matches!(&*indices, TableIndices::Usize(_)));
-            assert_eq!(indices.set(2, limit + 1), Ok(()));
-            assert_eq!(indices.at(0), Some(limit - 1));
-            assert_eq!(indices.at(1), Some(limit));
-            assert_eq!(indices.at(2), Some(limit + 1));
-            assert_eq!(indices.copy_bucket(2, 0), Some(()));
-            assert_eq!(indices.at(0), Some(limit + 1));
+            let mut indices = TableIndices::U32(blaze_own::cap::Vec::from_elem(0, 3));
+            let first = indices.set(0, limit - 1);
+            let compact = matches!(&indices, TableIndices::U32(_));
+            let second = indices.set(1, limit);
+            let widened = matches!(&indices, TableIndices::Usize(_));
+            let third = indices.set(2, limit + 1);
+            let before = [indices.at(0), indices.at(1), indices.at(2)];
+            let copied = indices.copy_bucket(2, 0);
+            let after = indices.at(0);
+            indices.drop_with(alloc);
+            assert_eq!([first, second, third], [Ok(()); 3]);
+            assert!(compact);
+            assert!(widened);
+            assert_eq!(before, [Some(limit - 1), Some(limit), Some(limit + 1)]);
+            assert_eq!(copied, Some(()));
+            assert_eq!(after, Some(limit + 1));
         }
         Ok(())
     }

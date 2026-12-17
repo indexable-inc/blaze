@@ -1,4 +1,10 @@
-use blaze_own::{DropWith, LinearGuard, cap::Vec, testing::heap};
+#![feature(register_tool)]
+#![register_tool(blaze)]
+
+mod support;
+
+use support::guarded;
+use blaze_own::{cap::Vec, testing::heap};
 use blaze_zir::{Speculated, chunk_starts, join, speculate, split_top_level};
 
 /// On every file of library/, joining speculative chunks gives the serial split.
@@ -10,9 +16,7 @@ fn join_equals_split_on_library() -> Result<(), String> {
         .ok_or("missing workspace root above blaze-zir")?;
     let root = workspace.join("library");
     let alloc = heap().alloc();
-    let mut stack = LinearGuard::new(
-        Vec::<std::path::PathBuf>::new(), move |v: Vec<std::path::PathBuf>| v.drop_with(alloc),
-    );
+    let mut stack = guarded(Vec::<std::path::PathBuf>::new(), alloc);
     with alloc = alloc { stack.push(root.clone()) }
     let mut files = 0usize;
     while let Some(dir) = stack.pop() {
@@ -29,10 +33,7 @@ fn join_equals_split_on_library() -> Result<(), String> {
                 let want = with alloc = alloc { split_top_level(&text) };
                 for count in [2, 7, 18] {
                     let starts = with alloc = alloc { chunk_starts(&text, count) };
-                    let mut chunks = LinearGuard::new(
-                        Vec::<Speculated<'_>>::new(),
-                        move |v: Vec<Speculated<'_>>| v.drop_with(alloc),
-                    );
+                    let mut chunks = guarded(Vec::<Speculated<'_>>::new(), alloc);
                     with alloc = alloc {
                         chunks.reserve(starts.len());
                         for (i, &start) in starts.iter().enumerate() {

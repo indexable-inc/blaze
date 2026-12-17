@@ -187,7 +187,7 @@ fn library_features_record_round_trips_in_bytes() {
     let phases = phases(&w, Side::Target, a());
     let key = features_key(&w, &phases, TRIPLE, TOOL, a()).unwrap_or_else(|e| panic!("{e}"));
     let walked = scan_phases(&w, &phases, TRIPLE, a()).unwrap_or_else(|e| panic!("{e}"));
-    let bytes = encode(key, &walked, a()).unwrap_or_else(|e| panic!("{e}"));
+    let bytes = encode(key, walked.as_slice(), a()).unwrap_or_else(|e| panic!("{e}"));
     let back = decode(key, &bytes, a()).unwrap_or_else(|e| panic!("{e}"));
     assert!(back.iter().any(|phase| phase.needs == Needs::Std && phase.declared.contains(&"xp_probe")), "std's own feature is in the record");
     let again = encode(key, &back, a()).unwrap_or_else(|e| panic!("{e}"));
@@ -269,11 +269,11 @@ fn library_features_record_that_does_not_read_is_refused_by_name() {
     let phases = phases(&w, Side::Target, a());
     let key = features_key(&w, &phases, TRIPLE, TOOL, a()).unwrap_or_else(|e| panic!("{e}"));
     let walked = scan_phases(&w, &phases, TRIPLE, a()).unwrap_or_else(|e| panic!("{e}"));
-    let good: StdVec<u8> = encode(key, &walked, a()).unwrap_or_else(|e| panic!("{e}")).iter().copied().collect();
     let other_key = ContentId([9; 32]);
+    let good = encode(key, walked.as_slice(), a()).unwrap_or_else(|e| panic!("{e}")).to_vec();
+    let another = encode(other_key, walked.as_slice(), a()).unwrap_or_else(|e| panic!("{e}")).to_vec();
     let mut old = good.clone();
     old[4..8].copy_from_slice(&0u32.to_le_bytes());
-    let another: StdVec<u8> = encode(other_key, &walked, a()).unwrap_or_else(|e| panic!("{e}")).iter().copied().collect();
     let short = StdVec::from(&good[..good.len() - 1]);
     let mut trailing = good.clone();
     trailing.push(0);
@@ -328,10 +328,13 @@ fn a_hit_must_match_the_worlds_phase_count_and_needs() {
         Ok(value) => value,
         Err(err) => panic!("scan core: {err:?}"),
     };
-    walked[0].needs = Needs::Std;
+    let Some(first) = walked.as_mut_slice().first_mut() else {
+        panic!("missing core listing");
+    };
+    first.needs = Needs::Std;
     for (listing, why) in [
-        (&walked[..0], FeatureRecordWhy::Phases { count: 0 }),
-        (&walked[..], FeatureRecordWhy::Needs { at: crate::lib_features_record::HEADER, found: 1 }),
+        (&[][..], FeatureRecordWhy::Phases { count: 0 }),
+        (walked.as_slice(), FeatureRecordWhy::Needs { at: crate::lib_features_record::HEADER, found: 1 }),
     ] {
         let bytes = match encode(key, listing, a()) {
             Ok(value) => value,

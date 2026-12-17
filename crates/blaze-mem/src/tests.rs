@@ -1011,30 +1011,24 @@ fn frame_arena_vectors_extend_only_the_newest_block() {
 
 #[test]
 fn frame_collect_is_the_copies_it_replaced() {
-    /// blaze-link's `arena::collect_in` and hir-ty-wfcheck's `mem::collect`.
-    fn kept<'f, T>(frame: &'f Frame, items: impl IntoIterator<Item = T>) -> blaze_own::Vec<T, &'f Frame> {
-        let items = items.into_iter();
-        let mut out = blaze_own::Vec::with_capacity_in(items.size_hint().0, frame);
-        out.extend(items);
-        out
-    }
     let mut rng = SplitMix64::new(5);
     let frame = ok(Frame::new(Tag::Infer));
     for len in [0, 1, 7, 64, 1000] {
         let values: Vec<u64> = (0..len).map(|_| rng.next_u64()).collect();
         let exact = frame::collect(&frame, values.iter().copied());
-        let reference = kept(&frame, values.iter().copied());
         assert_eq!(exact.as_slice(), values.as_slice());
-        assert_eq!(
-            (exact.as_slice(), exact.capacity()),
-            (reference.as_slice(), reference.capacity())
+        assert_eq!(exact.capacity(), values.len());
+
+        // A filter has a zero lower bound. The first u64 push reserves four, then growth doubles.
+        let expected = values.iter().copied().filter(|it| it % 3 == 0);
+        let filtered = frame::collect(&frame, expected.clone());
+        let count = expected.clone().count();
+        assert!(
+            filtered.iter().copied().eq(expected),
+            "filtered collection changed the items at length {len}"
         );
-        let filtered = frame::collect(&frame, values.iter().copied().filter(|it| it % 3 == 0));
-        let reference = kept(&frame, values.iter().copied().filter(|it| it % 3 == 0));
-        assert_eq!(
-            (filtered.as_slice(), filtered.capacity()),
-            (reference.as_slice(), reference.capacity())
-        );
+        let capacity = if count == 0 { 0 } else { count.max(4).next_power_of_two() };
+        assert_eq!(filtered.capacity(), capacity);
     }
     let warm = ok(Frame::new(Tag::Infer));
     drop(frame::collect(&warm, 0..16u32));
@@ -3160,8 +3154,8 @@ fn a_frame_string_stays_utf8_across_pushes_pops_and_truncation() {
         assert_eq!(text, "aé");
         let bytes = text.clone().into_bytes();
         assert!(text::String::from_utf8(bytes).is_ok());
-        let mut bad: blaze_own::Vec<u8, &Frame> = blaze_own::Vec::new_in(frame);
-        bad.extend_from_slice(b"a\xff");
+        let mut bad = text::String::from_str_in("ab", frame).into_bytes();
+        *some(bad.last_mut()) = 0xff;
         let refused = text::String::from_utf8(bad).expect_err("0xff is not UTF-8");
         assert_eq!(refused.utf8_error().valid_up_to(), 1);
         let boxed = text.into_boxed_str();

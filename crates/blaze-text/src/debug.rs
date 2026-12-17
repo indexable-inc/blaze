@@ -1106,6 +1106,12 @@ impl<T, A: Allocator> DebugForm for Vec<T, A> {
     }
 }
 
+impl<T> DebugForm for blaze_own::cap::Vec<T> {
+    fn debug_form(&self, out: &mut dyn Put) {
+        seq(self.as_slice().iter(), out);
+    }
+}
+
 impl<T, A: Allocator> DebugForm for VecDeque<T, A> {
     fn debug_form(&self, out: &mut dyn Put) {
         seq(self.iter(), out);

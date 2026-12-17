@@ -765,12 +765,13 @@ fn sized_header_requires_a_recorded_read() {
     }
 
     type Recorder = Ask<'static, crate::testing::world::World>;
-    let mut reads = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
+    let mut reads = crate::readlog::ReadLog::new_in(blaze_own::testing::heap().alloc());
     let question = Question::AdtAlwaysSized(Def(1));
     assert_eq!(Recorder::note_sized_header(&mut reads, Def(1), Err(Missing)), Err(Stop::Need(question)));
     assert_eq!(Recorder::note_sized_header(&mut reads, Def(1), Ok(false)), Ok(false));
-    assert!(reads.is_empty());
+    assert!(reads.seg.is_empty());
     assert_eq!(Recorder::note_sized_header(&mut reads, Def(1), Ok(true)), Ok(true));
-    assert_eq!(&reads[..], &[Read { question, digest: 1 }]);
+    assert_eq!(reads.seg.from(0), &[0]);
+    assert_eq!(reads.read(0), Some(Read { question, digest: 1 }));
     assert_eq!(Recorder::note_sized_header(&mut Full, Def(1), Ok(true)), Err(Stop::Error(SolveError::Limit(Limit::Table))));
 }

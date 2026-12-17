@@ -1105,9 +1105,10 @@ source = \"git+https://github.com/o/r?rev=abc#0123456789abcdef0123456789abcdef01
 #[test]
 fn cfg_absence_never_aliases_a_string() {
     let encode = |value: Option<&str>| {
-        let mut bytes = blaze_build_script::guarded::GuardedVec::new_in(a());
-        super::put_cfg(&mut bytes, &[("x", value)]);
-        bytes.to_vec()
+        let alloc = a();
+        let mut bytes = crate::Scoped::new(blaze_own::cap::Vec::new(), alloc);
+        with alloc = alloc { super::put_cfg(&mut bytes, &[("x", value)]); }
+        bytes.as_slice().to_vec()
     };
     assert_ne!(encode(None), encode(Some("\0none")));
     assert_ne!(encode(None), encode(Some("")));
@@ -1128,7 +1129,7 @@ fn macro_pack_must_still_match_the_manifest_when_borrowed() {
         };
         // Model a second AsRef borrow yielding another valid pack, or that
         // same replacement with the expected footer copied onto it.
-        let row = &mut listed.side_packs[0];
+        let Some(row) = listed.manifest.side_packs.first_mut() else { panic!("missing macro pack") };
         let mut other = places.dep.to_vec();
         if copy_footer {
             let at = other.len() - row.digest.len();

@@ -13,7 +13,7 @@ use core::{
 use std::thread;
 
 use blaze_alloc_count::measure;
-use blaze_own::{Alloc, Box, DropWith, LinearGuard, SharedSegs, cap::Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, SharedSegs, cap::{Box, Vec}};
 
 use crate::{
     MemError, Root, RootOpts, Tag, ok, page_size, some,
@@ -197,10 +197,14 @@ fn eight_threads_share_one_root() {
                     with alloc = Alloc::from(shared) { mine.push(t * EACH + i) };
                     if i % 7 == 0 {
                         let sized = (ok(usize::try_from(i)) % 5 + 1) * 40;
-                        let mut churn = guarded_vec::<u8>(Alloc::from(shared), sized);
-                        with alloc = Alloc::from(shared) { churn.resize(sized, ok(u8::try_from(t))) };
-                        let boxed = Box::new_in([t; 4], shared);
-                        assert!(churn.as_slice().iter().all(|&b| b == ok(u8::try_from(t))) && *boxed == [t; 4]);
+                        let alloc = Alloc::from(shared);
+                        let fill = ok(u8::try_from(t));
+                        let mut churn = guarded_vec::<u8>(alloc, sized);
+                        with alloc = alloc { churn.resize(sized, fill) };
+                        let boxed = with alloc = alloc { Box::new([t; 4]) };
+                        let intact = churn.as_slice().iter().all(|&b| b == fill) && *boxed == [t; 4];
+                        boxed.drop_with(alloc);
+                        assert!(intact);
                     }
                 }
                 assert!(mine.as_slice().iter().enumerate().all(|(i, &v)| v == t * EACH + ok(u64::try_from(i))), "thread {t}'s values");
@@ -333,10 +337,10 @@ fn a_leaked_root_gives_static_handles() {
     let root = Root::new(RootOpts { reserve: 1 << 20, tag: Tag::Other, live_at_drop: crate::LiveAtDrop::Refused }).unwrap_or_else(|e| panic!("{e}"));
     let leaked: &'static Root = Root::leak(root).unwrap_or_else(|e| panic!("{e}"));
     let alloc: blaze_own::Alloc<'static> = leaked.alloc();
-    let mut values = guarded_vec::<u32>(alloc, 0);
-    with alloc = alloc { values.extend_from_slice(&[1, 2, 3]) };
-    assert_eq!(leaked.used().live_blocks, 1);
-    drop(values);
+    let values = with alloc = alloc { Vec::<u32>::from_slice(&[1, 2, 3]) };
+    let live = leaked.used().live_blocks;
+    values.drop_with(alloc);
+    assert_eq!(live, 1);
     assert_eq!(leaked.used().live_blocks, 0);
     assert!(leaked.used().carved >= size_of::<Root>(), "the root's own block is carved");
 }

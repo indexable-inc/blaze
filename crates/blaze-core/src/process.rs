@@ -23,7 +23,7 @@ pub mod linked;
 #[cfg(test)]
 mod tests;
 
-use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
+use blaze_own::{Alloc, AllocFailure, DropWith, cap};
 use blaze_sys::{Errno, Fd, posix::{io::{PollEvents, PollFd}, proc, types::pid_t}};
 use std::{
     fmt, io,
@@ -207,17 +207,20 @@ pub fn unreaped() -> Result<cap::Vec<Unreaped>, AllocFailure> using alloc: Alloc
         }) // clone: the program's path, out of the lock, once per report
         .collect(); // alloc: a stall report's list, once per report
     // Query the kernel and call the report allocator only after releasing the list lock.
-    let mut report = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with(alloc));
-    report.try_extend_from_iter(listed.into_iter().map(|(pid, program, waiter, age)| {
+    let mut report = cap::Vec::try_with_capacity(listed.len())?;
+    for (pid, program, waiter, age) in listed {
         let state = match crate::raw::has_exited(pid) {
             Ok(true) => State::Exited,
             Ok(false) => State::Running,
             Err(error) if error.raw_os_error() == Some(i32::from(Errno::Child.raw())) => State::Gone,
             Err(error) => State::Unknown(error.raw_os_error().unwrap_or(0)),
         };
-        Unreaped { pid, program, waiter, age, state }
-    }))?;
-    Ok(LinearGuard::dismiss(report))
+        if let Err(refused) = report.try_push(Unreaped { pid, program, waiter, age, state }) {
+            report.drop_with(alloc);
+            return Err(refused.why);
+        }
+    }
+    Ok(report)
 }
 
 /// A child's place in [`CHILDREN`], held by its [`Finish`]: dropped once [`reap`] took the

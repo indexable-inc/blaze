@@ -13,12 +13,34 @@
 //! parent's list, an abandoned node's children are its parent's, and the children of an
 //! abandoned entry are entries themselves, made from the nodes each kept below it.
 
-use parser::{Done, JOINT, Joiner, Message, Output, Sink, Tokens, TopEntryPoint};
+use blaze_ids::ContentId;
+use blaze_own::{Alloc, cap::Vec};
+use blaze_surface::{
+    Attr, AttrKind, AttrSpan, ErrorOrigin, Item, ItemDetail, ItemFlags, ItemIndex, Range, Rename,
+    WrittenVis,
+};
+use parser::{Done, Edition, JOINT, Joiner, LexedStr, Message, Output, Sink, Tokens, TopEntryPoint};
+use parser::SyntaxKind::{
+    self, ABI, ASSOC_ITEM_LIST, ATTR, BANG, BLOCK_EXPR, BYTE, BYTE_STRING, CHAR, COLON, CONST,
+    CRATE_KW, C_STRING, DOC_COMMENT, DOLLAR, ENUM, EOF, EQ, ERROR, EXTERN_BLOCK, EXTERN_CRATE,
+    EXTERN_ITEM_LIST, FIELD_EXPR, FLOAT_NUMBER, FN, FOR_EXPR, FRONTMATTER, IDENT, IMPL,
+    INNER_DOC_COMMENT, INT_NUMBER, ITEM_LIST, LIFETIME_IDENT, L_BRACK, L_CURLY, L_PAREN,
+    MACHINE_DEF, MACRO_CALL, MACRO_DEF, MACRO_ITEMS, MACRO_RULES, MODULE, MUT_RESTRICTION, PATH,
+    POUND, RECORD_FIELD, RECORD_FIELD_LIST, RENAME, R_BRACK, R_CURLY, R_PAREN, SEMICOLON, SHEBANG,
+    SOURCE_FILE, STATIC, STRING, STRUCT, TOKEN_TREE, TRAIT, TUPLE_FIELD, TUPLE_FIELD_LIST,
+    TYPE_ALIAS, UNDERSCORE, UNION, USE, USE_TREE, VARIANT, VARIANT_LIST, VISIBILITY,
+};
 
-use crate::scratch::Guarded;
-use crate::syntax::wide;
+use crate::file_items::digest::{self, By, Feed, Keyed, Lexed, digest};
+use crate::file_items::flags::Scan;
+use crate::file_items::{Bodies, Compress, Outline};
+use crate::scratch::{Guarded, vector};
+use crate::syntax::{edition_byte, wide};
 use crate::{RangeU32, ZirFile};
-use super::*;
+use super::{
+    MAX_OPEN_NODES, OutlineScratch, PLACEHOLDER, Tok, attr_of, is_item, is_item_list, is_list,
+    is_name_child, may_hold_items, push_error, relative, rename_of, tag_of,
+};
 
 /// No row, no token, no finished node.
 const NONE: u32 = u32::MAX;
@@ -1509,7 +1531,11 @@ mod tests {
     //! attributes, a visibility or a restriction, each directly in it), and the sink reads all of
     //! it: nothing the trait allows is refused.
 
-    use super::*;
+    use parser::SyntaxKind::{ATTR, NAME, SOURCE_FILE, STRUCT};
+    use super::{
+        Columns, Edition, Guarded, ItemDetail, Lexed, LexedStr, OutlineScratch, Rows, Sink, Vec,
+        sink_rows, vector,
+    };
 
     /// Each row `drive` leaves of `text`: its detail, its name and how many attributes it has.
     fn driven(

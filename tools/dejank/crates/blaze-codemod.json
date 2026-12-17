@@ -110,6 +110,7 @@
     "Full line-by-line audit of lib.rs completed with zero remaining in-crate P0/P1 findings; preserves #![no_std], explicit allocators, and Stage-0 compatibility (#3941).",
     "Semantic name resolution and type-driven allocator inference remain intentionally outside this lexical codemod engine (#3941).",
     "Cross-crate seam with blaze-fmt verified: token-boundary fusion guards, UTF-8 span slicing, doc-comment retention, and BOM/CRLF handling agree cleanly (#3973).",
-    "H523 LLM-first whole-port: glob imports 1->0, unwrap/expect 81->0, finite-enum wildcards ->0; added canonical / effect row and named call argument support with call-scoped label classification. Static review only; no builds or tests run."
+    "H523 LLM-first whole-port: glob imports 1->0, unwrap/expect 81->0, finite-enum wildcards ->0; added canonical / effect row and named call argument support with call-scoped label classification. Static review only; no builds or tests run.",
+    "H557 Pattern visitors borrow scratch slices and MatchHunks owns its entries during construction. The migration prefix matrix covers Box and the fixture checks that drop_with survives rewriting. Static review only."
   ]
 }

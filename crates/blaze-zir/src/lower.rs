@@ -2,7 +2,7 @@
 
 use crate::syntax::wide;
 use blaze_memchr::simd::for_each_newline;
-use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
+use blaze_own::{Alloc, DropWith, cap::Vec};
 use parser::{LexedStr, OutlineStep, Step, SyntaxKind as K, Tokens, TopEntryPoint};
 
 use crate::record::opaque::{ENDS_IN_DOT, FLOAT_SPLIT, OpaqueEvent, PARSE_ERROR};
@@ -254,6 +254,15 @@ pub(crate) fn parse(text: &str, edition: Edition, ext: Extensions, verification:
         outline, outline, &mut OutlineScratch::new_in(alloc))
 }
 
+/// Return ownership only once every requested column has been filled.
+pub(crate) fn fill_file(
+    #[blaze::consumes] file: ZirFile, fill: impl FnOnce(&mut ZirFile) -> Result<(), ParseError>,
+) -> Result<ZirFile, ParseError> using alloc: Alloc<'_> {
+    let mut file = crate::scratch::guard(file, alloc);
+    fill(&mut file)?;
+    Ok(file.into_inner())
+}
+
 pub(crate) fn parse_entry_in<C: Compress, F: Feed>(
     text: &str, edition: Edition, ext: Extensions, verification: parser::VerificationEnabled,
     entry: TopEntryPoint, outline: bool, recover: bool,
@@ -267,14 +276,14 @@ pub(crate) fn parse_entry_in<C: Compress, F: Feed>(
                 message: parser::Message::Owned(message.into()) });
         }
     }
-    let mut file = LinearGuard::new(ZirFile::empty(edition, ext), move |f: ZirFile| f.drop_with(alloc));
-    file.verification = verification;
-    file.source_len = source_len;
-    file.strings.try_extend_from_slice(text.as_bytes()).map_err(ParseError::allocation)?;
-    // The string pool begins with the original source. Every token range points into it:
-    // macros retain exact source spelling while normalized hashes read lexemes only.
-    append_lexed_tokens(&mut file, &lexed)?;
-    lower_tokens_in::<C, F>(LinearGuard::dismiss(file), entry, outline, recover, Some(&lexed), false, scratch)
+    let file = fill_file(ZirFile::empty(edition, ext), |file| {
+        file.verification = verification;
+        file.source_len = source_len;
+        // Keep original spellings at the start of the pool for macro token ranges.
+        file.strings.try_extend_from_slice(text.as_bytes()).map_err(ParseError::allocation)?;
+        append_lexed_tokens(file, &lexed)
+    })?;
+    lower_tokens_in::<C, F>(file, entry, outline, recover, Some(&lexed), false, scratch)
 }
 
 pub(crate) fn append_lexed_tokens(
@@ -317,8 +326,17 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
     in_comptime: bool,
     scratch: &mut OutlineScratch<'_>,
 ) -> Result<ZirFile, ParseError> using alloc: Alloc<'_> {
-    let mut owner = LinearGuard::new(file, move |f: ZirFile| f.drop_with(alloc));
-    let file = &mut *owner;
+    fill_file(file, |file| {
+        lower_columns::<C, F>(file, entry, outline, recover, lexed, in_comptime, scratch)
+    })
+}
+
+fn lower_columns<C: Compress, F: Feed>(
+    file: &mut ZirFile, entry: TopEntryPoint, outline: bool, recover: bool,
+    lexed: Option<&LexedStr<'_>>,
+    in_comptime: bool,
+    scratch: &mut OutlineScratch<'_>,
+) -> Result<(), ParseError> using alloc: Alloc<'_> {
     let token_count = file.raw_tokens.len();
     let token_limit = offset(token_count)?;
     if token_count != file.token_ranges.len() {
@@ -649,7 +667,7 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
     }
     finish_spans(file, spans)?;
     crate::fingerprint::compute_file_fingerprints_with::<crate::fingerprint::CanonicalPolicy>(file);
-    Ok(LinearGuard::dismiss(owner))
+    Ok(())
 }
 
 fn token_start(file: &ZirFile, token: u32) -> u32 {

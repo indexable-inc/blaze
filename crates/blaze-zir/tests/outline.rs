@@ -4,11 +4,16 @@
 //! own item's hashes (and its ancestors' whole hashes), and text inserted at the top moves
 //! nothing but the items' places, with the control its oracle must catch.
 
-#![feature(allocator_api)]
+#![feature(allocator_api, register_tool)]
+#![register_tool(blaze)]
 
+mod support;
+
+use support::guarded;
 use std::fmt::Write as _;
 
 use blaze_format::AlignedIn;
+use blaze_own::Int;
 use blaze_sim::{Broke, Config, Tape};
 use blaze_surface::{
     AttrKind, ContentId, Edition, FileItemsView, Item, ItemDetail, ItemIndex, Range, Rename,
@@ -411,7 +416,7 @@ fn a_syntax_error_in_one_item_leaves_the_others() -> Result<(), String> {
     let outline = parse(text);
     assert!(!outline.errors().is_empty(), "the fixture has syntax errors");
     for error in outline.errors() {
-        assert!(error.range.end as usize <= text.len(), "{error:?} is a range of the file");
+        assert!(error.range.end.widen_to::<usize>() <= text.len(), "{error:?} is a range of the file");
         assert!(!outline.message(error).is_empty());
     }
     for name in ["before", "broken", "after", "last"] {
@@ -590,7 +595,7 @@ mod a {
 extern \"C\" { fn h(); }
 #[derive(Clone)] struct S { x: u8 }
 fn k() { unsafe { core::arch::asm!(\"nop\") } }
-fn m() { #[allow(unused)] let y = unsafe { 1 }; }
+fn m() { #[warn(unused)] let y = unsafe { 1 }; }
 fn n() { let r#unsafe = 1; let unsafe_code = r#\"unsafe\"#; }
 ";
     use blaze_surface::ItemFlags as F;
@@ -868,7 +873,7 @@ fn defined_tokens(
     };
     let inside = |at: usize| token(at).filter(|&(_, start, end)| from <= start && end <= to);
     let leb = |digest: &mut blaze_ids::Hasher, value: usize| {
-        let (bytes, len) = blaze_leb128::encode_u64(value as u64);
+        let (bytes, len) = blaze_leb128::encode_u64(value.widen_to::<u64>());
         digest.update(&bytes[..len]);
     };
     let left = |kind: parser::SyntaxKind| {
@@ -904,7 +909,7 @@ fn defined_tokens(
                     && (left(next) || next == LIFETIME_IDENT)
             },
         );
-        digest.update(&((kind as u16) | (u16::from(joined) << 15)).to_le_bytes());
+        digest.update(&(u16::from(kind) | (u16::from(joined) << 15)).to_le_bytes());
         if !kind.is_punct() {
             leb(digest, end - start);
             digest.update(&bytes[start..end]);
@@ -1280,14 +1285,14 @@ fn token_record_of<'a>(
     text: &str,
     arena: blaze_own::Arena<'a>,
 ) -> Result<blaze_tokens::Tokens<'a>, String> {
-    use blaze_own::{DropWith, LinearGuard, cap::Vec};
+    use blaze_own::cap::Vec;
 
     let alloc = arena.alloc();
     let stream = blaze_expand::lex(text, Edition::E2024, alloc)
         .map_err(|err| format!("lexing fixture: {err:?}"))?;
     let made = blaze_expand::TokenOrigin::Made(blaze_expand::Transparency::Transparent);
     with alloc = alloc {
-        let origins = LinearGuard::new(Vec::from_elem(made, stream.len()), |v: Vec<_>| v.drop_with(alloc));
+        let origins = guarded(Vec::from_elem(made, stream.len()), alloc);
         let record = blaze_expand::token_record(arena, &stream, &origins, &blaze_expand::OriginMaps::NONE)
             .map_err(|err| format!("writing token record: {err:?}"))?;
         blaze_tokens::Tokens::open(record).map_err(|err| format!("opening token record: {err:?}"))
@@ -1350,7 +1355,7 @@ fn a_token_outline_names_the_items_of_the_text_outline() -> Result<(), String> {
     let fixtures = [
         FORMS,
         BROKEN,
-        "fn k() { unsafe { core::arch::asm!(\"nop\") } }\nfn m() { #[allow(unused)] let y = unsafe { 1 }; }\nfn n() { let r#unsafe = 1; let unsafe_code = r#\"unsafe\"#; }\n",
+        "fn k() { unsafe { core::arch::asm!(\"nop\") } }\nfn m() { #[warn(unused)] let y = unsafe { 1 }; }\nfn n() { let r#unsafe = 1; let unsafe_code = r#\"unsafe\"#; }\n",
         "mod a { /// one\n pub struct S { pub x: u8, y: (u16, u32) } enum E { A(u8), B { c: u8 } } }\nimpl a::S { fn new() -> Self { loop {} } }\ntrait T { type U; const C: u8; fn f(&self); }\nextern \"C\" { fn g(); static H: u8; }\nmacro_rules! m { () => {} }\nm!();\n",
     ];
     let mut named = 0;

@@ -16,6 +16,7 @@ use std::boxed::Box as StdBox;
 use blaze_build_script::guarded::{GuardedString, GuardedVec};
 use blaze_fetch::PackView;
 use blaze_manifest::lock::{Lock, LockId};
+use blaze_own::cap::Vec;
 use blaze_unit_graph::UnitKind;
 
 use super::{NoFiles, TRIPLE, a, b, shelf, unit};
@@ -117,12 +118,12 @@ fn named(w: &World<'static>, name: &str, side: Side) -> Option<usize> {
 /// Every crate of `w` with a check scope has one (over the world and over its crate list, the
 /// two alike), its owner first, each crate it links of its check side, each other crate a proc
 /// macro seen for its macros; a crate without one is refused by name with the reason
-/// [`has_check_scope`] gave. The owners scoped, and those without a scope, by name.
-fn every_scope(w: &World<'static>, what: &str) -> (usize, GuardedVec<'static, &'static str>) {
+/// [`has_check_scope`] gave. Check the unscoped names in order and count the scoped owners.
+fn every_scope(w: &World<'static>, what: &str, without: &[&str]) -> usize {
     let bytes = encode(w, &|_| None, a()).unwrap_or_else(|e| panic!("{what}: {e}"));
     let list = CrateList::open(&bytes).unwrap_or_else(|e| panic!("{what}: {e}"));
     let mut scoped = 0;
-    let mut without = GuardedVec::new_in(a());
+    let mut expected = without.iter().copied();
     for owner in 0..w.crates.len() {
         let name = w.crates[owner].input.name;
         let Some(row) = list.find(w.crates[owner].input.key) else { panic!("every crate has its row") };
@@ -130,7 +131,7 @@ fn every_scope(w: &World<'static>, what: &str) -> (usize, GuardedVec<'static, &'
         if !has_check_scope(w, owner) {
             let refused = check_scope_in(w, owner, false, a()).err().unwrap_or_else(|| panic!("{what}: `{name}` has no scope, yet one was made"));
             assert!(matches!(refused, ScopeError::MacrosOnly { krate } | ScopeError::Refused { krate } if krate == name), "{what}: `{name}` is refused by its own name: {refused}");
-            without.push(name);
+            assert_eq!(expected.next(), Some(name), "{what}: unexpected unscoped crate");
             continue;
         }
         let scope = check_scope_in(w, owner, false, a()).unwrap_or_else(|e| panic!("{what}: the scope of `{name}`: {e}"));
@@ -145,18 +146,22 @@ fn every_scope(w: &World<'static>, what: &str) -> (usize, GuardedVec<'static, &'
             }
         }
         let by_list = check_scope_in(&list, row, false, a()).unwrap_or_else(|e| panic!("{what}: the scope of `{name}` over the list: {e}"));
-        let mut world_keys = GuardedVec::with_capacity_in(scope.readers().len(), a());
-        world_keys.extend_from_iter(scope.readers().iter().map(|(at, how)| (w.crates[*at].input.key.0.0, *how)));
-        world_keys.sort_unstable_by_key(|(k, _)| *k);
-        let mut list_keys = GuardedVec::with_capacity_in(by_list.readers().len(), a());
-        list_keys.extend_from_iter(by_list.readers().iter().map(|(r, how)| (list.key(*r).0.0, *how)));
-        list_keys.sort_unstable_by_key(|(k, _)| *k);
-        assert_eq!(&world_keys[..], &list_keys[..], "{what}: `{name}` sees other crates over the list");
+        let alloc = a();
+        with alloc = alloc {
+            let mut world_keys = crate::Scoped::new(Vec::with_capacity(scope.readers().len()), alloc);
+            world_keys.extend_from_iter(scope.readers().iter().map(|(at, how)| (w.crates[*at].input.key.0.0, *how)));
+            world_keys.as_mut_slice().sort_unstable_by_key(|(k, _)| *k);
+            let mut list_keys = crate::Scoped::new(Vec::with_capacity(by_list.readers().len()), alloc);
+            list_keys.extend_from_iter(by_list.readers().iter().map(|(r, how)| (list.key(*r).0.0, *how)));
+            list_keys.as_mut_slice().sort_unstable_by_key(|(k, _)| *k);
+            assert_eq!(world_keys.as_slice(), list_keys.as_slice(), "{what}: `{name}` sees other crates over the list");
+        }
         assert_eq!(by_list.side(), side, "{what}: `{name}`'s side over the list");
         scoped += 1;
     }
     assert!(CrateGraph::len(&list) == w.crates.len(), "{what}: a row a crate");
-    (scoped, without)
+    assert_eq!(expected.next(), None, "{what}: missing unscoped crate");
+    scoped
 }
 
 /// (a) A REGISTRY PROC MACRO: every crate of the world but `derive` has its scope (`app`, `toks`,
@@ -181,8 +186,8 @@ fn a_registry_proc_macro_has_no_scope_and_every_other_crate_has_one() {
         assert_eq!(w.crates[derive].input.deps, &[("proc_macro", pm)][..], "the list keeps a dependency's proc macro with the target's `proc_macro` alone (list.rs `world`)");
         assert!(!has_check_scope(&w, derive), "a dependency's proc macro has no check scope");
         assert_eq!(check_scope_in(&w, derive, false, a()).err(), Some(ScopeError::MacrosOnly { krate: "derive" }));
-        let (scoped, without) = every_scope(&w, "registry derive");
-        assert_eq!(&without[..], &["derive"][..], "derive alone has no scope");
+        let without = ["derive"];
+        let scoped = every_scope(&w, "registry derive", &without);
         assert_eq!(scoped, w.crates.len() - 1);
         let app_scope = check_scope_in(&w, app, false, a()).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(app_scope.side(), Side::Target);
@@ -206,8 +211,7 @@ fn a_member_proc_macro_and_every_other_crate_have_their_scope() {
     let derive = crate::index(derive);
     let app = crate::index(app);
     assert_eq!(w.crates[derive].side, Side::Macro, "a member proc macro is built on the macro side");
-    let (scoped, without) = every_scope(&w, "member derive");
-    assert!(without.is_empty(), "every crate has its scope: none for {:?}", &without[..]);
+    let scoped = every_scope(&w, "member derive", &[]);
     assert_eq!(scoped, w.crates.len());
     assert!(named(&w, "core", Side::Macro).is_some() && named(&w, "proc_macro", Side::Macro).is_some(), "the macro side's toolchain crates are rows, and each was scoped above");
     // (c) `toks`, built for both sides: two rows, two keys, each scope its own.
@@ -234,8 +238,8 @@ fn a_member_proc_macro_and_every_other_crate_have_their_scope() {
     assert!(w.refusal(derive).is_some(), "derive is refused for want of the macro side");
     assert!(!has_check_scope(&w, derive));
     assert_eq!(check_scope_in(&w, derive, false, a()).err(), Some(ScopeError::Refused { krate: "derive" }));
-    let (scoped, without) = every_scope(&w, "member derive, no cut");
-    assert_eq!(&without[..], &["derive"][..]);
+    let without = ["derive"];
+    let scoped = every_scope(&w, "member derive, no cut", &without);
     std::println!("macro scope (b), no cut: {scoped} scopes, none for {:?}", &without[..]);
 }
 

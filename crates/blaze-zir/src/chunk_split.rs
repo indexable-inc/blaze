@@ -239,7 +239,11 @@ mod tests {
     use blaze_ids::ContentId;
     use blaze_own::{cap::String, testing::heap};
 
-    use super::*;
+    use super::{
+        Alloc, ChunkSplitError, Edition, MEGA_FILE_THRESHOLD_BYTES, Range, SplitConfig, Vec, guard,
+        split_bytes_chunks, split_bytes_chunks_with_options, split_source_chunks,
+        split_source_chunks_with, split_source_chunks_with_options,
+    };
     use crate::scratch::Guarded;
     use crate::file_items::{Assembled, Outline, outline, outline_item};
 

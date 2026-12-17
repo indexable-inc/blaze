@@ -36,7 +36,7 @@ use core::fmt;
 use blaze_build_script::guarded::GuardedVec;
 use blaze_build_script::probe_ask::Needs;
 use blaze_id::ContentId;
-use blaze_own::{Alloc, BTreeMap, btree::Entry};
+use blaze_own::{Alloc, BTreeMap, btree::Entry, cap::Vec};
 use blaze_scope::resolve::SourceTexts;
 
 use crate::script_setting::toolchain_of;
@@ -68,7 +68,36 @@ pub trait FeatureRecords {
 
 /// Records held in the caller's allocator for as long as the value lives.
 pub struct FeatureMemory<'a> {
-    held: BTreeMap<[u8; 32], GuardedVec<'a, u8>, Alloc<'a>>,
+    held: BTreeMap<[u8; 32], Vec<u8>, Alloc<'a>>,
+}
+
+// The map's own drop glue frees the nodes. Advance before freeing each
+// buffer so an unwind resumes at the next entry while the nodes are live.
+struct FeatureDrain<'m, 'a> {
+    remaining: blaze_own::btree::ValuesMut<'m, [u8; 32], Vec<u8>>,
+    alloc: Alloc<'a>,
+}
+
+impl FeatureDrain<'_, '_> {
+    fn finish(&mut self) {
+        for bytes in &mut self.remaining {
+            with alloc = self.alloc { bytes.clear_and_free(); }
+        }
+    }
+}
+
+impl Drop for FeatureDrain<'_, '_> {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+impl Drop for FeatureMemory<'_> {
+    fn drop(&mut self) {
+        let alloc = *self.held.allocator();
+        let mut drain = FeatureDrain { remaining: self.held.values_mut(), alloc };
+        drain.finish();
+    }
 }
 
 impl<'a> FeatureMemory<'a> {
@@ -107,7 +136,9 @@ impl FeatureRecords for FeatureMemory<'_> {
         let alloc = *self.held.allocator();
         match self.held.entry(key.0) {
             Entry::Vacant(slot) => {
-                slot.insert(GuardedVec::from_slice_in(bytes, alloc));
+                // Tree growth can unwind. Commit the bytes only once the slot exists.
+                let mut incoming = crate::Scoped::new(with alloc = alloc { Vec::from_slice(bytes) }, alloc);
+                blaze_own::swap_linear(slot.insert(Vec::new()), &mut *incoming);
                 Ok(())
             }
             Entry::Occupied(slot) if slot.get().as_slice() == bytes => Ok(()),
@@ -139,13 +170,14 @@ impl Phase<'_> {
 /// visit order: the key ([`features_key`]) and the walk (script_setting.rs) both take it.
 pub fn phases<'a>(world: &World<'_>, side: Side, alloc: Alloc<'a>) -> GuardedVec<'a, Phase<'a>> {
     let mut out = GuardedVec::new_in(alloc);
-    let mut seen: GuardedVec<'a, bool> = GuardedVec::new_in(alloc);
-    seen.resize(world.crates.len(), false);
+    let mut seen = crate::Scoped::new(Vec::new(), alloc);
+    let mut stack = crate::Scoped::new(Vec::new(), alloc);
+    with alloc = alloc { seen.resize(world.crates.len(), false); }
     for needs in [Needs::Core, Needs::Std] {
         let Some(root) = world.crates.iter().position(|krate| toolchain_of(krate, side) && krate.input.name == needs.krate()) else { continue };
         let mut crates = GuardedVec::new_in(alloc);
-        let mut stack: GuardedVec<'a, usize> = GuardedVec::new_in(alloc);
-        stack.push(root);
+        stack.clear();
+        with alloc = alloc { stack.push(root); }
         while let Some(at) = stack.pop() {
             let (Some(mark), Some(krate)) = (seen.get_mut(at), world.crates.get(at)) else {
                 // Preserve the broken edge for features_key to refuse before scanning.
@@ -156,7 +188,7 @@ pub fn phases<'a>(world: &World<'_>, side: Side, alloc: Alloc<'a>) -> GuardedVec
                 continue;
             }
             crates.push(at);
-            stack.extend_from_iter(krate.input.deps.iter().map(|(_, dep)| *dep));
+            with alloc = alloc { stack.extend_from_iter(krate.input.deps.iter().map(|(_, dep)| *dep)); }
         }
         out.push(Phase { needs, crates });
     }
@@ -221,9 +253,15 @@ impl core::error::Error for FeatureKeyError<'_> {}
 /// The key of the listing of `phases` (made by [`phases`] from `world`) for `triple` by `tool`:
 /// see the module's words for what it covers. Made from the world alone: no file is read.
 pub fn features_key<'w>(world: &World<'w>, phases: &[Phase<'_>], triple: &str, tool: ContentId, alloc: Alloc<'_>) -> Result<ContentId, FeatureKeyError<'w>> {
-    let mut bytes: GuardedVec<'_, u8> = GuardedVec::new_in(alloc);
+    let mut bytes = crate::Scoped::new(Vec::new(), alloc);
+    with alloc = alloc { write_features_key(world, phases, triple, tool, &mut bytes) }
+}
+
+fn write_features_key<'w>(
+    world: &World<'w>, phases: &[Phase<'_>], triple: &str, tool: ContentId, bytes: &mut Vec<u8>,
+) -> Result<ContentId, FeatureKeyError<'w>> using alloc: Alloc<'_> {
     bytes.extend_from_slice(&tool.0);
-    part(&mut bytes, triple.as_bytes());
+    part(bytes, triple.as_bytes());
     // A presence byte per row and a zero terminator delimit each variable table.
     // A literal separator alone could also be a tree index followed by digest bytes.
     for (at, origin) in world.texts.origins().iter().enumerate() {
@@ -241,13 +279,13 @@ pub fn features_key<'w>(world: &World<'w>, phases: &[Phase<'_>], triple: &str, t
         }
         bytes.push(1);
         bytes.extend_from_slice(&tree.to_le_bytes());
-        part(&mut bytes, path.as_bytes());
+        part(bytes, path.as_bytes());
         bytes.extend_from_slice(&ContentId::of(CORRECTED_DOMAIN, text.as_bytes()).0);
     }
     bytes.push(0);
     bytes.extend_from_slice(&crate::len_bytes(phases.len()));
     for phase in phases {
-        part(&mut bytes, phase.needs.krate().as_bytes());
+        part(bytes, phase.needs.krate().as_bytes());
         bytes.extend_from_slice(&crate::len_bytes(phase.crates.len()));
         for &at in phase.crates.iter() {
             let krate = phase.krate(world, at)?;
@@ -255,29 +293,29 @@ pub fn features_key<'w>(world: &World<'w>, phases: &[Phase<'_>], triple: &str, t
             if shelf_tree(&world.texts, input.root).is_none() {
                 return Err(FeatureKeyError::NotOnShelf { krate: input.name, root: input.root });
             }
-            part(&mut bytes, input.root.as_bytes());
+            part(bytes, input.root.as_bytes());
             bytes.extend_from_slice(&crate::len_bytes(input.cfg.len()));
             for (name, value) in input.cfg {
-                part(&mut bytes, name.as_bytes());
+                part(bytes, name.as_bytes());
                 match value {
                     None => bytes.push(0),
                     Some(value) => {
                         bytes.push(1);
-                        part(&mut bytes, value.as_bytes());
+                        part(bytes, value.as_bytes());
                     }
                 }
             }
             bytes.extend_from_slice(&crate::len_bytes(input.features.len()));
             for feature in input.features {
-                part(&mut bytes, feature.as_bytes());
+                part(bytes, feature.as_bytes());
             }
         }
     }
-    Ok(ContentId::of(KEY_DOMAIN, &bytes))
+    Ok(ContentId::of(KEY_DOMAIN, bytes))
 }
 
 /// A length-prefixed part, so `("ab", "c")` and `("a", "bc")` are two keys.
-fn part(bytes: &mut GuardedVec<'_, u8>, part: &[u8]) {
+fn part(bytes: &mut Vec<u8>, part: &[u8]) using alloc: Alloc<'_> {
     bytes.extend_from_slice(&crate::len_bytes(part.len()));
     bytes.extend_from_slice(part);
 }
@@ -462,9 +500,10 @@ fn decoded<'b, 'a>(key: ContentId, bytes: &'b [u8]) -> Result<GuardedVec<'a, Pha
     if count > MOST_PHASES {
         return Err(FeatureRecordWhy::Phases { count });
     }
-    let mut rows: GuardedVec<'_, (Needs, u32, u32)> = GuardedVec::with_capacity(crate::index(count));
+    let mut rows = [(Needs::Core, 0, 0); 2];
+    let rows = rows.get_mut(..crate::index(count)).ok_or(FeatureRecordWhy::Phases { count })?;
     let mut next = 0;
-    for _ in 0..count {
+    for row in rows.iter_mut() {
         let at = cursor.at;
         let code = cursor.u32()?;
         let needs = match code {
@@ -476,7 +515,7 @@ fn decoded<'b, 'a>(key: ContentId, bytes: &'b [u8]) -> Result<GuardedVec<'a, Pha
             return Err(FeatureRecordWhy::Needs { at, found: code });
         }
         next = code + 1;
-        rows.push((needs, cursor.u32()?, cursor.u32()?));
+        *row = (needs, cursor.u32()?, cursor.u32()?);
     }
     let mut out = GuardedVec::with_capacity(rows.len());
     for (needs, declared, mentioned) in rows.iter().copied() {

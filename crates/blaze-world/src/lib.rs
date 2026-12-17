@@ -68,7 +68,7 @@ use blaze_fetch::PackView;
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_manifest::lock::{Lock, LockId};
 use blaze_own::found::{Found, Unread};
-use blaze_own::{Alloc, Bump};
+use blaze_own::{Alloc, Bump, cap::Vec};
 use blaze_scope::crate_env::{CrateEnv, MemberDirError, RepoDirError};
 use blaze_scope::graph::Sysroot;
 use blaze_scope::resolve::{CrateInput, Names, NamesError, SourceTexts, resolve_crates};
@@ -86,6 +86,40 @@ pub use machine::StoredFileFetchMachine;
 #[cfg(feature = "std")]
 pub use stored_files::StoredFiles;
 pub use toolchain::{Needs, Toolchain, ToolchainCrate};
+
+/// Scratch storage paired with the allocator that owns its buffer.
+pub(crate) struct Scoped<'a, T>(Vec<T>, Alloc<'a>);
+
+impl<'a, T> Scoped<'a, T> {
+    fn new(#[blaze::consumes] values: Vec<T>, alloc: Alloc<'a>) -> Self {
+        Self(values, alloc)
+    }
+
+    // Arm every sibling before the first deallocation. Locals drop in reverse order.
+    fn take(#[blaze::consumes] values: &mut Vec<T>, alloc: Alloc<'a>) -> Self {
+        Self::new(blaze_own::replace_linear(values, Vec::new()), alloc)
+    }
+}
+
+impl<T> core::ops::Deref for Scoped<'_, T> {
+    type Target = Vec<T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> core::ops::DerefMut for Scoped<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<T> Drop for Scoped<'_, T> {
+    fn drop(&mut self) {
+        with alloc = self.1 { self.0.clear_and_free(); }
+    }
+}
 
 #[cfg(test)]
 #[track_caller]
@@ -479,9 +513,15 @@ pub struct Texts<'w> {
     corrected: &'w [(u32, &'w str, &'w str)],
     /// Each crate's environment, by crate index ([`SourceTexts::crate_env`]): what its `env!`
     /// reads, `CARGO_MANIFEST_DIR` the root it sees (D96).
-    envs: GuardedVec<'w, CrateEnv<'w>>,
+    envs: Vec<CrateEnv<'w>>,
     /// World arena for decompressing compressed `BLZFPK04` pack files on read.
     bump: Bump<'w>,
+}
+
+impl Drop for Texts<'_> {
+    fn drop(&mut self) {
+        with alloc = self.bump.alloc() { self.envs.clear_and_free(); }
+    }
 }
 
 impl<'w> Texts<'w> {
@@ -492,7 +532,7 @@ impl<'w> Texts<'w> {
         packs: &[PackView<'w>],
         origins: &[PackOrigin],
         corrected: &[(u32, &'w str, &'w str)],
-        envs: GuardedVec<'w, CrateEnv<'w>>,
+        envs: &mut Vec<CrateEnv<'w>>,
         bump: Bump<'w>,
     ) -> Self {
         Self {
@@ -500,7 +540,7 @@ impl<'w> Texts<'w> {
             packs: bump.alloc_slice_copy(packs),
             origins: bump.alloc_slice_copy(origins),
             corrected: bump.alloc_slice_copy(corrected),
-            envs,
+            envs: blaze_own::replace_linear(envs, Vec::new()),
             bump,
         }
     }
@@ -725,7 +765,7 @@ fn correct_pack<'w>(
     tree: u32,
     dir: &'w str,
     unit: &'w blaze_unit_graph::Unit<'w>,
-    corrected: &mut GuardedVec<'w, (u32, &'w str, &'w str)>,
+    corrected: &mut Vec<(u32, &'w str, &'w str)>,
     used: &mut GuardedVec<'w, Corrected<'w>>,
     bump: Bump<'w>,
 ) -> Result<(), WorldError<'w>> {
@@ -772,7 +812,9 @@ fn correct_pack<'w>(
             version: &unit.version,
             why: "source correction predicate count overflow",
         })?;
-        corrected.push((tree, bump.alloc_str(&path_of(file)), bump.alloc_str(fixed.text.as_str())));
+        with alloc = alloc {
+            corrected.push((tree, bump.alloc_str(&path_of(file)), bump.alloc_str(fixed.text.as_str())));
+        }
     }
     used.push(Corrected {
         package: &unit.name,

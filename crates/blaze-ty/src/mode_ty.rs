@@ -856,7 +856,11 @@ pub const fn can_project_field_escape_region(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Aliasing, Contention, FieldModality, Linearity, Locality, ModalKind, Mode,
+        ModeCrossBlockReason, ModeCrossVerdict, Portability, can_cross_actor_spawn,
+        can_escape_region, can_project_field_escape_region,
+    };
 
     #[test]
     fn atomic_slot_cannot_launder_contention_of_a_handle() {

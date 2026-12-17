@@ -1498,7 +1498,7 @@ fn model_insert_collects_a_large_detached_table_after_its_pin_ends() {
 
 #[cfg(all(test, not(blaze_check)))]
 mod cap_tests {
-    use core::mem::offset_of;
+    use core::ptr::addr_of;
 
     use blaze_own::SharedAlloc;
 
@@ -1509,10 +1509,14 @@ mod cap_tests {
     fn shard_isolates_table_len_and_writer_on_distinct_128b_lines() {
         type S = Shard<u64, u64, SharedAlloc<'static>, TestLock>;
         assert_eq!(align_of::<S>(), 128);
-        assert!(offset_of!(S, len) >= 128, "len must be padded away from table");
-        assert!(offset_of!(S, writer_line) >= 256, "writer must be padded away from len");
-        assert_eq!(offset_of!(S, len) % 128, 0);
-        assert_eq!(offset_of!(S, writer_line) % 128, 0);
+        let shard = S::new("test.shard_layout");
+        let base = addr_of!(shard).addr();
+        let len = addr_of!(shard.len).addr() - base;
+        let writer = addr_of!(shard.writer_line).addr() - base;
+        assert!(len >= 128, "len must be padded away from table");
+        assert!(writer >= len + 128, "writer must be padded away from len");
+        assert_eq!(len % 128, 0);
+        assert_eq!(writer % 128, 0);
     }
 
     #[test]

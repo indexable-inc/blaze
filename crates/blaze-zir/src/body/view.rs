@@ -1,7 +1,7 @@
 //! Owned in-memory columns and their borrowed body view.
 
 use blaze_ids::ContentId;
-use blaze_own::{Alloc, DropWith, LinearGuard, cap};
+use blaze_own::{Alloc, DropWith, cap};
 pub use blaze_surface::Range;
 
 use crate::{Guarded, scratch::guard};
@@ -104,7 +104,7 @@ impl ZirBody<'_, '_> {
 
 /// The columns while they are written: plain vectors in the lowering's allocator.
 pub struct Columns<'a> {
-    pub(crate) buffers: LinearGuard<(ColumnBuffers, Alloc<'a>), for<'b> fn((ColumnBuffers, Alloc<'b>))>,
+    pub(crate) buffers: crate::scratch::Storage<'a, ColumnBuffers>,
     pub(crate) langs: u64,
     pub(crate) head: Head,
 }
@@ -146,8 +146,9 @@ pub(crate) struct ColumnBuffers {
     pub(crate) mark_bytes: cap::Vec<u8>,
 }
 
-impl ColumnBuffers {
-    fn release(#[blaze::consumes] (buffers, alloc): (Self, Alloc<'_>)) {
+impl DropWith<Alloc<'_>> for ColumnBuffers {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
         let Self {
             exprs,
             expr_ranges,
@@ -179,7 +180,7 @@ impl ColumnBuffers {
             expansion_starts,
             mark_starts,
             mark_bytes,
-        } = buffers;
+        } = self;
         exprs.drop_with(alloc);
         expr_ranges.drop_with(alloc);
         pats.drop_with(alloc);
@@ -248,7 +249,7 @@ impl<'a> Columns<'a> {
             mark_bytes: cap::Vec::new(),
         };
         Columns {
-            buffers: LinearGuard::new((buffers, alloc), ColumnBuffers::release),
+            buffers: crate::scratch::storage(buffers, alloc),
             langs: 0,
             head: [NONE; HEAD_WORDS],
         }

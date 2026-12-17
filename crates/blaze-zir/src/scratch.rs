@@ -7,26 +7,44 @@ use blaze_own::{Alloc, DropWith, LinearGuard, SharedAlloc};
 
 // A stored fn((T, Alloc<'a>)) would make both borrows invariant. This zero-sized
 // callback lets LinearGuard own the pair without preventing shorter parser borrows.
-struct Release;
+pub(crate) struct Release;
 
-impl<'a, T: DropWith<Alloc<'a>>> FnOnce<((T, Alloc<'a>),)> for Release {
+impl<A, T: DropWith<A>> FnOnce<((T, A),)> for Release {
     type Output = ();
 
-    extern "rust-call" fn call_once(self, #[blaze::consumes] args: ((T, Alloc<'a>),)) {
+    extern "rust-call" fn call_once(self, #[blaze::consumes] args: ((T, A),)) {
         let ((value, alloc),) = args;
         value.drop_with(alloc);
     }
 }
 
 /// A capability-backed result released through its original allocator on drop.
-pub struct Guarded<'a, T: DropWith<Alloc<'a>>, const MUT: bool = true> {
-    inner: LinearGuard<(T, Alloc<'a>), Release>,
+pub struct Scoped<T: DropWith<A>, A, const MUT: bool = true> {
+    inner: LinearGuard<(T, A), Release>,
 }
 
-pub(crate) fn guard<'a, T: DropWith<Alloc<'a>>>(
-    #[blaze::consumes] value: T, alloc: Alloc<'a>,
-) -> Guarded<'a, T> {
-    Guarded { inner: LinearGuard::new((value, alloc), Release) }
+pub type Guarded<'a, T, const MUT: bool = true> = Scoped<T, Alloc<'a>, MUT>;
+pub(crate) type Storage<'a, T> = LinearGuard<(T, Alloc<'a>), Release>;
+
+pub(crate) fn storage<A, T: DropWith<A>>(
+    #[blaze::consumes] value: T, alloc: A,
+) -> LinearGuard<(T, A), Release> {
+    LinearGuard::new((value, alloc), Release)
+}
+
+pub(crate) fn guard<A, T: DropWith<A>>(#[blaze::consumes] value: T, alloc: A) -> Scoped<T, A> {
+    Scoped { inner: storage(value, alloc) }
+}
+
+/// Keep the original prefix on both failure and unwind.
+pub(crate) fn try_append<E>(
+    out: &mut String, append: impl FnOnce(&mut String) -> Result<(), E>,
+) -> Result<(), E> {
+    let prefix = out.len();
+    let mut rollback = LinearGuard::new(out, move |buf: &mut String| buf.truncate(prefix));
+    append(&mut **rollback)?;
+    LinearGuard::dismiss(rollback);
+    Ok(())
 }
 
 pub(crate) fn vector<T>(alloc: Alloc<'_>) -> Guarded<'_, Vec<T>> {
@@ -58,17 +76,17 @@ impl<'a, T: DropWith<Alloc<'a>>> Guarded<'a, T, true> {
 
     // Never expose a mutable container independently of its teardown allocator.
     pub(crate) fn freeze(#[blaze::consumes] self) -> crate::Guarded<'a, T> {
-        Guarded { inner: self.inner }
+        Scoped { inner: self.inner }
     }
 }
 
-impl<'a, T: DropWith<Alloc<'a>>, const MUT: bool> Guarded<'a, T, MUT> {
+impl<T: DropWith<A>, A, const MUT: bool> Scoped<T, A, MUT> {
     pub(crate) fn value_mut(&mut self) -> &mut T {
         &mut self.inner.0
     }
 }
 
-impl<'a, T: DropWith<Alloc<'a>>, const MUT: bool> Deref for Guarded<'a, T, MUT> {
+impl<T: DropWith<A>, A, const MUT: bool> Deref for Scoped<T, A, MUT> {
     type Target = T;
 
     fn deref(&self) -> &T {
@@ -76,7 +94,13 @@ impl<'a, T: DropWith<Alloc<'a>>, const MUT: bool> Deref for Guarded<'a, T, MUT> 
     }
 }
 
-impl<'a, T: DropWith<Alloc<'a>>> DerefMut for Guarded<'a, T, true> {
+impl<T: DropWith<A>, A: Copy> Scoped<T, A> {
+    pub(crate) fn into_inner(#[blaze::consumes] self) -> T {
+        LinearGuard::dismiss(self.inner).0
+    }
+}
+
+impl<T: DropWith<A>, A> DerefMut for Scoped<T, A> {
     fn deref_mut(&mut self) -> &mut T {
         self.value_mut()
     }

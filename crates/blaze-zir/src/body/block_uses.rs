@@ -244,7 +244,7 @@ pub fn reads_hold(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Asked, BY_USES, Lookup, NameIdx, OWN_ITEM, ScopeId, UNBOUND, ValueName, reads_hold};
     use crate::body::{Edition, NoModule, Pat, PatId, TestCfg, lower_body};
 
     #[test]

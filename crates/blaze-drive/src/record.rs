@@ -21,7 +21,7 @@
 //! infallible path must stop on refusal before any bytes reach the store.
 
 use blaze_id::ContentId;
-use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
+use blaze_own::{Alloc, DropWith, cap::Vec, replace_linear};
 
 use crate::cells::{CELL_BYTES, Cell, CellRead, read_cell, write_cell};
 use crate::condition::Var;
@@ -111,8 +111,6 @@ pub(crate) struct Whole<'a> {
     pub(crate) split: Option<Var>,
 }
 
-type ReleaseBytes = for<'a> fn((Vec<u8>, Alloc<'a>));
-
 /// Why the record could not be encoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EncodeError {
@@ -123,29 +121,31 @@ pub enum EncodeError {
 }
 
 /// A record or split header that releases its buffer before the allocator can reset.
-/// Readers can borrow the bytes without taking the vector out of its guard.
+/// Readers can borrow the bytes without taking ownership of the vector.
 pub struct Encoded<'a> {
-    bytes: LinearGuard<(Vec<u8>, Alloc<'a>), ReleaseBytes>,
+    bytes: Vec<u8>,
+    alloc: Alloc<'a>,
     error: Option<EncodeError>,
+}
+
+impl Drop for Encoded<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.bytes, Vec::new()).drop_with(self.alloc);
+    }
 }
 
 impl<'a> Encoded<'a> {
     fn with_capacity(capacity: usize) -> Self using alloc: Alloc<'a> {
-        fn release(#[blaze::consumes] (bytes, alloc): (Vec<u8>, Alloc<'_>)) {
-            bytes.drop_with(alloc);
-        }
         let (bytes, error) = match Vec::try_with_capacity(capacity) {
             Ok(bytes) => (bytes, None),
             Err(cause) => (Vec::new(), Some(EncodeError::Alloc(cause))),
         };
-        let release: ReleaseBytes = release;
-        Self { bytes: LinearGuard::new((bytes, alloc), release), error }
+        Self { bytes, alloc, error }
     }
 
     fn append(&mut self, chunk: &[u8]) {
-        let alloc = self.bytes.1;
         if self.error.is_none() {
-            let result = with alloc = alloc { self.bytes.0.try_extend_from_slice(chunk) };
+            let result = with alloc = self.alloc { self.bytes.try_extend_from_slice(chunk) };
             if let Err(cause) = result {
                 self.error = Some(EncodeError::Alloc(cause));
             }
@@ -156,7 +156,7 @@ impl<'a> Encoded<'a> {
     pub fn try_as_slice(&self) -> Result<&[u8], EncodeError> {
         match self.error {
             Some(error) => Err(error),
-            None => Ok(self.bytes.0.as_slice()),
+            None => Ok(self.bytes.as_slice()),
         }
     }
 

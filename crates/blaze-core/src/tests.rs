@@ -1546,14 +1546,12 @@ fn an_answer_is_its_bytes_and_a_confine_hands_nothing_unless_it_says() {
     assert!(Cold.warm().is_none());
     let handed = Handed { run: 1, stdin: 0, stdout: 0, stderr: 0, job: 0 };
     let alloc = blaze_own::testing::heap().alloc();
-    let mut frame = blaze_own::LinearGuard::new(blaze_own::cap::Vec::<u8>::new(), move |v| {
-        blaze_own::DropWith::drop_with(v, alloc)
-    });
-    assert_eq!(
-        Cold.hand(&command, std::path::Path::new("."), &handed, &mut frame, alloc),
-        Err(crate::ConfineError::NoWarmLauncher)
-    );
-    assert!(frame.is_empty());
+    let mut frame = blaze_own::cap::Vec::<u8>::new();
+    let result = Cold.hand(&command, std::path::Path::new("."), &handed, &mut frame, alloc);
+    let empty = frame.is_empty();
+    blaze_own::DropWith::drop_with(frame, alloc);
+    assert_eq!(result, Err(crate::ConfineError::NoWarmLauncher));
+    assert!(empty);
 }
 
 #[test]

@@ -336,8 +336,8 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
 
     /// Fresh impl arguments in substitution order: lifetime prefix, then types and consts.
     pub fn fresh_impl_args(&mut self, h: &ImplHeader<'_>) -> Result<List, Stop> {
-        let v = crate::coherence::fresh_for(self.tys, self.scratch, h, self.alloc)?;
-        self.mk_list(&v)
+        let v = crate::coherence::fresh_args(self.tys, self.scratch, h, self.alloc)?;
+        self.mk_list(v.as_slice())
     }
 
     /// [`Cx::fresh_impl_args`] for the impl `impl_`, whose const parameters are found once per

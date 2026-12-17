@@ -12,11 +12,12 @@ use core::{fmt::Write as _, hint::black_box};
 // copies of this crate.
 use std::time::Instant;
 
-use blaze_own::{Alloc, CollectIn as _, String, Vec};
+use blaze_own::{Alloc, String};
 use blaze_text::{Parse, Writes, twins};
 
 const N: u32 = 2_000_000;
 const MASK: u32 = 1023;
+const SAMPLES: usize = blaze_int::idx(MASK) + 1;
 
 fn raw(mut body: impl FnMut(usize)) -> f64 {
     for i in 0..N / 10 {
@@ -43,36 +44,35 @@ impl Bench {
 }
 
 /// 1024 values with `digits` decimal digits each (0 for a spread of every length).
-fn ints(digits: u32, alloc: Alloc<'static>) -> Vec<u64, Alloc<'static>> {
+fn ints(digits: u32) -> [u64; SAMPLES] {
     let mut x = 0x9E37_79B9_7F4A_7C15u64;
-    (0..=MASK)
-        .map(|i| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            match digits {
-                0 => x >> (i % 64),
-                20 => 10_000_000_000_000_000_000 + x % 8_446_744_073_709_551_615,
-                d => {
-                    let low = 10u64.pow(d - 1);
-                    low + x % (low * 9)
-                }
+    core::array::from_fn(|i| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        match digits {
+            0 => x >> (i % 64),
+            20 => 10_000_000_000_000_000_000 + x % 8_446_744_073_709_551_615,
+            d => {
+                let low = 10u64.pow(d - 1);
+                low + x % (low * 9)
             }
-        })
-        .collect_in(alloc)
+        }
+    })
 }
 
 /// Each value written by `core::fmt` with `form` (the inputs the parsers read), one string a
 /// value, all in `alloc`.
-fn written<T>(values: &[T], alloc: Alloc<'static>, form: impl Fn(&mut String<Alloc<'static>>, &T)) -> Vec<String<Alloc<'static>>, Alloc<'static>> {
-    values
-        .iter()
-        .map(|value| {
-            let mut text = String::new_in(alloc);
-            form(&mut text, value);
-            text
-        })
-        .collect_in(alloc)
+fn written<T>(
+    values: &[T; SAMPLES],
+    alloc: Alloc<'static>,
+    form: impl Fn(&mut String<Alloc<'static>>, &T),
+) -> [String<Alloc<'static>>; SAMPLES] {
+    core::array::from_fn(|i| {
+        let mut text = String::new_in(alloc);
+        form(&mut text, &values[i]);
+        text
+    })
 }
 
 fn main() {
@@ -81,7 +81,7 @@ fn main() {
     let mut ours = String::with_capacity_in(128, alloc);
     // core::fmt's side writes into the same kind of buffer: the columns differ by the writer.
     let mut theirs = String::with_capacity_in(128, alloc);
-    let spread = ints(0, alloc);
+    let spread = ints(0);
     let floor = raw(|i| {
         ours.clear();
         black_box(spread[i]);
@@ -91,7 +91,7 @@ fn main() {
     let bench = Bench { floor };
 
     for digits in [1u32, 5, 10, 20, 0] {
-        let values = ints(digits, alloc);
+        let values = ints(digits);
         let name = match digits {
             0 => blaze_text::text_in(alloc, |out| out.str("u64 decimal, every length")),
             d => blaze_text::text_in(alloc, |out| out.str("u64 decimal, ").int(d).str(" digits")),
@@ -124,9 +124,9 @@ fn main() {
         },
     );
 
-    let floats = spread.iter().map(|&b| f64::from_bits(b >> 2 | 0x3000_0000_0000_0000)).collect_in(alloc);
+    let floats = spread.map(|b| f64::from_bits(b >> 2 | 0x3000_0000_0000_0000));
     // Everyday magnitudes, 1e-3 to 1e6, where `{}` and `{:?}` mostly agree in shape.
-    let everyday = spread.iter().map(|&b| f64::from_bits(b >> 12 | (1013 + b % 30) << 52)).collect_in(alloc);
+    let everyday = spread.map(|b| f64::from_bits(b >> 12 | (1013 + b % 30) << 52));
     bench.pair(
         "f64 {} (Display), 1e-3..1e6",
         |i| {
@@ -276,7 +276,7 @@ fn main() {
     println!();
 
     for digits in [1u32, 5, 10, 20, 0] {
-        let values = ints(digits, alloc);
+        let values = ints(digits);
         let texts = written(&values, alloc, |text, x| _ = write!(text, "{x}"));
         let length = match digits {
             0 => blaze_text::text_in(alloc, |out| out.str("every length")),
@@ -312,11 +312,15 @@ fn main() {
     // longer text, as a parser meets them: where each crosses over.
     println!("vector (ours) against its scalar twin (core column):");
     for len in [4usize, 16, 64, 256] {
-        let text = (b'a'..=b'z').cycle().take(len).chain(*b"\"").collect_in(alloc);
+        let mut bytes = [b'"'; 257];
+        for (byte, letter) in bytes.iter_mut().take(len).zip((b'a'..=b'z').cycle()) {
+            *byte = letter;
+        }
+        let text = &bytes[..=len];
         bench.pair(
             blaze_text::text_in(alloc, |out| out.str("  next escape byte after ").int(len).str(" plain bytes")).as_str(),
-            |_| _ = black_box(twins::next_special(black_box(&text))),
-            |_| _ = black_box(twins::next_special_scalar(black_box(&text))),
+            |_| _ = black_box(twins::next_special(black_box(text))),
+            |_| _ = black_box(twins::next_special_scalar(black_box(text))),
         );
     }
 }

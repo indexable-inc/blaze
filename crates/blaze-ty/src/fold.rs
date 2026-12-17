@@ -16,7 +16,7 @@ use core::convert::Infallible;
 
 use blaze_own::Alloc;
 
-use crate::guarded::GuardedVec;
+use blaze_own::cap::Vec;
 
 use crate::error::FoldError;
 use crate::flags::Flags;
@@ -186,23 +186,35 @@ struct Pend {
 /// a deep chain. `want` and `pend` are the rows waiting, in result-stack order, so a list's
 /// elements' are a suffix.
 pub(crate) struct Stacks<'a> {
-    stack: GuardedVec<'a, Frame>,
-    out: GuardedVec<'a, Node>,
+    alloc: Alloc<'a>,
+    stack: Vec<Frame>,
+    out: Vec<Node>,
     // Inside and outside aliases have independent answers. Splitting off this bit
     // leaves enough space in each key for the full binder depth.
     memo: [Memo<'a>; 2],
-    want: GuardedVec<'a, Want>,
-    pend: GuardedVec<'a, Pend>,
+    want: Vec<Want>,
+    pend: Vec<Pend>,
+}
+
+impl Drop for Stacks<'_> {
+    fn drop(&mut self) {
+        let alloc = self.alloc;
+        let _pend = crate::GuardedVec::take_from(&mut self.pend, alloc);
+        let _want = crate::GuardedVec::take_from(&mut self.want, alloc);
+        let _out = crate::GuardedVec::take_from(&mut self.out, alloc);
+        let _stack = crate::GuardedVec::take_from(&mut self.stack, alloc);
+    }
 }
 
 impl<'a> Stacks<'a> {
     pub(crate) fn new_in(alloc: Alloc<'a>) -> Stacks<'a> {
         Stacks {
-            stack: GuardedVec::new_in(alloc),
-            out: GuardedVec::new_in(alloc),
+            alloc,
+            stack: Vec::new(),
+            out: Vec::new(),
             memo: [Memo::new_in(alloc), Memo::new_in(alloc)],
-            want: GuardedVec::new_in(alloc),
-            pend: GuardedVec::new_in(alloc),
+            want: Vec::new(),
+            pend: Vec::new(),
         }
     }
 
@@ -254,7 +266,9 @@ impl<'a> Engine<'a> {
         root: Node,
         ctx: u8,
     ) -> Result<Node, H::Error> {
-        run_on(&mut self.main, Some(&mut self.spare), tys, vars, vo, h, root, ctx)
+        with alloc = self.main.alloc {
+            run_on(&mut self.main, Some(&mut self.spare), tys, vars, vo, h, root, ctx)
+        }
     }
 }
 
@@ -276,7 +290,7 @@ fn run_on<H: Hook>(
     h: &mut H,
     root: Node,
     ctx: u8,
-) -> Result<Node, H::Error> {
+) -> Result<Node, H::Error> using alloc: Alloc<'_> {
     st.stack.clear();
     st.out.clear();
     for memo in &mut st.memo {
@@ -309,7 +323,7 @@ fn run_on<H: Hook>(
                     }
                     Step::ShiftIn(n, by) => {
                         // Shift itself never requests another landing.
-                        let sp = spare.as_deref_mut().expect("blaze-ty: nested argument shift");
+                        let Some(sp) = spare.as_deref_mut() else { panic!("blaze-ty: nested argument shift") };
                         let mut shift = Shift { by, out: false };
                         let r = run_on(sp, None, tys, vars, &mut AllInvariant, &mut shift, n, ctx_of(Variance::Invariant))
                             .map_err(H::landing_error)?;
@@ -384,8 +398,9 @@ fn run_on<H: Hook>(
             }
             ALIAS => {
                 // The result of the node folded in `f.node`'s place is `f.node`'s.
-                let last = st.out.len().checked_sub(1).and_then(crate::ids::row)
-                    .expect("blaze-ty: missing or unrepresentable alias result");
+                let Some(last) = st.out.len().checked_sub(1).and_then(crate::ids::row) else {
+                    panic!("blaze-ty: missing or unrepresentable alias result")
+                };
                 st.resolve_from(tys, last);
                 st.memo[bank].insert(memo_key(f.node, f.depth, f.ctx), st.out[ix(last)].bits());
             }
@@ -393,12 +408,13 @@ fn run_on<H: Hook>(
         }
     }
     st.resolve_from(tys, 0);
-    Ok(st.out.pop().expect("blaze-ty: fold produced no result"))
+    let Some(result) = st.out.pop() else { panic!("blaze-ty: fold produced no result") };
+    Ok(result)
 }
 
 /// Pushes `f`'s exit and its children's entries, last child first.
 #[inline]
-fn descend(st: &mut Stacks<'_>, tys: &Tys<'_>, vo: &mut dyn VarianceOf, f: Frame) {
+fn descend(st: &mut Stacks<'_>, tys: &Tys<'_>, vo: &mut dyn VarianceOf, f: Frame) using alloc: Alloc<'_> {
     let n = f.node;
     let Some(base) = crate::ids::row(st.out.len()) else { panic!("blaze-ty: a fold's result stack is full (rule 18)") };
     st.stack.push(Frame { op: EXIT, base, ..f });

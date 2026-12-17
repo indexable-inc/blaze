@@ -8,6 +8,32 @@ use super::{
 };
 use crate::scratch::guard;
 
+#[cfg(panic = "unwind")]
+#[test]
+fn unwinding_fill_releases_partial_file() {
+    use blaze_own::{Erased, testing::{Counting, heap}};
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+
+    let counting = Counting::new(heap().alloc());
+    let owner = Erased::new(&counting);
+    let alloc = owner.handle();
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        with alloc = alloc {
+            let file = ZirFile::empty(Edition::Edition2024, Extensions::NONE);
+            let result = lower::fill_file(file, |file| {
+                with alloc = alloc {
+                    file.strings.push(b'x');
+                    file.line_starts.push(0);
+                }
+                resume_unwind(std::boxed::Box::new("fill interrupted"))
+            });
+            drop(guard(result, alloc));
+        }
+    }));
+    assert!(matches!(outcome, Err(payload) if payload.downcast_ref::<&str>() == Some(&"fill interrupted")));
+    counting.assert_empty();
+}
+
 #[test]
 fn outline_scratch_and_discarded_results_release_their_own_allocations() {
     use blaze_own::{Erased, testing::{Counting, heap}};

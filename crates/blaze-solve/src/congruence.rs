@@ -989,8 +989,8 @@ fn wide_signatures_bound_rehash_work_and_rollback_the_whole_path() -> Result<(),
         let left = tys.mk(TyKind::Tuple(left))?;
         let right = tys.mk(TyKind::Tuple(right))?;
         let words = |t| {
-            let mut out = blaze_own::Vec::new_in(alloc);
-            canon::Canon::new_in(alloc).term(&tys, &mut out, t)?;
+            let mut out = guard(Vec::new(), alloc);
+            with alloc = alloc { canon::Canon::new_in(alloc).term_into(&tys, &mut out.0, t)?; }
             Ok::<_, crate::SolveError>(out)
         };
         Ok::<_, crate::SolveError>((words(left)?, words(right)?, words(a)?, words(b)?))
@@ -1001,22 +1001,22 @@ fn wide_signatures_bound_rehash_work_and_rollback_the_whole_path() -> Result<(),
     };
     let mut table = guard(CongruenceTable::new(), alloc);
     with alloc = alloc {
-        let (x, _) = table.0.intern_canon_term(&left)?;
-        let (y, _) = table.0.intern_canon_term(&right)?;
-        let (a, _) = table.0.intern_canon_term(&a)?;
-        let (b, _) = table.0.intern_canon_term(&b)?;
+        let (x, _) = table.0.intern_canon_term(&left.0)?;
+        let (y, _) = table.0.intern_canon_term(&right.0)?;
+        let (a, _) = table.0.intern_canon_term(&a.0)?;
+        let (b, _) = table.0.intern_canon_term(&b.0)?;
         assert_ne!(x, y);
         assert!(table.0.nodes.iter().all(|node| node.children.range().len() <= FANOUT));
         let mark = table.0.checkpoint();
         table.0.merge_proven(a, b, CongruencePlant::None, 17)?;
         assert!(table.0.equiv(x, y));
         let mut labels = guard(Vec::new(), alloc);
-        table.0.explain_term(&left, &mut labels.0)?;
-        table.0.explain_term(&right, &mut labels.0)?;
+        table.0.explain_term(&left.0, &mut labels.0)?;
+        table.0.explain_term(&right.0, &mut labels.0)?;
         assert!(labels.0.contains(&17));
         table.0.rollback(mark);
         assert!(!table.0.equiv(x, y));
-        assert_eq!(table.0.intern_canon_term(&right)?, (y, true));
+        assert_eq!(table.0.intern_canon_term(&right.0)?, (y, true));
         let fresh = table.0.checkpoint();
         table.0.merge_proven(a, b, CongruencePlant::None, 18)?;
         table.0.rollback(mark);

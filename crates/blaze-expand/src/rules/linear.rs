@@ -98,11 +98,11 @@ impl<'a> DropWith<Alloc<'a>> for NestTables {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'a>) {
         let Self { var_rep, direct, rep_parent, rep_depth, arms } = self;
-        var_rep.drop_with(alloc);
-        direct.drop_with(alloc);
-        rep_parent.drop_with(alloc);
-        rep_depth.drop_with(alloc);
-        arms.drop_with(alloc);
+        let _arms = guard(arms, alloc);
+        let _rep_depth = guard(rep_depth, alloc);
+        let _rep_parent = guard(rep_parent, alloc);
+        let _direct = guard(direct, alloc);
+        let _var_rep = guard(var_rep, alloc);
     }
 }
 
@@ -577,23 +577,23 @@ impl<'a> DropWith<Alloc<'a>> for ValuesOfBinder {
 impl<'a> DropWith<Alloc<'a>> for Flat<'_> {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'a>) {
-        self.vals.drop_with_alloc_elems(alloc);
-        self.offs.drop_with_alloc_elems(alloc);
-        self.total.drop_with(alloc);
+        let _total = guard(self.total, alloc);
+        let _offs = super::Elements(self.offs, alloc);
+        let _vals = super::Elements(self.vals, alloc);
     }
 }
 
 impl<'a> DropWith<Alloc<'a>> for Linear<'_> {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'a>) {
-        self.work.drop_with(alloc);
-        self.next.drop_with(alloc);
-        self.eof.drop_with(alloc);
-        self.bb.drop_with(alloc);
-        self.events.drop_with(alloc);
-        self.order.drop_with(alloc);
-        self.stack.drop_with(alloc);
-        self.flat.drop_with(alloc);
+        let _flat = guard(self.flat, alloc);
+        let _stack = guard(self.stack, alloc);
+        let _order = guard(self.order, alloc);
+        let _events = guard(self.events, alloc);
+        let _bb = guard(self.bb, alloc);
+        let _eof = guard(self.eof, alloc);
+        let _next = guard(self.next, alloc);
+        let _work = guard(self.work, alloc);
     }
 }
 

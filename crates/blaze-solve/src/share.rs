@@ -51,7 +51,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use blaze_hash::Fnv1a64;
 use blaze_hash::cap::{OrderMap, Set};
 use blaze_own::cap::{Arc, CompactVec, Vec as CapVec};
-use blaze_own::{Alloc, DropWith, LinearGuard, SharedAlloc, Vec};
+use blaze_own::{Alloc, DropWith, SharedAlloc, Vec, replace_linear};
 
 use crate::DbspSolveStats;
 use crate::assembly::{Goal, Via};
@@ -324,14 +324,14 @@ pub struct DbspSolverState<'a> {
 #[blaze::linear]
 struct DbspCache<'a> {
     index: DbspImplIndex<'a>,
-    goals: DbspGoalTable<'a>,
+    goals: DbspGoalTable,
 }
 
 impl<'a> DbspSolverState<'a> {
     pub fn new_in(storage: SharedAlloc<'a>) -> Self {
         let cache = DbspCache {
             index: DbspImplIndex::new(),
-            goals: DbspGoalTable { entries: OrderMap::new(), storage },
+            goals: DbspGoalTable { entries: OrderMap::new() },
         };
         Self { cache: guard(cache, storage.local()), epoch: None, stats: DbspSolveStats::default() }
     }
@@ -368,7 +368,9 @@ impl<'a> DbspSolverState<'a> {
             }
         }
         for digest in invalidated.iter() {
-            let _ = cache.goals.entries.swap_remove(digest);
+            if let Some(goal) = cache.goals.entries.swap_remove(digest) {
+                goal.drop_with(storage);
+            }
         }
         Ok(invalidated)
     }
@@ -433,19 +435,19 @@ impl OwnedGoal {
         }
     }
 
-    fn copy(key: GoalKey<'_>, goal: SharedGoal<'_>) -> Self using alloc: Alloc<'_> {
-        let mut entry = LinearGuard::new(Self::empty(), move |entry: Self| entry.drop_with(alloc));
-        entry.words.extend_from_slice(key.words);
+    fn copy<'a>(key: GoalKey<'_>, goal: SharedGoal<'_>) -> Guarded<'a, Self> using alloc: Alloc<'a> {
+        let mut entry = guard(Self::empty(), alloc);
+        entry.0.words.extend_from_slice(key.words);
         if let Some(ans) = goal.ans {
-            entry.words.extend_from_slice(ans.words);
+            entry.0.words.extend_from_slice(ans.words);
         }
-        entry.reads.extend_from_slice(goal.reads);
-        entry.key_len = key.words.len();
-        entry.ans = goal.ans.map(|ans| (ans.certainty, ans.via));
-        entry.required_depth = goal.required_depth;
-        entry.overflow = goal.overflow;
-        entry.reads_digest = goal.reads_digest;
-        LinearGuard::dismiss(entry)
+        entry.0.reads.extend_from_slice(goal.reads);
+        entry.0.key_len = key.words.len();
+        entry.0.ans = goal.ans.map(|ans| (ans.certainty, ans.via));
+        entry.0.required_depth = goal.required_depth;
+        entry.0.overflow = goal.overflow;
+        entry.0.reads_digest = goal.reads_digest;
+        entry
     }
 
     fn borrowed(&self, key: GoalKey<'_>) -> Result<SharedGoal<'_>, ShareRefused> {
@@ -476,28 +478,18 @@ impl<'a> DropWith<Alloc<'a>> for OwnedGoal {
     }
 }
 
-type GuardedGoal<'a> = LinearGuard<
-    (OwnedGoal, SharedAlloc<'a>),
-    for<'b> fn((OwnedGoal, SharedAlloc<'b>)),
->;
-
-fn release_goal(#[blaze::consumes] (goal, storage): (OwnedGoal, SharedAlloc<'_>)) {
-    goal.drop_with(storage.local());
-}
-
 #[blaze::linear]
-struct DbspGoalTable<'storage> {
-    entries: OrderMap<u128, GuardedGoal<'storage>>,
-    storage: SharedAlloc<'storage>,
+struct DbspGoalTable {
+    entries: OrderMap<u128, OwnedGoal>,
 }
 
-impl<'storage> DbspGoalTable<'storage> {
+impl DbspGoalTable {
     fn checked(&self, key: GoalKey<'_>) -> Result<Option<SharedGoal<'_>>, ShareRefused> {
         let Some(entry) = self.entries.get(&key.digest) else { return Ok(None) };
-        entry.0.borrowed(key).map(Some)
+        entry.borrowed(key).map(Some)
     }
 
-    fn record(
+    fn record<'storage>(
         &mut self,
         index: &mut DbspImplIndex<'storage>,
         key: GoalKey<'_>,
@@ -509,17 +501,20 @@ impl<'storage> DbspGoalTable<'storage> {
         if self.entries.len() >= DBSP_MAX_GOALS {
             return Err(ShareRefused::Full { most: DBSP_MAX_GOALS });
         }
-        let owned = with alloc = self.storage.local() { OwnedGoal::copy(key, goal) };
-        let release: for<'a> fn((OwnedGoal, SharedAlloc<'a>)) = release_goal;
-        let entry = LinearGuard::new((owned, self.storage), release);
+        // Keep the temporary guarded through both allocations. The table owns
+        // all committed payloads under the same storage capability.
+        let mut entry = OwnedGoal::copy(key, goal);
         self.entries.reserve(1);
         index.record_goal(key.digest, goal.reads);
-        drop(self.entries.insert(key.digest, entry));
+        let owned = replace_linear(&mut entry.0, OwnedGoal::empty());
+        if let Some(previous) = self.entries.insert(key.digest, owned) {
+            previous.drop_with(alloc);
+        }
         Ok(true)
     }
 }
 
-impl GoalShare for DbspGoalTable<'_> {
+impl GoalShare for DbspGoalTable {
     fn opts(&self) -> ShareOpts {
         ShareOpts::default()
     }
@@ -541,9 +536,12 @@ impl GoalShare for DbspGoalTable<'_> {
     }
 }
 
-impl<'a> DropWith<Alloc<'a>> for DbspGoalTable<'_> {
+impl<'a> DropWith<Alloc<'a>> for DbspGoalTable {
     #[blaze::consumes]
-    fn drop_with(self, alloc: Alloc<'a>) {
+    fn drop_with(mut self, alloc: Alloc<'a>) {
+        while let Some((_, goal)) = self.entries.pop() {
+            goal.drop_with(alloc);
+        }
         self.entries.drop_with(alloc);
     }
 }
@@ -578,7 +576,8 @@ impl<T: Tys, F: Facts> Source<T> for DbspSource<'_, '_, F> {
     fn forget_stale_shared_goal(&mut self, digest: u128) {
         let storage = self.cache.1;
         let cache = &mut self.cache.0;
-        if cache.goals.entries.swap_remove(&digest).is_some() {
+        if let Some(goal) = cache.goals.entries.swap_remove(&digest) {
+            goal.drop_with(storage);
             with alloc = storage { cache.index.retract_goal(digest) };
         }
     }

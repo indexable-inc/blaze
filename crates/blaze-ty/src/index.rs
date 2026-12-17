@@ -22,9 +22,9 @@ use core::simd::cmp::SimdPartialEq;
 use core::simd::{Select, Simd};
 
 use blaze_int::Int;
-use blaze_own::Alloc;
+use blaze_own::{Alloc, DropWith, cap::Vec};
 
-use crate::guarded::GuardedVec;
+use crate::guarded::guard;
 
 /// Slots a group holds.
 const SLOTS: usize = 24;
@@ -77,7 +77,8 @@ pub(crate) struct Vacant {
 }
 
 pub(crate) struct Index<'a> {
-    groups: GuardedVec<'a, Group>,
+    groups: Vec<Group>,
+    alloc: Alloc<'a>,
     len: usize,
 }
 
@@ -95,7 +96,7 @@ impl<'a> ShardedIndex<'a> {
     pub const SHARDS: usize = 1 << PREFIX_BITS;
 
     pub fn with_capacity_in(rows: usize, alloc: Alloc<'a>) -> Self {
-        let per_shard = rows.div_ceil(Self::SHARDS);
+        let per_shard = rows / Self::SHARDS + usize::from(rows % Self::SHARDS != 0);
         Self { shards: core::array::from_fn(|_| Index::with_capacity_in(per_shard, alloc)) }
     }
 
@@ -202,13 +203,18 @@ fn first(m: &[u64; 3]) -> Option<usize> {
     None
 }
 
+impl Drop for Index<'_> {
+    fn drop(&mut self) {
+        blaze_own::replace_linear(&mut self.groups, Vec::new()).drop_with(self.alloc);
+    }
+}
+
 impl<'a> Index<'a> {
     /// An index with room for about `rows` ids before it grows.
     pub(crate) fn with_capacity_in(rows: usize, alloc: Alloc<'a>) -> Index<'a> {
-        let groups = rows.div_ceil(LOAD_PER_GROUP).max(1).next_power_of_two();
-        let mut g = GuardedVec::new_in(alloc);
-        g.resize(groups, BLANK);
-        Index { groups: g, len: 0 }
+        let count = rows / LOAD_PER_GROUP + usize::from(rows % LOAD_PER_GROUP != 0);
+        let groups = with alloc = alloc { Vec::from_elem(BLANK, count.max(1).next_power_of_two()) };
+        Index { groups, alloc, len: 0 }
     }
 
     /// Construction reserves a nonzero power of two and growth only doubles it.
@@ -311,12 +317,11 @@ impl<'a> Index<'a> {
     /// Doubles the groups and puts every id back.
     #[cold]
     fn grow(&mut self, rehash: impl Fn(u32) -> u64) {
-        let alloc = self.groups.allocator();
         let count = self.groups.len() * 2;
-        let mut groups = GuardedVec::new_in(alloc);
-        groups.resize(count, BLANK);
-        let old = core::mem::replace(&mut self.groups, groups);
-        for g in old.iter() {
+        let groups = with alloc = self.alloc { Vec::from_elem(BLANK, count) };
+        // The caller-supplied rehash function can unwind.
+        let old = guard(blaze_own::replace_linear(&mut self.groups, groups), self.alloc);
+        for g in old.0.iter() {
             for (t, id) in g.tags[..SLOTS].iter().zip(g.ids.iter()) {
                 if *t != EMPTY {
                     self.place(rehash(*id), *id);

@@ -27,7 +27,7 @@ use blaze_build_script::guarded::GuardedVec;
 use blaze_build_script::probe::Row;
 use blaze_build_script::probe_ask::{feature_rows, ships_rows};
 use blaze_id::ContentId;
-use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
+use blaze_own::{Alloc, cap::Vec};
 use blaze_scope::lib_features::{LibFeatures, LibFeaturesOpts, ScanError};
 use blaze_scope::resolve::SourceTexts;
 
@@ -46,14 +46,17 @@ pub(crate) fn toolchain_of(krate: &Crate<'_>, side: Side) -> bool {
 /// The pinned rows whose `needs` `shipped` holds, keyed for `triple`, and one ships fact per
 /// shipped crate, unsorted.
 pub fn pinned_table<'a, 's>(triple: &str, shipped: impl Iterator<Item = &'s str> + Clone, alloc: Alloc<'a>) -> GuardedVec<'a, Row> {
+    use blaze_build_script::pinned::TEMPO;
     with alloc = alloc {
-        let mut known = LinearGuard::new(Vec::new(), move |rows| rows.drop_with(alloc));
-        for row in blaze_build_script::pinned::TEMPO {
-            if row.needs.iter().all(|needed| shipped.clone().any(|name| name == *needed)) {
-                known.push(*row);
+        let pinned = {
+            let mut known = crate::Scoped::new(Vec::new(), alloc);
+            for row in TEMPO {
+                if row.needs.iter().all(|needed| shipped.clone().any(|name| name == *needed)) {
+                    known.push(*row);
+                }
             }
-        }
-        let pinned = blaze_build_script::probe::pinned_rows(triple, &known);
+            blaze_build_script::probe::pinned_rows(triple, &known)
+        };
         let ships = ships_rows(triple, shipped);
         let mut rows = GuardedVec::with_capacity(pinned.len() + ships.len());
         rows.extend_from_slice(&pinned);
@@ -132,7 +135,7 @@ pub(crate) fn feature_table_by<'w, 'a, S: FeatureRecords>(
     tool: ContentId,
     records: &mut S,
     alloc: Alloc<'a>,
-    scan: impl FnOnce(&[Phase<'a>], Alloc<'a>) -> Result<GuardedVec<'a, PhaseListing<'w, 'a>>, FeatureTableError<'w, 'a, Infallible>>,
+    scan: impl FnOnce(&[Phase<'a>], Alloc<'a>) -> Result<crate::Scoped<'a, PhaseListing<'w, 'a>>, FeatureTableError<'w, 'a, Infallible>>,
 ) -> Result<GuardedVec<'a, Row>, FeatureTableError<'w, 'a, S::Error>> {
     let phases = lib_features_record::phases(world, side, alloc);
     let key = features_key(world, &phases, triple, tool, alloc).map_err(FeatureTableError::Key)?;
@@ -167,6 +170,7 @@ pub(crate) fn feature_table_by<'w, 'a, S: FeatureRecords>(
     validate(&listed).map_err(FeatureTableError::Record)?;
     let bytes = lib_features_record::encode(key, &listed, alloc).map_err(FeatureTableError::Record)?;
     let rows = (with alloc = alloc { rows_of(key, triple, &listed) }).map_err(FeatureTableError::Record)?;
+    drop(listed);
     records.put(key, &bytes).map_err(|why| FeatureTableError::Store { key, why })?;
     Ok(rows)
 }
@@ -178,11 +182,11 @@ pub(crate) fn scan_phases<'w, 'a>(
     phases: &[Phase<'_>],
     triple: &'w str,
     alloc: Alloc<'a>,
-) -> Result<GuardedVec<'a, PhaseListing<'w, 'a>>, FeatureTableError<'w, 'a, Infallible>> {
+) -> Result<crate::Scoped<'a, PhaseListing<'w, 'a>>, FeatureTableError<'w, 'a, Infallible>> {
     let texts = ShelfTexts::new(&world.texts);
     let mut features = LibFeatures::new(LibFeaturesOpts { alloc });
-    let mut out = GuardedVec::with_capacity_in(phases.len(), alloc);
-    let mut atoms = LinearGuard::new(Vec::new(), move |values| values.drop_with(alloc));
+    let mut out = crate::Scoped::new(with alloc = alloc { Vec::with_capacity(phases.len()) }, alloc);
+    let mut atoms = crate::Scoped::new(Vec::new(), alloc);
     for phase in phases {
         for &at in phase.crates.iter() {
             let krate = phase.krate(world, at).map_err(FeatureTableError::Key)?;
@@ -204,11 +208,12 @@ pub(crate) fn scan_phases<'w, 'a>(
             }
         }
         let listed = features.listed(alloc);
-        out.push(PhaseListing {
+        let listing = PhaseListing {
             needs: phase.needs,
             declared: GuardedVec::from_slice_in(&listed.declared, alloc),
             mentioned: GuardedVec::from_slice_in(&listed.mentioned, alloc),
-        });
+        };
+        with alloc = alloc { out.push(listing); }
     }
     Ok(out)
 }

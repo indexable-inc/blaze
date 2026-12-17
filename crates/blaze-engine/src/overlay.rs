@@ -94,7 +94,7 @@ use blaze_own::{Alloc, BTreeMap, BTreeSet, DropWith, LinearGuard, SharedAlloc, V
 
 use crate::cell_table::CellTable;
 use crate::engine::{Answer, Cause, CellId, EngineError, Gen, Phase, Plant, Planned, Row, SMap, SSet, SVec, Stage};
-use crate::last::{BatchReads, Found, LastAnswer, LastError, LastRow, Touched, guard_column, try_guarded_column};
+use crate::last::{BatchReads, Found, LastAnswer, LastError, LastRow, Touched, collect_column, guard_column, try_guarded_column};
 use crate::pages::bep7::{sat_u32, sat_u64};
 use crate::readers::{NameKey, ReaderEdits, canonicalize, merge_readers, name_order};
 
@@ -1977,16 +1977,12 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
 
     /// Every owed task, by name.
     pub fn owed_tasks(&self) -> Result<CapVec<Planned>, EngineError> using alloc: Alloc<'_> {
-        let mut out = guard_column(CapVec::new(), alloc);
-        out.try_extend_from_iter(self.work.owed_tasks.values().copied())?;
-        Ok(LinearGuard::dismiss(out))
+        Ok(collect_column(self.work.owed_tasks.values().copied())?)
     }
 
     /// Every owed cell, by id.
     pub fn owed_cells(&self) -> Result<CapVec<CellId>, EngineError> using alloc: Alloc<'_> {
-        let mut out = guard_column(CapVec::new(), alloc);
-        out.try_extend_from_iter(self.work.owed_cells.keys().copied())?;
-        Ok(LinearGuard::dismiss(out))
+        Ok(collect_column(self.work.owed_cells.keys().copied())?)
     }
 
     /// `id` moved at `at` while a reader of it may not have seen it.
@@ -2091,16 +2087,17 @@ mod cold_apply_tests {
 
         // Definers: mix of present Heads/Bodies rows, None tombstones, and absent definers,
         // across both Kind::Signature and ordinary kinds.
-        let mut definers: SVec<'a, Name> = Vec::new_in(alloc);
-        for d in 0..16u32 {
+        let definers: [Name; 16] = core::array::from_fn(|index| {
+            let d = u32::try_from(index).require("sixteen definers fit in u32");
             let kind = match d % 4 {
                 0 => Kind::Signature,
                 1 => Kind::Given,
                 2 => Kind::Code,
                 _ => Kind::BodyCheck,
             };
-            let definer = mk_name(kind, 100 + d);
-            definers.push(definer);
+            mk_name(kind, 100 + d)
+        });
+        for (d, &definer) in (0u32..).zip(definers.iter()) {
             let h = seed.wrapping_add(u64::from(d) * 31);
             match d % 4 {
                 0 | 1 if (h & 1) == 0 => {

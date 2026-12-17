@@ -11,7 +11,7 @@ use core::alloc::Allocator;
 use core::cmp::Ordering;
 
 use blaze_own::{
-    AllocFailure, Brand, BrandedAlloc, DropWith, Erased, FixedString, LinearGuard, cap::SmallVec,
+    AllocFailure, Brand, BrandedAlloc, DropWith, Erased, FixedString, cap::SmallVec,
 };
 use blaze_text::{Put, Show, Writes};
 
@@ -1569,14 +1569,26 @@ impl<'id> CapabilityPolicy<'id> {
         workspace_root: &str,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<Self, CapError> {
-        let mut policy = LinearGuard::new(Self::remote_run_default(), |p: Self| p.free(alloc));
-        policy.limits = ResourceLimits::workspace_dev_default();
-        policy.allow_fs(FsRule::new(FsAccess::ReadWrite, workspace_root)?, alloc)?;
-        const SAFE_ENVS: [&str; 4] = ["TERM", "LANG", "TZ", "NO_COLOR"];
-        for var in SAFE_ENVS {
-            policy.allow_env(EnvRule::new(var)?, alloc)?;
-        }
-        Ok(LinearGuard::dismiss(policy))
+        let rule = FsRule::new(FsAccess::ReadWrite, workspace_root)?;
+        Self::remote_run_default().try_populate(alloc, |policy| {
+            policy.limits = ResourceLimits::workspace_dev_default();
+            policy.allow_fs(rule, alloc)?;
+            for var in ["TERM", "LANG", "TZ", "NO_COLOR"] {
+                policy.allow_env(EnvRule::new(var)?, alloc)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Publish the completed policy or release every partially filled section.
+    pub(crate) fn try_populate<A: Allocator, E>(
+        #[blaze::consumes] self,
+        alloc: &BrandedAlloc<'id, A>,
+        populate: impl FnOnce(&mut Self) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        let mut policy = crate::Scoped::new(self, alloc);
+        populate(&mut policy)?;
+        Ok(policy.into_inner())
     }
 
     /// Deep-clones this policy into `alloc` with zero leaks on OOM.
@@ -1634,21 +1646,21 @@ impl<'id> CapabilityPolicy<'id> {
         caps: CapSet,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<Self, CapError> {
-        let mut out = LinearGuard::new(out, |p: Self| p.free(alloc));
-        if caps.contains(CapSet::FS) {
-            out.fs_allow.try_extend_from_slice(alloc, self.fs_allow.as_slice())?;
-        }
-        if caps.contains(CapSet::NET) {
-            out.net_allow.try_extend_from_slice(alloc, self.net_allow.as_slice())?;
-        }
-        if caps.contains(CapSet::ENV) {
-            out.env_allow.try_extend_from_slice(alloc, self.env_allow.as_slice())?;
-        }
-        if caps.contains(CapSet::PROC) {
-            out.proc_allow.try_extend_from_slice(alloc, self.proc_allow.as_slice())?;
-        }
-        out.copy_denies_from(self, alloc)?;
-        Ok(LinearGuard::dismiss(out))
+        out.try_populate(alloc, |out| {
+            if caps.contains(CapSet::FS) {
+                out.fs_allow.try_extend_from_slice(alloc, self.fs_allow.as_slice())?;
+            }
+            if caps.contains(CapSet::NET) {
+                out.net_allow.try_extend_from_slice(alloc, self.net_allow.as_slice())?;
+            }
+            if caps.contains(CapSet::ENV) {
+                out.env_allow.try_extend_from_slice(alloc, self.env_allow.as_slice())?;
+            }
+            if caps.contains(CapSet::PROC) {
+                out.proc_allow.try_extend_from_slice(alloc, self.proc_allow.as_slice())?;
+            }
+            out.copy_denies_from(self, alloc)
+        })
     }
 
     /// Adds a filesystem allow rule (deduplicated).
@@ -1881,14 +1893,16 @@ impl<'id> CapabilityPolicy<'id> {
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
         let erased = Erased::new(alloc.alloc());
-        self.fs_allow.rules.drop_with(erased.handle());
-        self.fs_deny.rules.drop_with(erased.handle());
-        self.net_allow.rules.drop_with(erased.handle());
-        self.net_deny.rules.drop_with(erased.handle());
-        self.env_allow.rules.drop_with(erased.handle());
-        self.env_deny.rules.drop_with(erased.handle());
-        self.proc_allow.rules.drop_with(erased.handle());
-        self.proc_deny.rules.drop_with(erased.handle());
+        let handle = erased.handle();
+        // Bind in reverse so unwinding preserves the remaining teardown order.
+        let _proc_deny = crate::Scoped::new(self.proc_deny.rules, handle);
+        let _proc_allow = crate::Scoped::new(self.proc_allow.rules, handle);
+        let _env_deny = crate::Scoped::new(self.env_deny.rules, handle);
+        let _env_allow = crate::Scoped::new(self.env_allow.rules, handle);
+        let _net_deny = crate::Scoped::new(self.net_deny.rules, handle);
+        let _net_allow = crate::Scoped::new(self.net_allow.rules, handle);
+        let _fs_deny = crate::Scoped::new(self.fs_deny.rules, handle);
+        let _fs_allow = crate::Scoped::new(self.fs_allow.rules, handle);
     }
 }
 

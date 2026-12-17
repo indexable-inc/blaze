@@ -185,6 +185,7 @@
     "notes": "The no_std resolver and record codec share cap::Vec-backed scratch columns. Scratch::into_vec transfers a buffer to blaze-own with its original grant in one documented unsafe block."
   },
   "conclusions": [
+    "H557 Scoped solver and resolver scratch, record scans and test strings through allocation failures and unwinding. Partial matrices retain ownership of nested atoms, models and slices until transfer.",
     "Normal/build dependency cycles are rejected iteratively while preserving valid dev-dep cycles, and Resolver 2/3 isolates dev features from host/proc-macro units (#3890).",
     "Lock disambiguation over large same-name candidate groups uses sorted (name, version)/(name, source) and parent-local semver/source indexes with cached decisions and preserved deterministic tie-breaking (#3911).",
     "Workspace default-features fixture semantics and singleton version-requirement checks are preserved and covered by regression tests (#3801, #3890, #3911).",

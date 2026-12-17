@@ -356,6 +356,7 @@
     "notes": "The stream owns delimiter and identifier invariants. The record writer and readers share the parser projection. Source spelling remains available for rendering and keys."
   },
   "conclusions": [
+    "H557 Grouped source index vectors under one DropWith owner and scoped token record scratch, decoded values and rendered test buffers through assertions.",
     "Macro literal suffix_len matching and committed-arm transcription fallthrough are fixed and oracle-tested (#3876).",
     "All 8 Wave-2 P0/P1 macro_rules, derive(Eq), lex_inside, Unicode canonical identifier, unbounded cfg(version), linear concat_bytes!, and cfg-attr removal bugs are fixed (#3882).",
     "Cargo.lock already lists blaze-unicode for blaze-expand. H131 covers semantic names, lifetime spacing, stream origins, parser projection integrity and partial attribute rewrites. Regression cases await integration testing.",

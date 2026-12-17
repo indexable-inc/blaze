@@ -23,7 +23,12 @@ pub(crate) fn metatype_tokens<'t>(
     in_comptime: bool,
     scratch: &'t mut Guarded<'_, Vec<u32>>,
 ) -> parser::Tokens<'t> {
-    use SyntaxKind::*;
+    use SyntaxKind::{
+        ASYNC_KW, BANG, COLON, COMMA, COMPTIME_KW, CONST_KW, EOF, EXTERN_KW, FINAL_KW, FN_KW,
+        GEN_KW, IDENT, LAZY_BODY, L_BRACK, L_CURLY, L_PAREN, MACRO_RULES_KW, MINUS, MUT_KW, POUND,
+        REF_KW, R_ANGLE, R_BRACK, R_CURLY, R_PAREN, SEMICOLON, STRING, TYPE_KW, UNDERSCORE,
+        UNSAFE_KW,
+    };
     scratch.clear();
     let mut scope = None;
     let mut pointer_params = None;
@@ -336,7 +341,7 @@ pub fn syntax_kind(syntax: u16) -> SyntaxKind {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Extensions, syntax_settings};
     use parser::VerificationEnabled::{Disabled, Enabled};
 
     #[test]

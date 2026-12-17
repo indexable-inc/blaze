@@ -5,9 +5,7 @@
 
 use core::convert::Infallible;
 
-use blaze_own::{Alloc, Vec};
-
-use crate::guarded::GuardedVec;
+use blaze_own::{Alloc, cap::Vec};
 
 use crate::error::FoldError;
 use crate::fold::{AllInvariant, BoundTo, Engine, ReplaceBound, Resolve, Shift, Subst, ctx_of};
@@ -54,12 +52,12 @@ impl OutputCursor {
         mark
     }
 
-    fn clear<T>(&mut self, rows: &mut GuardedVec<'_, T>) {
+    fn clear<T>(&mut self, rows: &mut Vec<T>) {
         rows.truncate(self.protected);
         self.start = self.protected;
     }
 
-    fn commit<T: Copy>(&mut self, rows: &mut GuardedVec<'_, T>, mark: OutputMark) {
+    fn commit<T: Copy>(&mut self, rows: &mut Vec<T>, mark: OutputMark) {
         self.protected = mark.cursor.protected;
         let visible = rows.len() - self.start;
         // Charge compaction to discarded rows. Nested commits need not move
@@ -82,17 +80,32 @@ pub(crate) struct RelFrame {
     pub(crate) rule: u8,
 }
 
+// Keep teardown on the relation buffers so callers can still move tys and vars out.
+pub(crate) struct Relations<'a> {
+    pub(crate) alloc: Alloc<'a>,
+    pub(crate) outlives: Vec<Outlives>,
+    pub(crate) goals: Vec<Pred>,
+    pub(crate) stack: Vec<RelFrame>,
+}
+
+impl Drop for Relations<'_> {
+    fn drop(&mut self) {
+        let alloc = self.alloc;
+        let _stack = crate::GuardedVec::take_from(&mut self.stack, alloc);
+        let _goals = crate::GuardedVec::take_from(&mut self.goals, alloc);
+        let _outlives = crate::GuardedVec::take_from(&mut self.outlives, alloc);
+    }
+}
+
 /// The context (see the module).
 pub struct TyCx<'a> {
     pub tys: Tys<'a>,
     pub vars: Vars<'a>,
-    pub(crate) outlives: GuardedVec<'a, Outlives>,
-    pub(crate) goals: GuardedVec<'a, Pred>,
+    pub(crate) rel: Relations<'a>,
     outlives_cursor: OutputCursor,
     goals_cursor: OutputCursor,
     pub(crate) eng: Engine<'a>,
     pub(crate) made: Memo<'a>,
-    pub(crate) rel: GuardedVec<'a, RelFrame>,
     pub(crate) rel_seen: Memo<'a>,
     pub(crate) tainted: bool,
     /// Set by relate when it binds or joins a variable.
@@ -109,13 +122,11 @@ impl<'a> TyCx<'a> {
         TyCx {
             tys,
             vars: Vars::new_in(alloc),
-            outlives: GuardedVec::new_in(alloc),
-            goals: GuardedVec::new_in(alloc),
+            rel: Relations { alloc, outlives: Vec::new(), goals: Vec::new(), stack: Vec::new() },
             outlives_cursor: OutputCursor::default(),
             goals_cursor: OutputCursor::default(),
             eng: Engine::new_in(alloc),
             made: Memo::new_in(alloc),
-            rel: GuardedVec::new_in(alloc),
             rel_seen: Memo::new_in(alloc),
             tainted: false,
             bound: false,
@@ -355,8 +366,10 @@ impl<'a> TyCx<'a> {
             return n;
         }
         let mut h = Shift { by, out: false };
-        self.eng.run(&mut self.tys, &mut self.vars, &mut AllInvariant, &mut h, n, ctx_of(Variance::Invariant))
-            .expect("blaze-ty: bound variable index overflow")
+        match self.eng.run(&mut self.tys, &mut self.vars, &mut AllInvariant, &mut h, n, ctx_of(Variance::Invariant)) {
+            Ok(node) => node,
+            Err(error) => panic!("blaze-ty: bound variable index overflow: {error:?}"),
+        }
     }
 
     /// `n` with its escaping bound variables shifted out by `by` binders.
@@ -391,46 +404,46 @@ impl<'a> TyCx<'a> {
     pub fn snapshot(&mut self) -> Snapshot {
         Snapshot {
             vars: self.vars.snapshot(),
-            outlives: self.outlives_cursor.mark(self.outlives.len()),
-            goals: self.goals_cursor.mark(self.goals.len()),
+            outlives: self.outlives_cursor.mark(self.rel.outlives.len()),
+            goals: self.goals_cursor.mark(self.rel.goals.len()),
             tainted: self.tainted,
         }
     }
 
     pub fn rollback_to(&mut self, s: Snapshot) {
         self.vars.rollback_to(s.vars);
-        self.outlives.truncate(s.outlives.end);
+        self.rel.outlives.truncate(s.outlives.end);
         self.outlives_cursor = s.outlives.cursor;
-        self.goals.truncate(s.goals.end);
+        self.rel.goals.truncate(s.goals.end);
         self.goals_cursor = s.goals.cursor;
         self.tainted = s.tainted;
     }
 
     pub fn commit(&mut self, s: Snapshot) {
         self.vars.commit(s.vars);
-        self.outlives_cursor.commit(&mut self.outlives, s.outlives);
-        self.goals_cursor.commit(&mut self.goals, s.goals);
+        self.outlives_cursor.commit(&mut self.rel.outlives, s.outlives);
+        self.goals_cursor.commit(&mut self.rel.goals, s.goals);
     }
 
     /// The region constraints relating has emitted.
     pub fn outlives(&self) -> &[Outlives] {
-        &self.outlives[self.outlives_cursor.start..]
+        &self.rel.outlives[self.outlives_cursor.start..]
     }
 
     pub fn clear_outlives(&mut self) {
-        self.outlives_cursor.clear(&mut self.outlives);
+        self.outlives_cursor.clear(&mut self.rel.outlives);
     }
 
     /// The goals relating has emitted and not yet taken (projection goals of aliases,
     /// subtyping of two variables).
     pub fn goals(&self) -> &[Pred] {
-        &self.goals[self.goals_cursor.start..]
+        &self.rel.goals[self.goals_cursor.start..]
     }
 
     /// Takes the emitted goals into `out`.
-    pub fn take_goals(&mut self, out: &mut Vec<Pred, Alloc<'_>>) {
+    pub fn take_goals(&mut self, out: &mut blaze_own::Vec<Pred, Alloc<'_>>) {
         out.extend_from_slice(self.goals());
-        self.goals_cursor.clear(&mut self.goals);
+        self.goals_cursor.clear(&mut self.rel.goals);
     }
 
     /// Whether an error type, region or const was related.
@@ -449,20 +462,24 @@ impl<'a> TyCx<'a> {
 fn nested_drains_preserve_the_outputs_of_each_open_snapshot() {
     let alloc = blaze_own::testing::heap().alloc();
     let mut cx = TyCx::new_in(alloc);
-    let mut taken = Vec::new_in(alloc);
+    let mut taken = blaze_own::Vec::new_in(alloc);
     let a = cx.next_region_var();
     let b = cx.next_region_var();
     let first = Outlives { longer: a, shorter: b };
     let second = Outlives { longer: b, shorter: a };
     let p = cx.tys.pred_region_outlives(a, b);
     let q = cx.tys.pred_region_outlives(b, a);
-    cx.goals.push(p);
-    cx.outlives.push(first);
+    with alloc = alloc {
+        cx.rel.goals.push(p);
+        cx.rel.outlives.push(first);
+    }
     let outer = cx.snapshot();
     cx.take_goals(&mut taken);
     cx.clear_outlives();
-    cx.goals.push(q);
-    cx.outlives.push(second);
+    with alloc = alloc {
+        cx.rel.goals.push(q);
+        cx.rel.outlives.push(second);
+    }
     let inner = cx.snapshot();
     cx.take_goals(&mut taken);
     cx.clear_outlives();
@@ -476,8 +493,10 @@ fn nested_drains_preserve_the_outputs_of_each_open_snapshot() {
     cx.clear_outlives();
     let third = Outlives { longer: Region::STATIC, shorter: a };
     let r = cx.tys.pred_region_outlives(third.longer, third.shorter);
-    cx.goals.push(r);
-    cx.outlives.push(third);
+    with alloc = alloc {
+        cx.rel.goals.push(r);
+        cx.rel.outlives.push(third);
+    }
     cx.commit(inner);
     assert_eq!(cx.goals(), &[r]);
     assert_eq!(cx.outlives(), &[third]);

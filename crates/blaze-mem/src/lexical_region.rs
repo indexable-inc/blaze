@@ -202,7 +202,7 @@ pub fn with_nested_region<R>(
 mod tests {
     use std::panic;
 
-    use blaze_own::{DropWith, LinearGuard, cap};
+    use blaze_own::{DropWith, cap};
 
     use super::{with_nested_region, with_region};
     use crate::Tag;
@@ -224,14 +224,18 @@ mod tests {
             let inner_sum = outer.nested(|inner| {
                 with alloc = inner.alloc() {
                     let bump = inner.bump();
-                    let mut v = LinearGuard::new(cap::Vec::with_capacity(64), |v| v.drop_with(bump));
+                    let mut v = cap::Vec::with_capacity(64);
                     for i in 0..64u64 {
                         v.push(i);
                     }
-                    let txt = LinearGuard::new(cap::String::from_str("nested-scratch"), |s| s.drop_with(bump));
-                    assert_eq!(txt.as_str(), "nested-scratch");
+                    let sum = v.iter().sum::<u64>();
+                    v.drop_with(bump);
+                    let txt = cap::String::from_str("nested-scratch");
+                    let matches = txt.as_str() == "nested-scratch";
+                    txt.drop_with(bump);
+                    assert!(matches);
                     assert!(inner.used() > used_after_outer);
-                    v.iter().sum::<u64>()
+                    sum
                 }
             });
 
@@ -240,9 +244,11 @@ mod tests {
 
             // A second nested sub-region via explicit `nested` reuses the rolled-back space cleanly.
             let second_inner = outer.nested(|inner2| {
-                let b = inner2.boxed(7u64);
+                let b = with alloc = inner2.alloc() { cap::Box::new(7u64) };
+                let value = *b;
+                b.drop_with(inner2.bump());
                 assert!(inner2.used() > used_after_outer);
-                *b
+                value
             });
             assert_eq!(outer.used(), used_after_outer);
 
@@ -268,12 +274,15 @@ mod tests {
         let drops = Cell::new(0);
         let mut frame = crate::ok(Frame::new(Tag::Other));
         with_region(&mut frame, 0, |region| {
-            let owner: blaze_own::ABox<'_, _> = region.boxed(CountDrop(&drops));
+            let owner = region.boxed(CountDrop(&drops));
             assert_eq!(drops.get(), 0);
             drop(owner);
             assert_eq!(drops.get(), 1);
+            let owner = with alloc = region.alloc() { cap::Box::new(CountDrop(&drops)) };
+            owner.drop_with(region.bump());
+            assert_eq!(drops.get(), 2);
         });
-        assert_eq!(drops.get(), 1);
+        assert_eq!(drops.get(), 2);
         assert_eq!(frame.used(), 0);
     }
 
@@ -310,10 +319,12 @@ mod tests {
         let sum = with_nested_region(&mut frame, |inner| {
             with alloc = inner.alloc() {
                 let bump = inner.bump();
-                let mut v = LinearGuard::new(cap::Vec::with_capacity(32), |v| v.drop_with(bump));
+                let mut v = cap::Vec::with_capacity(32);
                 v.extend_from_slice(&[5u64, 15, 25]);
+                let sum = v.iter().sum::<u64>();
+                v.drop_with(bump);
                 assert!(inner.used() > before);
-                v.iter().sum::<u64>()
+                sum
             }
         });
         assert_eq!(sum, 45);
@@ -408,14 +419,19 @@ mod tests {
         let total = with_region(&mut frame, 0, |r| {
             let arena = r.arena();
             with alloc = arena.alloc() {
-                let mut v = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(arena));
+                let mut v = cap::Vec::with_capacity(64);
                 for i in 0..64u64 {
                     v.push(i);
                 }
-                let mut s = LinearGuard::new(cap::String::from_str("region:"), |s| s.drop_with(arena));
-                s.push_str("arena");
-                assert_eq!(s.as_str(), "region:arena");
-                v.iter().copied().sum::<u64>()
+                let sum = v.iter().copied().sum::<u64>();
+                v.drop_with(arena);
+                let mut s = cap::String::from_str("region:");
+                let appended = s.try_push_str("arena");
+                let matches = s.as_str() == "region:arena";
+                s.drop_with(arena);
+                crate::ok(appended);
+                assert!(matches);
+                sum
             }
         });
         assert_eq!(total, (0..64u64).sum::<u64>());

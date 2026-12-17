@@ -661,11 +661,11 @@ impl IndexVec {
                 Ok(n) => v.push(n),
                 Err(_) => {
                     // Only a host wider than u32 can reach this arm.
-                    let mut wide = guarded_column::<usize>(v.len().saturating_add(1), alloc);
+                    let mut wide = CapVec::<usize>::with_capacity(v.len().saturating_add(1));
                     wide.extend_from_iter(v.iter().map(|&n| usize::try_from(n).unwrap_or(usize::MAX)));
                     wide.push(end);
-                    self.release(alloc);
-                    *self = Self::Usize(LinearGuard::dismiss(wide));
+                    let mut old = replace_linear(self, Self::Usize(wide));
+                    old.release(alloc);
                 }
             },
             Self::Usize(v) => v.push(end),
@@ -1207,7 +1207,7 @@ impl<'a> Answer<'a> {
     /// unprinted (invariant 6). A row whose facts cannot be read fails the whole list (its
     /// findings would otherwise go unprinted with nothing said).
     pub fn prints<S: Scope>(&self, scope: &S) -> Result<CapVec<(Name, u32)>, LastError> using alloc: Alloc<'_> {
-        let mut out = LinearGuard::new(CapVec::new(), |v: CapVec<(Name, u32)>| v.drop_with(alloc));
+        let mut out = guard_column(CapVec::new(), alloc);
         for name in self.with_findings.iter() {
             let row = self.row_facts(*name)?.ok_or(LastError::FindingRow { task: *name })?;
             if row.inline || scope.runs(&row.planned(*name)) {
@@ -3219,11 +3219,10 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             self.audit_makers(&done, &made)?;
         }
         // The made records, keyed from their own text, sorted by name, equal duplicates once.
-        let mut kept = LinearGuard::new(CapVec::new(), |v: CapVec<Made<'a>>| v.drop_with(cap));
-        if self.plant != Plant::MadeDropped {
-            let mut last: Option<Name> = None;
-            made.reverse();
-            while let Some(one) = made.pop() {
+        if self.plant == Plant::MadeDropped {
+            made.clear();
+        } else {
+            for one in made.iter() {
                 if one.done.name != one.planned.name || self.planned.get(&one.planned.name).is_some_and(|plan| *plan != one.planned) {
                     return Err(EngineError::TwoValues { name: one.planned.name });
                 }
@@ -3231,16 +3230,13 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 if one.done.key != key {
                     return Err(EngineError::KeyMoved { name: one.planned.name, planned: key, got: one.done.key });
                 }
-                if last == Some(one.planned.name) {
-                    continue;
-                }
-                last = Some(one.planned.name);
-                with alloc = cap { kept.try_push(one).map_err(|refused| refused.why)?; }
             }
+            let mut last = None;
+            made.retain_mut(|one| last.replace(one.planned.name) != Some(one.planned.name));
         }
         // A record made under the name of a task of this phase, or of a row merged earlier in
         // this request, is that result's bytes (invariant 8, rule 21).
-        for one in kept.iter() {
+        for one in made.iter() {
             let name = one.planned.name;
             match tasks.binary_search_by_key(&name, |task| task.planned.name) {
                 Ok(at) => {
@@ -3298,8 +3294,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             }
             self.count(task.planned, *cause, identical, failed, cells_moved);
         }
-        kept.reverse();
-        while let Some(one) = kept.pop() {
+        made.reverse();
+        while let Some(one) = made.pop() {
             let name = one.planned.name;
             if tasks.binary_search_by_key(&name, |task| task.planned.name).is_ok() {
                 continue;

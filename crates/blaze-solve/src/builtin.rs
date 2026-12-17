@@ -2219,9 +2219,14 @@ goal <?f0 as Pointee>::Metadata == () => yes
             Err(error) => panic!("{error}"),
         };
         let alloc = blaze_own::testing::heap().alloc();
-        let mut decls = Vec::with_capacity_in(file.decls.len(), alloc);
-        decls.extend(file.decls.iter().map(|(line, decl)| (*line, decl)));
-        let world = match World::build(&decls) {
+        let mut decls = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
+        with alloc = alloc {
+            decls.0.reserve(file.decls.len());
+            for (line, decl) in &file.decls {
+                decls.0.push((*line, decl));
+            }
+        }
+        let world = match World::build(&decls.0) {
             Ok(value) => value,
             Err(error) => panic!("{error}"),
         };
@@ -2335,7 +2340,7 @@ goal <?f0 as Pointee>::Metadata == () => yes
     fn unsize_parameter_walk_rejects_out_of_range_parameters() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut scratch = Scratch::new_in(alloc);
-        let mut marked = Vec::from_elem_in(false, 1, alloc);
+        let mut marked = [false];
         let nodes = [TyKind::Param(0), TyKind::ConstParam(1)];
         let p = Portable { nodes: &nodes, lists: &[] };
         assert!(matches!(

@@ -3556,7 +3556,7 @@ mod codex_regression_tests {
         content_page_of, decode, decode_at, decode_compact, decode_radix_shard, decode_root_hashed,
         decode_root_with, digest_prefix16, encode, encode_at_bits, encode_changes, encode_compact,
         encode_compact_at_bits, encode_compact_par, encode_compact_with, encode_par, guard_column, half_pages,
-        page_for_ask, readers_page_of, run_parts_serial, run_whole_serial, try_encode_par,
+        guarded_column, job_buffer, page_for_ask, readers_page_of, run_parts_serial, run_whole_serial, try_encode_par,
     };
     use crate::test_support::Require;
 
@@ -3639,21 +3639,26 @@ mod codex_regression_tests {
         for end in 0..bytes.len() {
             assert!(read(&bytes[..end]).is_err());
         }
-        let mut bad = Vec::from_slice_in(bytes, alloc);
-        bad.push(0);
+        let mut bad = guarded_column(bytes.len() + 1, alloc.local());
+        with alloc = alloc.local() {
+            bad.extend_from_slice(bytes);
+            bad.push(0);
+        }
         assert!(matches!(read(&bad), Err(PagesError::Trailing { .. })));
+        bad.truncate(bytes.len());
         for size in [0, u64::MAX] {
-            let mut bad = Vec::from_slice_in(bytes, alloc);
             bad[13..21].copy_from_slice(&size.to_le_bytes());
             assert!(matches!(read(&bad), Err(PagesError::Total { field: "page count or bytes", .. })));
         }
-        let mut zero = Vec::from_slice_in(bytes, alloc);
-        zero[ROOT_HEAD + 4..ROOT_HEAD + 4 + ID].fill(0);
-        assert!(matches!(read(&zero), Err(PagesError::Total { field: "task chunk key", .. })));
-        let mut none = Vec::from_slice_in(&bytes[..ROOT_HEAD], alloc);
-        none.extend_from_slice(&0u32.to_le_bytes());
-        none.extend_from_slice(&bytes[ROOT_HEAD + 4 + ID..]);
-        assert!(matches!(read(&none), Err(PagesError::Count { count: 0, .. })));
+        bad[13..21].copy_from_slice(&bytes[13..21]);
+        bad[ROOT_HEAD + 4..ROOT_HEAD + 4 + ID].fill(0);
+        assert!(matches!(read(&bad), Err(PagesError::Total { field: "task chunk key", .. })));
+        bad.truncate(ROOT_HEAD);
+        with alloc = alloc.local() {
+            bad.extend_from_slice(&0u32.to_le_bytes());
+            bad.extend_from_slice(&bytes[ROOT_HEAD + 4 + ID..]);
+        }
+        assert!(matches!(read(&bad), Err(PagesError::Count { count: 0, .. })));
 
         for at in 0..2 {
             let fail = blaze_own::testing::FailAt::at(alloc, at);
@@ -3666,8 +3671,9 @@ mod codex_regression_tests {
     #[test]
     fn decode_root_rejects_unbounded_live_pages() {
         let alloc = blaze_own::testing::heap().shared();
-        let make_flat = |bits: u8, live_pages: u32| {
-            let mut flat = Vec::new_in(alloc);
+        let local = alloc.local();
+        let make_flat = |bits: u8, live_pages: u32| with alloc = local {
+            let mut flat = guarded_column(0, local);
             flat.extend_from_slice(ROOT_MAGIC);
             flat.extend_from_slice(&0u64.to_le_bytes()); // serial
             flat.push(bits);
@@ -3998,9 +4004,8 @@ mod codex_regression_tests {
     fn previous_root_magic_ber6_is_rejected() {
         let alloc = blaze_own::testing::heap().shared();
         for old_magic in [b"BER5", b"BER6", b"BER7", b"BER8"] {
-            let mut old = Vec::new_in(alloc);
-            old.extend_from_slice(old_magic);
-            old.extend_from_slice(&[0u8; 64]);
+            let mut old = [0u8; 4 + 64];
+            old[..4].copy_from_slice(old_magic);
             let key = content_key(&old);
             assert_eq!(
                 decode_root_hashed(key, &old, alloc).err(),
@@ -4010,17 +4015,10 @@ mod codex_regression_tests {
         }
 
         // `BER7` with `bits == 0` is invalid (partitioned roots require `bits >= 1`).
-        let mut zero_bits = Vec::new_in(alloc);
-        zero_bits.extend_from_slice(ROOT_MAGIC);
-        zero_bits.extend_from_slice(&0u64.to_le_bytes()); // serial
-        zero_bits.push(0); // bits == 0
-        zero_bits.extend_from_slice(&0u64.to_le_bytes()); // total
-        zero_bits.push(ROOT_FLAG_FLAT);
-        zero_bits.extend_from_slice(&0u32.to_le_bytes()); // live_pages
-        zero_bits.extend_from_slice(&0u32.to_le_bytes()); // outlines
-        zero_bits.extend_from_slice(&0u32.to_le_bytes()); // task_chunks
-        zero_bits.extend_from_slice(&1u32.to_le_bytes()); // count
-        zero_bits.extend_from_slice(&[0u8; 32]);
+        let mut zero_bits = [0u8; ROOT_HEAD + 4 + 4 + ID];
+        zero_bits[..4].copy_from_slice(ROOT_MAGIC);
+        zero_bits[21] = ROOT_FLAG_FLAT;
+        zero_bits[ROOT_HEAD + 4..ROOT_HEAD + 8].copy_from_slice(&1u32.to_le_bytes());
         let key0 = content_key(&zero_bits);
         assert_eq!(
             decode_root_hashed(key0, &zero_bits, alloc).err(),
@@ -4181,14 +4179,14 @@ mod codex_regression_tests {
             let body_rec = Key(ContentId::of("body rec", b"v1"));
 
             // Producer defines 12 cells on `producer_page`.
-            let mut producer_cells: Vec<(CellId, ContentId), _> = Vec::new_in(alloc);
-            let mut defines: Vec<(Cell, ContentId), _> = Vec::new_in(alloc);
-            for c in 0..12u8 {
+            let mut defines = Vec::new_in(alloc);
+            let producer_cells: [_; 12] = core::array::from_fn(|i| {
+                let c = u8::try_from(i).require("producer cell index");
                 let cell = Cell([c + 1; 16]);
                 let dig = ContentId::of("core cell dig", &[c]);
                 defines.push((cell, dig));
-                producer_cells.push((CellId { of: producer, cell }, dig));
-            }
+                (CellId { of: producer, cell }, dig)
+            });
 
             let mut cold = Kept::new_in(alloc);
             cold.answer.serial = Gen(1);
@@ -4495,7 +4493,7 @@ mod codex_regression_tests {
         // encoding are causally exercised (Rule 23).
         let num_producers: u32 = 128;
         let cells_per_producer: u32 = 66; // 128 * 66 = 8,448 cells (> 8,192 -> 2 BEX2 chunks!)
-        let mut hot_cells: SVec<'_, (CellId, ContentId)> = Vec::new_in(alloc);
+        let mut hot_cells = guarded_column(0, alloc.local());
         for p in 0..num_producers {
             let file = Name::new(Kind::FileItems, ContentId::of("cpar prod file", &(p % 8).to_le_bytes()));
             let name = Name::new(Kind::Signature, ContentId::of("cpar prod", &p.to_le_bytes()));
@@ -4511,7 +4509,7 @@ mod codex_regression_tests {
                 defines.push((cell, out));
                 kept.answer.cells.insert(cid, (out, Gen(9)));
                 if c < 2 {
-                    hot_cells.push((cid, out));
+                    with alloc = alloc.local() { hot_cells.push((cid, out)) };
                 }
             }
             kept.answer.by_file.entry(file).or_insert_with(|| Vec::new_in(alloc)).push(name);
@@ -4747,12 +4745,12 @@ mod codex_regression_tests {
         let mut kept = Kept::new_in(alloc);
         kept.answer.serial = Gen(5);
         let phase = Phase::new(Stage::Bodies, 0);
-        let mut task_names = Vec::new_in(alloc);
+        let mut task_names = guarded_column(32, alloc.local());
         let mut reader_pairs = Vec::new_in(alloc);
         for i in 0..32u32 {
             let file = Name::new(Kind::FileItems, ContentId::of("nonmono file", &(i % 4).to_le_bytes()));
             let name = Name::new(Kind::BodyCheck, ContentId::of("nonmono task", &i.to_le_bytes()));
-            task_names.push(name);
+            with alloc = alloc.local() { task_names.push(name) };
             let src = ContentId::of("nonmono src", &i.to_le_bytes());
             let out = ContentId::of("nonmono out", &i.to_le_bytes());
             let cell = Cell(digest_prefix16(&ContentId::of("nonmono cell", &i.to_le_bytes())));
@@ -4799,13 +4797,12 @@ mod codex_regression_tests {
 
         // Pre-populate both TaskTables in strictly REVERSE Name order (plus one tombstoned task)
         // so `TaskId` is non-monotonic with `Name` and `tasks_monotonic == false`.
+        task_names.sort_unstable();
         let make_prepopulated = || {
             let mut t = TaskTable::new_in(alloc);
-            let mut sorted = Vec::from_slice_in(task_names.as_slice(), alloc);
-            sorted.sort_unstable();
             let retired = Name::new(Kind::BodyCheck, ContentId::of("nonmono retired", b"r"));
             let _ = t.intern(retired).require("intern retired");
-            for &n in sorted.iter().rev().take(16) {
+            for &n in task_names.iter().rev().take(16) {
                 let _ = t.intern(n).require("intern rev");
             }
             let _ = t.tombstone(retired);
@@ -4919,9 +4916,9 @@ mod codex_regression_tests {
         kept.places.insert(hub_file, FilePlace { unit: hub_file, edition: 3, flags: 0 });
         kept.records.insert(hub_name, Key(hub_out));
 
-        let mut queried_rows: SVec<'_, (Name, CellId, ContentId)> = Vec::with_capacity_in(QUERIED, alloc);
-        let mut bloom_reader_names: SVec<'_, Name> = Vec::with_capacity_in(usize::try_from(BLOOM_READERS).unwrap_or(0), alloc);
-        let mut expected_even_readers: SVec<'_, Name> = Vec::with_capacity_in(usize::try_from(BLOOM_READERS / 2).unwrap_or(0), alloc);
+        let mut queried_rows = guarded_column(QUERIED, alloc.local());
+        let mut bloom_reader_names = guarded_column(usize::try_from(BLOOM_READERS).require("reader count"), alloc.local());
+        let mut expected_even_readers = guarded_column(usize::try_from(BLOOM_READERS / 2).require("even reader count"), alloc.local());
         let mut reader_pairs: SVec<'_, (CellId, Name)> = Vec::with_capacity_in(usize::try_from(BLOOM_READERS).unwrap_or(0), alloc);
         let stride = TOTAL_ROWS / u32::try_from(QUERIED).unwrap_or(1);
 
@@ -4946,13 +4943,13 @@ mod codex_regression_tests {
                 reader_pairs.push((hub_cid, name));
                 // Even readers watch bit 1, odd readers watch bit 2.
                 let bit = if i % 2 == 0 {
-                    expected_even_readers.push(name);
+                    with alloc = alloc.local() { expected_even_readers.push(name) };
                     1u128 << 1
                 } else {
                     1u128 << 2
                 };
                 kept.answer.reader_blooms.insert((hub_cid, name), crate::overlay::ModBloom(bit));
-                bloom_reader_names.push(name);
+                with alloc = alloc.local() { bloom_reader_names.push(name) };
             }
             kept.answer.cells.insert(cid, (out, Gen(7)));
             kept.answer.by_file.entry(file).or_insert_with(|| Vec::new_in(alloc)).push(name);
@@ -4976,7 +4973,7 @@ mod codex_regression_tests {
             );
             kept.records.insert(name, Key(out));
             if i % stride == 1 && queried_rows.len() < QUERIED {
-                queried_rows.push((name, cid, out));
+                with alloc = alloc.local() { queried_rows.push((name, cid, out)) };
             }
         }
         assert_eq!(queried_rows.len(), QUERIED);
@@ -5008,12 +5005,12 @@ mod codex_regression_tests {
         )
         .require("decode task table");
 
-        struct CountingStored<'p> {
+        struct CountingStored<'p, 'locks> {
             root: &'p Root<'p>,
             tasks: &'p TaskTable<'p>,
             store: &'p BTreeMap<Key, &'p [u8], SharedAlloc<'static>>,
-            shard_locks: Vec<OnceLock<RadixShard<'static>>, SharedAlloc<'static>>,
-            page_locks: Vec<OnceLock<blaze_own::Box<VerifiedPage<'p>, SharedAlloc<'static>>>, SharedAlloc<'static>>,
+            shard_locks: &'locks [OnceLock<RadixShard<'static>>],
+            page_locks: &'locks [OnceLock<blaze_own::Box<VerifiedPage<'p>, SharedAlloc<'static>>>],
             alloc: SharedAlloc<'static>,
             pages_hashed: AtomicUsize,
             rows_hashed: AtomicUsize,
@@ -5022,7 +5019,7 @@ mod codex_regression_tests {
             header_calls: AtomicUsize,
         }
 
-        impl<'p> CountingStored<'p> {
+        impl<'p> CountingStored<'p, '_> {
             fn page_at(&self, index: usize) -> Result<Option<&VerifiedPage<'p>>, PagesError> {
                 let page_key = if !self.root.is_radix() {
                     self.root.pages.get(index).copied().unwrap_or_default()
@@ -5064,7 +5061,7 @@ mod codex_regression_tests {
             }
         }
 
-        impl crate::StoredPages for CountingStored<'_> {
+        impl crate::StoredPages for CountingStored<'_, '_> {
             fn page(&self, name: Name) -> Result<Option<&VerifiedPage<'_>>, PagesError> {
                 self.page_at(usize::try_from(content_page_of(name, self.root.bits)).unwrap_or(usize::MAX))
             }
@@ -5110,14 +5107,18 @@ mod codex_regression_tests {
             }
         }
 
-        let shard_locks = Vec::from_iter_in((0..root.page_shards.len()).map(|_| OnceLock::new()), alloc);
-        let page_locks = Vec::from_iter_in((0..root.page_count()).map(|_| OnceLock::new()), alloc);
+        let mut shard_locks = job_buffer(root.page_shards.len(), alloc);
+        let mut page_locks = job_buffer(root.page_count(), alloc);
+        with alloc = alloc.local() {
+            shard_locks.extend_from_iter((0..root.page_shards.len()).map(|_| OnceLock::new()));
+            page_locks.extend_from_iter((0..root.page_count()).map(|_| OnceLock::new()));
+        }
         let counting = CountingStored {
             root: &root,
             tasks: &decoded_tasks,
             store: &store,
-            shard_locks,
-            page_locks,
+            shard_locks: shard_locks.as_slice(),
+            page_locks: page_locks.as_slice(),
             alloc,
             pages_hashed: AtomicUsize::new(0),
             rows_hashed: AtomicUsize::new(0),

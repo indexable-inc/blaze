@@ -8,16 +8,17 @@
 use core::alloc::Allocator;
 
 use blaze_own::{
-    BrandedAlloc, DropWith, Erased, LinearGuard,
+    BrandedAlloc, DropWith, Erased,
     cap::{BTreeSet, CompactVec},
     replace_linear,
 };
 use blaze_text::{Put, Show, Writes};
 
+use crate::Scoped;
 use crate::plant::CapPlant;
 use crate::policy::{
     CapError, CapSet, CapabilityPolicy, EnvDenyCause, FixedHost, FixedName, FixedPath, FsAccess,
-    FsDenyCause, FsRule, NetDenyCause, NetKind, NetRule, PathError, ProcDenyCause, ResourceLimits,
+    FsDenyCause, NetDenyCause, NetKind, PathError, PolicyRules, ProcDenyCause, ResourceLimits,
     SensitivePathKind, push_unique,
 };
 
@@ -317,8 +318,16 @@ impl<'id> CapabilityPolicy<'id> {
             limits: self.limits.attenuate(requested.limits),
             ..Self::pure_dependency()
         };
-        let mut out = LinearGuard::new(out, |p: Self| p.free(alloc));
+        out.try_populate(alloc, |out| self.intersect_rules(requested, out, alloc, plant))
+    }
 
+    fn intersect_rules<A: Allocator>(
+        &self,
+        requested: &Self,
+        out: &mut Self,
+        alloc: &BrandedAlloc<'id, A>,
+        plant: CapPlant,
+    ) -> Result<(), CapError> {
         // Denies ALWAYS union: any deny in parent OR child stays denied.
         for &r in self.fs_deny.as_slice() {
             push_unique(&mut out.fs_deny, r, alloc)?;
@@ -359,24 +368,10 @@ impl<'id> CapabilityPolicy<'id> {
                 }
             }
             (false, false) => {
-                // Many pairs can produce the same intersection. Index results
-                // so deduplication does not add a third linear scan per pair.
-                let erased = Erased::new(alloc.alloc());
-                let mut seen = LinearGuard::new(BTreeSet::new(), |s: BTreeSet<FsRule>| {
-                    s.drop_with(erased.handle())
-                });
-                for r1 in self.fs_allow.as_slice() {
-                    for r2 in requested.fs_allow.as_slice() {
-                        if let Some(inter) = r1.intersect(r2, plant) {
-                            let fresh = with alloc = erased.handle() {
-                                seen.try_insert(inter).map_err(|r| CapError::Alloc(r.why))?
-                            };
-                            if fresh {
-                                out.fs_allow.try_extend_from_slice(alloc, &[inter])?;
-                            }
-                        }
-                    }
-                }
+                intersect_pairs(
+                    &self.fs_allow, &requested.fs_allow, &mut out.fs_allow, alloc,
+                    |a, b| a.intersect(b, plant),
+                )?;
             }
         }
 
@@ -394,22 +389,10 @@ impl<'id> CapabilityPolicy<'id> {
                 }
             }
             (false, false) => {
-                let erased = Erased::new(alloc.alloc());
-                let mut seen = LinearGuard::new(BTreeSet::new(), |s: BTreeSet<NetRule>| {
-                    s.drop_with(erased.handle())
-                });
-                for r1 in self.net_allow.as_slice() {
-                    for r2 in requested.net_allow.as_slice() {
-                        if let Some(inter) = r1.intersect(r2) {
-                            let fresh = with alloc = erased.handle() {
-                                seen.try_insert(inter).map_err(|r| CapError::Alloc(r.why))?
-                            };
-                            if fresh {
-                                out.net_allow.try_extend_from_slice(alloc, &[inter])?;
-                            }
-                        }
-                    }
-                }
+                intersect_pairs(
+                    &self.net_allow, &requested.net_allow, &mut out.net_allow, alloc,
+                    |a, b| a.intersect(b),
+                )?;
             }
         }
 
@@ -472,7 +455,7 @@ impl<'id> CapabilityPolicy<'id> {
                 }
             }
         }
-        Ok(LinearGuard::dismiss(out))
+        Ok(())
     }
 
     /// Deliberately broken union attenuation for the `AttenuateUnionInsteadOfIntersection`
@@ -496,7 +479,15 @@ impl<'id> CapabilityPolicy<'id> {
             },
             ..Self::pure_dependency()
         };
-        let mut out = LinearGuard::new(out, |p: Self| p.free(alloc));
+        out.try_populate(alloc, |out| self.union_rules(requested, out, alloc))
+    }
+
+    fn union_rules<A: Allocator>(
+        &self,
+        requested: &Self,
+        out: &mut Self,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<(), CapError> {
         for &r in self.fs_allow.as_slice() {
             push_unique(&mut out.fs_allow, r, alloc)?;
         }
@@ -521,8 +512,34 @@ impl<'id> CapabilityPolicy<'id> {
         for &r in requested.proc_allow.as_slice() {
             push_unique(&mut out.proc_allow, r, alloc)?;
         }
-        Ok(LinearGuard::dismiss(out))
+        Ok(())
     }
+}
+
+// Many pairs can produce the same intersection. Index results to avoid
+// adding a third linear scan per pair, and release the index even on OOM.
+fn intersect_pairs<'id, T: Copy + Ord, A: Allocator>(
+    left: &PolicyRules<'id, T>,
+    right: &PolicyRules<'id, T>,
+    out: &mut PolicyRules<'id, T>,
+    alloc: &BrandedAlloc<'id, A>,
+    intersect: impl Fn(&T, &T) -> Option<T>,
+) -> Result<(), CapError> {
+    let erased = Erased::new(alloc.alloc());
+    let mut seen = Scoped::new(BTreeSet::new(), erased.handle());
+    for a in left.iter() {
+        for b in right.iter() {
+            if let Some(rule) = intersect(a, b) {
+                let fresh = with alloc = erased.handle() {
+                    seen.try_insert(rule).map_err(|r| CapError::Alloc(r.why))?
+                };
+                if fresh {
+                    out.try_extend_from_slice(alloc, &[rule])?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One registered crate entry inside [`CrateCapabilityTable`].
@@ -585,7 +602,7 @@ impl<'id> CrateCapabilityTable<'id> {
         crate_name: &str,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), CapError> {
-        let empty = LinearGuard::new(CapabilityPolicy::pure_dependency(), |p: CapabilityPolicy<'id>| p.free(alloc));
+        let empty = Scoped::new(CapabilityPolicy::pure_dependency(), alloc);
         self.grant_crate_attenuated(crate_id, crate_name, &empty, alloc)
     }
 
@@ -599,18 +616,13 @@ impl<'id> CrateCapabilityTable<'id> {
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), CapError> {
         let name = FixedName::from_name(crate_name)?;
-        let attenuated = LinearGuard::new(
-            self.root_policy.attenuate(requested, alloc)?,
-            |p: CapabilityPolicy<'id>| p.free(alloc),
-        );
+        let attenuated = Scoped::new(self.root_policy.attenuate(requested, alloc)?, alloc);
         if crate_id == self.root_crate {
             // Stage every intersection before publishing the narrower root. A failed
             // allocation must leave the old root and its grants together.
-            let mut next = LinearGuard::new(
-                Self::from_root(crate_id, name, LinearGuard::dismiss(attenuated)),
-                |t: Self| t.free(alloc),
-            );
+            let mut next = Scoped::new(Self::from_root(crate_id, name, attenuated.into_inner()), alloc);
             let erased = Erased::new(alloc.alloc());
+            // No push can grow the table once a policy has been handed over.
             with alloc = erased.handle() {
                 next.entries.try_reserve(self.entries.len())?;
             }
@@ -624,27 +636,26 @@ impl<'id> CrateCapabilityTable<'id> {
                     });
                 }
             }
-            let old = replace_linear(self, LinearGuard::dismiss(next));
+            let old = replace_linear(self, next.into_inner());
             old.free(alloc);
             return Ok(());
         }
         // Replace existing entry if already registered.
         for entry in self.entries.as_mut_slice() {
             if entry.crate_id == crate_id {
-                let old = replace_linear(&mut entry.policy, LinearGuard::dismiss(attenuated));
+                let old = replace_linear(&mut entry.policy, attenuated.into_inner());
                 old.free(alloc);
                 entry.crate_name = name;
                 return Ok(());
             }
         }
-        // Reserve while the policy is guarded, so a failed allocation cannot strand it.
         let erased = Erased::new(alloc.alloc());
         with alloc = erased.handle() {
             self.entries.try_reserve(1)?;
             self.entries.push(CratePolicyEntry {
                 crate_id,
                 crate_name: name,
-                policy: LinearGuard::dismiss(attenuated),
+                policy: attenuated.into_inner(),
             });
         }
         Ok(())
@@ -673,11 +684,9 @@ impl<'id> CrateCapabilityTable<'id> {
     /// Frees the root policy and every registered crate policy in `alloc`.
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        let root = LinearGuard::new(self.root_policy, |p: CapabilityPolicy<'id>| p.free(alloc));
-        let default_dep = LinearGuard::new(self.default_dep_policy, |p: CapabilityPolicy<'id>| p.free(alloc));
+        let _root = Scoped::new(self.root_policy, alloc);
+        let _default_dep = Scoped::new(self.default_dep_policy, alloc);
         self.entries.drop_with_fn(alloc.alloc(), |entry| entry.policy.free(alloc));
-        drop(root);
-        drop(default_dep);
     }
 }
 
@@ -922,19 +931,13 @@ fn narrowing_root_restricts_existing_and_default_grants() {
                 panic!("failed to build table");
             }
         };
-        let mut table = LinearGuard::new(table, |t: CrateCapabilityTable<'_>| t.free(alloc));
+        let mut table = Scoped::new(table, alloc);
         let dep = CrateId(1);
         assert!(table.lookup(dep).1.limits.max_fuel == 10);
-        let request = LinearGuard::new(
-            ok(CapabilityPolicy::workspace_dev_default("/work", alloc)),
-            |p: CapabilityPolicy<'_>| p.free(alloc),
-        );
+        let request = Scoped::new(ok(CapabilityPolicy::workspace_dev_default("/work", alloc)), alloc);
         ok(table.grant_crate_attenuated(dep, "dep", &request, alloc));
         assert!(table.lookup(dep).1.evaluate_env("TERM").is_ok());
-        let mut narrow = LinearGuard::new(
-            CapabilityPolicy::remote_run_default(),
-            |p: CapabilityPolicy<'_>| p.free(alloc),
-        );
+        let mut narrow = Scoped::new(CapabilityPolicy::remote_run_default(), alloc);
         narrow.limits.max_fuel = 1;
         narrow.allow_stdio = false;
         ok(table.grant_crate_attenuated(CrateId::ROOT, "main", &narrow, alloc));

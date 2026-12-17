@@ -33,8 +33,7 @@ use core::fmt;
 
 use blaze_int::Cast;
 use blaze_own::Alloc;
-
-use crate::guarded::GuardedVec;
+use blaze_own::cap::Vec;
 
 use crate::ids::Ty;
 
@@ -440,16 +439,49 @@ impl LayoutFlags {
 
 /// Complete byte-level layout and bit-validity map for a concrete type, explicitly allocated in
 /// `Alloc<'a>`.
-#[derive(Debug, PartialEq, Eq)]
 pub struct LayoutByteMap<'a> {
+    alloc: Alloc<'a>,
     // Every constructor caps this at MAX_LAYOUT_BYTES before allocating.
     // All byte indices, offsets and span lengths therefore fit in u32.
-    bytes: GuardedVec<'a, BitValidity>,
+    bytes: Vec<BitValidity>,
     align: u32,
-    constraints: GuardedVec<'a, ScalarConstraint>,
-    spans: GuardedVec<'a, FieldSpan>,
+    constraints: Vec<ScalarConstraint>,
+    spans: Vec<FieldSpan>,
     flags: LayoutFlags,
 }
+
+impl Drop for LayoutByteMap<'_> {
+    fn drop(&mut self) {
+        let alloc = self.alloc;
+        let _spans = crate::GuardedVec::take_from(&mut self.spans, alloc);
+        let _constraints = crate::GuardedVec::take_from(&mut self.constraints, alloc);
+        let _bytes = crate::GuardedVec::take_from(&mut self.bytes, alloc);
+    }
+}
+
+impl fmt::Debug for LayoutByteMap<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LayoutByteMap")
+            .field("bytes", &self.bytes())
+            .field("align", &self.align)
+            .field("constraints", &self.constraints())
+            .field("spans", &self.spans.as_slice())
+            .field("flags", &self.flags)
+            .finish()
+    }
+}
+
+impl PartialEq for LayoutByteMap<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes() == other.bytes()
+            && self.align == other.align
+            && self.constraints() == other.constraints()
+            && self.spans.as_slice() == other.spans.as_slice()
+            && self.flags == other.flags
+    }
+}
+
+impl Eq for LayoutByteMap<'_> {}
 
 impl<'a> LayoutByteMap<'a> {
     /// A zero-sized type requires a known power-of-two alignment even when it has no bytes.
@@ -458,10 +490,11 @@ impl<'a> LayoutByteMap<'a> {
             return Self::unsized_or_opaque(alloc);
         }
         Self {
-            bytes: GuardedVec::new_in(alloc),
+            alloc,
+            bytes: Vec::new(),
             align,
-            constraints: GuardedVec::new_in(alloc),
-            spans: GuardedVec::new_in(alloc),
+            constraints: Vec::new(),
+            spans: Vec::new(),
             flags: LayoutFlags::default(),
         }
     }
@@ -473,56 +506,46 @@ impl<'a> LayoutByteMap<'a> {
             return Err(PodViolation::LayoutOverflow);
         }
         let n = Cast::<u32, usize>::widen(size);
-        let mut bytes = GuardedVec::with_capacity_in(n, alloc);
-        bytes.resize(n, BitValidity::AllBitsValid);
-        let mut spans = GuardedVec::with_capacity_in(1, alloc);
-        if size > 0 {
-            spans.push(FieldSpan { offset: 0, len: size, field: 0, ty });
+        let mut map = Self::zst(align, alloc);
+        with alloc = alloc {
+            map.bytes.resize(n, BitValidity::AllBitsValid);
+            if size > 0 {
+                map.spans.reserve_exact(1);
+                map.spans.push(FieldSpan { offset: 0, len: size, field: 0, ty });
+            }
         }
-        Ok(Self {
-            bytes,
-            align,
-            constraints: GuardedVec::new_in(alloc),
-            spans,
-            flags: LayoutFlags::default(),
-        })
+        Ok(map)
     }
 
     /// Constructs a 1-byte layout map for `bool` (`valid_ranges = [0..=1]`, align 1).
     pub fn bool_layout(alloc: Alloc<'a>) -> Self {
-        let mut bytes = GuardedVec::with_capacity_in(1, alloc);
-        bytes.push(BitValidity::Restricted { valid_ranges: ValidByteRanges::BOOL });
-        let mut spans = GuardedVec::with_capacity_in(1, alloc);
-        spans.push(FieldSpan { offset: 0, len: 1, field: 0, ty: Ty::BOOL });
-        Self {
-            bytes,
-            align: 1,
-            constraints: GuardedVec::new_in(alloc),
-            spans,
-            flags: LayoutFlags::default(),
-        }
+        Self::restricted_byte(ValidByteRanges::BOOL, Ty::BOOL, alloc)
     }
 
     /// Constructs a 4-byte little-endian layout map for `char` (Unicode scalar: zero-valid,
     /// non-POD, surrogate range `0xD800..=0xDFFF` excluded).
     pub fn char_layout(alloc: Alloc<'a>) -> Self {
-        let mut bytes = GuardedVec::with_capacity_in(4, alloc);
-        bytes.push(BitValidity::AllBitsValid);
-        bytes.push(BitValidity::AllBitsValid);
+        let mut map = Self::zst(4, alloc);
         let b2 = ValidByteRanges::single_range(0, 0x10);
-        bytes.push(BitValidity::Restricted { valid_ranges: b2 });
-        bytes.push(BitValidity::ZeroValidOnly);
-        let mut constraints = GuardedVec::with_capacity_in(1, alloc);
-        constraints.push(ScalarConstraint {
-            offset: 0,
-            len: 4,
-            field: 0,
-            ty: Ty::CHAR,
-            kind: ScalarConstraintKind::UnicodeScalar,
-        });
-        let mut spans = GuardedVec::with_capacity_in(1, alloc);
-        spans.push(FieldSpan { offset: 0, len: 4, field: 0, ty: Ty::CHAR });
-        Self { bytes, align: 4, constraints, spans, flags: LayoutFlags::default() }
+        with alloc = alloc {
+            map.bytes.extend_from_slice(&[
+                BitValidity::AllBitsValid,
+                BitValidity::AllBitsValid,
+                BitValidity::Restricted { valid_ranges: b2 },
+                BitValidity::ZeroValidOnly,
+            ]);
+            map.constraints.reserve_exact(1);
+            map.constraints.push(ScalarConstraint {
+                offset: 0,
+                len: 4,
+                field: 0,
+                ty: Ty::CHAR,
+                kind: ScalarConstraintKind::UnicodeScalar,
+            });
+            map.spans.reserve_exact(1);
+            map.spans.push(FieldSpan { offset: 0, len: 4, field: 0, ty: Ty::CHAR });
+        }
+        map
     }
 
     /// Constructs a layout map for a `NonZero*` integer of `size` bytes (`1, 2, 4, 8, 16`).
@@ -542,22 +565,19 @@ impl<'a> LayoutByteMap<'a> {
     /// Constructs a layout map for a single-byte restricted scalar (e.g. `#[repr(u8)]` enum or
     /// `u8 is lo..=hi` pattern type).
     pub fn restricted_byte(valid_ranges: ValidByteRanges, ty: Ty, alloc: Alloc<'a>) -> Self {
-        let mut bytes = GuardedVec::with_capacity_in(1, alloc);
+        let mut map = Self::zst(1, alloc);
         let validity = if valid_ranges.is_all_bytes() {
             BitValidity::AllBitsValid
         } else {
             BitValidity::Restricted { valid_ranges }
         };
-        bytes.push(validity);
-        let mut spans = GuardedVec::with_capacity_in(1, alloc);
-        spans.push(FieldSpan { offset: 0, len: 1, field: 0, ty });
-        Self {
-            bytes,
-            align: 1,
-            constraints: GuardedVec::new_in(alloc),
-            spans,
-            flags: LayoutFlags::default(),
+        with alloc = alloc {
+            map.bytes.reserve_exact(1);
+            map.bytes.push(validity);
+            map.spans.reserve_exact(1);
+            map.spans.push(FieldSpan { offset: 0, len: 1, field: 0, ty });
         }
+        map
     }
 
     /// Constructs a layout map for a multi-byte restricted scalar (e.g. `#[repr(u16)]` /
@@ -599,30 +619,17 @@ impl<'a> LayoutByteMap<'a> {
             return Err(PodViolation::LayoutOverflow);
         }
         let n = Cast::<u32, usize>::widen(size);
-        let mut bytes = GuardedVec::with_capacity_in(n, alloc);
-        bytes.resize(n, BitValidity::InvalidPadding);
-        let mut flags = LayoutFlags::default();
-        flags.non_exhaustive_enum = true;
-        Ok(Self {
-            bytes,
-            align,
-            constraints: GuardedVec::new_in(alloc),
-            spans: GuardedVec::new_in(alloc),
-            flags,
-        })
+        let mut map = Self::zst(align, alloc);
+        with alloc = alloc { map.bytes.resize(n, BitValidity::InvalidPadding); }
+        map.flags.non_exhaustive_enum = true;
+        Ok(map)
     }
 
     /// Constructs a layout map for an unsized, opaque, or unresolved type.
     pub fn unsized_or_opaque(alloc: Alloc<'a>) -> Self {
-        let mut flags = LayoutFlags::default();
-        flags.first_unsized_or_opaque = Some(0);
-        Self {
-            bytes: GuardedVec::new_in(alloc),
-            align: 1,
-            constraints: GuardedVec::new_in(alloc),
-            spans: GuardedVec::new_in(alloc),
-            flags,
-        }
+        let mut map = Self::zst(1, alloc);
+        map.flags.first_unsized_or_opaque = Some(0);
+        map
     }
 
     /// Builds the layout of a fixed-length array `[elem; count]`, repeating `elem`'s bytes,
@@ -642,41 +649,37 @@ impl<'a> LayoutByteMap<'a> {
             return Err(PodViolation::LayoutOverflow);
         }
         let total_usize = Cast::<u32, usize>::widen(total);
-        let mut bytes = GuardedVec::with_capacity_in(total_usize, alloc);
-        let mut constraints = GuardedVec::new_in(alloc);
-        let mut spans = GuardedVec::new_in(alloc);
-        let mut flags = LayoutFlags::default();
+        let mut map = Self::zst(align, alloc);
         // A nonempty array of ZSTs inherits the element flags exactly once.
         if count > 0 {
-            flags.merge_child(elem.flags, 0, 0);
+            map.flags.merge_child(elem.flags, 0, 0);
         }
         if total == 0 {
-            return Ok(Self { bytes, align, constraints, spans, flags });
+            return Ok(map);
         }
+        with alloc = alloc { map.bytes.reserve_exact(total_usize); }
         let mut idx = 0u32;
         while idx < count {
             let base = idx.checked_mul(stride).ok_or(PodViolation::LayoutOverflow)?;
-            bytes.extend_from_slice(elem.bytes.as_slice());
-            for &c in elem.constraints.iter() {
-                constraints.push(ScalarConstraint {
-                    offset: base.checked_add(c.offset).ok_or(PodViolation::LayoutOverflow)?,
-                    len: c.len,
-                    field: c.field,
-                    ty: c.ty,
-                    kind: c.kind,
-                });
-            }
-            for &s in elem.spans.iter() {
-                spans.push(FieldSpan {
-                    offset: base.checked_add(s.offset).ok_or(PodViolation::LayoutOverflow)?,
-                    len: s.len,
-                    field: s.field,
-                    ty: s.ty,
-                });
-            }
+            map.append_layout(elem, base, None)?;
             idx += 1;
         }
-        Ok(Self { bytes, align, constraints, spans, flags })
+        Ok(map)
+    }
+
+    fn append_layout(&mut self, child: &LayoutByteMap<'_>, base: u32, field: Option<u32>) -> Result<(), PodViolation> {
+        with alloc = self.alloc {
+            self.bytes.extend_from_slice(child.bytes());
+            for &c in child.constraints() {
+                let offset = base.checked_add(c.offset).ok_or(PodViolation::LayoutOverflow)?;
+                self.constraints.push(ScalarConstraint { offset, field: field.unwrap_or(c.field), ..c });
+            }
+            for &s in child.spans.as_slice() {
+                let offset = base.checked_add(s.offset).ok_or(PodViolation::LayoutOverflow)?;
+                self.spans.push(FieldSpan { offset, field: field.unwrap_or(s.field), ..s });
+            }
+        }
+        Ok(())
     }
 
     /// Builds a C-ordered (or packed) struct/tuple layout from field layouts in declaration order,
@@ -710,12 +713,9 @@ impl<'a> LayoutByteMap<'a> {
         if !min_align.is_power_of_two() || packed_max_align.is_some_and(|cap| !cap.is_power_of_two()) {
             return Err(PodViolation::LayoutOverflow);
         }
-        let mut bytes = GuardedVec::new_in(alloc);
-        let mut constraints = GuardedVec::new_in(alloc);
-        let mut spans = GuardedVec::new_in(alloc);
-        let mut flags = LayoutFlags::default();
+        let mut map = Self::zst(min_align, alloc);
         if has_drop_impl {
-            flags.first_drop_glue = Some(0);
+            map.flags.first_drop_glue = Some(0);
         }
 
         let mut cursor: u32 = 0;
@@ -736,7 +736,7 @@ impl<'a> LayoutByteMap<'a> {
                 return Err(PodViolation::LayoutOverflow);
             }
             while cursor < aligned {
-                bytes.push(BitValidity::InvalidPadding);
+                with alloc = alloc { map.bytes.push(BitValidity::InvalidPadding); }
                 cursor += 1;
             }
 
@@ -746,26 +746,8 @@ impl<'a> LayoutByteMap<'a> {
                 return Err(PodViolation::LayoutOverflow);
             }
 
-            flags.merge_child(field_map.flags, field_idx, cursor);
-            bytes.extend_from_slice(field_map.bytes.as_slice());
-
-            for &c in field_map.constraints.iter() {
-                constraints.push(ScalarConstraint {
-                    offset: cursor.checked_add(c.offset).ok_or(PodViolation::LayoutOverflow)?,
-                    len: c.len,
-                    field: field_idx,
-                    ty: c.ty,
-                    kind: c.kind,
-                });
-            }
-            for &s in field_map.spans.iter() {
-                spans.push(FieldSpan {
-                    offset: cursor.checked_add(s.offset).ok_or(PodViolation::LayoutOverflow)?,
-                    len: s.len,
-                    field: field_idx,
-                    ty: s.ty,
-                });
-            }
+            map.flags.merge_child(field_map.flags, field_idx, cursor);
+            map.append_layout(field_map, cursor, Some(field_idx))?;
             cursor = next_cursor;
         }
 
@@ -775,11 +757,12 @@ impl<'a> LayoutByteMap<'a> {
             return Err(PodViolation::LayoutOverflow);
         }
         while cursor < total {
-            bytes.push(BitValidity::InvalidPadding);
+            with alloc = alloc { map.bytes.push(BitValidity::InvalidPadding); }
             cursor += 1;
         }
 
-        Ok(Self { bytes, align: final_align, constraints, spans, flags })
+        map.align = final_align;
+        Ok(map)
     }
 
     /// Marks this layout as having a `Drop` implementation on the outer type.
@@ -826,13 +809,9 @@ impl<'a> LayoutByteMap<'a> {
                 *first = BitValidity::Restricted { valid_ranges: ValidByteRanges::NON_ZERO_U8 };
             }
         }
-        self.constraints.push(ScalarConstraint {
-            offset: 0,
-            len,
-            field,
-            ty,
-            kind: ScalarConstraintKind::NonZero,
-        });
+        with alloc = self.alloc {
+            self.constraints.push(ScalarConstraint { offset: 0, len, field, ty, kind: ScalarConstraintKind::NonZero });
+        }
     }
 
     /// Attaches a restricted scalar valid-range constraint (`#[rustc_layout_scalar_valid_range_*]`)
@@ -843,13 +822,15 @@ impl<'a> LayoutByteMap<'a> {
             self.flags.first_unsized_or_opaque = Some(field);
             return;
         }
-        self.constraints.push(ScalarConstraint {
-            offset: 0,
-            len,
-            field,
-            ty,
-            kind: ScalarConstraintKind::RestrictedMultiByte { zero_valid },
-        });
+        with alloc = self.alloc {
+            self.constraints.push(ScalarConstraint {
+                offset: 0,
+                len,
+                field,
+                ty,
+                kind: ScalarConstraintKind::RestrictedMultiByte { zero_valid },
+            });
+        }
     }
 
     /// Total layout size in bytes.
@@ -1470,11 +1451,27 @@ fn src_satisfies_constraint(src: &LayoutByteMap<'_>, dc: ScalarConstraint) -> bo
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Alloc, BitValidity, LayoutByteMap, MAX_LAYOUT_BYTES, MAX_VALID_BYTE_RANGES, PodError, PodViolation,
+        TransmuteViolation, Ty, ValidByteRanges, check_no_padding_layout, check_pod_layout,
+        check_safe_transmute, check_zeroable_layout,
+    };
     use crate::ids::{FloatTy, IntTy, UintTy};
 
     fn test_alloc() -> Alloc<'static> {
         Alloc::global()
+    }
+
+    #[test]
+    fn final_alignment_error_releases_all_three_partial_columns() {
+        let counting = blaze_own::testing::Counting::new(test_alloc());
+        let erased = blaze_own::Erased::new(&counting);
+        let field = LayoutByteMap::char_layout(test_alloc());
+        assert_eq!(
+            LayoutByteMap::from_fields_with_repr(&[&field], None, MAX_LAYOUT_BYTES * 2, false, erased.handle()),
+            Err(PodViolation::LayoutOverflow),
+        );
+        counting.assert_empty();
     }
 
     #[test]
@@ -1507,62 +1504,66 @@ mod tests {
     }
 
     #[test]
-    fn arrays_preserve_element_layout_without_walking_empty_bytes() {
+    fn arrays_preserve_element_layout_without_walking_empty_bytes() -> Result<(), PodViolation> {
         let alloc = test_alloc();
         let opaque = LayoutByteMap::unsized_or_opaque(alloc);
         assert_eq!(LayoutByteMap::array_of(&opaque, 0, alloc), Err(PodViolation::UnsizedOrOpaque { field: 0 }));
         let mut elem = LayoutByteMap::zst(8, alloc);
         elem.mark_drop_glue(0);
-        let array = LayoutByteMap::array_of(&elem, u32::MAX, alloc).expect("ZST array");
+        let array = LayoutByteMap::array_of(&elem, u32::MAX, alloc)?;
         assert_eq!((array.size(), array.align()), (0, 8));
         assert_eq!(check_pod_layout(&array), Err(PodViolation::DropGlue { field: 0 }));
+        Ok(())
     }
 
     #[test]
-    fn equal_zero_validity_does_not_prove_predicate_inclusion() {
+    fn equal_zero_validity_does_not_prove_predicate_inclusion() -> Result<(), PodViolation> {
         let alloc = test_alloc();
-        let a = LayoutByteMap::restricted_scalar(2, 2, true, Ty::ERROR, alloc).expect("enum A");
-        let b = LayoutByteMap::restricted_scalar(2, 2, true, Ty::ERROR, alloc).expect("enum B");
+        let a = LayoutByteMap::restricted_scalar(2, 2, true, Ty::ERROR, alloc)?;
+        let b = LayoutByteMap::restricted_scalar(2, 2, true, Ty::ERROR, alloc)?;
         assert!(check_safe_transmute(&a, &a).is_ok());
         assert_eq!(check_safe_transmute(&a, &b),
             Err(TransmuteViolation::ScalarConstraintMismatch { offset: 0, len: 2 }));
         let c = LayoutByteMap::char_layout(alloc);
-        let src = LayoutByteMap::array_of(&c, 128, alloc).expect("source");
-        let dst = LayoutByteMap::array_of(&c, 128, alloc).expect("destination");
+        let src = LayoutByteMap::array_of(&c, 128, alloc)?;
+        let dst = LayoutByteMap::array_of(&c, 128, alloc)?;
         assert!(check_safe_transmute(&src, &dst).is_ok());
+        Ok(())
     }
 
     #[test]
-    fn byte_masks_round_trip_all_words_and_the_last_range() {
+    fn byte_masks_round_trip_all_words_and_the_last_range() -> Result<(), &'static str> {
         const MASK: [u64; 4] = [5, 5, 5, (1u64 << 63) | 1];
         const RANGES: Option<ValidByteRanges> = ValidByteRanges::from_bitmask(MASK);
-        let ranges = RANGES.expect("eight runs");
+        let ranges = RANGES.ok_or("eight runs")?;
         assert_eq!(ranges.as_slice().len(), MAX_VALID_BYTE_RANGES);
         assert_eq!(ranges.bitmask(), MASK);
         assert!(ranges.contains(255));
         assert!(!ranges.contains(254));
         assert!(ValidByteRanges::from_bitmask([21, 5, 5, MASK[3]]).is_none());
+        Ok(())
     }
 
     #[test]
-    fn byte_union_capacity_cannot_hide_possible_source_values() {
-        let even = ValidByteRanges::from_bitmask([0x5555, 0, 0, 0]).expect("eight runs");
-        let ninth = ValidByteRanges::from_range(16, 16).expect("singleton");
+    fn byte_union_capacity_cannot_hide_possible_source_values() -> Result<(), &'static str> {
+        let even = ValidByteRanges::from_bitmask([0x5555, 0, 0, 0]).ok_or("eight runs")?;
+        let ninth = ValidByteRanges::from_range(16, 16).ok_or("singleton")?;
         let union = BitValidity::Restricted { valid_ranges: even }
             .union(BitValidity::Restricted { valid_ranges: ninth });
         assert!(!union.is_transmute_subset_of(BitValidity::Restricted { valid_ranges: even }));
+        Ok(())
     }
 
     #[test]
-    fn accepts_integers_floats_arrays_and_padding_free_structs() {
+    fn accepts_integers_floats_arrays_and_padding_free_structs() -> Result<(), PodViolation> {
         let alloc = test_alloc();
-        let u8_map = LayoutByteMap::all_bits_valid(1, 1, Ty::uint(UintTy::U8), alloc).expect("u8");
-        let u16_map = LayoutByteMap::all_bits_valid(2, 2, Ty::uint(UintTy::U16), alloc).expect("u16");
-        let u32_map = LayoutByteMap::all_bits_valid(4, 4, Ty::uint(UintTy::U32), alloc).expect("u32");
-        let f64_map = LayoutByteMap::all_bits_valid(8, 8, Ty::float(FloatTy::F64), alloc).expect("f64");
-        let i64_map = LayoutByteMap::all_bits_valid(8, 8, Ty::int(IntTy::I64), alloc).expect("i64");
+        let u8_map = LayoutByteMap::all_bits_valid(1, 1, Ty::uint(UintTy::U8), alloc)?;
+        let u16_map = LayoutByteMap::all_bits_valid(2, 2, Ty::uint(UintTy::U16), alloc)?;
+        let u32_map = LayoutByteMap::all_bits_valid(4, 4, Ty::uint(UintTy::U32), alloc)?;
+        let f64_map = LayoutByteMap::all_bits_valid(8, 8, Ty::float(FloatTy::F64), alloc)?;
+        let i64_map = LayoutByteMap::all_bits_valid(8, 8, Ty::int(IntTy::I64), alloc)?;
 
-        let p_u32 = check_pod_layout(&u32_map).expect("u32 is Pod");
+        let p_u32 = check_pod_layout(&u32_map)?;
         assert_eq!(p_u32.size(), 4);
         assert_eq!(p_u32.align(), 4);
         assert_eq!(p_u32.into_zeroable().size(), 4);
@@ -1572,37 +1573,36 @@ mod tests {
         assert!(check_pod_layout(&i64_map).is_ok());
 
         // Fixed array `[u32; 4]` = 16 bytes, align 4, zero padding.
-        let arr = LayoutByteMap::array_of(&u32_map, 4, alloc).expect("arr");
-        let p_arr = check_pod_layout(&arr).expect("[u32; 4] is Pod");
+        let arr = LayoutByteMap::array_of(&u32_map, 4, alloc)?;
+        let p_arr = check_pod_layout(&arr)?;
         assert_eq!(p_arr.size(), 16);
         assert_eq!(p_arr.align(), 4);
 
         // Aligned struct `{ a: u32, b: u16, c: u16 }` = 8 bytes, align 4, zero holes.
-        let header = LayoutByteMap::from_fields(&[&u32_map, &u16_map, &u16_map], false, false, alloc)
-            .expect("header");
-        let p_hdr = check_pod_layout(&header).expect("aligned header is Pod");
+        let header = LayoutByteMap::from_fields(&[&u32_map, &u16_map, &u16_map], false, false, alloc)?;
+        let p_hdr = check_pod_layout(&header)?;
         assert_eq!(p_hdr.size(), 8);
         assert_eq!(p_hdr.align(), 4);
 
         // Packed struct `#[repr(packed)] (u8, u32)` = 5 bytes, align 1, zero holes!
-        let packed = LayoutByteMap::from_fields(&[&u8_map, &u32_map], true, false, alloc)
-            .expect("packed");
-        let p_packed = check_pod_layout(&packed).expect("packed (u8, u32) is Pod");
+        let packed = LayoutByteMap::from_fields(&[&u8_map, &u32_map], true, false, alloc)?;
+        let p_packed = check_pod_layout(&packed)?;
         assert_eq!(p_packed.size(), 5);
         assert_eq!(p_packed.align(), 1);
 
         // ZST `()` is trivially Pod & Zeroable.
         let unit = LayoutByteMap::zst(1, alloc);
-        let p_unit = check_pod_layout(&unit).expect("unit is Pod");
+        let p_unit = check_pod_layout(&unit)?;
         assert_eq!(p_unit.size(), 0);
         assert!(check_zeroable_layout(&unit).is_ok());
+        Ok(())
     }
 
     #[test]
-    fn rejects_bool_nonzero_padding_hole_refs_raw_ptrs_drop_and_non_exhaustive() {
+    fn rejects_bool_nonzero_padding_hole_refs_raw_ptrs_drop_and_non_exhaustive() -> Result<(), PodViolation> {
         let alloc = test_alloc();
-        let u8_map = LayoutByteMap::all_bits_valid(1, 1, Ty::uint(UintTy::U8), alloc).expect("u8");
-        let u32_map = LayoutByteMap::all_bits_valid(4, 4, Ty::uint(UintTy::U32), alloc).expect("u32");
+        let u8_map = LayoutByteMap::all_bits_valid(1, 1, Ty::uint(UintTy::U8), alloc)?;
+        let u32_map = LayoutByteMap::all_bits_valid(4, 4, Ty::uint(UintTy::U32), alloc)?;
 
         // 1. `bool`: rejected by Pod, accepted by Zeroable & NoPadding.
         let bool_map = LayoutByteMap::bool_layout(alloc);
@@ -1614,7 +1614,7 @@ mod tests {
         assert!(check_no_padding_layout(&bool_map).is_ok());
 
         // 2. `NonZeroU32`: rejected by BOTH Pod and Zeroable, accepted by NoPadding.
-        let nz32 = LayoutByteMap::non_zero_int(4, 4, Ty::uint(UintTy::U32), alloc).expect("nz32");
+        let nz32 = LayoutByteMap::non_zero_int(4, 4, Ty::uint(UintTy::U32), alloc)?;
         assert_eq!(
             check_pod_layout(&nz32),
             Err(PodViolation::RestrictedBitPattern { field: 0, ty: Ty::uint(UintTy::U32) })
@@ -1635,8 +1635,7 @@ mod tests {
         assert!(check_no_padding_layout(&char_map).is_ok());
 
         // 4. `(u8, u32)` non-packed: 3-byte padding hole at offset 1!
-        let padded = LayoutByteMap::from_fields(&[&u8_map, &u32_map], false, false, alloc)
-            .expect("padded");
+        let padded = LayoutByteMap::from_fields(&[&u8_map, &u32_map], false, false, alloc)?;
         assert_eq!(padded.size(), 8);
         assert_eq!(check_pod_layout(&padded), Err(PodViolation::PaddingHole { offset: 1, len: 3 }));
         assert_eq!(
@@ -1647,48 +1646,47 @@ mod tests {
         assert!(check_zeroable_layout(&padded).is_ok());
 
         // 5. Trailing padding `(u32, u8)`: 3-byte hole at offset 5..8.
-        let trail = LayoutByteMap::from_fields(&[&u32_map, &u8_map], false, false, alloc)
-            .expect("trail");
+        let trail = LayoutByteMap::from_fields(&[&u32_map, &u8_map], false, false, alloc)?;
         assert_eq!(check_pod_layout(&trail), Err(PodViolation::PaddingHole { offset: 5, len: 3 }));
 
         // 6. `&T` reference: rejected by both Pod and Zeroable.
-        let ref_map = LayoutByteMap::reference_layout(8, Ty::ERROR, alloc).expect("ref");
-        let with_ref = LayoutByteMap::from_fields(&[&u32_map, &u32_map, &ref_map], false, false, alloc)
-            .expect("with_ref");
+        let ref_map = LayoutByteMap::reference_layout(8, Ty::ERROR, alloc)?;
+        let with_ref = LayoutByteMap::from_fields(&[&u32_map, &u32_map, &ref_map], false, false, alloc)?;
         assert_eq!(check_pod_layout(&with_ref), Err(PodViolation::PointerOrRef { field: 2 }));
         assert_eq!(check_no_padding_layout(&with_ref), Err(PodViolation::PointerOrRef { field: 2 }));
         assert_eq!(check_zeroable_layout(&with_ref), Err(PodViolation::PointerOrRef { field: 2 }));
 
         // 7. `*const T` raw pointer: rejected by Pod, allowed by Zeroable (null ptr is valid).
-        let ptr_map = LayoutByteMap::raw_ptr_layout(8, Ty::ERROR, alloc).expect("ptr");
+        let ptr_map = LayoutByteMap::raw_ptr_layout(8, Ty::ERROR, alloc)?;
         assert_eq!(check_pod_layout(&ptr_map), Err(PodViolation::PointerOrRef { field: 0 }));
         assert_eq!(check_no_padding_layout(&ptr_map), Err(PodViolation::PointerOrRef { field: 0 }));
         assert!(check_zeroable_layout(&ptr_map).is_ok());
 
         // 8. Drop glue: rejected by Pod.
-        let with_drop = LayoutByteMap::from_fields(&[&u32_map], false, true, alloc).expect("drop");
+        let with_drop = LayoutByteMap::from_fields(&[&u32_map], false, true, alloc)?;
         assert_eq!(check_pod_layout(&with_drop), Err(PodViolation::DropGlue { field: 0 }));
         assert_eq!(check_no_padding_layout(&with_drop), Err(PodViolation::DropGlue { field: 0 }));
         assert_eq!(check_zeroable_layout(&with_drop), Err(PodViolation::DropGlue { field: 0 }));
 
         // 9. `#[non_exhaustive]` enum: rejected by Pod and Zeroable.
-        let non_ex = LayoutByteMap::non_exhaustive_enum(1, 1, alloc).expect("non_ex");
+        let non_ex = LayoutByteMap::non_exhaustive_enum(1, 1, alloc)?;
         assert_eq!(check_pod_layout(&non_ex), Err(PodViolation::NonExhaustiveEnum));
         assert_eq!(check_zeroable_layout(&non_ex), Err(PodViolation::NonExhaustiveEnum));
+        Ok(())
     }
 
     #[test]
-    fn safe_transmute_widening_vs_narrowing_and_padding_leak() {
+    fn safe_transmute_widening_vs_narrowing_and_padding_leak() -> Result<(), PodError> {
         let alloc = test_alloc();
-        let u8_map = LayoutByteMap::all_bits_valid(1, 1, Ty::uint(UintTy::U8), alloc).expect("u8");
-        let u16_map = LayoutByteMap::all_bits_valid(2, 2, Ty::uint(UintTy::U16), alloc).expect("u16");
-        let u32_map = LayoutByteMap::all_bits_valid(4, 4, Ty::uint(UintTy::U32), alloc).expect("u32");
+        let u8_map = LayoutByteMap::all_bits_valid(1, 1, Ty::uint(UintTy::U8), alloc)?;
+        let u16_map = LayoutByteMap::all_bits_valid(2, 2, Ty::uint(UintTy::U16), alloc)?;
+        let u32_map = LayoutByteMap::all_bits_valid(4, 4, Ty::uint(UintTy::U32), alloc)?;
         let bool_map = LayoutByteMap::bool_layout(alloc);
-        let nz32 = LayoutByteMap::non_zero_int(4, 4, Ty::uint(UintTy::U32), alloc).expect("nz32");
+        let nz32 = LayoutByteMap::non_zero_int(4, 4, Ty::uint(UintTy::U32), alloc)?;
         let char_map = LayoutByteMap::char_layout(alloc);
 
         // Widening `bool -> u8` is ALLOWED (`{0, 1} ⊆ 0..=255`).
-        let proof = check_safe_transmute(&bool_map, &u8_map).expect("bool -> u8 allowed");
+        let proof = check_safe_transmute(&bool_map, &u8_map)?;
         assert_eq!(proof.size(), 1);
         assert!(proof.is_ref_cast_aligned());
 
@@ -1726,16 +1724,15 @@ mod tests {
         );
 
         // Padding leak: `(u8, u32) -> [u8; 8]` REFUSED (bytes 1..4 are uninit padding)!
-        let padded = LayoutByteMap::from_fields(&[&u8_map, &u32_map], false, false, alloc)
-            .expect("padded");
-        let bytes8 = LayoutByteMap::array_of(&u8_map, 8, alloc).expect("bytes8");
+        let padded = LayoutByteMap::from_fields(&[&u8_map, &u32_map], false, false, alloc)?;
+        let bytes8 = LayoutByteMap::array_of(&u8_map, 8, alloc)?;
         assert_eq!(
             check_safe_transmute(&padded, &bytes8),
             Err(TransmuteViolation::PaddingLeak { offset: 1, len: 3 })
         );
 
         // Reverse direction `[u8; 8] -> (u8, u32)` ALLOWED (initialized bytes into dst padding)!
-        let rev = check_safe_transmute(&bytes8, &padded).expect("[u8; 8] -> (u8, u32) allowed");
+        let rev = check_safe_transmute(&bytes8, &padded)?;
         assert_eq!(rev.size(), 8);
         assert!(!rev.is_ref_cast_aligned()); // align 1 < align 4
 
@@ -1744,30 +1741,30 @@ mod tests {
         assert_eq!(err, PodError::Pod(PodViolation::NonExhaustiveEnum));
         let err2: PodError = TransmuteViolation::DropGlue.into();
         assert_eq!(err2, PodError::Transmute(TransmuteViolation::DropGlue));
+        Ok(())
     }
 
     #[test]
-    fn invalid_repr_overalign_padding_and_nonzero_scalar_constraints() {
+    fn invalid_repr_overalign_padding_and_nonzero_scalar_constraints() -> Result<(), PodViolation> {
         let alloc = test_alloc();
-        let u8_map = LayoutByteMap::all_bits_valid(1, 1, Ty::uint(UintTy::U8), alloc).expect("u8");
-        let u32_map = LayoutByteMap::all_bits_valid(4, 4, Ty::uint(UintTy::U32), alloc).expect("u32");
+        let u8_map = LayoutByteMap::all_bits_valid(1, 1, Ty::uint(UintTy::U8), alloc)?;
+        let u32_map = LayoutByteMap::all_bits_valid(4, 4, Ty::uint(UintTy::U32), alloc)?;
 
         // 1. `#[repr(Rust)]` struct is rejected for Pod (`InvalidRepr { field: None }`), accepted for Zeroable.
-        let mut rust_repr = LayoutByteMap::from_fields(&[&u32_map, &u32_map], false, false, alloc).expect("rust");
+        let mut rust_repr = LayoutByteMap::from_fields(&[&u32_map, &u32_map], false, false, alloc)?;
         rust_repr.mark_invalid_repr();
         assert_eq!(check_pod_layout(&rust_repr), Err(PodViolation::InvalidRepr { field: None }));
         assert!(check_zeroable_layout(&rust_repr).is_ok());
 
         // 2. Nested `#[repr(Rust)]` struct inside `#[repr(C)]` reports `InvalidRepr { field: Some(1) }`.
-        let outer = LayoutByteMap::from_fields(&[&u32_map, &rust_repr], false, false, alloc).expect("outer");
+        let outer = LayoutByteMap::from_fields(&[&u32_map, &rust_repr], false, false, alloc)?;
         assert_eq!(check_pod_layout(&outer), Err(PodViolation::InvalidRepr { field: Some(1) }));
         assert_eq!(check_no_padding_layout(&outer), Err(PodViolation::InvalidRepr { field: Some(1) }));
         assert_eq!(check_safe_transmute(&outer, &outer), Err(TransmuteViolation::UnsizedOrOpaque));
         assert!(check_zeroable_layout(&outer).is_ok());
 
         // 3. `#[repr(C, align(16))]` on single `u32` introduces 12-byte trailing padding hole at offset 4.
-        let over_aligned =
-            LayoutByteMap::from_fields_with_repr(&[&u32_map], None, 16, false, alloc).expect("over_aligned");
+        let over_aligned = LayoutByteMap::from_fields_with_repr(&[&u32_map], None, 16, false, alloc)?;
         assert_eq!(over_aligned.size(), 16);
         assert_eq!(over_aligned.align(), 16);
         assert_eq!(
@@ -1776,8 +1773,7 @@ mod tests {
         );
 
         // 4. `#[repr(C, packed(2))]` on `(u8, u32)` has 1-byte hole at offset 1.
-        let packed2 =
-            LayoutByteMap::from_fields_with_repr(&[&u8_map, &u32_map], Some(2), 1, false, alloc).expect("packed2");
+        let packed2 = LayoutByteMap::from_fields_with_repr(&[&u8_map, &u32_map], Some(2), 1, false, alloc)?;
         assert_eq!(packed2.size(), 6);
         assert_eq!(packed2.align(), 2);
         assert_eq!(
@@ -1787,15 +1783,15 @@ mod tests {
 
         // 5. Padding diagnostic names the offset/len and suggests reorder or explicit `_pad`.
         let mut msg = blaze_own::FixedString::<256>::new();
-        core::fmt::write(&mut msg, format_args!("{}", PodViolation::PaddingHole { offset: 1, len: 3 }))
-            .expect("padding diagnostic fits");
+        assert!(core::fmt::write(&mut msg, format_args!("{}", PodViolation::PaddingHole { offset: 1, len: 3 })).is_ok());
         assert!(msg.as_str().contains("_pad: [u8; 3]"), "padding suggestion: {}", msg.as_str());
         assert!(msg.as_str().contains("reorder"), "padding suggestion: {}", msg.as_str());
 
         // 6. `mark_nonzero_scalar` rejects both Pod and Zeroable.
-        let mut nz_wrap = LayoutByteMap::from_fields(&[&u32_map], false, false, alloc).expect("nz_wrap");
+        let mut nz_wrap = LayoutByteMap::from_fields(&[&u32_map], false, false, alloc)?;
         nz_wrap.mark_nonzero_scalar(0, Ty::uint(UintTy::U32));
         assert!(matches!(check_pod_layout(&nz_wrap), Err(PodViolation::RestrictedBitPattern { .. })));
         assert!(matches!(check_zeroable_layout(&nz_wrap), Err(PodViolation::RestrictedBitPattern { .. })));
+        Ok(())
     }
 }

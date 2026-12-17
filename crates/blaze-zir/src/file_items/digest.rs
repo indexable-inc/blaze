@@ -673,7 +673,7 @@ fn leb128(sink: &mut impl Sink, value: u64) {
 mod tests {
     use blaze_sim::{Broke, Config};
 
-    use super::*;
+    use super::{Buffered, ContentId, HELD, Hasher, ITEM, Sink, vector};
 
     /// Put lengths where a [`Buffered`] changes path: nothing, a byte, a feed's edges, past two.
     const EDGES: [usize; 6] = [0, 1, HELD - 1, HELD, HELD + 1, 2 * HELD + 5];

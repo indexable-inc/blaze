@@ -294,7 +294,7 @@ impl SubByteColSpec {
         let rows = Cast::<usize, u64>::widen(cap);
         let width = u64::from(self.bits_per_elem);
         // Eight rows occupy exactly width bytes, even for non-power-of-two widths.
-        Some((rows / 8) * width + ((rows % 8) * width).div_ceil(8))
+        Some((rows / 8) * width + ((rows % 8) * width + 7) / 8)
     }
 
     /// Exact byte + bit offset of element `elem_idx` relative to this column's base pointer.
@@ -502,11 +502,10 @@ pub struct SoaLayoutPlan<A: Allocator> {
 
 impl<A: Allocator> Drop for SoaLayoutPlan<A> {
     fn drop(&mut self) {
-        with alloc = self.alloc.handle() {
-            self.places.clear_and_free();
-            self.physical_cols.clear_and_free();
-            self.by_id.clear_and_free();
-        }
+        let alloc = self.alloc.handle();
+        let _by_id = crate::GuardedVec::take_from(&mut self.by_id, alloc);
+        let _physical_cols = crate::GuardedVec::take_from(&mut self.physical_cols, alloc);
+        let _places = crate::GuardedVec::take_from(&mut self.places, alloc);
     }
 }
 
@@ -556,7 +555,7 @@ impl<A: Allocator + Copy> SoaLayoutPlan<A> {
                     align: fi.align,
                 });
             }
-            if !fi.is_bool && fi.bits_per_elem == 0 && fi.size > 0 && !fi.size.is_multiple_of(fi.align) {
+            if !fi.is_bool && fi.bits_per_elem == 0 && fi.size > 0 && fi.size % fi.align != 0 {
                 return Err(SoaLayoutError::SizeNotMultipleOfAlign {
                     field_id: fi.field_id,
                     size: fi.size,
@@ -976,7 +975,10 @@ impl<A: Allocator> SoaLayoutPlan<A> {
 mod tests {
     use blaze_own::testing::heap;
 
-    use super::*;
+    use super::{
+        BitPackSlot, BitPackWord, SmallFloat, SoaColStorage, SoaFieldDesc, SoaLayoutError,
+        SoaLayoutPlan, SubByteColSpec, SubByteInt,
+    };
 
     #[test]
     fn elided_fields_keep_the_slab_base_aligned() {
@@ -997,7 +999,7 @@ mod tests {
     #[test]
     fn packed_dimensions_are_exact_at_the_address_limit() {
         let spec = SubByteColSpec { col_idx: 0, bits_per_elem: 7, signed: false };
-        let last = spec.elem_addr(u64::MAX).unwrap();
+        let Some(last) = spec.elem_addr(u64::MAX) else { panic!("last address must fit") };
         assert_eq!(last.byte_offset, (u64::MAX / 8) * 7 + 6);
         assert_eq!(last.bit_offset, 1);
         if usize::BITS == 64 {
@@ -1007,7 +1009,7 @@ mod tests {
                 SoaFieldDesc::new(0, 1, 1, false, false),
                 SoaFieldDesc::sub_byte_int(1, SubByteInt::U1),
             ];
-            let plan = SoaLayoutPlan::compute_in(&fields, h.alloc()).unwrap();
+            let Ok(plan) = SoaLayoutPlan::compute_in(&fields, h.alloc()) else { panic!("valid layout") };
             assert_eq!(plan.slab_bytes_for_cap(usize::MAX), None);
             assert_eq!(plan.sub_byte_elem_addr(1, usize::MAX, 0), None);
         }
@@ -1185,8 +1187,10 @@ mod tests {
         let alloc = h.alloc();
 
         // 65 bools with BitPackWord::U64 -> 2 u64 word columns (64 + 1 bits).
-        let bools: [SoaFieldDesc; 65] =
-            core::array::from_fn(|i| SoaFieldDesc::bool_field(u16::try_from(i).unwrap()));
+        let mut bools = [SoaFieldDesc::bool_field(0); 65];
+        for (field, id) in bools.iter_mut().zip(0u16..) {
+            *field = SoaFieldDesc::bool_field(id);
+        }
         let Ok(plan64) = SoaLayoutPlan::compute_with_word_in(bools.as_slice(), BitPackWord::U64, alloc) else {
             panic!("65-bool u64 plan must succeed");
         };

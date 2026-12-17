@@ -618,8 +618,8 @@ impl<'storage> DbspImplIndex<'storage> {
         let batch = ZSet::consolidate(edits.map(ImplChange::entry))?;
         let batch = LinearGuard::new(batch, move |v: ZSet<ImplKey>| v.drop_with(alloc));
         let applied = stats.delta_impls_applied.checked_add(crate::len64(batch.len())).ok_or(ZSetError::DeltaCountOverflow)?;
-        let mut retired = LinearGuard::new(OrderSet::<Def>::new(), move |v: OrderSet<Def>| v.drop_with(alloc));
-        let mut added = LinearGuard::new(OrderSet::<Def>::new(), move |v: OrderSet<Def>| v.drop_with(alloc));
+        let mut changes = guard((OrderSet::<Def>::new(), OrderSet::<Def>::new()), alloc);
+        let (retired, added) = &mut changes.0;
         for ZEntry { key, weight } in batch.entries() {
             if key.head.0 != key.row.shape || matches!(key.head.0, Shape::AnyInt | Shape::AnyFloat) {
                 return Err(ZSetError::InvalidImplHead {
@@ -651,11 +651,8 @@ impl<'storage> DbspImplIndex<'storage> {
         for &impl_def in added.iter() {
             self.active_impls.insert(impl_def);
         }
-        let mut touched = LinearGuard::new(
-            OrderSet::<(TraitId, SelfHeadKey)>::new(),
-            move |v: OrderSet<(TraitId, SelfHeadKey)>| v.drop_with(alloc),
-        );
-        let mut blankets = LinearGuard::new(OrderSet::<TraitId>::new(), move |v: OrderSet<TraitId>| v.drop_with(alloc));
+        let mut affected = guard((OrderSet::<(TraitId, SelfHeadKey)>::new(), OrderSet::<TraitId>::new()), alloc);
+        let (touched, blankets) = &mut affected.0;
         for ZEntry { key, weight } in batch.entries() {
             let old = self.impl_weight(key.trait_id, key.head, &key.row);
             let next = old + weight;
@@ -671,8 +668,8 @@ impl<'storage> DbspImplIndex<'storage> {
                 }
             }
         }
-        let invalid = self.invalidate_impl_join(&touched, &blankets, retired.iter().chain(added.iter()).copied());
-        let invalid = LinearGuard::new(invalid, move |v: Set<u128>| v.drop_with(alloc));
+        let mut invalid = LinearGuard::new(Set::<u128>::new(), move |v: Set<u128>| v.drop_with(alloc));
+        self.invalidate_impl_join(touched, blankets, retired.iter().chain(added.iter()).copied(), &mut invalid);
         let mut rows = LinearGuard::new(Vec::<ImplRow>::new(), move |v: Vec<ImplRow>| v.drop_with(alloc));
         for &trait_id in blankets.iter() {
             if let Some(impls) = self.impls.get_mut(&trait_id) {
@@ -707,23 +704,22 @@ impl<'storage> DbspImplIndex<'storage> {
         touched: &OrderSet<(TraitId, SelfHeadKey)>,
         blankets: &OrderSet<TraitId>,
         headers: impl Iterator<Item = Def>,
-    ) -> Set<u128> using alloc: Alloc<'storage> {
-        let mut invalid = LinearGuard::new(Set::<u128>::new(), move |v: Set<u128>| v.drop_with(alloc));
+        invalid: &mut Set<u128>,
+    ) using alloc: Alloc<'storage> {
         for &trait_id in blankets.iter() {
-            self.invalidate_readers(&mut invalid, |index| {
+            self.invalidate_readers(invalid, |index| {
                 index.trait_readers.get(&trait_id).and_then(|readers| readers.0.first()).map(|(&digest, _)| digest)
             });
         }
         for &(trait_id, head) in touched.iter() {
             if !blankets.contains(&trait_id) {
                 let dep = Dependency::Bucket(trait_id, head);
-                self.invalidate_readers(&mut invalid, |index| index.first_reader(dep));
+                self.invalidate_readers(invalid, |index| index.first_reader(dep));
             }
         }
         for header in headers {
-            self.invalidate_readers(&mut invalid, |index| index.first_reader(Dependency::Header(header)));
+            self.invalidate_readers(invalid, |index| index.first_reader(Dependency::Header(header)));
         }
-        LinearGuard::dismiss(invalid)
     }
 
     fn first_reader(&self, dep: Dependency) -> Option<u128> {

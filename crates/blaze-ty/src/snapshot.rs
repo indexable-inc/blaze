@@ -5,7 +5,8 @@
 
 use blaze_id::{ContentId, ItemKey};
 
-use crate::guarded::GuardedVec;
+use blaze_own::{Alloc, cap::Vec};
+use crate::guarded::guard;
 use crate::ids::{MOST_ROWS, PRESETS, TAG_CONST, TAG_LIST, TAG_REGION, TAG_TY, ix};
 use crate::kind::{self, Role, ct, re, ty};
 use crate::properties::{Facts, PLANES, Summary, derive, primitive};
@@ -72,7 +73,17 @@ fn word(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
 
-pub struct TySnapshot<'a>(GuardedVec<'a, u8>);
+fn plane_bytes(types: usize) -> usize {
+    types / 8 + usize::from(types % 8 != 0)
+}
+
+pub struct TySnapshot<'a>(Vec<u8>, Alloc<'a>);
+
+impl Drop for TySnapshot<'_> {
+    fn drop(&mut self) {
+        with alloc = self.1 { self.0.clear_and_free(); }
+    }
+}
 
 // BZIN01 is a sibling extent of BZTY01. Local Ty leaves name the associated
 // arena, while portable nodes can be read independently of any Tys instance.
@@ -109,7 +120,7 @@ impl TySnapshot<'_> {
         self.0[at + 4..at + 8].copy_from_slice(&narrow(count)?.to_le_bytes());
         let end = align(self.0.len())?;
         narrow(end)?;
-        self.0.resize(end, 0);
+        with alloc = self.1 { self.0.resize(end, 0); }
         Ok(end)
     }
 }
@@ -122,8 +133,14 @@ impl<'a> Tys<'a> {
 
     /// Translate local handles before storing roots alongside the image.
     pub fn snapshot_with_remap(&self) -> Result<(TySnapshot<'a>, crate::TyRemap<'a>), SnapshotError> {
+        with alloc = self.allocator() { self.write_snapshot() }
+    }
+
+    fn write_snapshot(&self) -> Result<(TySnapshot<'a>, crate::TyRemap<'a>), SnapshotError>
+    using alloc: Alloc<'a>
+    {
         let (arena, depths, remap) = self.canonical().map_err(SnapshotError::Conflict)?;
-        let mut out = TySnapshot(GuardedVec::new_in(self.allocator()));
+        let mut out = TySnapshot(Vec::new(), alloc);
         out.0.extend_from_slice(MAGIC);
         out.0.extend_from_slice(&VERSION.to_le_bytes());
         out.0.extend_from_slice(&narrow(WIDTH.len())?.to_le_bytes());
@@ -178,7 +195,7 @@ impl<'a> Tys<'a> {
         }
         start = out.finish_section(SCALARS, start)?;
         let props = arena.props();
-        let stride = arena.type_count().div_ceil(8);
+        let stride = plane_bytes(arena.type_count());
         for plane in 0..PLANES {
             let mut remaining = stride;
             for value in props.words(plane) {
@@ -218,7 +235,7 @@ impl<'a> SnapshotWords<'a> {
     }
 
     pub fn iter(self) -> impl Iterator<Item = u32> + 'a {
-        self.0.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b))
+        self.0.chunks_exact(4).map(|bytes| word(bytes, 0))
     }
 }
 
@@ -356,7 +373,7 @@ impl<'a> TySnapshotView<'a> {
     fn bit(&self, plane: usize, ty: Ty) -> bool {
         let i = ix(ty.index());
         assert!(i < self.type_count());
-        self.sections[BITS][plane * self.type_count().div_ceil(8) + i / 8] & (1 << (i % 8)) != 0
+        self.sections[BITS][plane * plane_bytes(self.type_count()) + i / 8] & (1 << (i % 8)) != 0
     }
 
     pub fn has_params(&self, ty: Ty) -> bool { self.bit(0, ty) }
@@ -369,7 +386,10 @@ impl<'a> TySnapshotView<'a> {
 
     pub fn prop_state(&self, ty: Ty, prop: Prop) -> PropState {
         let p = prop.plane();
-        PropState::from_bits(self.bit(p, ty), self.bit(p + 1, ty)).expect("verified property")
+        let Some(state) = PropState::from_bits(self.bit(p, ty), self.bit(p + 1, ty)) else {
+            unreachable!("verified property")
+        };
+        state
     }
 
     fn depth(&self, n: Node) -> u32 {
@@ -382,7 +402,7 @@ impl<'a> TySnapshotView<'a> {
                 return Err(Bounds);
             }
         }
-        let stride = self.type_count().div_ceil(8);
+        let stride = plane_bytes(self.type_count());
         if self.sections[BITS].len() != stride * PLANES {
             return Err(Bounds);
         }
@@ -678,7 +698,7 @@ impl TySnapshotView<'_> {
                 if ix(i) < self.count(ix(tag)) {
                     let n = Node(i << 2 | tag);
                     let key = (self.depth(n), n);
-                    if first.is_none_or(|best| key < best) {
+                    if first.map_or(true, |best| key < best) {
                         first = Some(key);
                     }
                 }
@@ -707,13 +727,13 @@ impl TySnapshotView<'_> {
             }
             next[ix(n.tag())] += 1;
         }
-        let mut members = GuardedVec::new_in(alloc);
+        let mut members = guard(Vec::new(), alloc);
         for i in 0..narrow(self.ty_slice_count())? {
-            members.clear();
+            members.0.clear();
             for index in self.ty_slice(TyListId(i)).iter() {
-                members.push(Ty(index));
+                with alloc = alloc { members.0.push(Ty(index)); }
             }
-            if out.intern_ty_slice(&members).index() != i {
+            if out.intern_ty_slice(members.0.as_slice()).index() != i {
                 return Err(Order);
             }
         }
@@ -723,19 +743,23 @@ impl TySnapshotView<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        BITS, ContentId, Const, DOMAIN, FnHeader, HEADER, InternPool, InternPoolView, ItemKey,
+        List, PoolSnapshotError, Prop, Reference, Region, SnapshotError, TAG_TY, TYPES, Ty,
+        TyListId, TySnapshotView, Tys, ix, plane_bytes, ty, word,
+    };
     use crate::{Mutability, TyInterner};
     use blaze_own::testing::heap;
 
     #[test]
-    fn pool_snapshot_borrows_even_at_odd_addresses() {
+    fn pool_snapshot_borrows_even_at_odd_addresses() -> Result<(), PoolSnapshotError> {
         use crate::unified::{PoolTyRef, WordsRef};
         #[repr(align(16))]
         struct Page([u8; 256]);
         let alloc = heap().alloc();
         let mut pool = InternPool::new_in(alloc);
         let empty = pool.encode_flat_aligned(alloc);
-        assert!(InternPoolView::open_verified(&empty).unwrap().is_empty());
+        assert!(InternPoolView::open_verified(&empty)?.is_empty());
         let child = pool.intern_ty_primitive(7);
         let node = pool.intern_ty_node(9, &[child], &[0x1234_5678, u32::MAX]);
         pool.intern_bytes(child, b"abcde");
@@ -745,7 +769,7 @@ mod tests {
         for offset in [0, 1, 2, 3, 7] {
             let bytes = &mut page.0[offset..offset + image.len()];
             bytes.copy_from_slice(&image);
-            let view = InternPoolView::open_verified(bytes).unwrap();
+            let view = InternPoolView::open_verified(bytes)?;
             let id = crate::PoolTyId::from_raw(ids[node.index()].raw());
             let PoolTyRef::Node { kind: 9, children, data: WordsRef::Le(data) } = view.ty(id) else {
                 panic!("expected mapped node");
@@ -763,6 +787,7 @@ mod tests {
             bytes[0] ^= 1;
             assert_eq!(InternPoolView::open_verified(bytes).err(), Some(PoolSnapshotError::Magic));
         }
+        Ok(())
     }
 
     fn add(t: &mut TyInterner<'_>, key: u8) -> (Ty, TyListId) {
@@ -776,7 +801,7 @@ mod tests {
         let a = t.array_n(adt, 4);
         let pair = t.tuple_of(&[a, r]);
         assert_eq!(pair, t.tuple_of(&[a, r]));
-        t.set_prop(adt, Prop::IS_COPY, true).unwrap();
+        assert!(t.set_prop(adt, Prop::IS_COPY, true).is_ok());
         assert!(t.is_copy(pair));
         let list = t.intern_ty_slice(&[pair, adt, Ty::BOOL]);
         assert_eq!(list, t.intern_ty_slice(&[pair, adt, Ty::BOOL]));
@@ -785,7 +810,7 @@ mod tests {
     }
 
     #[test]
-    fn partition_order_does_not_change_the_image() {
+    fn partition_order_does_not_change_the_image() -> Result<(), SnapshotError> {
         let alloc = heap().alloc();
         let mut all = Tys::new_in(alloc);
         assert_eq!(all.intern_ty_slice(&[]), TyListId::EMPTY);
@@ -793,20 +818,20 @@ mod tests {
         for key in 0..12 {
             add(&mut all, key);
         }
-        let image = all.snapshot().unwrap();
-        let view = image.view().unwrap();
+        let image = all.snapshot()?;
+        let view = image.view()?;
         assert_eq!(view.ty_slice_count(), 13);
-        assert_eq!(view.item_key(view.def_at(0).unwrap()), ItemKey(ContentId([0; 32])));
+        assert_eq!(view.item_key(view.def_at(0).ok_or(Reference)?), ItemKey(ContentId([0; 32])));
         assert_eq!(view.scalar(0), 0);
         for i in 1..13 {
-            let list = view.ty_slice(view.ty_list_at(i).unwrap());
-            let pair = view.ty_at(list.get(0).unwrap()).unwrap();
+            let list = view.ty_slice(view.ty_list_at(i).ok_or(Reference)?);
+            let pair = view.ty_at(list.get(0).ok_or(Reference)?).ok_or(Reference)?;
             assert_eq!(list.get(2), Some(Ty::BOOL.index()));
             assert_eq!(list.get(3), None);
             assert!(view.has_params(pair) && view.is_copy(pair));
         }
-        let restored = view.to_tys_in(alloc).unwrap();
-        assert_eq!(restored.snapshot().unwrap().as_bytes(), image.as_bytes());
+        let restored = view.to_tys_in(alloc)?;
+        assert_eq!(restored.snapshot()?.as_bytes(), image.as_bytes());
         for partitions in 1..=5 {
             let mut target = TyInterner::new_in(alloc);
             for lane in (0..partitions).rev() {
@@ -817,36 +842,38 @@ mod tests {
                     }
                 }
                 let (shared, list) = add(&mut worker, 0);
-                let map = worker.merge_into(&mut target).unwrap();
+                let map = worker.merge_into(&mut target).map_err(SnapshotError::Conflict)?;
                 assert_eq!(target.ty_slice(map.ty_list(list))[0], map.ty(shared));
                 assert_eq!(add(&mut target, 0).0, map.ty(shared));
             }
             assert_eq!(target.type_count(), all.type_count());
-            assert_eq!(target.snapshot().unwrap().as_bytes(), image.as_bytes());
+            assert_eq!(target.snapshot()?.as_bytes(), image.as_bytes());
         }
+        Ok(())
     }
 
     #[test]
-    fn worker_handles_translate_to_the_same_canonical_rows() {
+    fn worker_handles_translate_to_the_same_canonical_rows() -> Result<(), SnapshotError> {
         let alloc = heap().alloc();
         let mut left = Tys::new_in(alloc);
         let mut right = Tys::new_in(alloc);
         let (pair, slice) = add(&mut left, 9);
         add(&mut right, 1);
-        let forward = Tys::merge_partitions_in(&[&left, &right], alloc).unwrap();
-        let mut reverse = Tys::merge_partitions_in(&[&right, &left], alloc).unwrap();
-        let map = left.merge_into(&mut reverse).unwrap();
-        let (image, remap) = reverse.snapshot_with_remap().unwrap();
+        let forward = Tys::merge_partitions_in(&[&left, &right], alloc).map_err(SnapshotError::Conflict)?;
+        let mut reverse = Tys::merge_partitions_in(&[&right, &left], alloc).map_err(SnapshotError::Conflict)?;
+        let map = left.merge_into(&mut reverse).map_err(SnapshotError::Conflict)?;
+        let (image, remap) = reverse.snapshot_with_remap()?;
         let ty = map.ty(pair);
         let list = map.ty_list(slice);
         assert_eq!(forward.ty_slice(list), reverse.ty_slice(list));
         assert_eq!(forward.ty_kind(ty), reverse.ty_kind(ty));
-        let view = image.view().unwrap();
+        let view = image.view()?;
         assert_eq!(view.ty_slice(remap.ty_list(list)).get(0), Some(remap.ty(ty).index()));
+        Ok(())
     }
 
     #[test]
-    fn deeply_shared_terms_use_no_recursive_walk() {
+    fn deeply_shared_terms_use_no_recursive_walk() -> Result<(), SnapshotError> {
         let alloc = heap().alloc();
         let mut t = Tys::new_in(alloc);
         let mut root = t.param(0);
@@ -854,15 +881,16 @@ mod tests {
             root = t.tuple_of(&[root, root]);
         }
         t.set_markers(root, 17);
-        let (image, map) = t.snapshot_with_remap().unwrap();
-        let view = image.view().unwrap();
+        let (image, map) = t.snapshot_with_remap()?;
+        let view = image.view()?;
         assert!(view.has_params(map.ty(root)));
         assert_eq!(t.markers(root), 17);
         assert_eq!(view.type_count(), t.type_count());
+        Ok(())
     }
 
     #[test]
-    fn alias_predicates_require_matching_terms_and_projection_heads() {
+    fn alias_predicates_require_matching_terms_and_projection_heads() -> Result<(), SnapshotError> {
         let mut t = Tys::new_in(heap().alloc());
         let def = t.def(ItemKey(ContentId([7; 32])));
         let alias = t.alias(crate::AliasKind::Projection, def, List::EMPTY);
@@ -872,7 +900,7 @@ mod tests {
         t.pred_alias_eq(Ty::BOOL.arg(), alias.arg());
         t.pred_alias_sub(alias, Ty::BOOL);
         t.pred_well_formed(Region::STATIC.arg());
-        t.snapshot().unwrap().view().unwrap();
+        t.snapshot()?.view()?;
 
         for k in [ty::P_PROJECTION, ty::P_NORMALIZES_TO, ty::P_ALIAS_EQ] {
             for rhs in [Const::ERROR.arg(), Region::STATIC.arg()] {
@@ -880,18 +908,19 @@ mod tests {
                 let def = bad.def(ItemKey(ContentId([7; 32])));
                 let lhs = bad.alias(crate::AliasKind::Projection, def, List::EMPTY);
                 bad.intern_node(TAG_TY, k, lhs.node().bits(), rhs.bits());
-                assert_eq!(bad.snapshot().unwrap().view().err(), Some(Reference));
+                assert_eq!(bad.snapshot()?.view().err(), Some(Reference));
             }
         }
         for k in [ty::P_PROJECTION, ty::P_NORMALIZES_TO, ty::P_ALIAS_EQ, ty::P_ALIAS_SUB] {
             let mut bad = Tys::new_in(heap().alloc());
             bad.intern_node(TAG_TY, k, Ty::BOOL.node().bits(), Ty::CHAR.node().bits());
-            assert_eq!(bad.snapshot().unwrap().view().err(), Some(Reference));
+            assert_eq!(bad.snapshot()?.view().err(), Some(Reference));
         }
+        Ok(())
     }
 
     #[test]
-    fn resealed_signatures_must_match_their_list_roles() {
+    fn resealed_signatures_must_match_their_list_roles() -> Result<(), SnapshotError> {
         let mut t = Tys::new_in(heap().alloc());
         let def = t.def(ItemKey(ContentId([8; 32])));
         let auto = t.ex_auto(def);
@@ -899,8 +928,8 @@ mod tests {
         let object = t.dynamic(preds, Region::STATIC);
         let sig = t.mk_ty_list(&[Ty::BOOL]);
         let pointer = t.fn_ptr(sig, FnHeader::RUST);
-        let (mut image, map) = t.snapshot_with_remap().unwrap();
-        image.view().unwrap();
+        let (mut image, map) = t.snapshot_with_remap()?;
+        image.view()?;
         let ptr = HEADER + ix(map.ty(pointer).index()) * 16;
         let obj = HEADER + ix(map.ty(object).index()) * 16;
         let bytes = &mut image.0[..];
@@ -918,13 +947,14 @@ mod tests {
             assert_eq!(TySnapshotView::from_bytes(bytes).err(), Some(expected));
             bytes[at..at + 4].copy_from_slice(&original.to_le_bytes());
         }
+        Ok(())
     }
 
     #[test]
-    fn rejects_truncation_corruption_and_resealed_bad_sections() {
+    fn rejects_truncation_corruption_and_resealed_bad_sections() -> Result<(), SnapshotError> {
         let mut t = Tys::new_in(heap().alloc());
         add(&mut t, 1);
-        let mut image = t.snapshot().unwrap();
+        let mut image = t.snapshot()?;
         let bytes = &mut image.0[..];
         for end in 0..bytes.len() {
             assert!(TySnapshotView::from_bytes(&bytes[..end]).is_err());
@@ -934,7 +964,7 @@ mod tests {
         assert!(matches!(TySnapshotView::from_bytes(bytes), Err(SnapshotError::Digest)));
         let types = ix(word(bytes, 16 + TYPES * 8));
         let props = ix(word(bytes, 16 + BITS * 8));
-        let stride = t.type_count().div_ceil(8);
+        let stride = plane_bytes(t.type_count());
         for (at, mask) in [
             (0, 1), (8, 1), (16, 1), (20, 128), (HEADER, 1), (HEADER + 1, 1),
             (types + 3, 128), (types + 12, 1), (props, 1),
@@ -947,5 +977,6 @@ mod tests {
             assert!(TySnapshotView::from_bytes(bytes).is_err(), "accepted change at {at}");
             bytes[at] ^= mask;
         }
+        Ok(())
     }
 }

@@ -11,9 +11,8 @@
 
 use core::fmt;
 
-use blaze_build_script::guarded::GuardedVec;
 use blaze_build_script::outputs::{OutputsRef, RecordError};
-use blaze_own::{Alloc, Bump};
+use blaze_own::{Alloc, Bump, cap::Vec};
 use blaze_scope::resolve::CrateInput;
 use blaze_unit_graph::UnitId;
 
@@ -23,9 +22,11 @@ use blaze_unit_graph::UnitId;
 /// script's output is a read of the task (its `Script` record and out in the read list),
 /// never part of a crate's key. The cfg lives in `alloc`.
 pub fn joined<'w>(input: &CrateInput<'w>, outputs: OutputsRef<'w>, alloc: Bump<'w>) -> CrateInput<'w> {
-    let mut cfg = GuardedVec::with_capacity_in(input.cfg.len(), alloc.alloc());
-    cfg.extend_from_slice(input.cfg);
-    cfg.extend_from_iter(outputs.cfgs());
+    let mut cfg = crate::Scoped::new(Vec::new(), alloc.alloc());
+    with alloc = alloc.alloc() {
+        cfg.extend_from_slice(input.cfg);
+        cfg.extend_from_iter(outputs.cfgs());
+    }
     cfg.sort_unstable();
     cfg.dedup();
     CrateInput { cfg: alloc.alloc_slice_copy(&cfg), script: Some(outputs), ..*input }
@@ -38,8 +39,8 @@ pub fn joined<'w>(input: &CrateInput<'w>, outputs: OutputsRef<'w>, alloc: Bump<'
 /// cannot name two runs. `features` as the list holds them (sorted, each once). The bytes
 /// hashed live in `alloc` for the call.
 pub fn script_subject(package: &str, version: &str, side: crate::Side, features: &[&str], alloc: Alloc<'_>) -> blaze_id::ContentId {
-    let mut bytes = GuardedVec::new_in(alloc);
-    let mut put = |part: &[u8]| {
+    let mut bytes = crate::Scoped::new(Vec::new(), alloc);
+    let mut put = |part: &[u8]| with alloc = alloc {
         bytes.extend_from_slice(&crate::len_bytes(part.len()));
         bytes.extend_from_slice(part);
     };
@@ -63,7 +64,7 @@ struct Served<'w> {
 
 /// Every build script's outputs of a graph, by the unit each serves, sorted by unit.
 pub struct ScriptRecords<'w> {
-    served: GuardedVec<'w, Served<'w>>,
+    served: crate::Scoped<'w, Served<'w>>,
 }
 
 /// Why records are not a [`ScriptRecords`].
@@ -89,10 +90,10 @@ impl fmt::Display for ScriptRecordsError {
 impl<'w> ScriptRecords<'w> {
     /// Each `(served unit, record bytes)` opened.
     pub fn new(records: impl IntoIterator<Item = (UnitId, &'w [u8])>, alloc: Alloc<'w>) -> Result<ScriptRecords<'w>, ScriptRecordsError> {
-        let mut served = GuardedVec::new_in(alloc);
+        let mut served = crate::Scoped::new(Vec::new(), alloc);
         for (unit, bytes) in records {
             let outputs = OutputsRef::open(bytes).map_err(|why| ScriptRecordsError::NotARecord { unit, why })?;
-            served.push(Served { unit, outputs });
+            with alloc = alloc { served.push(Served { unit, outputs }); }
         }
         served.sort_unstable_by_key(|s| s.unit);
         for (a, b) in served.iter().zip(served.iter().skip(1)) {

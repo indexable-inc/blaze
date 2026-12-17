@@ -20,7 +20,7 @@ use core::fmt;
 
 use blaze_id::ContentId;
 use blaze_manifest::lock::{Lock, LockId, LockSource};
-use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
+use blaze_own::{Alloc, DropWith, cap::Vec};
 use blaze_unit_graph::record::{self, NotItsCfg, Source};
 use blaze_unit_graph::{
     Ask, ExternalRecords, LeftOut, Open, OutsidePatch, Package, Pass, Records, Resolution, Resolver, Scratch, SourceError, StoreSources, TargetDesc, Text, UnitError,
@@ -197,23 +197,26 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
         }
         // Resolution replaces an existing answer. A second binding could overwrite a
         // member's facts while retaining its member flag, or bypass a pinned fetch.
-        let mut ids = LinearGuard::new(Vec::new(), |v: Vec<LockId>| v.drop_with(alloc));
-        for (id, package) in inputs.members.iter().chain(inputs.path_packages.iter()) {
+        let bindings = inputs.members.iter().chain(inputs.path_packages.iter());
+        for (id, package) in bindings.clone() {
             let locked = lock.packages.get(id.index()).ok_or(UnitGraphTaskError::InvalidLockId { id: *id })?;
             if !matches!(locked.source, LockSource::Path) || package.name.as_str() != locked.name.as_str() {
                 return Err(UnitGraphTaskError::InvalidLockId { id: *id });
             }
-            with alloc = alloc { ids.try_push(*id) }.map_err(|error| UnitGraphTaskError::Resolve(UnitError::Allocation(error.why)))?;
+        }
+        // The two slices give an exact size hint. Reserve once before copying the IDs.
+        let mut ids = Vec::new();
+        let copied = with alloc = alloc { ids.try_extend_from_iter(bindings.map(|(id, _)| *id)) };
+        if let Err(error) = copied {
+            ids.drop_with(alloc);
+            return Err(UnitGraphTaskError::Resolve(UnitError::Allocation(error)));
         }
         ids.sort_unstable();
-        for pair in ids.windows(2) {
-            if let [left, right] = pair {
-                if left == right {
-                    return Err(UnitGraphTaskError::InvalidLockId { id: *left });
-                }
-            }
+        let duplicate = ids.iter().zip(ids.iter().skip(1)).find_map(|(left, right)| (left == right).then_some(*left));
+        ids.drop_with(alloc);
+        if let Some(id) = duplicate {
+            return Err(UnitGraphTaskError::InvalidLockId { id });
         }
-        drop(ids);
         let sources = StoreSources::new(lock, ExternalRecords, open, alloc).map_err(UnitGraphTaskError::Source)?;
         let mut res = Resolution::new(lock, inputs.target, inputs.host, inputs.ask, inputs.resolver, alloc);
         for (is_member, (id, package)) in inputs
@@ -392,34 +395,28 @@ pub fn run<'b, 'a, R: Records<'b>>(
 #[cfg(test)]
 mod session_tests {
     use super::{
-        Alloc, ContentId, DropWith, Entry, ExternalRecords, LinearGuard, LockId, OutsidePatch,
+        Alloc, ContentId, Entry, ExternalRecords, LockId, OutsidePatch,
         Records, Scratch, Text, Unheld, UnitGraphInputs, UnitGraphSession, UnitGraphTaskError,
-        Vec, run, source,
+        run, source,
     };
     use blaze_fetch::SourceId;
     use blaze_fetch::pack::{Builder, FOOTER, Fixed, HEADER, Kind as PackKind, Limits, Mode, PackView, ROW};
     use blaze_manifest::layout::{Entry as LayoutEntry, Layout, Need as LayoutNeed, Pass as LayoutPass};
     use blaze_manifest::lock::Lock;
+    use blaze_own::FixedVec;
     use blaze_unit_graph::{Ask, CfgAtom, Package, Resolver, TargetDesc};
 
-    fn make_pack(sha256: [u8; 32], files: &[(&str, &[u8])]) -> Vec<u8> using alloc: Alloc<'_> {
+    fn make_pack<'a>(bytes: &'a mut [u8], sha256: [u8; 32], files: &[(&str, &[u8])]) -> &'a [u8] using alloc: Alloc<'_> {
         let total: usize = files.iter().map(|(_, b)| b.len()).sum();
-        // Compression can only shorten a file, so the raw files and listing bound the sink.
-        let listing: usize = files.iter().map(|(path, _)| path.len() + ROW).sum();
-        let mut bytes = LinearGuard::new(
-            Vec::from_elem(0, HEADER + total + listing + FOOTER),
-            |v: Vec<u8>| v.drop_with(alloc),
-        );
         let limits = Limits { most_files: 64, most_bytes: 1 << 20, most_path: 256 };
-        let sink = Fixed::new(bytes.as_mut_slice());
+        let sink = Fixed::new(bytes);
         let total = crate::ok(u64::try_from(total));
         let mut b = crate::ok(Builder::with_sink(PackKind::Crate, sha256, limits, total, sink, alloc));
         for &(path, bytes) in files {
             crate::ok(b.file(path, Mode::File, bytes));
         }
         let written = crate::ok(b.finish()).written();
-        bytes.truncate(crate::ok(usize::try_from(written)));
-        LinearGuard::dismiss(bytes)
+        bytes.split_at(crate::ok(usize::try_from(written))).0
     }
 
     fn member_from_toml<'a>(toml_text: &str, alloc: Alloc<'a>) -> Package<'a> {
@@ -516,11 +513,12 @@ mod session_tests {
         assert_eq!(source(&inputs), source(&replay));
         assert_eq!(first.as_slice(), encode(&replay).as_slice());
 
-        let mut seen = LinearGuard::new(Vec::new(), |v: Vec<ContentId>| v.drop_with(alloc));
+        // Baseline and variants, four patches, five platforms in both roles, six requests.
+        let mut seen = FixedVec::<ContentId, { 11 + 4 + 5 * 2 + 6 }>::new();
         let mut distinct = |i: &UnitGraphInputs<'_, '_>, field: &'static str| {
             let key = source(i);
-            assert!(!seen.contains(&key), "source collision changing {field}");
-            with alloc = alloc { seen.push(key); }
+            assert!(!seen.as_slice().contains(&key), "source collision changing {field}");
+            assert!(seen.try_push(key).is_ok(), "missing fixture capacity for {field}");
         };
         distinct(&inputs, "baseline");
         distinct(&larger, "member targets");
@@ -579,14 +577,16 @@ mod session_tests {
         let leaf_sha = [0xBB; 32];
         let mid_src = SourceId::Crate { name: "mid", version: "1.0.0", sha256: mid_sha };
         let leaf_src = SourceId::Crate { name: "leaf", version: "1.0.0", sha256: leaf_sha };
-        let mid_pack = LinearGuard::new(
-            with alloc = alloc { make_pack(mid_sha, &[("Cargo.toml", mid_toml.as_bytes()), ("src/lib.rs", b"pub fn m() {}\n")]) },
-            |v: Vec<u8>| v.drop_with(alloc),
-        );
-        let leaf_pack = LinearGuard::new(
-            with alloc = alloc { make_pack(leaf_sha, &[("Cargo.toml", leaf_toml), ("src/lib.rs", b"pub fn l() {}\n")]) },
-            |v: Vec<u8>| v.drop_with(alloc),
-        );
+        // Each fixture contains two files with fewer than 256 bytes of paths and contents.
+        const PACK_BYTES: usize = HEADER + 2 * ROW + 256 + FOOTER;
+        let mut mid_bytes = [0; PACK_BYTES];
+        let mut leaf_bytes = [0; PACK_BYTES];
+        let mid_pack = with alloc = alloc {
+            make_pack(&mut mid_bytes, mid_sha, &[("Cargo.toml", mid_toml.as_bytes()), ("src/lib.rs", b"pub fn m() {}\n")])
+        };
+        let leaf_pack = with alloc = alloc {
+            make_pack(&mut leaf_bytes, leaf_sha, &[("Cargo.toml", leaf_toml), ("src/lib.rs", b"pub fn l() {}\n")])
+        };
 
         let target = TargetDesc::new("aarch64-apple-darwin", [CfgAtom::flag("unix", alloc)], alloc);
         let roots = with alloc = alloc { Scratch::from_iter([app_id]) };
@@ -611,48 +611,51 @@ mod session_tests {
             Err(UnitGraphTaskError::InvalidLockId { id }) if id == mid_id
         ));
 
-        struct Counting<'p, 'a> {
-            handed: &'a mut Vec<(ContentId, &'p [u8])>,
-            reads: &'a mut Vec<ContentId>,
-            alloc: Alloc<'a>,
+        struct Counting<'p> {
+            handed: [Option<(ContentId, &'p [u8])>; 2],
+            reads: [usize; 2],
         }
-        impl<'p> Records<'p> for Counting<'p, '_> {
+        impl<'p> Records<'p> for Counting<'p> {
             fn record(&mut self, source: &SourceId<'_>) -> Option<&'p [u8]> {
                 let key = source.key();
-                let bytes = self.handed.iter().find(|(k, _)| *k == key).map(|(_, b)| *b)?;
-                with alloc = self.alloc { self.reads.push(key); }
-                Some(bytes)
+                for (slot, reads) in self.handed.iter().zip(self.reads.iter_mut()) {
+                    if let Some((id, bytes)) = slot {
+                        if *id == key {
+                            *reads += 1;
+                            return Some(*bytes);
+                        }
+                    }
+                }
+                None
             }
         }
 
         let unheld = Unheld { failed: &[], refused: &[] };
         let mut session = crate::ok(UnitGraphSession::new(&inputs, &lock, PackView::open_source_put, alloc));
-        let mut handed = LinearGuard::new(Vec::new(), |v: Vec<(ContentId, &[u8])>| v.drop_with(alloc));
-        let mut reads = LinearGuard::new(Vec::new(), |v: Vec<ContentId>| v.drop_with(alloc));
-        let mut recs = Counting { handed: &mut handed, reads: &mut reads, alloc };
+        let mut recs = Counting { handed: [None; 2], reads: [0; 2] };
         // Wave 1: needs `mid`.
         match crate::ok(session.step(&mut recs, unheld)) {
             Entry::Need(needs) => assert_eq!(needs.as_slice(), &[mid_src.key()]),
             Entry::Made(_) | Entry::NotFetched { .. } => panic!("expected wave 1 Need(mid)"),
         }
         // Wave 2: hand `mid`, needs `leaf`.
-        with alloc = alloc { recs.handed.push((mid_src.key(), mid_pack.as_slice())); }
+        recs.handed[0] = Some((mid_src.key(), mid_pack));
         match crate::ok(session.step(&mut recs, unheld)) {
             Entry::Need(needs) => assert_eq!(needs.as_slice(), &[leaf_src.key()]),
             Entry::Made(_) | Entry::NotFetched { .. } => panic!("expected wave 2 Need(leaf)"),
         }
         // Wave 3: hand `leaf`, finishes.
-        with alloc = alloc { recs.handed.push((leaf_src.key(), leaf_pack.as_slice())); }
+        recs.handed[1] = Some((leaf_src.key(), leaf_pack));
         let session_bytes = match crate::ok(session.step(&mut recs, unheld)) {
             Entry::Made(made) => made.record,
             Entry::Need(_) | Entry::NotFetched { .. } => panic!("expected wave 3 Made"),
         };
         assert!(matches!(session.step(&mut recs, unheld), Err(UnitGraphTaskError::SessionClosed)));
         // Each record was opened/parsed exactly once across all 3 waves.
-        assert_eq!(recs.reads.len(), 2, "each pack read once across 3 waves: {:?}", recs.reads);
+        assert_eq!(recs.reads, [1, 1], "each pack read once across 3 waves");
 
         // Byte-identical to stateless `run` handed all records up front.
-        recs.reads.clear();
+        recs.reads = [0; 2];
         let stateless_bytes = match crate::ok(run(&inputs, &lock, recs, PackView::open_source_put, unheld, alloc)) {
             Entry::Made(made) => made.record,
             Entry::Need(_) | Entry::NotFetched { .. } => panic!("expected stateless Made"),

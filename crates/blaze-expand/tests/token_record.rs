@@ -6,6 +6,9 @@
 
 extern crate alloc;
 
+mod support;
+
+use support::ScratchText;
 use alloc::{string::String, vec};
 use blaze_expand::{
     Call, CallSite, Ctx, DefAt, DefSite, Edition, ExpandCx, Expanded, Expansion, Export, HostAsk, HostError,
@@ -15,7 +18,7 @@ use blaze_expand::{
 };
 use blaze_format::Aligned;
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::Alloc;
 use blaze_own::cap::String as CapString;
 use blaze_tokens::{MarkOf, Origin, Tokens};
 use parser::SyntaxKind;
@@ -68,6 +71,27 @@ fn site() -> CallSite {
     CallSite { edition: Edition::E2021, panic_edition: Edition::E2021, ctx: Ctx::root(Edition::E2021) }
 }
 
+#[test]
+fn source_indexes_distinguish_empty_and_absent_sources_and_release_storage() {
+    use blaze_own::{Erased, testing::{Counting, heap}};
+
+    let counting = Counting::new(heap().alloc());
+    let storage = Erased::new(&counting);
+    let def = rules("() => {}", 1);
+    let item = tokens("struct S;");
+    let empty = tokens("");
+    let empty_map = [0u32];
+    for args in [None, Some(&empty)] {
+        let call = Call::attr(args, &item, site());
+        let indexes = SourceIndexes::of(&def, &call, storage.handle());
+        let maps = indexes.maps();
+        assert_eq!(maps.attr_args, args.map(|_| empty_map.as_slice()));
+        assert_eq!(maps.params, None);
+        drop(indexes);
+        counting.assert_empty();
+    }
+}
+
 /// `m!(input)` of `def`, expanded, and its token record, its origins counted in record tokens
 /// of the call's input and the definition's body.
 fn expanded(def: &MacroDefinition<'static>, input: &str) -> (Expansion<'static>, Aligned) {
@@ -101,14 +125,6 @@ fn render(stream: &TokenStream<'_>, out: &mut CapString) using alloc: Alloc<'_> 
     }
 }
 
-/// The token record of `text` lexed: every token made, no source.
-fn relexed(text: &str) -> Aligned {
-    let stream = tokens(text);
-    let origins = vec![TokenOrigin::Made(Transparency::Transparent); stream.len()];
-    let record = ok(token_record(blaze_own::testing::arena(), &stream, &origins, &OriginMaps::NONE), "a lexed text makes a token record");
-    Aligned::copy_from(&record)
-}
-
 /// Asserts the token record of `def` called on `input` holds, token for token, what the old
 /// rendered text lexes back to: the same word (but for the `FRAGMENT` bit, which the text has
 /// no group to carry, and `JOINT`, compared where it means something), the same text, and the
@@ -117,20 +133,22 @@ fn same_as_rendered(def: &MacroDefinition<'static>, input: &str) -> usize {
     let (expansion, bytes) = expanded(def, input);
     let record = ok(Tokens::open(&bytes), "the record opens");
     let alloc = blaze_own::testing::heap().alloc();
-    let mut rendered = LinearGuard::new(CapString::new(), |out: CapString| out.drop_with(alloc));
+    let mut rendered = ScratchText::new(alloc);
     with alloc = alloc {
-        render(&expansion.tokens, &mut rendered);
+        render(&expansion.tokens, &mut rendered.0);
     }
-    let text = rendered.as_str();
-    let back_bytes = relexed(text);
+    let stream = ok(lex(rendered.0.as_str(), Edition::E2021, alloc), "the rendered expansion lexes");
+    let origins = vec![TokenOrigin::Made(Transparency::Transparent); stream.len()];
+    let encoded = ok(token_record(blaze_own::testing::arena(), &stream, &origins, &OriginMaps::NONE), "a lexed text makes a token record");
+    let back_bytes = Aligned::copy_from(encoded);
     let back = ok(Tokens::open(&back_bytes), "the record opens");
-    assert_eq!(record.len(), back.len(), "the record and the text `{text}` have other token counts");
+    assert_eq!(record.len(), back.len(), "token counts differ for input `{input}`");
     let mask = !(parser::FRAGMENT | parser::JOINT);
     for i in 0..record.len() {
-        assert_eq!(record.word(i) & mask, back.word(i) & mask, "token {i} of `{text}`: other words");
-        assert_eq!(record.text(i), back.text(i), "token {i} of `{text}`: other texts");
+        assert_eq!(record.word(i) & mask, back.word(i) & mask, "token {i} for input `{input}`: other words");
+        assert_eq!(record.text(i), back.text(i), "token {i} for input `{input}`: other texts");
         if i + 1 < record.len() && record.kind(i).is_punct() && record.kind(i + 1).is_punct() {
-            assert_eq!(record.is_joined(i), back.is_joined(i), "token {i} of `{text}`: other joins");
+            assert_eq!(record.is_joined(i), back.is_joined(i), "token {i} for input `{input}`: other joins");
         }
     }
     record.len()
@@ -147,7 +165,7 @@ fn a_token_record_holds_what_the_rendered_text_lexes_back_to() {
         (rules("($($x:ident: $t:ty),*) => { $(let $x: $t = Default::default();)* }", 1), "a: u8, b: Vec<u8>"),
         (rules("($e:expr) => { foo!($e); bar! { 1 } }", 1), "1 + 2"),
         (rules("($l:lifetime) => { struct S<$l>(&$l u8); fn f<'b>(x: &'b u8) {} }", 1), "'a"),
-        (rules("() => { const X: u64 = 5u64 + 1.5e3f64 as u64 + 2. as u64; }", 1), ""),
+        (rules("() => { const X: (u64, f64) = (5u64, 1.5e3f64 + 2.); }", 1), ""),
         (rules("() => { /// docs here\n fn f() {} }", 1), ""),
         (rules("($($t:tt)*) => { m! { $($t)* } }", 1), "r#type b\"x\" 'c' r\"raw\" 7i8 ::"),
     ];

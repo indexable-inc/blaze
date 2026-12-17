@@ -307,6 +307,7 @@
     "JSON emitter escaping uses blaze_json directly. The test-only parse/lower/lowered.txt source fingerprints still require regeneration in a test-enabled run.",
     "Cross-crate seam with blaze-codemod verified: UTF-8 source-map boundaries, BOM/CRLF preservation, and atomic file/backup staging agree cleanly (#3973).",
     "H316 static review found no remaining production violations of the six requested rules. Parser expect calls return PResult. Test-only code was excluded and no compilation or tests ran.",
-    "H523 LLM-first whole-port: internal macro_rules! 19->0, glob imports 44->0, unwrap/expect 64->0, finite-enum wildcards ->0; added canonical / effect row and named call argument formatting (foo(offset: x, len: y)), kept .Variant/?:/f-string unsupported, fixed inverted hide_parse_errors flag. Static review only; lowered.txt snapshot requires UPDATE_EXPECT=1 outside HORDE mode."
+    "H523 LLM-first whole-port: internal macro_rules! 19->0, glob imports 44->0, unwrap/expect 64->0, finite-enum wildcards ->0; added canonical / effect row and named call argument formatting (foo(offset: x, len: y)), kept .Variant/?:/f-string unsupported, fixed inverted hide_parse_errors flag. Static review only; lowered.txt snapshot requires UPDATE_EXPECT=1 outside HORDE mode.",
+    "H557 Audited formatter sources and tests for allocator-bearing vectors, legacy boxes and redundant guards. No migration needed. Static review only."
   ]
 }

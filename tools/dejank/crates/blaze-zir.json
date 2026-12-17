@@ -1,10 +1,9 @@
 {
   "crate": "blaze-zir",
-  "lane": "H533",
+  "lane": "H557",
   "edition_2026_11_ready": false,
   "edition_2026_11_blockers": [
-    "src/record.rs declares the wire schema with blaze_format::record!.",
-    "src/scratch.rs implements core::ops::Deref and DerefMut for Guarded.",
+    "src/scratch.rs implements core::ops::Deref and DerefMut for Scoped, the owner behind Guarded.",
     "src/lib.rs imports std for tests. src/tests.rs walks the source corpus with std::env and std::fs. src/tests.rs and src/body/feed.rs use std formatting."
   ],
   "status": "clean",
@@ -353,6 +352,7 @@
     "notes": "Canonical ZIR outline, digest, comptime expansion, and body lowering crate; zero open P0/P1 findings after Wave-2 (H31 #3901, H68 #3937)."
   },
   "conclusions": [
+    "H557 made seven wire schemas and 34 verified field projections explicit. Restored unwind cleanup across all ten review groups. Production guards live in src/scratch.rs and integration tests share tests/support/mod.rs. Added a counting-allocator regression for unwinding file fills. Static review only.",
     "H506 static review covered all 73 tag values and 32 ordinary columns plus the embedded surface record and names. Remaining macro_rules! text in src and tests is documentation or fixture input. No compilation or tests ran.",
     "H495 static audit and refactor only (Horde mode; no local builds, checks, or tests). Fixed 8 soundness bugs across match/guard recovery, match wire decoding, feed validation, metatype qualifiers/shadowing, truncated nested fn recovery, expansion origin hygiene, and f-string depth classification; added 17 unit tests; eliminated all .unwrap()/.expect() across crates/blaze-zir/{src,tests}/** (0 remaining). Review Part 2 extended the closure shadowing fixture, preserved simulator errors as Broke and used Debug for outline error details. Existing edition_2026_11_blockers (byte_enum!/columns! macro_rules!, Guarded Deref, test std usage) remain unchanged.",
     "H458 static audit/refactor only. No local builds, checks or tests ran. Reviewed #4290 across the workspace. No callers use the removed inst_flags::EXTENSION or match file_items::TokensRefused externally. blaze-scope still accepts TokenColumns results. BodyCx forwards the correct ExpandCx::blaze_edition signature, but blaze-ladder front2/body_host.rs still inherits the trait default None. The host is outside this lane. Remaining numeric cast spellings are parser inputs.",

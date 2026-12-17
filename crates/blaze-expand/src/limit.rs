@@ -2,6 +2,7 @@
 //! the depth is the caller's to count; these are the types it counts with.
 
 use core::fmt;
+use blaze_own::{Alloc, cap::Vec};
 use crate::error::{StreamError, Table};
 
 /// Maximum payload of one expansion table. A small input can repeat one
@@ -14,6 +15,15 @@ pub(crate) fn check_table<T>(len: usize, additional: usize, table: Table) -> Res
         return Err(StreamError::TooLarge { table });
     }
     Ok(())
+}
+
+pub(crate) fn reserve_table<T>(
+    rows: &mut Vec<T>,
+    additional: usize,
+    table: Table,
+) -> Result<(), StreamError> using alloc: Alloc<'_> {
+    check_table::<T>(rows.len(), additional, table)?;
+    rows.try_reserve(additional).map_err(|_| StreamError::TooLarge { table })
 }
 
 /// `#![recursion_limit = "n"]`: how deep calls made by calls may go.

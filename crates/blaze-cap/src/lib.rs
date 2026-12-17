@@ -28,6 +28,48 @@
 #![deny(blaze::implicit_allocator)]
 #![deny(blaze::process_static)]
 
+use blaze_own::{DropWith, take_option};
+use core::ops::{Deref, DerefMut};
+
+/// Keep a policy or scratch structure paired with its teardown capability
+/// until it is published. Only a consuming operation can empty the slot.
+struct Scoped<T: DropWith<C>, C: Copy>(Option<T>, C);
+
+impl<T: DropWith<C>, C: Copy> Scoped<T, C> {
+    fn new(#[blaze::consumes] value: T, alloc: C) -> Self {
+        Self(Some(value), alloc)
+    }
+
+    fn into_inner(mut self) -> T {
+        let Some(value) = take_option(&mut self.0) else { unreachable!() };
+        value
+    }
+}
+
+impl<T: DropWith<C>, C: Copy> Deref for Scoped<T, C> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        let Some(value) = &self.0 else { unreachable!() };
+        value
+    }
+}
+
+impl<T: DropWith<C>, C: Copy> DerefMut for Scoped<T, C> {
+    fn deref_mut(&mut self) -> &mut T {
+        let Some(value) = &mut self.0 else { unreachable!() };
+        value
+    }
+}
+
+impl<T: DropWith<C>, C: Copy> Drop for Scoped<T, C> {
+    fn drop(&mut self) {
+        if let Some(value) = take_option(&mut self.0) {
+            value.drop_with(self.1);
+        }
+    }
+}
+
 pub mod attenuate;
 pub mod manifest;
 pub mod os_profile;

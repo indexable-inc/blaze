@@ -52,6 +52,16 @@ use crate::{
     tokens::{Ctx, Delim, Edition, Ident, LitKind, Raw, Spacing, Token, TokenKind, TokenStream, Transparency, WholeText},
 };
 
+// Both matchers own nested columns. The vector's drain guards the remaining
+// elements and the backing buffer separately if an element unwinds.
+struct Elements<'a, T: DropWith<Alloc<'a>>>(CapVec<T>, Alloc<'a>);
+
+impl<'a, T: DropWith<Alloc<'a>>> Drop for Elements<'a, T> {
+    fn drop(&mut self) {
+        blaze_own::replace_linear(&mut self.0, CapVec::new()).drop_with_alloc_elems(self.1);
+    }
+}
+
 /// No index: the end of a list, an unbound binder, no separator.
 pub(crate) const NONE: u32 = u32::MAX;
 
@@ -395,13 +405,13 @@ pub(crate) struct ProgramColumns {
 impl<'a> DropWith<Alloc<'a>> for ProgramColumns {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'a>) {
-        self.arms.drop_with(alloc);
-        self.locs.drop_with(alloc);
-        self.reps.drop_with(alloc);
-        self.rep_vars.drop_with(alloc);
-        self.seps.drop_with(alloc);
-        self.ops.drop_with(alloc);
-        self.concat.drop_with(alloc);
+        let _concat = guard(self.concat, alloc);
+        let _ops = guard(self.ops, alloc);
+        let _seps = guard(self.seps, alloc);
+        let _rep_vars = guard(self.rep_vars, alloc);
+        let _reps = guard(self.reps, alloc);
+        let _locs = guard(self.locs, alloc);
+        let _arms = guard(self.arms, alloc);
     }
 }
 

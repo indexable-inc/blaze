@@ -20,7 +20,7 @@
 //! Sans-IO. [`column_of_copy`] allocates through the caller's capability.
 
 use blaze_expand::Transparency;
-use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
+use blaze_own::{Alloc, cap::Vec};
 use blaze_surface::{CrateItemKey, ItemKey};
 
 /// A token's mark as an expansion's text keeps it: its one home is blaze-expand's origin
@@ -132,7 +132,7 @@ impl<'t> TextMarks<'t> {
 
 /// The offset of a borrowed slice within its original text.
 pub(super) fn offset_in(text: &str, part: &str) -> Option<u32> {
-    // Stage-0 supports pointer casts. The slices may come from unrelated allocations.
+    // The slices may come from unrelated allocations, so compare addresses.
     let (base, at) = (text.as_ptr().addr(), part.as_ptr().addr());
     let offset = at.checked_sub(base)?;
     if offset.checked_add(part.len())? > text.len() {
@@ -236,9 +236,9 @@ pub fn column_of_copy(
             Some(mark),
         )?;
     }
-    let mut bytes = LinearGuard::new(Vec::new(), |bytes: Vec<u8>| bytes.drop_with(alloc));
+    let mut bytes = crate::scratch::vector::<u8>(alloc);
     column.write(&mut bytes)?;
-    Ok(LinearGuard::dismiss(bytes))
+    Ok(bytes.into_inner())
 }
 
 /// Where a path is read: the module its first segment is looked up in, and the crate its

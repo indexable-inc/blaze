@@ -26,14 +26,15 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use blaze_own::Alloc;
+use blaze_own::{Alloc, cap};
 use blaze_sim::{Broke, Config, Tape};
 
 use crate::assembly::{Clause, Goal};
 use crate::error::SolveError;
 use crate::eval::{Answer, Solver};
 use crate::facts::{Portable, Read};
-use crate::prefilter::{self, Columns, Fingerprint};
+use crate::guarded::guard;
+use crate::prefilter::{self, Columns, Fingerprint, LANES};
 use crate::term::{Def, FloatTy, IntTy, List, Mutbl, Ty, TyKind, TypingMode, UintTy, ValTy, VarKind};
 use crate::testing::parse::{CaseA, CheckA, DeclA, parse_file};
 use crate::testing::run::PRELUDE;
@@ -409,13 +410,18 @@ fn head_shape_case(t: &Tape, head: Head) -> Result<(), Broke> {
         fps.push(fp);
     }
 
-    let mut cols: blaze_own::Vec<u8, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
-    let stride = prefilter::columns_of(&fps, &mut cols);
-    let mut keep: blaze_own::Vec<u32, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
-    prefilter::filter(&gfp, Columns { bytes: &cols, stride, len: count.truncate_to::<u32>() }, &mut keep);
+    let mut keep = guard(cap::Vec::new(), alloc);
+    with alloc = alloc {
+        let mut cols = guard(cap::Vec::new(), alloc);
+        let stride = prefilter::columns_into(&fps, &mut cols.0);
+        let columns = Columns { bytes: &cols.0, stride, len: count.truncate_to::<u32>() };
+        prefilter::filter_n::<LANES, _>(&gfp, columns, |i| {
+            keep.0.try_push(i).map_err(|e| solve_err(SolveError::Allocation(e.why)))
+        })?;
+    }
     let mut deferred: blaze_own::Vec<(Ty, Ty), Alloc<'static>> = blaze_own::Vec::new_in(alloc);
     for (i, header) in impl_ops.iter().enumerate() {
-        if keep.iter().any(|&k| crate::index(k) == i) {
+        if keep.0.iter().any(|&k| crate::index(k) == i) {
             continue;
         }
         let snap = tys.snapshot();

@@ -336,10 +336,10 @@ pub fn validate_rule<A: Allocator + Copy>(
     let alloc = owner.handle();
     match *rule {
         RuleKind::TokenPattern { pattern, replace } => {
-            let _compiled = with alloc = alloc { compile_pattern(pattern, replace) }?;
+            with alloc = alloc { with_token_pattern(pattern, replace, |_| Ok(())) }?;
         }
         RuleKind::RenamePath { from, to } => {
-            let _parsed = with alloc = alloc { parse_path_pattern(from, to) }?;
+            with alloc = alloc { with_path_pattern(from, to, |_| Ok(())) }?;
         }
         RuleKind::StringLiteral { match_kind, replace_expr, .. } => {
             if matches!(match_kind, StringMatch::Prefix("")) {
@@ -382,17 +382,23 @@ pub fn apply_rule_to_file_in<A: Allocator + Copy>(
     with alloc = grant {
         match *rule {
             RuleKind::TokenPattern { pattern, replace } => {
-                let compiled = compile_pattern(pattern, replace)?;
-                let tokens = tokenize_source(src, grant)?;
-                find_token_pattern_edits(src, tokens.as_slice(), &compiled, &mut edits, output)?;
+                with_token_pattern(pattern, replace, |compiled| {
+                    let tokens = tokenize_source(src, grant)?;
+                    with alloc = grant {
+                        find_token_pattern_edits(src, tokens.as_slice(), compiled, &mut edits, output)
+                    }
+                })?;
             }
             RuleKind::RenamePath { from, to } => {
-                let path_pat = parse_path_pattern(from, to)?;
-                let tokens = tokenize_source(src, grant)?;
-                let labels = argument_labels(src, tokens.as_slice(), grant)?;
-                find_rename_path_edits(
-                    src, tokens.as_slice(), labels.as_slice(), &path_pat, to.trim(), &mut edits, output,
-                )?;
+                with_path_pattern(from, to, |path_pat| {
+                    let tokens = tokenize_source(src, grant)?;
+                    let labels = argument_labels(src, tokens.as_slice(), grant)?;
+                    with alloc = grant {
+                        find_rename_path_edits(
+                            src, tokens.as_slice(), labels.as_slice(), path_pat, to.trim(), &mut edits, output,
+                        )
+                    }
+                })?;
             }
             RuleKind::StringLiteral { match_kind, replace_expr, skip_attrs } => {
                 if matches!(match_kind, StringMatch::Prefix("")) {
@@ -657,9 +663,9 @@ pub fn splice_span_edits<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<SpliceOutcome<A>, CodemodError> {
     let owner = Erased::new(alloc);
-    let mut entries = scratch(owner.handle());
+    let mut hunks = MatchHunks { source: String::new_in(alloc), entries: Vec::new() };
     with alloc = owner.handle() {
-        entries.try_reserve_exact(edits.len().min(INITIAL_EDIT_LIMIT))
+        hunks.entries.try_reserve_exact(edits.len().min(INITIAL_EDIT_LIMIT))
     }?;
     let mut newlines = src.match_indices('\n').peekable();
     let mut line_start = 0;
@@ -686,7 +692,7 @@ pub fn splice_span_edits<A: Allocator + Copy>(
             }
             let replacement = String::try_from_str_in(replacement, alloc)?;
             with alloc = owner.handle() {
-                entries.try_push(MatchHunk {
+                hunks.entries.try_push(MatchHunk {
                     line: first_line,
                     lines: first..end,
                     replacement,
@@ -698,13 +704,10 @@ pub fn splice_span_edits<A: Allocator + Copy>(
         },
         alloc,
     )?;
-    let source = if entries.is_empty() {
-        String::new_in(alloc)
-    } else {
-        String::try_from_str_in(src, alloc)?
-    };
-    let entries = LinearGuard::dismiss(entries);
-    Ok(SpliceOutcome { rewritten, hunks: MatchHunks { source, entries } })
+    if !hunks.entries.is_empty() {
+        hunks.source = String::try_from_str_in(src, alloc)?;
+    }
+    Ok(SpliceOutcome { rewritten, hunks })
 }
 
 /// Applies borrowed edits with the same ordering and validation as [`splice_span_edits`],
@@ -1425,8 +1428,8 @@ enum TemplatePart<'a> {
 }
 
 struct CompiledPattern<'a> {
-    elems: Vec<PatElem<'a>>,
-    template: Vec<TemplatePart<'a>>,
+    elems: &'a [PatElem<'a>],
+    template: &'a [TemplatePart<'a>],
 }
 
 // The formatter glues adjacent punctuation. Use the same operator table
@@ -1528,18 +1531,18 @@ fn rule_tokens<'a>(
     Ok(tokens)
 }
 
-fn compile_pattern<'p, 'a>(
-    pattern: &'p str,
-    replace: &'p str,
-) -> Result<LinearGuard<CompiledPattern<'p>, impl FnOnce(CompiledPattern<'p>) + 'a>, CodemodError>
-using alloc: Alloc<'a> {
+fn with_token_pattern(
+    pattern: &str,
+    replace: &str,
+    visit: impl FnOnce(CompiledPattern<'_>) -> Result<(), CodemodError>,
+) -> Result<(), CodemodError> using alloc: Alloc<'_> {
     let ptoks = rule_tokens(pattern, false, alloc)?;
     if ptoks.is_empty() {
         return Err(CodemodError::EmptyPattern);
     }
 
     let mut elems = scratch(alloc);
-    let mut names = scratch(alloc);
+    let mut captures = scratch(alloc);
     let slice = ptoks.as_slice();
     let mut i = 0usize;
     let mut prev_literal = false;
@@ -1556,7 +1559,7 @@ using alloc: Alloc<'a> {
                         return Err(CodemodError::InvalidMetavar { byte_offset: cur.start });
                     }
                 }
-                names.try_push((name, elems.len())).map_err(|r| r.why)?;
+                captures.try_push((name, elems.len())).map_err(|r| r.why)?;
                 elems.try_push(PatElem::Capture { slot: 0, kind }).map_err(|r| r.why)?;
                 prev_literal = false;
                 continue;
@@ -1575,8 +1578,8 @@ using alloc: Alloc<'a> {
     }
     // Assign slots in first-occurrence order, resolving repeated names and all
     // template references once. Backtracking can then undo bindings by truncation.
-    names.as_mut_slice().sort_unstable();
-    let names = names.as_slice();
+    captures.as_mut_slice().sort_unstable();
+    let names = captures.as_slice();
     let invalid = CodemodError::InvalidMetavar { byte_offset: 0 };
     for &(name, index) in names {
         let first = names.partition_point(|&(n, _)| n < name);
@@ -1631,14 +1634,10 @@ using alloc: Alloc<'a> {
     if pos < replace.len() {
         template.try_push(TemplatePart::Text(checked_span(replace, pos, replace.len())?)).map_err(|r| r.why)?;
     }
-    let compiled = CompiledPattern {
-        elems: LinearGuard::dismiss(elems),
-        template: LinearGuard::dismiss(template),
-    };
-    Ok(LinearGuard::new(compiled, move |pattern| {
-        pattern.elems.drop_with(alloc);
-        pattern.template.drop_with(alloc);
-    }))
+    // Release parser scratch before tokenizing the file. The visitor only
+    // borrows the two remaining buffers, including on error or unwind.
+    drop((ptoks, rtoks, captures));
+    visit(CompiledPattern { elems: elems.as_slice(), template: template.as_slice() })
 }
 
 // Only alternatives consume stack space. A retry restores the exact binding
@@ -1759,11 +1758,11 @@ fn preserve_comments<A: Allocator>(
 fn find_token_pattern_edits<A: Allocator + Copy>(
     src: &str,
     tokens: &[SignificantToken],
-    compiled: &CompiledPattern<'_>,
+    compiled: CompiledPattern<'_>,
     edits: &mut Vec<Edit<A>>,
     output: A,
 ) -> Result<(), CodemodError> using alloc: Alloc<'_> {
-    let pat = compiled.elems.as_slice();
+    let pat = compiled.elems;
     let mut bindings = scratch(alloc);
     let mut choices = scratch(alloc);
     // Also bound cumulative work across starts. In particular, a leading
@@ -1801,7 +1800,7 @@ fn find_token_pattern_edits<A: Allocator + Copy>(
         }
         let byte_start = first.start;
         let byte_end = matched.last().ok_or(invalid)?.end;
-        for part in compiled.template.as_slice() {
+        for part in compiled.template {
             // Repeating an empty capture still consumes work despite producing no bytes.
             fuel = fuel.checked_sub(1).ok_or(CodemodError::PatternLimit { token_index: i })?;
             if let TemplatePart::Binding(slot) = *part {
@@ -1810,7 +1809,7 @@ fn find_token_pattern_edits<A: Allocator + Copy>(
         }
         let mut replacement = String::new_in(output);
         preserve_comments(src, matched, bindings.as_mut_slice(), &mut replacement)?;
-        for part in compiled.template.as_slice() {
+        for part in compiled.template {
             let text = match *part {
                 TemplatePart::Text(text) => text,
                 TemplatePart::Binding(slot) => {
@@ -1976,15 +1975,15 @@ fn capture_end(
 
 struct PathPattern<'a> {
     leading_colons: bool,
-    segments: Vec<&'a str>,
-    replacement: Vec<SignificantToken>,
+    segments: &'a [&'a str],
+    replacement: &'a [SignificantToken],
 }
 
-fn parse_path_pattern<'p, 'a>(
-    from: &'p str,
+fn with_path_pattern(
+    from: &str,
     to: &str,
-) -> Result<LinearGuard<PathPattern<'p>, impl FnOnce(PathPattern<'p>) + 'a>, CodemodError>
-using alloc: Alloc<'a> {
+    visit: impl FnOnce(PathPattern<'_>) -> Result<(), CodemodError>,
+) -> Result<(), CodemodError> using alloc: Alloc<'_> {
     if to.trim().is_empty() {
         return Err(CodemodError::EmptyReplacementPath);
     }
@@ -2002,15 +2001,12 @@ using alloc: Alloc<'a> {
     for &seg in slice.iter().skip(start).step_by(3) {
         segments.try_push(tok_str(from, seg)).map_err(|r| r.why)?;
     }
-    let path = PathPattern {
+    drop(toks);
+    visit(PathPattern {
         leading_colons: start != 0,
-        segments: LinearGuard::dismiss(segments),
-        replacement: LinearGuard::dismiss(replacement),
-    };
-    Ok(LinearGuard::new(path, move |path| {
-        path.segments.drop_with(alloc);
-        path.replacement.drop_with(alloc);
-    }))
+        segments: segments.as_slice(),
+        replacement: replacement.as_slice(),
+    })
 }
 
 fn path_start(slice: &[SignificantToken]) -> Result<usize, CodemodError> {
@@ -2040,12 +2036,12 @@ fn find_rename_path_edits<A: Allocator + Copy>(
     src: &str,
     tokens: &[SignificantToken],
     labels: &[LexTok],
-    pat: &PathPattern<'_>,
+    pat: PathPattern<'_>,
     to: &str,
     edits: &mut Vec<Edit<A>>,
     output: A,
 ) -> Result<(), CodemodError> using alloc: Alloc<'_> {
-    let segs = pat.segments.as_slice();
+    let segs = pat.segments;
     let Some(&first_seg) = segs.first() else {
         return Ok(());
     };
@@ -2123,7 +2119,7 @@ fn find_rename_path_edits<A: Allocator + Copy>(
             let byte_end = matched_tokens.last().ok_or(CodemodError::InvalidPath)?.end;
             // Preserve every source gap (including line comments and their
             // newlines). Align segments independently of the leading root.
-            let target = pat.replacement.as_slice();
+            let target = pat.replacement;
             let mut replacement = String::new_in(output);
             let absolute = is_double_colon(target, 0);
             // Keep `use::old` and `v:old` token boundaries when the root changes.
@@ -3562,7 +3558,7 @@ fn write_json_str(out: &mut impl fmt::Write, parts: &[&str]) -> fmt::Result {
 #[cfg(test)]
 mod tests {
     use blaze_lex::TokenKind;
-    use blaze_own::{Alloc, DropWith, LinearGuard, String, cap};
+    use blaze_own::{Alloc, FixedString, String};
 
     use super::{
         BuiltinRule, CodemodError, RuleKind, SpanEdit, StringMatch, add_use_idempotent,
@@ -4342,29 +4338,27 @@ fn paths() {
     #[test]
     fn migration_recognizes_exact_allocator_prefixes() {
         let a = heap();
-        with alloc = a {
-            for prefix in ["A", "B", "Frame", "Unmanaged"] {
-                for (family, args, expected) in [
-                    ("Vec", "<'_, u32>", "Vec<u32>"),
-                    ("String", "<'_>", "String"),
-                    ("Soa", "<'_, Columns>", "Soa<Columns>"),
-                ] {
-                    let mut src = LinearGuard::new(cap::String::from_str("type Items = "), move |s| s.drop_with(a));
-                    src.push_str(prefix);
-                    src.push_str(family);
-                    src.push_str(args);
-                    src.push(';');
-                    let plan = ok(apply_migrate_using_alloc_in("items.rs", src.as_str(), a));
-                    if prefix == "B" && family == "Soa" {
-                        assert!(plan.is_none());
-                    } else {
-                        let plan = some(plan);
-                        assert_eq!(plan.matches.as_slice().len(), 1);
-                        let rewritten = plan.rewritten.as_str()
-                            .strip_prefix("type Items = ")
-                            .and_then(|text| text.strip_suffix(';'));
-                        assert_eq!(rewritten, Some(expected));
-                    }
+        for prefix in ["A", "B", "Frame", "Unmanaged"] {
+            for (family, args, expected) in [
+                ("Vec", "<'_, u32>", "Vec<u32>"),
+                ("Box", "<'_, u32>", "Box<u32>"),
+                ("String", "<'_>", "String"),
+                ("Soa", "<'_, Columns>", "Soa<Columns>"),
+            ] {
+                let mut src = FixedString::<64>::new();
+                for part in ["type Items = ", prefix, family, args, ";"] {
+                    ok(core::fmt::Write::write_str(&mut src, part));
+                }
+                let plan = ok(apply_migrate_using_alloc_in("items.rs", src.as_str(), a));
+                if prefix == "B" && family == "Soa" {
+                    assert!(plan.is_none());
+                } else {
+                    let plan = some(plan);
+                    assert_eq!(plan.matches.as_slice().len(), 1);
+                    let rewritten = plan.rewritten.as_str()
+                        .strip_prefix("type Items = ")
+                        .and_then(|text| text.strip_suffix(';'));
+                    assert_eq!(rewritten, Some(expected));
                 }
             }
         }
@@ -4384,7 +4378,7 @@ use blaze_own::cap::{CapVec, CapString, CapBox, CapDeque, CapBTreeMap, CapBTreeS
 use blaze_hash::{HashMap, IndexMap, ByHash, FrameMap, UnmanagedMap};
 
 struct State {
-    items: CapVec<'_, ABox<'_, CapString<'_>>>,
+    items: CapVec<'_, CapBox<'_, CapString<'_>>>,
     bytes: LargeFrameVec<u8>,
     frame_items: SmallFrameVec<'a, u32>,
     unmanaged_items: LargeUnmanagedVec<'id, u64>,
@@ -4405,13 +4399,14 @@ struct State {
 fn build(alloc: Alloc<'_>) {
     let mut v = CapVec::<'_, u32>::new_in(alloc);
     let mut s = CapString::with_capacity_in(32, alloc);
-    let b = ABox::new_in(42u32, alloc);
+    let b = CapBox::new_in(42u32, alloc);
+    b.drop_with(alloc);
     v.push_in(1, alloc);
     v.push_in(2, alloc);
     s.push_str_in("CapVec<'_, u8> inside string literal", alloc);
     let mut nested = CapVec::new_in(alloc);
     nested.push_in(CapString::from_str_in("hi", alloc), alloc);
-    let _ = (v, s, b, nested);
+    let _ = (v, s, nested);
 }
 "#;
 
@@ -4454,6 +4449,7 @@ fn build(alloc: Alloc<'_>) {
         assert!(out.contains("let mut v = Vec::<u32>::new();"));
         assert!(out.contains("let mut s = String::with_capacity(32);"));
         assert!(out.contains("let b = Box::new(42u32);"));
+        assert!(out.contains("b.drop_with(alloc);"));
         assert!(out.contains("v.push(1);"));
         assert!(out.contains("v.push(2);"));
         assert!(out.contains("s.push_str(\"CapVec<'_, u8> inside string literal\");"));

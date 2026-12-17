@@ -70,7 +70,7 @@ pub struct Fulfill<'a, S: Strategy> {
     wait_head: Map<u32, u32, FixedState, Alloc<'a>>,
     wait_entries: CapVec<(u32, u32, u32)>,
     cursor: u32,
-    work: Vec<(Ty, u32), Alloc<'a>>,
+    work: CapVec<(Ty, u32)>,
     vars: CapVec<u32>,
     seen_terms: crate::fold::VisitPairs<'a>,
     /// Goal evaluations made (for the cost example).
@@ -89,6 +89,7 @@ impl<S: Strategy> Drop for Fulfill<'_, S> {
         replace_linear(&mut self.ready, CapVec::new()).drop_with(self.alloc);
         replace_linear(&mut self.queued, CapVec::new()).drop_with(self.alloc);
         replace_linear(&mut self.wait_entries, CapVec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.work, CapVec::new()).drop_with(self.alloc);
         replace_linear(&mut self.vars, CapVec::new()).drop_with(self.alloc);
     }
 }
@@ -106,7 +107,7 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
             wait_head: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
             wait_entries: CapVec::new(),
             cursor: 0,
-            work: Vec::new_in(alloc),
+            work: CapVec::new(),
             vars: CapVec::new(),
             seen_terms: crate::fold::VisitPairs::new_in(alloc),
             evaluations: 0,
@@ -172,13 +173,13 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
         self.vars.clear();
         self.seen_terms.clear();
         let (work, seen, vars) = (&mut self.work, &mut self.seen_terms, &mut self.vars);
-        let mut each = |t: Ty| {
+        let mut each = |t: Ty| with alloc = self.alloc {
             crate::fold::visit_with_fuel(tys, work, t, &mut crate::fold::WalkFuel(crate::fold::MAX_WALK), |term, kind, _| {
                 if tys.flags(term).no_infer() || !seen.insert((term, term))? {
                     return Ok(false);
                 }
                 if let TyKind::Infer(v) = kind {
-                    with alloc = self.alloc { vars.try_push(v.index).map_err(|e| SolveError::Allocation(e.why))?; }
+                    vars.try_push(v.index).map_err(|e| SolveError::Allocation(e.why))?;
                     return Ok(false);
                 }
                 Ok(true)

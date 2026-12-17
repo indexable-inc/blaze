@@ -705,7 +705,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
             written_range: at.written,
             local: local.is_some(),
             answers: vector(self.alloc),
-            pending: with alloc = self.alloc { GuardedVec::empty() },
+            pending: None,
         })
     }
 
@@ -731,7 +731,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
         let mut current = self.call_frame(path, at, input, site, edition, inside, depth, &scope, written)?;
         loop {
             // Each completed child contributes one answer in the expander's order.
-            if let Some(&n) = current.pending.get(current.answers.len()) {
+            if let Some(&n) = current.pending.as_ref().and_then(|calls| calls.get(current.answers.len())) {
                 if n.kind != NestedKind::FnLike {
                     return Err(Refused::Failed(Failure::EagerNotFnLike { kind: n.kind }));
                 }
@@ -867,7 +867,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                     }
                 }
                 Ok(Expanded::NeedsExpanded(nested)) if !nested.is_empty() && current.answers.is_empty() && current.depth < EAGER_DEPTH => {
-                    current.pending = nested;
+                    current.pending = Some(nested);
                 }
                 Ok(Expanded::NeedsExpanded(_)) => return Err(Refused::Failed(Failure::EagerAgain { depth: current.depth })),
                 Err(e) => return Err(Refused::Failed(Failure::Expand(e))),
@@ -973,7 +973,8 @@ struct CallFrame<'d, 'a> {
     written_range: Option<blaze_surface::Range>,
     local: bool,
     answers: Guarded<'a, cap::Vec<TokenStream<'a>>>,
-    pending: GuardedVec<'a, NestedCall>,
+    /// Keep the expander's original column only when it requests eager input.
+    pending: Option<GuardedVec<'a, NestedCall>>,
 }
 
 /// The body's `macro` whose trees after its name are `stream`, defined `at`: `(params) { body }`

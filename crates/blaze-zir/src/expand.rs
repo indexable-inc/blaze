@@ -2,7 +2,7 @@
 //! for presentation and lexeme access. The parser never lexes that pool.
 
 use blaze_expand::{Delim, Expansion, Fragment, HoleOf, TokenKind, parser_words, spell_token};
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::Alloc;
 use parser::SyntaxKind as K;
 
 use crate::{
@@ -41,15 +41,13 @@ impl ZirSlab {
     pub fn from_expansion<'r, 's: 'r>(
         expansion: &Expansion<'_>, edition: Edition, ext: Extensions, input: impl Into<ExpansionInput<'r, 's>>,
     ) -> Result<Self, ParseError> using alloc: Alloc<'_> {
-        let mut file = LinearGuard::new(ZirFile::empty(edition, ext), |file: ZirFile| file.drop_with(alloc));
-        append_metadata(&mut file, expansion)?;
+        let file = lower::fill_file(ZirFile::empty(edition, ext), |file| append_metadata(file, expansion))?;
         let file = match input.into() {
             ExpansionInput::Fragment(fragment) => {
-                append_expansion_tokens(&mut file, expansion)?;
-                let entry = fragment.entry();
-                lower::lower_tokens(LinearGuard::dismiss(file), entry, false)?
+                let file = lower::fill_file(file, |file| append_expansion_tokens(file, expansion))?;
+                lower::lower_tokens(file, fragment.entry(), false)?
             }
-            ExpansionInput::RenderedItems(items) => parse_rendered_items(LinearGuard::dismiss(file), expansion, items)?,
+            ExpansionInput::RenderedItems(items) => parse_rendered_items(file, expansion, items)?,
         };
         Ok(Self { file })
     }
@@ -169,14 +167,14 @@ fn append_expansion_tokens(
 fn parse_rendered_items(
     #[blaze::consumes] file: ZirFile, expansion: &Expansion<'_>, items: RenderedItems<'_, '_>,
 ) -> Result<ZirFile, ParseError> using alloc: Alloc<'_> {
-    let mut file = LinearGuard::new(file, |file: ZirFile| file.drop_with(alloc));
-    file.rendered_expansion = true;
-    let lexed = {
+    let mut lexed = None;
+    let file = lower::fill_file(file, |file| {
+        file.rendered_expansion = true;
         file.source_len = u32::try_from(items.text.len()).map_err(ParseError::size_limit)?;
         file.strings.try_extend_from_slice(items.text.as_bytes()).map_err(ParseError::allocation)?;
-        let lexed = match items.columns {
+        lexed = match items.columns {
             Some(columns) => {
-                file_items::copy_rendered_tokens(&mut file, items.text, columns, &mut items.scratch.surface)
+                file_items::copy_rendered_tokens(file, items.text, columns, &mut items.scratch.surface)
                     .map_err(|error| {
                         use crate::file_items::TokensRefused;
                         match error {
@@ -194,15 +192,14 @@ fn parse_rendered_items(
             }
             None => {
                 let lexed = parser::LexedStr::new(file.edition, items.text);
-                lower::append_lexed_tokens(&mut file, &lexed)?;
+                lower::append_lexed_tokens(file, &lexed)?;
                 Some(lexed)
             }
         };
-        map_rendered_inputs(&mut file, expansion, items.text, items.places)?;
-        lexed
-    };
+        map_rendered_inputs(file, expansion, items.text, items.places)
+    })?;
     lower::lower_tokens_in::<SideBySide, ByTokens>(
-        LinearGuard::dismiss(file), parser::TopEntryPoint::SourceFile, true, true, lexed.as_ref(), false, items.scratch,
+        file, parser::TopEntryPoint::SourceFile, true, true, lexed.as_ref(), false, items.scratch,
     )
 }
 
@@ -374,7 +371,11 @@ mod tests {
         TokenStream, Transparency};
     use blaze_surface::{ContentId, CrateItemKey, ItemKey};
 
-    use super::*;
+    use blaze_own::DropWith;
+    use super::{
+        Delim, Edition, Extensions, Fragment, Hole, HoleOf, K, OutlineScratch, ParseError, RangeU32,
+        RenderedItems, TokenKind, ZirSlab, file_items, rendered_word, test_expansion,
+    };
     use crate::{ZirInst, ZirTag, ZirView};
 
     #[test]

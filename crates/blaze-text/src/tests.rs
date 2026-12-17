@@ -10,7 +10,7 @@ use alloc::{
     vec::Vec as StdVec,
 };
 
-use blaze_own::{Alloc, FixedString, Overflow, ParseIn, String, Vec, planted::Planted};
+use blaze_own::{Alloc, DropWith, FixedString, LinearGuard, Overflow, ParseIn, String, cap, planted::Planted};
 use blaze_sim::{Broken, Config, NoPlant, Tape, controls};
 
 use crate::{
@@ -72,8 +72,6 @@ impl fmt::Display for TextBroken {
 }
 
 fn text(write: impl FnOnce(&mut crate::put::TextSink<'_, '_>)) -> StdString {
-    use blaze_own::{DropWith, LinearGuard, cap};
-
     let cx = heap();
     let out = with alloc = cx {
         crate::frame_text_in(|sink| {
@@ -81,8 +79,9 @@ fn text(write: impl FnOnce(&mut crate::put::TextSink<'_, '_>)) -> StdString {
             sink
         })
     };
-    let out = LinearGuard::new(out, |s: cap::String| s.drop_with(cx));
-    StdString::from(out.as_str())
+    let rendered = StdString::from(out.as_str());
+    out.drop_with(cx);
+    rendered
 }
 
 fn same(what: &'static str, shown: &dyn Display, got: StdString, want: StdString) -> Result<(), Broken<TextBroken>> {
@@ -626,20 +625,22 @@ fn quoted_strings_borrow_unless_escaped() {
 
 #[test]
 fn combinators_compose() {
-    use blaze_own::{DropWith, LinearGuard, cap};
-
     let cx = heap();
     with alloc = cx {
-        let mut out = LinearGuard::new(cap::Vec::new(), |v: cap::Vec<u32>| v.drop_with(cx));
+        let mut out = cap::Vec::new();
         let rest = sep_by("1, 2, 3]", ", ", &mut out, u32::parse);
+        let first = <[u32; 3]>::try_from(out.as_slice());
+        let invalid = sep_by("1, x", ", ", &mut out, u32::parse);
+        let appended = <[u32; 4]>::try_from(out.as_slice());
+        out.drop_with(cx);
         assert!(matches!(rest, Ok("]")));
-        assert_eq!(out.as_slice(), &[1, 2, 3]);
-        match sep_by("1, x", ", ", &mut out, u32::parse) {
+        assert!(matches!(first, Ok([1, 2, 3])), "{first:?}");
+        match invalid {
             Err(ParseIn::Invalid(error)) => assert_eq!(error, ParseError { at: 3, expected: "a digit" }),
             Ok(_) => panic!("accepted"),
             Err(ParseIn::Refused(_)) => panic!("allocation refused"),
         }
-        assert_eq!(out.as_slice(), &[1, 2, 3, 1]);
+        assert!(matches!(appended, Ok([1, 2, 3, 1])), "{appended:?}");
     }
     assert_eq!(tag("let x", "let "), Ok("x"));
     assert_eq!(tag("var x", "let "), Err(ParseError { at: 0, expected: "let " }));
@@ -705,13 +706,17 @@ fn human_units() {
     assert_eq!(bytes(u64::MAX), "15.9 EiB");
 }
 
+// Reflection and assertions can unwind while borrowing the vector.
+fn check_vec<T>(items: impl IntoIterator<Item = T>, check: impl FnOnce(&cap::Vec<T>)) {
+    let cx = heap();
+    let mut v = LinearGuard::new(cap::Vec::new(), |v: cap::Vec<T>| v.drop_with(cx));
+    with alloc = cx { v.extend_from_iter(items) };
+    check(&v);
+}
+
 #[test]
 fn show_and_columns() {
-    let mut v: Vec<u32, Heap> = Vec::new_in(heap());
-    for x in [1, 2, 3] {
-        v.push(x);
-    }
-    assert_eq!(text(|o| _ = o.show(&v)), "[1, 2, 3]");
+    check_vec([1u32, 2, 3], |v| assert_eq!(text(|o| _ = o.show(v)), "[1, 2, 3]"));
     assert_eq!(text(|o| _ = o.show(&Some(4u8)).str(" ").show(&None::<u8>)), "4 none");
     assert_eq!(text(|o| _ = o.left(&"name", 8).right(&Fixed(2.5f64, 1), 6).byte(b'|')), "name       2.5|");
     assert_eq!(format!("{}", Shown(ParseError { at: 3, expected: "a digit" })), "expected a digit at byte 3");
@@ -979,21 +984,20 @@ fn debug_form_takes_a_types_own_and_owned_collections() {
     struct Reading {
         at: u32,
     }
-    let mut v: Vec<Reading, Heap> = Vec::new_in(heap());
-    v.push(Reading { at: 1 });
-    v.push(Reading { at: 2 });
+    let readings = [Reading { at: 1 }, Reading { at: 2 }];
+    let pretty = format!("{readings:#?}");
+    check_vec(readings, |v| {
+        assert_eq!(text(|o| _ = o.debug(v)), "[Reading { at: 1 }, Reading { at: 2 }]");
+        assert_eq!(text(|o| _ = o.debug_pretty(v)), pretty);
+    });
     let mut s = String::new_in(heap());
     s.push_str("hi\n");
-    assert_eq!(text(|o| _ = o.debug(&v)), "[Reading { at: 1 }, Reading { at: 2 }]");
     assert_eq!(text(|o| _ = o.debug(&s)), "\"hi\\n\"");
     assert_eq!(text(|o| _ = o.debug(&(Celsius(21.5), 3u8))), "(21.5 °C, 3)");
     assert_eq!(text(|o| _ = o.debug(&Some(Celsius(-1.0)))), "Some(-1 °C)");
     assert_eq!(text(|o| _ = o.debug("str")), "\"str\"");
     assert_eq!(text(|o| _ = o.debug(&[1u8, 2][..])), "[1, 2]");
     assert_eq!(text(|o| _ = o.show(&crate::Dbg(&Some(1.0f64)))), "Some(1.0)");
-    // The owned collections' pretty forms, against the same values in std's.
-    let std_v = [Reading { at: 1 }, Reading { at: 2 }];
-    assert_eq!(text(|o| _ = o.debug_pretty(&v)), format!("{std_v:#?}"));
     assert_eq!(text(|o| _ = o.debug_pretty(&Some(Celsius(-1.0)))), "Some(\n    -1 °C,\n)");
 }
 
@@ -1203,13 +1207,15 @@ fn the_arena_forms_match_format() {
                     out.str(": ").int(n).str(" (").escaped(name).byte(b')')
                 })
             };
-            let grown = blaze_own::LinearGuard::new(grown, blaze_own::cap::String::drop_in_bump);
-            if grown.as_str() != want {
-                let (value, got) = (format!("{n}, {name:?}"), StdString::from(grown.as_str()));
+            let capacity = grown.capacity();
+            let mismatch = (grown.as_str() != want).then(|| StdString::from(grown.as_str()));
+            grown.drop_with(arena);
+            if let Some(got) = mismatch {
+                let value = format!("{n}, {name:?}");
                 return Err(Broken::Oracle(TextBroken::Wrote { what: "frame_text_in", value, got, want: want.clone() }));
             }
-            if test_arena.used() != grown.capacity() {
-                return Err(Broken::Oracle(TextBroken::NotExact { capacity: test_arena.used(), len: grown.capacity() }));
+            if test_arena.used() != capacity {
+                return Err(Broken::Oracle(TextBroken::NotExact { capacity: test_arena.used(), len: capacity }));
             }
         }
         test_arena.reset();

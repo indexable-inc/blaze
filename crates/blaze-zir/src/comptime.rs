@@ -18,7 +18,7 @@ use blaze_comptime::{
     SynthesizedStructEntry,
 };
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::Alloc;
 use blaze_surface::WrittenVis;
 use parser::{Edition, Extensions, SyntaxKind as K};
 
@@ -52,82 +52,77 @@ pub fn synthesize_struct_slab(
     edition: Edition,
     extensions: Extensions,
 ) -> Result<ZirSlab, ParseError> using alloc: Alloc<'_> {
-    let mut file = LinearGuard::new(
-        ZirFile::empty(edition, extensions),
-        move |f: ZirFile| f.drop_with(alloc),
-    );
-    file.line_starts.try_push(0).map_err(ParseError::refused)?;
+    let file = crate::lower::fill_file(ZirFile::empty(edition, extensions), |file| {
+        file.line_starts.try_push(0).map_err(ParseError::refused)?;
 
-    let fields = arena.synthesized_fields(entry);
-    let field_count = u32::try_from(fields.len()).map_err(ParseError::size_limit)?;
-    let total_insts = 1u32.checked_add(field_count).ok_or(ParseError::TooLarge)?;
+        let fields = arena.synthesized_fields(entry);
+        let field_count = u32::try_from(fields.len()).map_err(ParseError::size_limit)?;
+        let total_insts = 1u32.checked_add(field_count).ok_or(ParseError::TooLarge)?;
 
-    let mut topology = BpTreeBuilder::new();
-    topology.open().map_err(ParseError::topology)?;
-
-    // Struct item (item 0, instruction 0).
-    let struct_name_ptr = push_zir_name_with_detail(&mut file, struct_name, entry.repr.as_str())?;
-    let struct_meta = ItemMetadata {
-        repr: struct_repr_to_zir_metadata(entry.repr),
-        blaze: blaze_flags::REFLECT,
-    };
-    let struct_data = u64::from(u16::from(K::STRUCT)) | (u64::from(total_insts) << 32);
-    push_synth_inst(&mut file, ZirTag::AdtSig, inst_flags::PUBLIC, struct_data, 0)?;
-    push_synth_item(
-        &mut file,
-        ItemKind::Struct,
-        struct_meta,
-        NONE,
-        struct_name_ptr,
-        RangeU32 { start: 0, end: total_insts },
-        entry.key.0,
-    )?;
-
-    // Child fields (items 1..=field_count, instructions 1..=field_count).
-    let mut ty_buf = crate::scratch::vector::<u8>(alloc);
-    for (idx, field) in fields.iter().enumerate() {
-        let field_item = u32::try_from(idx + 1).map_err(ParseError::size_limit)?;
+        let mut topology = BpTreeBuilder::new();
         topology.open().map_err(ParseError::topology)?;
-        topology.close().map_err(ParseError::topology)?;
 
-        ty_buf.clear();
-        arena
-            .format_type_name(field.ty, &mut ty_buf)
-            .map_err(ParseError::allocation)?;
-        let ty_spelling = core::str::from_utf8(ty_buf.as_slice()).map_err(ParseError::Utf8)?;
-        let fname = arena.str_at(field.name);
-        let fname_ptr = push_zir_name_with_detail(&mut file, fname, ty_spelling)?;
-        let fflags = if field.vis.is_pub() { inst_flags::PUBLIC } else { 0 };
-        let fdata = u64::from(u16::from(K::RECORD_FIELD)) | (1u64 << 32);
-        push_synth_inst(&mut file, ZirTag::Item, fflags, fdata, field_item)?;
-
-        let fhash = derive_child_hash(
-            SYNTH_FIELD_HASH_DOMAIN,
-            &entry.key.0,
-            field_item,
-            fname,
-            &field.ty_key.0,
-        )?;
+        // Struct item (item 0, instruction 0).
+        let struct_name_ptr = push_zir_name_with_detail(file, struct_name, entry.repr.as_str())?;
+        let struct_meta = ItemMetadata {
+            repr: struct_repr_to_zir_metadata(entry.repr),
+            blaze: blaze_flags::REFLECT,
+        };
+        let struct_data = u64::from(u16::from(K::STRUCT)) | (u64::from(total_insts) << 32);
+        push_synth_inst(file, ZirTag::AdtSig, inst_flags::PUBLIC, struct_data, 0)?;
         push_synth_item(
-            &mut file,
-            ItemKind::Field,
-            ItemMetadata::default(),
-            0,
-            fname_ptr,
-            RangeU32 { start: field_item, end: field_item.checked_add(1).ok_or(ParseError::TooLarge)? },
-            fhash,
+            file,
+            ItemKind::Struct,
+            struct_meta,
+            NONE,
+            struct_name_ptr,
+            RangeU32 { start: 0, end: total_insts },
+            entry.key.0,
         )?;
-    }
 
-    topology.close().map_err(ParseError::topology)?;
-    let tree = topology.finish().map_err(ParseError::topology)?;
-    file.item_bp_bytes.try_extend_from_slice(tree.as_bytes()).map_err(ParseError::allocation)?;
+        // Child fields (items 1..=field_count, instructions 1..=field_count).
+        let mut ty_buf = crate::scratch::vector::<u8>(alloc);
+        for (idx, field) in fields.iter().enumerate() {
+            let field_item = u32::try_from(idx + 1).map_err(ParseError::size_limit)?;
+            topology.open().map_err(ParseError::topology)?;
+            topology.close().map_err(ParseError::topology)?;
 
-    file.view()
-        .validate()
-        .map_err(ParseError::record)?;
-    let finished = LinearGuard::dismiss(file);
-    Ok(ZirSlab { file: finished })
+            ty_buf.clear();
+            arena
+                .format_type_name(field.ty, &mut ty_buf)
+                .map_err(ParseError::allocation)?;
+            let ty_spelling = core::str::from_utf8(ty_buf.as_slice()).map_err(ParseError::Utf8)?;
+            let fname = arena.str_at(field.name);
+            let fname_ptr = push_zir_name_with_detail(file, fname, ty_spelling)?;
+            let fflags = if field.vis.is_pub() { inst_flags::PUBLIC } else { 0 };
+            let fdata = u64::from(u16::from(K::RECORD_FIELD)) | (1u64 << 32);
+            push_synth_inst(file, ZirTag::Item, fflags, fdata, field_item)?;
+
+            let fhash = derive_child_hash(
+                SYNTH_FIELD_HASH_DOMAIN,
+                &entry.key.0,
+                field_item,
+                fname,
+                &field.ty_key.0,
+            )?;
+            push_synth_item(
+                file,
+                ItemKind::Field,
+                ItemMetadata::default(),
+                0,
+                fname_ptr,
+                RangeU32 { start: field_item, end: field_item.checked_add(1).ok_or(ParseError::TooLarge)? },
+                fhash,
+            )?;
+        }
+
+        topology.close().map_err(ParseError::topology)?;
+        let tree = topology.finish().map_err(ParseError::topology)?;
+        file.item_bp_bytes.try_extend_from_slice(tree.as_bytes()).map_err(ParseError::allocation)?;
+
+        file.view().validate().map_err(ParseError::record)
+    })?;
+    Ok(ZirSlab { file })
 }
 
 /// Lowers an [`ExpandedAssocList`] from `comptime for f in T::FIELDS { ... }` directly into a
@@ -139,87 +134,82 @@ pub fn expand_impl_for_to_slab(
     edition: Edition,
     extensions: Extensions,
 ) -> Result<ZirSlab, ParseError> using alloc: Alloc<'_> {
-    let mut file = LinearGuard::new(
-        ZirFile::empty(edition, extensions),
-        move |f: ZirFile| f.drop_with(alloc),
-    );
-    file.line_starts.try_push(0).map_err(ParseError::refused)?;
+    let file = crate::lower::fill_file(ZirFile::empty(edition, extensions), |file| {
+        file.line_starts.try_push(0).map_err(ParseError::refused)?;
 
-    let items = expanded.items();
-    let count = u32::try_from(items.len()).map_err(ParseError::size_limit)?;
-    let total_insts = 1u32.checked_add(count).ok_or(ParseError::TooLarge)?;
+        let items = expanded.items();
+        let count = u32::try_from(items.len()).map_err(ParseError::size_limit)?;
+        let total_insts = 1u32.checked_add(count).ok_or(ParseError::TooLarge)?;
 
-    let mut topology = BpTreeBuilder::new();
-    topology.open().map_err(ParseError::topology)?;
-
-    let impl_name_ptr = push_zir_name_with_detail(&mut file, impl_target_name, "")?;
-    let impl_data = u64::from(u16::from(K::IMPL)) | (u64::from(total_insts) << 32);
-    push_synth_inst(&mut file, ZirTag::ImplHead, 0, impl_data, 0)?;
-    // The field expansion alone is shared by impls on different receivers.
-    // Commit to the full receiver spelling, including its generic arguments.
-    let mut key = Hasher::new_derive_key(SYNTH_IMPL_HASH_DOMAIN);
-    key.update(&[crate::syntax::edition_byte(edition), extensions.bits()]);
-    let name_len = u64::try_from(impl_target_name.len()).map_err(ParseError::size_limit)?;
-    key.update(&name_len.to_le_bytes());
-    key.update(impl_target_name.as_bytes());
-    key.update(&expanded.digest());
-    let digest = key.finalize();
-    push_synth_item(
-        &mut file,
-        ItemKind::Impl,
-        ItemMetadata::default(),
-        NONE,
-        impl_name_ptr,
-        RangeU32 { start: 0, end: total_insts },
-        digest,
-    )?;
-
-    for (idx, item) in items.iter().enumerate() {
-        let child_idx = u32::try_from(idx + 1).map_err(ParseError::size_limit)?;
+        let mut topology = BpTreeBuilder::new();
         topology.open().map_err(ParseError::topology)?;
-        topology.close().map_err(ParseError::topology)?;
 
-        let name = expanded.item_name(item);
-        let body_snippet = expanded.str_at(item.body_snippet);
-        let name_ptr = push_zir_name_with_detail(&mut file, name, body_snippet)?;
-        let (kind, syntax, tag, mut flags) = match item.kind {
-            AssocItemKind::Fn => (ItemKind::Fn, K::FN, ZirTag::FnSig, template_fn_modifiers(body_snippet)),
-            AssocItemKind::Const => (ItemKind::Const, K::CONST, ZirTag::Item, inst_flags::CONST),
-            AssocItemKind::Type => (ItemKind::Type, K::TYPE_ALIAS, ZirTag::Item, 0),
-        };
-        if item.vis.is_pub() {
-            flags |= inst_flags::PUBLIC;
-        }
-        let data = u64::from(u16::from(syntax)) | (1u64 << 32);
-        push_synth_inst(&mut file, tag, flags, data, child_idx)?;
-
-        let hash = derive_child_hash(
-            SYNTH_ASSOC_HASH_DOMAIN,
-            &digest,
-            child_idx,
-            name,
-            &item.source_field_ty_key.0,
-        )?;
+        let impl_name_ptr = push_zir_name_with_detail(file, impl_target_name, "")?;
+        let impl_data = u64::from(u16::from(K::IMPL)) | (u64::from(total_insts) << 32);
+        push_synth_inst(file, ZirTag::ImplHead, 0, impl_data, 0)?;
+        // The field expansion alone is shared by impls on different receivers.
+        // Commit to the full receiver spelling, including its generic arguments.
+        let mut key = Hasher::new_derive_key(SYNTH_IMPL_HASH_DOMAIN);
+        key.update(&[crate::syntax::edition_byte(edition), extensions.bits()]);
+        let name_len = u64::try_from(impl_target_name.len()).map_err(ParseError::size_limit)?;
+        key.update(&name_len.to_le_bytes());
+        key.update(impl_target_name.as_bytes());
+        key.update(&expanded.digest());
+        let digest = key.finalize();
         push_synth_item(
-            &mut file,
-            kind,
+            file,
+            ItemKind::Impl,
             ItemMetadata::default(),
-            0,
-            name_ptr,
-            RangeU32 { start: child_idx, end: child_idx.checked_add(1).ok_or(ParseError::TooLarge)? },
-            hash,
+            NONE,
+            impl_name_ptr,
+            RangeU32 { start: 0, end: total_insts },
+            digest,
         )?;
-    }
 
-    topology.close().map_err(ParseError::topology)?;
-    let tree = topology.finish().map_err(ParseError::topology)?;
-    file.item_bp_bytes.try_extend_from_slice(tree.as_bytes()).map_err(ParseError::allocation)?;
+        for (idx, item) in items.iter().enumerate() {
+            let child_idx = u32::try_from(idx + 1).map_err(ParseError::size_limit)?;
+            topology.open().map_err(ParseError::topology)?;
+            topology.close().map_err(ParseError::topology)?;
 
-    file.view()
-        .validate()
-        .map_err(ParseError::record)?;
-    let finished = LinearGuard::dismiss(file);
-    Ok(ZirSlab { file: finished })
+            let name = expanded.item_name(item);
+            let body_snippet = expanded.str_at(item.body_snippet);
+            let name_ptr = push_zir_name_with_detail(file, name, body_snippet)?;
+            let (kind, syntax, tag, mut flags) = match item.kind {
+                AssocItemKind::Fn => (ItemKind::Fn, K::FN, ZirTag::FnSig, template_fn_modifiers(body_snippet)),
+                AssocItemKind::Const => (ItemKind::Const, K::CONST, ZirTag::Item, inst_flags::CONST),
+                AssocItemKind::Type => (ItemKind::Type, K::TYPE_ALIAS, ZirTag::Item, 0),
+            };
+            if item.vis.is_pub() {
+                flags |= inst_flags::PUBLIC;
+            }
+            let data = u64::from(u16::from(syntax)) | (1u64 << 32);
+            push_synth_inst(file, tag, flags, data, child_idx)?;
+
+            let hash = derive_child_hash(
+                SYNTH_ASSOC_HASH_DOMAIN,
+                &digest,
+                child_idx,
+                name,
+                &item.source_field_ty_key.0,
+            )?;
+            push_synth_item(
+                file,
+                kind,
+                ItemMetadata::default(),
+                0,
+                name_ptr,
+                RangeU32 { start: child_idx, end: child_idx.checked_add(1).ok_or(ParseError::TooLarge)? },
+                hash,
+            )?;
+        }
+
+        topology.close().map_err(ParseError::topology)?;
+        let tree = topology.finish().map_err(ParseError::topology)?;
+        file.item_bp_bytes.try_extend_from_slice(tree.as_bytes()).map_err(ParseError::allocation)?;
+
+        file.view().validate().map_err(ParseError::record)
+    })?;
+    Ok(ZirSlab { file })
 }
 
 /// Extracted `type Alias = ComptimeFn(Arg);` call from a lowered [`ZirView`].
@@ -388,18 +378,15 @@ pub fn extract_comptime_for_blocks<'a>(
     view: ZirView<'a>,
     impl_item: ItemIdx,
 ) -> CapVec<ZirComptimeForBlock<'a>> using alloc: Alloc<'_> {
-    let mut out = LinearGuard::new(
-        CapVec::<ZirComptimeForBlock<'a>>::new(),
-        move |v: CapVec<ZirComptimeForBlock<'a>>| v.drop_with(alloc),
-    );
     if view.extensions.is_none() {
-        return LinearGuard::dismiss(out);
+        return CapVec::new();
     }
-    let Ok(idx) = usize::try_from(impl_item.0) else { return LinearGuard::dismiss(out) };
+    let Ok(idx) = usize::try_from(impl_item.0) else { return CapVec::new() };
     if view.item_kind.get(idx).copied() != Some(ItemKind::Impl.byte()) {
-        return LinearGuard::dismiss(out);
+        return CapVec::new();
     }
-    let Some(body) = view.item_body_range.get(idx) else { return LinearGuard::dismiss(out) };
+    let Some(body) = view.item_body_range.get(idx) else { return CapVec::new() };
+    let mut out = crate::scratch::guard(CapVec::<ZirComptimeForBlock<'a>>::new(), alloc);
     for inst in body.start..body.end {
         let Ok(i) = usize::try_from(inst) else { return CapVec::new() };
         let Some(&tag) = view.tags.get(i) else { break };
@@ -461,7 +448,7 @@ pub fn extract_comptime_for_blocks<'a>(
             return CapVec::new();
         }
     }
-    LinearGuard::dismiss(out)
+    out.into_inner()
 }
 
 // ExpandedAssocList keeps the declaration text but has no modifier column.
@@ -533,21 +520,18 @@ pub fn extract_comptime_for_template_items<'a>(
     view: ZirView<'a>,
     block: ZirComptimeForBlock<'a>,
 ) -> CapVec<ZirComptimeForTemplateItem<'a>> using alloc: Alloc<'_> {
-    let mut out = LinearGuard::new(
-        CapVec::<ZirComptimeForTemplateItem<'a>>::new(),
-        move |v: CapVec<ZirComptimeForTemplateItem<'a>>| v.drop_with(alloc),
-    );
     // The loop's preorder instruction range indexes only its own declarations.
     // Jump over each child subtree, including any items nested in its body.
-    let Ok(root) = usize::try_from(block.for_inst.0) else { return LinearGuard::dismiss(out) };
+    let Ok(root) = usize::try_from(block.for_inst.0) else { return CapVec::new() };
     if view.tags.get(root).copied() != Some(ZirTag::Loop.byte()) {
-        return LinearGuard::dismiss(out);
+        return CapVec::new();
     }
-    let Some(&data) = view.data.get(root) else { return LinearGuard::dismiss(out) };
-    let Ok(width) = usize::try_from(data >> 32) else { return LinearGuard::dismiss(out) };
+    let Some(&data) = view.data.get(root) else { return CapVec::new() };
+    let Ok(width) = usize::try_from(data >> 32) else { return CapVec::new() };
     let Some(end) = root.checked_add(width).filter(|&n| n <= view.tags.len()) else {
-        return LinearGuard::dismiss(out);
+        return CapVec::new();
     };
+    let mut out = crate::scratch::guard(CapVec::<ZirComptimeForTemplateItem<'a>>::new(), alloc);
     let mut cursor = root + 1;
     let outline = view.outline();
     while cursor < end {
@@ -602,7 +586,7 @@ pub fn extract_comptime_for_template_items<'a>(
             return CapVec::new();
         }
     }
-    LinearGuard::dismiss(out)
+    out.into_inner()
 }
 
 /// Reads the auxiliary detail string recorded by [`synthesize_struct_slab`] (field type spelling
@@ -675,23 +659,19 @@ pub fn extract_explicit_impl_items<'a>(
     impl_item: ItemIdx,
     for_blocks: &[ZirComptimeForBlock<'_>],
 ) -> CapVec<ExistingAssocItem<'a>> using alloc: Alloc<'_> {
-    let mut out = LinearGuard::new(
-        CapVec::<ExistingAssocItem<'a>>::new(),
-        move |v: CapVec<ExistingAssocItem<'a>>| v.drop_with(alloc),
-    );
-    let Ok(idx) = usize::try_from(impl_item.0) else { return LinearGuard::dismiss(out) };
+    let Ok(idx) = usize::try_from(impl_item.0) else { return CapVec::new() };
     if view.item_kind.get(idx).copied() != Some(ItemKind::Impl.byte()) {
-        return LinearGuard::dismiss(out);
+        return CapVec::new();
     }
     // An item belongs to a loop iff a loop starting no later than the item
     // reaches its end. Prefix maxima cover nested and unordered loop ranges.
     let Ok(storage) = CapVec::<RangeU32>::try_with_capacity(for_blocks.len()) else {
-        return LinearGuard::dismiss(out);
+        return CapVec::new();
     };
     let mut ranges = crate::scratch::guard(storage, alloc);
     for block in for_blocks {
         if ranges.try_push(block.token_range).is_err() {
-            return LinearGuard::dismiss(out);
+            return CapVec::new();
         }
     }
     if ranges.as_slice().windows(2).any(|pair| matches!(pair, [a, b] if a.start > b.start)) {
@@ -703,12 +683,13 @@ pub fn extract_explicit_impl_items<'a>(
     // this impl, retaining the furthest enclosing end for nested loops.
     let first = idx + 1;
     let Ok(size) = usize::try_from(view.item_subtree_size(impl_item.0)) else {
-        return LinearGuard::dismiss(out);
+        return CapVec::new();
     };
     let Some(end) = idx.checked_add(size)
         .filter(|&n| n <= view.item_kind.len()) else {
-        return LinearGuard::dismiss(out);
+        return CapVec::new();
     };
+    let mut out = crate::scratch::guard(CapVec::<ExistingAssocItem<'a>>::new(), alloc);
     for i in first..end {
         if view.item_parent.get(i) != Some(&impl_item.0) {
             continue;
@@ -730,7 +711,8 @@ pub fn extract_explicit_impl_items<'a>(
             return CapVec::new();
         }
     }
-    LinearGuard::dismiss(out)
+    drop(ranges);
+    out.into_inner()
 }
 
 fn push_zir_name_with_detail(
@@ -817,7 +799,13 @@ mod tests {
         expand_impl_for, synthesize_partial, synthesize_soa_columns,
     };
 
-    use super::*;
+    use super::{
+        AssocItemKind, Edition, ExistingAssocItem, Extensions, FieldVis, ItemIdx, ItemKind,
+        blaze_flags, expand_impl_for_to_slab, extract_comptime_for_blocks,
+        extract_comptime_for_template_items, extract_comptime_type_alias, extract_explicit_impl_items,
+        extract_impl_receiver_name, inst_flags, synthesize_struct_slab, synthesized_item_detail_text,
+        template_fn_modifiers,
+    };
     use crate::lower_file;
     use crate::scratch::guard;
 

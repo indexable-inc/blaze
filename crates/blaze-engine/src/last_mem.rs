@@ -17,7 +17,7 @@ use blaze_own::cap::Vec;
 use blaze_own::{Alloc, LinearGuard, SharedAlloc};
 
 use crate::engine::{Answer, CellId, Gen, Planned, Row, SMap};
-use crate::last::{BatchReads, Found, LastAnswer, LastError, LastRow, ReadOf, Touched, try_guarded_column};
+use crate::last::{BatchReads, Found, LastAnswer, LastError, LastRow, ReadOf, Touched, collect_column, try_guarded_column};
 use crate::overlay::{RowFacts, Work};
 use crate::pages::bep7::sat_u32;
 use crate::pages::{Header, PagesError, StoredDefines, StoredGenReads, StoredReads, StoredRow, VerifiedPage};
@@ -159,6 +159,15 @@ impl<'r, 'a> Entry<'r, 'a> {
 }
 
 impl<'a> Answer<'a> {
+    // A tombstone is an empty override. Only an absent entry consults stored pages.
+    fn resident_file_tasks(&self, file: Name) -> Option<&[Name]> {
+        match self.work.as_ref().and_then(|work| work.by_file.get(&file)) {
+            Some(Some(names)) => Some(names.as_slice()),
+            Some(None) => Some(&[]),
+            None => self.by_file.get(&file).map(|names| names.as_slice()),
+        }
+    }
+
     /// Open a request over a stored directory. The caller supplies the root's sparse
     /// findings and owed columns in the corresponding tables before handing it to the engine.
     pub fn from_pages(stored: &'a dyn StoredPages, serial: Gen, alloc: SharedAlloc<'a>) -> Self {
@@ -600,15 +609,11 @@ impl<'a> LastAnswer for Answer<'a> {
         }
         let mut reads = try_guarded_column(stored.reads_len(), alloc)?;
         reads.try_extend_from_iter(MemReads::stored(&stored, tasks))?;
-        let defs = stored.defines();
-        let mut defines = try_guarded_column(defs.len(), alloc)?;
-        for (cell, digest) in defs {
-            defines.push((cell, CellDigest::of(&digest)));
-        }
         let has_grown = self.work.as_ref().is_some_and(|w| w.by_file.contains_key(&task))
             || self.by_file.contains_key(&task)
             || page.has_file_with_tasks(task, tasks);
-        Ok(Some(Some((facts, LinearGuard::dismiss(reads), LinearGuard::dismiss(defines), has_grown))))
+        let defines = collect_column(stored.defines().map(|(cell, digest)| (cell, CellDigest::of(&digest))))?;
+        Ok(Some(Some((facts, LinearGuard::dismiss(reads), defines, has_grown))))
     }
 
     fn reads(&self, task: Name) -> Option<MemReads<'_>> {
@@ -876,14 +881,11 @@ impl<'a> LastAnswer for Answer<'a> {
     }
 
     fn file_tasks(&self, file: Name) -> Result<Vec<Name>, LastError> using alloc: Alloc<'_> {
+        if let Some(names) = self.resident_file_tasks(file) {
+            return Ok(Vec::try_from_slice(names)?);
+        }
         let mut out = try_guarded_column(0, alloc)?;
-        if let Some(slot) = self.work.as_ref().and_then(|work| work.by_file.get(&file)) {
-            if let Some(names) = slot {
-                out.try_extend_from_iter(names.iter().copied())?;
-            }
-        } else if let Some(names) = self.by_file.get(&file) {
-            out.try_extend_from_iter(names.iter().copied())?;
-        } else if let Some(page) = self.page(file, Ask::File)? {
+        if let Some(page) = self.page(file, Ask::File)? {
             if page.is_compact() {
                 let tasks = self.task_table()?;
                 let _ = page.try_file_members(file, Some(tasks)).map_err(|error| self.page_refusal(error))?;
@@ -906,22 +908,8 @@ impl<'a> LastAnswer for Answer<'a> {
             }
             None
         };
-        if let Some(slot) = self.work.as_ref().and_then(|work| work.by_file.get(&file)) {
-            let mut out = try_guarded_column(0, alloc)?;
-            if let Some(names) = slot {
-                out.try_reserve(names.len())?;
-                for &name in names.iter() {
-                    out.push((name, row_key(name).flatten()));
-                }
-            }
-            return Ok(Some(LinearGuard::dismiss(out)));
-        }
-        if let Some(names) = self.by_file.get(&file) {
-            let mut out = try_guarded_column(names.len(), alloc)?;
-            for &name in names.iter() {
-                out.push((name, row_key(name).flatten()));
-            }
-            return Ok(Some(LinearGuard::dismiss(out)));
+        if let Some(names) = self.resident_file_tasks(file) {
+            return Ok(Some(collect_column(names.iter().map(|&name| (name, row_key(name).flatten())))?));
         }
         let mut out = try_guarded_column(0, alloc)?;
         if let Some(page) = self.page(file, Ask::File)? {
@@ -970,15 +958,11 @@ impl<'a> LastAnswer for Answer<'a> {
     }
 
     fn owed(&self) -> Result<Vec<Planned>, LastError> using alloc: Alloc<'_> {
-        let mut out = try_guarded_column(0, alloc)?;
-        out.try_extend_from_iter(self.current_owed_tasks().values().copied())?;
-        Ok(LinearGuard::dismiss(out))
+        Ok(collect_column(self.current_owed_tasks().values().copied())?)
     }
 
     fn owed_cells(&self) -> Result<Vec<(CellId, Serial)>, LastError> using alloc: Alloc<'_> {
-        let mut out = try_guarded_column(0, alloc)?;
-        out.try_extend_from_iter(self.current_owed_cells().iter().map(|(id, at)| (*id, Serial(at.0))))?;
-        Ok(LinearGuard::dismiss(out))
+        Ok(collect_column(self.current_owed_cells().iter().map(|(id, at)| (*id, Serial(at.0))))?)
     }
 
     fn with_findings(&self) -> Result<Vec<(Name, u32)>, LastError> using alloc: Alloc<'_> {

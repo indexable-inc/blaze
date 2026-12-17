@@ -269,8 +269,9 @@ mod threads {
             let first: [&u64; 1] = [&asked[0]];
             assert_eq!(pinned.get_many(first), [pinned.get(&asked[0])]);
             if let Ok(eight) = <[u64; 8]>::try_from(&asked[..asked.len().min(8)]) {
-                let many = pinned.get_many(eight.each_ref());
-                let keys = pinned_set.get_many(eight.each_ref());
+                let probes: [&u64; 8] = core::array::from_fn(|at| &eight[at]);
+                let many = pinned.get_many(probes);
+                let keys = pinned_set.get_many(probes);
                 for (at, key) in eight.iter().enumerate() {
                     assert_eq!(many[at], pinned.get(key), "array: key {key} of {eight:?}");
                     assert_eq!(keys[at], pinned_set.get(key), "set: key {key} of {eight:?}");

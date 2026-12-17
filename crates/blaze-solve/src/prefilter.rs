@@ -84,11 +84,25 @@ pub fn stride_for(len: u32) -> u32 {
 
 /// Writes the columns of `fps` into `out` (cleared), `stride_for(fps.len())` wide.
 pub fn columns_of(fps: &[Fingerprint], out: &mut Vec<u8, Alloc<'_>>) -> u32 {
-    out.clear();
-    let Ok(len) = u32::try_from(fps.len()) else { return 0 };
-    let stride = stride_for(len);
-    out.resize(WIDTH * crate::index(stride), 0);
-    write_columns(fps, stride, out);
+    build_columns(fps, move |size| {
+        out.clear();
+        out.resize(size, 0);
+        out.as_mut_slice()
+    })
+}
+
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn columns_into(fps: &[Fingerprint], out: &mut cap::Vec<u8>) -> u32 using alloc: Alloc<'_> {
+    build_columns(fps, move |size| {
+        out.clear();
+        out.resize(size, 0);
+        out.as_mut_slice()
+    })
+}
+
+fn build_columns<'a>(fps: &[Fingerprint], prepare: impl FnOnce(usize) -> &'a mut [u8]) -> u32 {
+    let stride = u32::try_from(fps.len()).map_or(0, stride_for);
+    write_columns(fps, stride, prepare(WIDTH * crate::index(stride)));
     stride
 }
 
@@ -668,8 +682,9 @@ mod head_byte_tests {
 
     #[test]
     fn deep_ground_hash_separates_typenum_uint_bucket() -> Result<(), crate::error::SolveError> {
-        use super::{Columns, Fingerprint, columns_of, filter, fingerprint_goal};
+        use super::{Columns, Fingerprint, LANES, cap, columns_into, filter_n, fingerprint_goal};
         use crate::error::{SolveError, row};
+        use crate::guarded::guard;
         use crate::testing::tys::TestTys;
         use crate::tys::Tys;
 
@@ -738,9 +753,9 @@ mod head_byte_tests {
         let portable = Portable { nodes: &nodes, lists: &lists };
         let fps: alloc::vec::Vec<Fingerprint> = impl_args.iter().map(|&l| fingerprint_impl(portable, l)).collect();
         let alloc = blaze_own::testing::heap().alloc();
-        let mut cols = blaze_own::Vec::new_in(alloc);
-        let stride = columns_of(&fps, &mut cols);
-        let columns = Columns { bytes: &cols, stride, len: row(fps.len())? };
+        let mut cols = guard(cap::Vec::new(), alloc);
+        let stride = with alloc = alloc { columns_into(&fps, &mut cols.0) };
+        let columns = Columns { bytes: &cols.0, stride, len: row(fps.len())? };
 
         // Construct goal `U512` in a solver TestTys arena.
         let mut arena = TestTys::new();
@@ -755,16 +770,21 @@ mod head_byte_tests {
         let goal_list = arena.mk_list(&[cur])?;
         let gfp = fingerprint_goal(&arena, goal_list);
 
-        let mut keep = blaze_own::Vec::new_in(alloc);
-        filter(&gfp, columns, &mut keep);
-        assert_eq!(keep.as_slice(), &[512, 650], "deep ground hash must keep only U512 and wildcard UInt<U, B>");
+        let mut keep = guard(cap::Vec::new(), alloc);
+        with alloc = alloc {
+            filter_n::<LANES, _>(&gfp, columns, |i| keep.0.try_push(i).map_err(|e| SolveError::Allocation(e.why)))?;
+        }
+        assert_eq!(keep.0.as_slice(), &[512, 650], "deep ground hash must keep only U512 and wildcard UInt<U, B>");
 
         // Causal control (Rule 23): without the deep ground bytes `16..20`, all 324 even UInts >= 2 collide.
         let mut shallow_gfp = gfp;
         shallow_gfp[16..20].fill(0);
-        let mut shallow_keep = blaze_own::Vec::new_in(alloc);
-        filter(&shallow_gfp, columns, &mut shallow_keep);
-        assert!(shallow_keep.len() > 300, "control must prove shallow bytes alone pass >300 colliding even UInts, got {}", shallow_keep.len());
+        let mut count = 0;
+        filter_n::<LANES, SolveError>(&shallow_gfp, columns, |_| {
+            count += 1;
+            Ok(())
+        })?;
+        assert!(count > 300, "control must prove shallow bytes alone pass >300 colliding even UInts, got {count}");
         Ok(())
     }
 }

@@ -25,7 +25,17 @@ pub use blaze_surface::{Edition, Range};
 pub(crate) use crate::parser_edition;
 pub use self::view::{BodyRange, Columns, Head, TextAt, ZirBody, ZirBodyView, head};
 pub use self::expand::{BodyCall, BodyOut, CallInput, CfgNotKnown, EXPANSION_BUDGET, EXPANSION_DEPTH, Expand, Expansion, Expansions, InputMarks, LocalForm, LocalMacro};
-pub use self::form::*;
+pub use self::form::{
+    Arm, Attr, AttrMeta, BadRow, BinOp, BindAnn, BlockKind, Bound, BoundMods, CallArgLabel, CfgRead,
+    Closure, ConstIdx, CoroutineKind, CoroutineSource, Diag, DiagKind, EffectEntry, EffectEntryKind,
+    EffectRowRef, Expr, ExprId, Field, FieldInit, FieldPat, FloatTy, FmtArg, FmtPiece, FnMode,
+    FormatArgs, GenericArg, GenericParam, InferredVariantPat, IntSuffix, IntTy, LangItem, List, Lit,
+    LocalItem, LoopCost, LoopSource, MachineItem, MachineState, MachineTransition, MacroCall,
+    MacroPlace, MatchSource, MethodCall, Mutbl, NONE, Name, NameIdx, Node, Param, ParamFlags, Pat,
+    PatId, PathIdx, PathRef, RefinementPred, RowIdx, Scope, ScopeId, SegKind, Segment, SelfKind,
+    Shape, Stmt, StmtId, StructBase, TyPat, TypeId, TypeRef, UintTy, UnOp, Unhandled, Variant,
+    ViewClause, ViewField, ViewFieldKind, Vis, WherePred, Why,
+};
 pub use self::machine::Mode;
 pub use self::type_text::{
     TypeTextRefused, lower_type_text, lower_type_text_expanding, lower_type_text_expanding_marked,
@@ -953,7 +963,11 @@ impl Cfg for TestCfg {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Alloc, BodyCall, BodyOut, Cfg, CfgAnswer, Edition, Expand, Expansion, Expr, ExprId, Mutbl,
+        NoModule, TestCfg, TypeId, TypeRef, lower_body_expanding_with_extensions,
+        lower_body_with_extensions, lower_signature_with_extensions, spelled_words,
+    };
 
     #[test]
     fn copied_signature_folds_crate_before_enabling_extensions() -> Result<(), &'static str> {

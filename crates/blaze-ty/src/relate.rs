@@ -84,7 +84,9 @@ impl<'a> TyCx<'a> {
     }
 
     fn push_rel(&mut self, a: Node, b: Node, v: Variance) {
-        self.rel.push(RelFrame { a, b, def: 0, ctx: ctx_of(v), rule: RULE_SAME });
+        with alloc = self.rel.alloc {
+            self.rel.stack.push(RelFrame { a, b, def: 0, ctx: ctx_of(v), rule: RULE_SAME });
+        }
     }
 
     fn relate_raw(
@@ -95,10 +97,10 @@ impl<'a> TyCx<'a> {
         aliases: Aliases,
         vo: &mut dyn VarianceOf,
     ) -> Result<(), TypeError> {
-        self.rel.clear();
+        self.rel.stack.clear();
         self.rel_seen.clear();
         self.push_rel(a, b, v);
-        while let Some(f) = self.rel.pop() {
+        while let Some(f) = self.rel.stack.pop() {
             if f.a == f.b {
                 continue;
             }
@@ -154,11 +156,11 @@ impl<'a> TyCx<'a> {
                 match v {
                     Variance::Covariant => {
                         let g = self.tys.pred_subtype(a, b);
-                        self.goals.push(g);
+                        with alloc = self.rel.alloc { self.rel.goals.push(g); }
                     }
                     Variance::Contravariant => {
                         let g = self.tys.pred_subtype(b, a);
-                        self.goals.push(g);
+                        with alloc = self.rel.alloc { self.rel.goals.push(g); }
                     }
                     Variance::Invariant => {
                         let (va, vb) = (self.var_of(a), self.var_of(b));
@@ -173,7 +175,7 @@ impl<'a> TyCx<'a> {
                 self.require_closed(a.node(), b.node())?;
                 let var = self.next_ty_var();
                 let g = self.tys.pred_projection(a.arg(), var.arg());
-                self.goals.push(g);
+                with alloc = self.rel.alloc { self.rel.goals.push(g); }
                 self.push_rel(var.node(), b.node(), v);
                 return Ok(());
             }
@@ -181,7 +183,7 @@ impl<'a> TyCx<'a> {
                 self.require_closed(b.node(), a.node())?;
                 let var = self.next_ty_var();
                 let g = self.tys.pred_projection(b.arg(), var.arg());
-                self.goals.push(g);
+                with alloc = self.rel.alloc { self.rel.goals.push(g); }
                 self.push_rel(a.node(), var.node(), v);
                 return Ok(());
             }
@@ -277,11 +279,15 @@ impl<'a> TyCx<'a> {
         let def = if d.a == Role::Def { a1 } else { 0 };
         if d.b == Role::Child {
             let (pv, rule) = position(a.tag(), k, true);
-            self.rel.push(RelFrame { a: Node(b1), b: Node(b2), def, ctx: ctx_of(v.xform(pv)), rule });
+            with alloc = self.rel.alloc {
+                self.rel.stack.push(RelFrame { a: Node(b1), b: Node(b2), def, ctx: ctx_of(v.xform(pv)), rule });
+            }
         }
         if d.a == Role::Child {
             let (pv, rule) = position(a.tag(), k, false);
-            self.rel.push(RelFrame { a: Node(a1), b: Node(a2), def, ctx: ctx_of(v.xform(pv)), rule });
+            with alloc = self.rel.alloc {
+                self.rel.stack.push(RelFrame { a: Node(a1), b: Node(a2), def, ctx: ctx_of(v.xform(pv)), rule });
+            }
         }
         Ok(())
     }
@@ -296,15 +302,17 @@ impl<'a> TyCx<'a> {
             self.tainted = true;
             return Ok(());
         }
-        match v {
-            // `&'a u8 <: &'b u8` needs `'a: 'b`.
-            Variance::Covariant => self.outlives.push(Outlives { longer: a, shorter: b }),
-            Variance::Contravariant => self.outlives.push(Outlives { longer: b, shorter: a }),
-            Variance::Invariant => {
-                self.outlives.push(Outlives { longer: a, shorter: b });
-                self.outlives.push(Outlives { longer: b, shorter: a });
+        with alloc = self.rel.alloc {
+            match v {
+                // `&'a u8 <: &'b u8` needs `'a: 'b`.
+                Variance::Covariant => self.rel.outlives.push(Outlives { longer: a, shorter: b }),
+                Variance::Contravariant => self.rel.outlives.push(Outlives { longer: b, shorter: a }),
+                Variance::Invariant => {
+                    self.rel.outlives.push(Outlives { longer: a, shorter: b });
+                    self.rel.outlives.push(Outlives { longer: b, shorter: a });
+                }
+                Variance::Bivariant => {}
             }
-            Variance::Bivariant => {}
         }
         Ok(())
     }
@@ -329,7 +337,7 @@ impl<'a> TyCx<'a> {
                 self.require_closed(b.node(), a.node())?;
                 let (alias, term) = if ka == ct::UNEVALUATED { (a, b) } else { (b, a) };
                 let g = self.tys.pred_projection(alias.arg(), term.arg());
-                self.goals.push(g);
+                with alloc = self.rel.alloc { self.rel.goals.push(g); }
                 return Ok(());
             }
             (ct::VAR, _) => {

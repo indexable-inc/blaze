@@ -3214,16 +3214,17 @@ mod tests {
     /// from that allocator, and its handle says who it is.
     #[test]
     fn a_frame_shared_bump_and_local_give_working_arenas() {
-        use blaze_own::{DropWith, LinearGuard, cap};
+        use blaze_own::{DropWith, cap};
 
         let frame = ok(Frame::new(Tag::Other));
         let arena = frame.arena();
         with alloc = arena.alloc() {
-            let mut v = LinearGuard::new(cap::Vec::<u64>::new(), |v| v.drop_with(arena));
-            for n in 0..64 {
-                v.push(n);
-            }
-            assert!(v.iter().copied().eq(0..64), "what was pushed, in order");
+            let mut v = cap::Vec::<u64>::new();
+            let pushed = v.try_extend_from_iter(0..64);
+            let ordered = v.iter().copied().eq(0..64);
+            v.drop_with(arena);
+            ok(pushed);
+            assert!(ordered, "what was pushed, in order");
             assert!(frame.used() >= 64 * 8, "the arena allocates from the frame");
         };
         let text = arena.put_str("in the frame");
@@ -3235,9 +3236,12 @@ mod tests {
         let shared = ok(crate::SharedBump::new(1 << 20, Tag::Other));
         let shared_arena = shared.arena();
         with alloc = shared_arena.alloc() {
-            let mut s = LinearGuard::new(cap::String::new(), |s| s.drop_with(shared_arena));
-            s.push_str("shared");
-            assert_eq!(s.as_str(), "shared");
+            let mut s = cap::String::new();
+            let appended = s.try_push_str("shared");
+            let matches = s.as_str() == "shared";
+            s.drop_with(shared_arena);
+            ok(appended);
+            assert!(matches);
         };
         assert!(Describe::who(&shared_arena.alloc()).is_some(), "and says who it is");
 
@@ -3294,16 +3298,25 @@ mod tests {
     fn abandoned_telemetry_flows_to_tag_counters_and_flags_high_waste() {
         let before = tag::snapshot().get(Tag::Fuzz);
         let mut frame = ok(Frame::with_reserve(64 << 20, Tag::Fuzz));
-        use blaze_own::{DropWith, LinearGuard, cap};
+        use blaze_own::{DropWith, cap};
 
         let arena = frame.arena();
         with alloc = arena.alloc() {
-            let mut a = LinearGuard::new(cap::Vec::<u64>::new(), |v| v.drop_with(arena));
-            let mut b = LinearGuard::new(cap::Vec::<u64>::new(), |v| v.drop_with(arena));
+            let mut a = cap::Vec::<u64>::new();
+            let mut b = cap::Vec::<u64>::new();
             for i in 0..40_000u64 {
-                a.push(i);
-                b.push(!i);
+                let pushed = match a.try_push(i) {
+                    Ok(()) => b.try_push(!i),
+                    Err(refused) => Err(refused),
+                };
+                if let Err(refused) = pushed {
+                    b.drop_with(arena);
+                    a.drop_with(arena);
+                    panic!("interleaved growth failed: {:?}", refused.why);
+                }
             }
+            b.drop_with(arena);
+            a.drop_with(arena);
         };
         let abandoned = frame.abandoned();
         assert!(abandoned.bytes >= Abandoned::HIGH_WASTE_MIN_BYTES, "{abandoned}");

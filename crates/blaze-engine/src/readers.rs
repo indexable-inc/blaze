@@ -29,7 +29,7 @@ use blaze_own::cap::Vec as CapVec;
 use blaze_own::{Alloc, BTreeMap, DropWith, LinearGuard, SharedAlloc};
 
 use crate::engine::{CellId, Plant, SMap};
-use crate::last::{guard_column, guarded_column, try_guarded_column};
+use crate::last::{guard_column, try_guarded_column};
 use crate::pages::bep7::{opt_u32, sat_usize};
 use crate::runs::newest_by;
 
@@ -492,9 +492,8 @@ impl<'a> ReaderEdits<'a> {
 
     /// A single `(cell, reader) -> reads` membership edit.
     pub fn from_single(id: CellId, reader: Name, reads: bool, alloc: SharedAlloc<'a>) -> ReaderEdits<'a> {
-        let mut edits = guarded_column(1, alloc.local());
-        with alloc = alloc.local() { edits.push(((id, reader), reads)) };
-        Self::from_sorted_flat(LinearGuard::dismiss(edits), alloc)
+        let edits = with alloc = alloc.local() { CapVec::from_slice(&[((id, reader), reads)]) };
+        Self::from_sorted_flat(edits, alloc)
     }
 
     /// Wraps a flat column already sorted strictly ascending by `(CellId, Name)`.

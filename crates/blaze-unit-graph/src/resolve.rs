@@ -5,11 +5,11 @@
 use blaze_manifest::layout::{DepKind, ExtraKind};
 use blaze_manifest::lock::{GitReference, Lock, LockId, LockSource, git_url, is_git_oid};
 use blaze_own::cap::{BTreeMap, CompactVec, Vec as CapVec};
-use blaze_own::{Alloc, BTreeSet, DropWith, LinearGuard, String, swap_linear};
+use blaze_own::{Alloc, BTreeSet, String, replace_linear, swap_linear};
 
 use crate::input::{Ask, Bin, CfgAtom, DepSource, FeatureValue, HostFeatureSide, HostUnitAsk, HostUnitKind, Lib, OutsidePatch, Package, Resolver, TargetDesc};
 use crate::extra::{Extra, has_test_cfg};
-use crate::{LeftOut, LeftOutKind, Pass, PartialGraph, Plant, Scratch, Text, Unit, UnitDep, UnitError, UnitGraph, UnitId, UnitKind, scratch, scratch_capacity};
+use crate::{LeftOut, LeftOutKind, Pass, PartialGraph, Plant, Scoped, Scratch, Text, Unit, UnitDep, UnitError, UnitGraph, UnitId, UnitKind, scratch, scratch_capacity};
 
 /// An answer to a [`Pass::Need`].
 pub(crate) enum Answer<'a> {
@@ -70,15 +70,16 @@ enum Work<'s> {
 }
 
 // One cleanup grant for the entire column. Each package/node keeps just a compact row.
-type RowData<'a, T> = (CapVec<CompactVec<T>>, Alloc<'a>);
-type Rows<'a, T> = LinearGuard<RowData<'a, T>, for<'b> fn(RowData<'b, T>)>;
+struct Rows<'a, T>(CapVec<CompactVec<T>>, Alloc<'a>);
+
+impl<T> Drop for Rows<'_, T> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.0, CapVec::new()).drop_with_alloc_elems(self.1);
+    }
+}
 
 fn rows<'a, T>(len: usize) -> Rows<'a, T> using alloc: Alloc<'a> {
-    fn release<T>(#[blaze::consumes] (rows, alloc): RowData<'_, T>) {
-        rows.drop_with_alloc_elems(alloc);
-    }
-    let cleanup: for<'b> fn(RowData<'b, T>) = release::<T>;
-    let mut rows = LinearGuard::new((CapVec::with_capacity(len.min(crate::MAX_INITIAL_CAPACITY)), alloc), cleanup);
+    let mut rows = Rows(CapVec::with_capacity(len.min(crate::MAX_INITIAL_CAPACITY)), alloc);
     for _ in 0..len {
         rows.0.push(CompactVec::new());
     }
@@ -162,6 +163,27 @@ enum CachedLock {
     Ambiguous,
     /// Several path replacements. The manifests answering them can change between passes.
     PatchedGit,
+}
+
+// Stage all four replacement rows together. After the swaps this owns the
+// previous answer's rows instead, including when a package is answered twice.
+struct PackageRows<'a> {
+    alloc: Alloc<'a>,
+    holds: CompactVec<(bool, bool)>,
+    cached: CompactVec<CachedLock>,
+    sorted: CapVec<LockId>,
+    paths: CompactVec<LockId>,
+    aliases: CompactVec<usize>,
+}
+
+impl Drop for PackageRows<'_> {
+    fn drop(&mut self) {
+        let _holds = Scoped::new(replace_linear(&mut self.holds, CompactVec::new()), self.alloc);
+        let _cached = Scoped::new(replace_linear(&mut self.cached, CompactVec::new()), self.alloc);
+        let _sorted = Scoped::new(replace_linear(&mut self.sorted, CapVec::new()), self.alloc);
+        let _paths = Scoped::new(replace_linear(&mut self.paths, CompactVec::new()), self.alloc);
+        let _aliases = Scoped::new(replace_linear(&mut self.aliases, CompactVec::new()), self.alloc);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -562,10 +584,15 @@ impl<'l, 'a> Resolution<'l, 'a> {
         package.bins.as_mut_slice().sort_unstable_by(|a, b| a.name.cmp(&b.name));
         package.extras.as_mut_slice().sort_unstable_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
         let capacity = package.deps.len().min(crate::MAX_INITIAL_CAPACITY);
-        let mut holds = LinearGuard::new(
-            CompactVec::try_with_capacity(capacity).map_err(UnitError::Allocation)?,
-            move |v: CompactVec<(bool, bool)>| v.drop_with(alloc),
-        );
+        let mut staged = PackageRows {
+            alloc,
+            holds: CompactVec::try_with_capacity(capacity).map_err(UnitError::Allocation)?,
+            cached: CompactVec::new(),
+            sorted: CapVec::new(),
+            paths: CompactVec::new(),
+            aliases: CompactVec::new(),
+        };
+        let PackageRows { holds, cached, sorted, paths, aliases, .. } = &mut staged;
         for dep in package.deps.iter_mut() {
             if let DepSource::Git { url } = &mut dep.source {
                 if !prepare_git(url, self.alloc).map_err(UnitError::Allocation)? {
@@ -589,10 +616,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
             };
             holds.try_push(pair).map_err(|refused| UnitError::Allocation(refused.why))?;
         }
-        let mut cached = LinearGuard::new(
-            CompactVec::try_with_capacity(capacity).map_err(UnitError::Allocation)?,
-            move |v: CompactVec<CachedLock>| v.drop_with(alloc),
-        );
+        cached.try_reserve_exact(capacity).map_err(UnitError::Allocation)?;
         // A single parent-local order supports name, source kind, normalized git
         // URL and semver interval queries. Keep the original lock row untouched.
         let lock = self.lock;
@@ -600,7 +624,6 @@ impl<'l, 'a> Resolution<'l, 'a> {
             let p = lock.package(*id);
             (p.name.as_str(), source_key(&p.source), checkout(&p.source), !p.version.pre.is_empty(), &p.version, *id)
         };
-        let mut sorted = LinearGuard::new(CapVec::new(), move |v: CapVec<LockId>| v.drop_with(alloc));
         let row = if me.deps.windows(2).all(|pair| matches!(pair, [a, b] if key(a) <= key(b))) {
             me.deps.as_slice()
         } else {
@@ -616,7 +639,6 @@ impl<'l, 'a> Resolution<'l, 'a> {
             needs_patches |= matches!(entry, CachedLock::PatchedGit);
             cached.try_push(entry).map_err(|refused| UnitError::Allocation(refused.why))?;
         }
-        let mut paths = LinearGuard::new(CompactVec::new(), move |v: CompactVec<LockId>| v.drop_with(alloc));
         if needs_patches {
             for &child in row {
                 if matches!(lock.package(child).source, LockSource::Path) {
@@ -624,14 +646,12 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 }
             }
         }
-        let mut aliases = LinearGuard::new(CompactVec::new(), move |v: CompactVec<usize>| v.drop_with(alloc));
         aliases.try_extend_from_iter(0..package.deps.len()).map_err(UnitError::Allocation)?;
         aliases.as_mut_slice().sort_unstable_by_key(|&e| (package.deps.get(e).map(|dep| dep.key.as_str()), e));
-        swap_linear(self.aliases.0.get_mut_at(id.index()).ok_or(UnitError::RootUnanswered { root: id })?, &mut *aliases);
-        swap_linear(self.patch_paths.0.get_mut_at(id.index()).ok_or(UnitError::RootUnanswered { root: id })?, &mut *paths);
-        // Keep the old rows guarded too when a package is answered again.
-        swap_linear(self.cached_locked.0.get_mut_at(id.index()).ok_or(UnitError::RootUnanswered { root: id })?, &mut *cached);
-        swap_linear(self.holds.0.get_mut_at(id.index()).ok_or(UnitError::RootUnanswered { root: id })?, &mut *holds);
+        swap_linear(self.aliases.0.get_mut_at(id.index()).ok_or(UnitError::RootUnanswered { root: id })?, aliases);
+        swap_linear(self.patch_paths.0.get_mut_at(id.index()).ok_or(UnitError::RootUnanswered { root: id })?, paths);
+        swap_linear(self.cached_locked.0.get_mut_at(id.index()).ok_or(UnitError::RootUnanswered { root: id })?, cached);
+        swap_linear(self.holds.0.get_mut_at(id.index()).ok_or(UnitError::RootUnanswered { root: id })?, holds);
         *self.answers.as_mut_slice().get_mut(id.index()).ok_or(UnitError::RootUnanswered { root: id })? = Answer::Read(package);
         Ok(())
     }
@@ -878,7 +898,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
     }
 
     /// The roots' features, from the command line's flags (or explicit host-unit feature sets).
-    fn seed<'s>(&'s self, st: &mut State<'s, 'a>) -> Result<(), UnitError<'a>> using alloc: Alloc<'_> {
+    fn seed<'s>(&'s self, st: &mut State<'s, 'a>) -> Result<(), UnitError<'a>> using alloc: Alloc<'a> {
         let ask = match &self.mode {
             Mode::Workspace(ask) => ask,
             Mode::HostUnits(host_roots) => {
@@ -902,13 +922,10 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 return Ok(());
             }
         };
-        let mut roots = LinearGuard::new(
-            CapVec::try_with_capacity(self.selected.len()).map_err(UnitError::Allocation)?,
-            move |v: CapVec<(LockId, &'s Package<'a>)>| v.drop_with(alloc),
-        );
+        let mut roots = crate::try_scratch_capacity(self.selected.len(), alloc).map_err(UnitError::Allocation)?;
         for &root in self.selected.iter() {
             match self.answers.get(root.index()) {
-                Some(Answer::Read(package)) => roots.try_push((root, package)).map_err(|refused| UnitError::Allocation(refused.why))?,
+                Some(Answer::Read(package)) => roots.try_push((root, package))?,
                 Some(Answer::Pending | Answer::Unavailable) | None => return Err(UnitError::RootUnanswered { root }),
             }
         }
@@ -939,17 +956,16 @@ impl<'l, 'a> Resolution<'l, 'a> {
             return Ok(());
         }
         let batch = ask.features.len() > 1 && roots.len() > 1;
-        let mut candidates = LinearGuard::new(CapVec::new(), move |v: CapVec<(bool, &'s str, usize)>| v.drop_with(alloc));
+        let mut candidates = scratch(alloc);
         for (at, &(_, package)) in roots.iter().enumerate() {
             let name = package.name.as_str();
-            candidates.try_push((true, name.strip_suffix('?').unwrap_or(name), at))
-                .map_err(|refused| UnitError::Allocation(refused.why))?;
+            candidates.try_push((true, name.strip_suffix('?').unwrap_or(name), at))?;
             if batch {
                 for dep in package.deps.iter() {
-                    candidates.try_push((true, dep.key.as_str(), at)).map_err(|refused| UnitError::Allocation(refused.why))?;
+                    candidates.try_push((true, dep.key.as_str(), at))?;
                 }
                 for feature in package.features.iter() {
-                    candidates.try_push((false, feature.name.as_str(), at)).map_err(|refused| UnitError::Allocation(refused.why))?;
+                    candidates.try_push((false, feature.name.as_str(), at))?;
                 }
             }
         }
@@ -962,6 +978,10 @@ impl<'l, 'a> Resolution<'l, 'a> {
             if !requested.try_insert(text.as_str()).map_err(|refused| UnitError::Allocation(refused.why))? {
                 continue;
             }
+            let missing = || match String::try_from_str_in(text.as_str(), self.alloc) {
+                Ok(feature) => UnitError::NoRootHasFeature { feature },
+                Err(why) => UnitError::Allocation(why),
+            };
             let mut any = false;
             let parts = text.split_once('/');
             let hits = if batch {
@@ -970,12 +990,12 @@ impl<'l, 'a> Resolution<'l, 'a> {
                     None => (false, text.as_str()),
                 };
                 matching(candidates.as_slice(), |&(slash, name, _)| (slash, name).cmp(&key))
-                    .ok_or_else(|| UnitError::NoRootHasFeature { feature: text.clone() })?
+                    .ok_or_else(missing)?
             } else {
                 candidates.as_slice()
             };
             for &(_, _, at) in hits {
-                let &(root, package) = roots.get(at).ok_or_else(|| UnitError::NoRootHasFeature { feature: text.clone() })?;
+                let &(root, package) = roots.get(at).ok_or_else(missing)?;
                 let value = match parts {
                     Some((p, f)) if p == package.name.as_str() => Some(V::Feature(f)),
                     Some((p, f)) => {
@@ -992,7 +1012,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 }
             }
             if !any {
-                return Err(UnitError::NoRootHasFeature { feature: text.clone() });
+                return Err(missing());
             }
         }
         Ok(())
@@ -1234,13 +1254,20 @@ impl<'l, 'a> Resolution<'l, 'a> {
         let mut needs: Scratch<'a, LockId> = scratch(alloc);
         let mut unavailable: Scratch<'a, LockId> = scratch(alloc);
         let mut keys: Scratch<'a, Key> = scratch(alloc);
-        let mut index = LinearGuard::new(BTreeMap::new(), move |map: BTreeMap<Key, usize>| map.drop_with(alloc));
+        let mut numbering = UnitNumbering {
+            alloc,
+            index: BTreeMap::new(),
+            order: CapVec::new(),
+            new_id: CapVec::new(),
+            ids: CapVec::new(),
+        };
+        let index = &mut numbering.index;
         let mut tmp: Scratch<'a, Tmp<'s, 'a>> = scratch(alloc);
         let mut left_out: Scratch<'a, LeftOut<'a>> = scratch(alloc);
         // Each unit is added as the target it compiles (finding 9): its key's kind is the
         // target's, and its crate name and root are made from it, never an empty text for a
         // kind its package lacks.
-        let add = |id: LockId, target: Target<'s, 'a>, platform: Side, fside: Side, keys: &mut Scratch<'a, Key>, index: &mut BTreeMap<Key, usize>, tmp: &mut Scratch<'a, Tmp<'s, 'a>>| -> Result<usize, UnitError<'a>> {
+        let mut add = |id: LockId, target: Target<'s, 'a>, platform: Side, fside: Side, keys: &mut Scratch<'a, Key>, tmp: &mut Scratch<'a, Tmp<'s, 'a>>| -> Result<usize, UnitError<'a>> {
             // A seeded script and the script of its host library are the same
             // resolver-1 unit. The reached host row includes both sets of features.
             let fside = if !self.decouple() && target.kind() == Kind::BuildScript && st.visited.get(node(id, Side::Host).index()) == Some(&true) {
@@ -1281,12 +1308,12 @@ impl<'l, 'a> Resolution<'l, 'a> {
                     match root.kind {
                         HostUnitKind::BuildScript => {
                             if let Some(script) = &package.build {
-                                add(root.package, Target::BuildScript(script), Side::Host, fside, &mut keys, &mut index, &mut tmp)?;
+                                add(root.package, Target::BuildScript(script), Side::Host, fside, &mut keys, &mut tmp)?;
                             }
                         }
                         HostUnitKind::ProcMacro => {
                             if let Some(lib) = &package.lib {
-                                add(root.package, Target::ProcMacro(lib), Side::Host, fside, &mut keys, &mut index, &mut tmp)?;
+                                add(root.package, Target::ProcMacro(lib), Side::Host, fside, &mut keys, &mut tmp)?;
                             }
                         }
                     }
@@ -1297,8 +1324,8 @@ impl<'l, 'a> Resolution<'l, 'a> {
                     let Some(Answer::Read(package)) = self.answers.get(root.index()) else { return Err(UnitError::RootUnanswered { root }) };
                     if let Some(lib) = &package.lib {
                         match lib.proc_macro {
-                            true => add(root, Target::ProcMacro(lib), Side::Host, self.fside(Side::Host), &mut keys, &mut index, &mut tmp)?,
-                            false => add(root, Target::Lib(lib), Side::Target, Side::Target, &mut keys, &mut index, &mut tmp)?,
+                            true => add(root, Target::ProcMacro(lib), Side::Host, self.fside(Side::Host), &mut keys, &mut tmp)?,
+                            false => add(root, Target::Lib(lib), Side::Target, Side::Target, &mut keys, &mut tmp)?,
                         };
                         if ask.tests {
                             // A proc-macro library's test harness is that library's target compiled as a
@@ -1310,8 +1337,8 @@ impl<'l, 'a> Resolution<'l, 'a> {
                             // reached `alloy-primitives` with the node's `asm-keccak`, and the macro side
                             // was asked to run sha3-asm's native build script (check-g044908).
                             match lib.proc_macro {
-                                true => add(root, Target::TestLib(lib), Side::Host, self.fside(Side::Host), &mut keys, &mut index, &mut tmp)?,
-                                false => add(root, Target::TestLib(lib), Side::Target, Side::Target, &mut keys, &mut index, &mut tmp)?,
+                                true => add(root, Target::TestLib(lib), Side::Host, self.fside(Side::Host), &mut keys, &mut tmp)?,
+                                false => add(root, Target::TestLib(lib), Side::Target, Side::Target, &mut keys, &mut tmp)?,
                             };
                         }
                     }
@@ -1333,9 +1360,9 @@ impl<'l, 'a> Resolution<'l, 'a> {
                             skipped(LeftOutKind::Bin, &bin.name, off)?;
                             continue;
                         }
-                        add(root, Target::Bin(i, bin), Side::Target, Side::Target, &mut keys, &mut index, &mut tmp)?;
+                        add(root, Target::Bin(i, bin), Side::Target, Side::Target, &mut keys, &mut tmp)?;
                         if ask.tests {
-                            add(root, Target::TestBin(i, bin), Side::Target, Side::Target, &mut keys, &mut index, &mut tmp)?;
+                            add(root, Target::TestBin(i, bin), Side::Target, Side::Target, &mut keys, &mut tmp)?;
                         }
                     }
                     // Integration tests, examples and benches: by the same switch as the library's
@@ -1354,7 +1381,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                                 skipped(kind, &extra.name, off)?;
                                 continue;
                             }
-                            add(root, Target::Extra(i, extra), Side::Target, Side::Target, &mut keys, &mut index, &mut tmp)?;
+                            add(root, Target::Extra(i, extra), Side::Target, Side::Target, &mut keys, &mut tmp)?;
                         }
                     }
                 }
@@ -1420,8 +1447,8 @@ impl<'l, 'a> Resolution<'l, 'a> {
                     false => lib.crate_name.clone(),
                 };
                 let cu = match lib.proc_macro {
-                    true => add(child_id, Target::ProcMacro(lib), Side::Host, self.fside(Side::Host), &mut keys, &mut index, &mut tmp)?,
-                    false => add(child_id, Target::Lib(lib), platform, self.fside(platform), &mut keys, &mut index, &mut tmp)?,
+                    true => add(child_id, Target::ProcMacro(lib), Side::Host, self.fside(Side::Host), &mut keys, &mut tmp)?,
+                    false => add(child_id, Target::Lib(lib), platform, self.fside(platform), &mut keys, &mut tmp)?,
                 };
                 deps.try_push((name, cu))?;
             }
@@ -1429,13 +1456,13 @@ impl<'l, 'a> Resolution<'l, 'a> {
             // library unit (never the library's test unit).
             if let (Kind::Bin | Kind::TestBin | Kind::Extra, Some(lib)) = (key.kind, &package.lib) {
                 let cu = match lib.proc_macro {
-                    true => add(id, Target::ProcMacro(lib), Side::Host, self.fside(Side::Host), &mut keys, &mut index, &mut tmp)?,
-                    false => add(id, Target::Lib(lib), Side::Target, Side::Target, &mut keys, &mut index, &mut tmp)?,
+                    true => add(id, Target::ProcMacro(lib), Side::Host, self.fside(Side::Host), &mut keys, &mut tmp)?,
+                    false => add(id, Target::Lib(lib), Side::Target, Side::Target, &mut keys, &mut tmp)?,
                 };
                 deps.try_push((lib.crate_name.clone(), cu))?;
             }
             let build_script = match (key.kind != Kind::BuildScript, &package.build) {
-                (true, Some(script)) => Some(add(id, Target::BuildScript(script), Side::Host, key.fside, &mut keys, &mut index, &mut tmp)?),
+                (true, Some(script)) => Some(add(id, Target::BuildScript(script), Side::Host, key.fside, &mut keys, &mut tmp)?),
                 (false, Some(_) | None) | (true, None) => None,
             };
             let unit = tmp.as_mut_slice().get_mut(at).ok_or(UnitError::RootUnanswered { root: id })?;
@@ -1452,17 +1479,16 @@ impl<'l, 'a> Resolution<'l, 'a> {
         // The order: by package (name, version, source), then kind, then configuration; ids
         // are positions in it, so the bytes do not depend on the lock's order or the walk's.
         let count = u32::try_from(keys.len()).map_err(UnitError::IndexOverflow)?;
-        let mut order = LinearGuard::new(CapVec::new(), move |v: CapVec<usize>| v.drop_with(alloc));
+        let order = &mut numbering.order;
         order.try_extend_from_iter(0..keys.len()).map_err(UnitError::Allocation)?;
         let sort_key = |k: &Key| {
             let p = self.lock.package(LockId(k.id));
             (p.name.as_str(), &p.version, p.source_text.as_str(), k.kind, k.idx, k.platform, k.fside, k.id)
         };
         order.as_mut_slice().sort_unstable_by_key(|&i| keys.get(i).map(&sort_key));
-        let mut new_id = LinearGuard::new(
-            CapVec::try_from_elem(0, keys.len()).map_err(UnitError::Allocation)?,
-            move |v: CapVec<u32>| v.drop_with(alloc),
-        );
+        let new_id = &mut numbering.new_id;
+        new_id.try_reserve_exact(keys.len()).map_err(UnitError::Allocation)?;
+        new_id.try_resize(keys.len(), 0).map_err(UnitError::Allocation)?;
         for (pos, &old) in (0..count).zip(order.iter()) {
             *new_id.as_mut_slice().get_mut(old).ok_or(UnitError::RootUnanswered { root: LockId(u32::MAX) })? = pos;
         }
@@ -1479,7 +1505,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
             return Err(UnitError::Cycle { package: unit.name.clone() });
         }
         // Each package of a unit with its metadata, once, by id (`UnitGraph::meta`).
-        let mut ids = LinearGuard::new(CapVec::new(), move |v: CapVec<LockId>| v.drop_with(alloc));
+        let ids = &mut numbering.ids;
         ids.try_extend_from_iter(units.iter().map(|unit| unit.package)).map_err(UnitError::Allocation)?;
         ids.as_mut_slice().sort_unstable();
         ids.dedup();
@@ -1687,6 +1713,25 @@ impl Target<'_, '_> {
     }
 }
 
+// Traversal indices are remapped to sorted unit IDs, then package IDs are
+// deduplicated for the metadata column. A refusal at any phase releases all.
+struct UnitNumbering<'a> {
+    alloc: Alloc<'a>,
+    index: BTreeMap<Key, usize>,
+    order: CapVec<usize>,
+    new_id: CapVec<u32>,
+    ids: CapVec<LockId>,
+}
+
+impl Drop for UnitNumbering<'_> {
+    fn drop(&mut self) {
+        let _index = Scoped::new(replace_linear(&mut self.index, BTreeMap::new()), self.alloc);
+        let _order = Scoped::new(replace_linear(&mut self.order, CapVec::new()), self.alloc);
+        let _new_id = Scoped::new(replace_linear(&mut self.new_id, CapVec::new()), self.alloc);
+        let _ids = Scoped::new(replace_linear(&mut self.ids, CapVec::new()), self.alloc);
+    }
+}
+
 struct Tmp<'s, 'a> {
     target: Target<'s, 'a>,
     deps: Scratch<'a, (Text<'a>, usize)>,
@@ -1698,7 +1743,7 @@ fn refused_feature_word_leaves_the_bitset_unchanged() {
     let failing = blaze_own::testing::FailAt::at(blaze_own::testing::heap().alloc(), 0);
     let erased = blaze_own::Erased::new(failing);
     with alloc = erased.handle() {
-        let mut bits = LinearGuard::new(CompactVec::new(), move |v: CompactVec<u64>| v.drop_with(alloc));
+        let mut bits = crate::Scoped::new(CompactVec::new(), alloc);
         assert!(matches!(set(&mut bits, 64, LockId(0)), Err(UnitError::Allocation(blaze_own::AllocFailure::Refused { .. }))));
         assert!(bits.is_empty());
         assert!(matches!(set(&mut bits, 64, LockId(0)), Ok(true)));

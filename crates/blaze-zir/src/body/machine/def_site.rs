@@ -39,7 +39,9 @@
 //! the stack's first `locals` entries; a later binding of the same name sits above them and
 //! is skipped by its `prev` link. The same holds for `entries` and labels.
 
-use super::*;
+use super::{
+    DiagKind, Guarded, Machine, MacroBody, NONE, NameIdx, PatId, Range, cap, guard, u32_to_usize,
+};
 
 /// One local hygiene's definition: what a template of that hygiene sees.
 #[derive(Clone, Copy, Debug)]

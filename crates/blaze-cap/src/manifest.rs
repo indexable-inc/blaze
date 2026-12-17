@@ -10,8 +10,8 @@
 use core::alloc::Allocator;
 
 use blaze_own::{
-    Alloc, AllocFailure, Brand, BrandedAlloc, DropWith, Erased, LinearGuard,
-    cap::{CompactVec, Vec},
+    Alloc, AllocFailure, Brand, BrandedAlloc, DropWith, Erased,
+    cap::Vec,
 };
 use blaze_text::{Put, Show, Writes};
 
@@ -241,19 +241,24 @@ pub fn encode_blzcap<'id, A: Allocator>(
     Ok(EncodedManifest { bytes, _brand: alloc.brand() })
 }
 
+struct Scratch<'a, T>(Vec<T>, Alloc<'a>);
+
+impl<T> Drop for Scratch<'_, T> {
+    fn drop(&mut self) {
+        with alloc = self.1 { self.0.clear_and_free(); }
+    }
+}
+
 fn encode_bytes(policy: &CapabilityPolicy<'_>) -> Result<Vec<u8>, ManifestError>
 using alloc: Alloc<'_> {
     validate_export_rules(policy)?;
-    let fs_allow = sort_dedup_copy(policy.fs_allow.as_slice())?;
-    let fs_deny = sort_dedup_copy(policy.fs_deny.as_slice())?;
-    let net_allow = sort_dedup_copy(policy.net_allow.as_slice())?;
-    let net_deny = sort_dedup_copy(policy.net_deny.as_slice())?;
-    let env_allow = sort_dedup_copy(policy.env_allow.as_slice())?;
-    let env_deny = sort_dedup_copy(policy.env_deny.as_slice())?;
-    let proc_allow = sort_dedup_copy(policy.proc_allow.as_slice())?;
-    let proc_deny = sort_dedup_copy(policy.proc_deny.as_slice())?;
-    let mut out = LinearGuard::new(Vec::new(), |v: Vec<u8>| v.drop_with(alloc));
+    let mut out = Scratch(Vec::new(), alloc);
+    write_manifest(policy, &mut out.0)?;
+    Ok(blaze_own::replace_linear(&mut out.0, Vec::new()))
+}
 
+fn write_manifest(policy: &CapabilityPolicy<'_>, out: &mut Vec<u8>) -> Result<(), ManifestError>
+using alloc: Alloc<'_> {
     let mut flags: u16 = 0;
     if policy.allow_all {
         flags |= FLAG_ALLOW_ALL;
@@ -285,27 +290,29 @@ using alloc: Alloc<'_> {
     emit(&policy.limits.max_fuel.to_le_bytes())?;
     emit(&policy.limits.max_open_fds.to_le_bytes())?;
 
-    // Each source section was bounded before sorting, and deduplication only shrinks it.
-    for count in [
-        fs_allow.len(), fs_deny.len(), net_allow.len(), net_deny.len(),
-        env_allow.len(), env_deny.len(), proc_allow.len(), proc_deny.len(),
-    ] {
-        let count = u16::try_from(count)
-            .map_err(|source| ManifestError::WireLength { value: count, source })?;
-        emit(&count.to_le_bytes())?;
-    }
-    for rule in fs_allow.iter().chain(fs_deny.iter()) {
+    // Reserve the count fields so only one sorted section is live at a time.
+    const COUNT_BYTES: usize = 8 * core::mem::size_of::<u16>();
+    emit(&[0; COUNT_BYTES])?;
+    let mut fs = |rule: &FsRule| {
         emit(&[rule.access.bits()])?;
-        encode_len_str(&mut emit, rule.canonical_prefix.as_str())?;
-    }
-    for rule in net_allow.iter().chain(net_deny.iter()) {
-        encode_net_rule(&mut emit, rule)?;
-    }
-    for rule in env_allow.iter().chain(env_deny.iter()) {
-        encode_len_str(&mut emit, rule.var_name.as_str())?;
-    }
-    for rule in proc_allow.iter().chain(proc_deny.iter()) {
-        encode_len_str(&mut emit, rule.executable.as_str())?;
+        encode_len_str(&mut emit, rule.canonical_prefix.as_str())
+    };
+    let fs_allow = write_section(policy.fs_allow.as_slice(), &mut fs)?;
+    let fs_deny = write_section(policy.fs_deny.as_slice(), &mut fs)?;
+    let mut net = |rule: &NetRule| encode_net_rule(&mut emit, rule);
+    let net_allow = write_section(policy.net_allow.as_slice(), &mut net)?;
+    let net_deny = write_section(policy.net_deny.as_slice(), &mut net)?;
+    let mut env = |rule: &EnvRule| encode_len_str(&mut emit, rule.var_name.as_str());
+    let env_allow = write_section(policy.env_allow.as_slice(), &mut env)?;
+    let env_deny = write_section(policy.env_deny.as_slice(), &mut env)?;
+    let mut proc_rule = |rule: &ProcRule| encode_len_str(&mut emit, rule.executable.as_str());
+    let proc_allow = write_section(policy.proc_allow.as_slice(), &mut proc_rule)?;
+    let proc_deny = write_section(policy.proc_deny.as_slice(), &mut proc_rule)?;
+    let counts = [fs_allow, fs_deny, net_allow, net_deny, env_allow, env_deny, proc_allow, proc_deny];
+    let fields = out.as_mut_slice().get_mut(HEADER_LEN - COUNT_BYTES..HEADER_LEN)
+        .ok_or(ManifestError::Truncated)?;
+    for (field, count) in fields.chunks_exact_mut(2).zip(counts) {
+        field.copy_from_slice(&count.to_le_bytes());
     }
 
     if out.len() + TRAILER_LEN > MAX_MANIFEST_BYTES {
@@ -313,7 +320,7 @@ using alloc: Alloc<'_> {
     }
     let digest = blaze_blake3::hash(out.as_slice());
     out.try_extend_from_slice(&digest)?;
-    Ok(LinearGuard::dismiss(out))
+    Ok(())
 }
 
 /// Verifies and decodes a `.blzcap` binary manifest into a Rule-74 [`VerifiedCapManifest`].
@@ -362,15 +369,6 @@ pub fn decode_blzcap_planted<'id, A: Allocator>(
     let max_fuel = cur.read_u64()?;
     let max_open_fds = cur.read_u32()?;
 
-    let fs_allow_n = cur.read_section_count()?;
-    let fs_deny_n = cur.read_section_count()?;
-    let net_allow_n = cur.read_section_count()?;
-    let net_deny_n = cur.read_section_count()?;
-    let env_allow_n = cur.read_section_count()?;
-    let env_deny_n = cur.read_section_count()?;
-    let proc_allow_n = cur.read_section_count()?;
-    let proc_deny_n = cur.read_section_count()?;
-
     let policy = CapabilityPolicy {
         allow_all: (flags & FLAG_ALLOW_ALL) != 0,
         enforce_builtin_denies: (flags & FLAG_ENFORCE_BUILTIN_DENIES) != 0,
@@ -380,7 +378,23 @@ pub fn decode_blzcap_planted<'id, A: Allocator>(
         limits: ResourceLimits { max_memory_bytes, max_fuel, max_open_fds },
         ..CapabilityPolicy::pure_dependency()
     };
-    let mut policy = LinearGuard::new(policy, |p: CapabilityPolicy<'id>| p.free(alloc));
+    let policy = policy.try_populate(alloc, |policy| decode_sections(cur, policy, alloc))?;
+    Ok(VerifiedCapManifest { policy, digest: computed })
+}
+
+fn decode_sections<'id, A: Allocator>(
+    mut cur: Reader<'_>,
+    policy: &mut CapabilityPolicy<'id>,
+    alloc: &BrandedAlloc<'id, A>,
+) -> Result<(), ManifestError> {
+    let fs_allow_n = cur.read_section_count()?;
+    let fs_deny_n = cur.read_section_count()?;
+    let net_allow_n = cur.read_section_count()?;
+    let net_deny_n = cur.read_section_count()?;
+    let env_allow_n = cur.read_section_count()?;
+    let env_deny_n = cur.read_section_count()?;
+    let proc_allow_n = cur.read_section_count()?;
+    let proc_deny_n = cur.read_section_count()?;
 
     // Each decoder validates its rule. Append in wire order and verify strict
     // ordering below, avoiding a linear duplicate search for every insertion.
@@ -432,23 +446,26 @@ pub fn decode_blzcap_planted<'id, A: Allocator>(
     {
         return Err(ManifestError::DigestMismatch);
     }
-    Ok(VerifiedCapManifest { policy: LinearGuard::dismiss(policy), digest: computed })
+    Ok(())
 }
 
 fn canonical_section<T: Ord>(rules: &[T], count: usize) -> bool {
     rules.len() == count && rules.iter().zip(rules.iter().skip(1)).all(|(a, b)| a < b)
 }
 
-fn sort_dedup_copy<'a, T: Copy + Ord>(
+fn write_section<T: Copy + Ord>(
     slice: &[T],
-) -> Result<LinearGuard<CompactVec<T>, impl FnOnce(CompactVec<T>) + 'a>, ManifestError> using alloc: Alloc<'a> {
+    write: &mut impl FnMut(&T) -> Result<(), ManifestError>,
+) -> Result<u16, ManifestError> using alloc: Alloc<'_> {
     if slice.len() > MAX_RULES_PER_SECTION {
         return Err(ManifestError::TooManyRules);
     }
-    let mut v = LinearGuard::new(CompactVec::try_from_slice(slice)?, move |v: CompactVec<T>| v.drop_with(alloc));
-    v.sort_unstable();
-    v.dedup();
-    Ok(v)
+    let mut section = Scratch(Vec::try_from_slice(slice)?, alloc);
+    section.0.sort_unstable();
+    section.0.dedup();
+    let count = section.0.len();
+    section.0.iter().try_for_each(write)?;
+    u16::try_from(count).map_err(|source| ManifestError::WireLength { value: count, source })
 }
 
 fn encode_len_str(
@@ -612,9 +629,7 @@ fn reject_noncanonical_network_grants_and_section_order() {
     assert!(!canonical_section(&[2, 1], 2));
     assert!(!canonical_section(&[1], 2));
     run_leak_checked(|alloc| {
-        let mut p = LinearGuard::new(CapabilityPolicy::pure_dependency(), |p: CapabilityPolicy<'_>| {
-            p.free(alloc)
-        });
+        let mut p = crate::Scoped::new(CapabilityPolicy::pure_dependency(), alloc);
         let cidr = CidrV4 { addr: [10, 1, 2, 3], prefix_len: 8 };
         let rule = NetRule::new(NetKind::Connect, HostPattern::CidrV4(cidr), PortRange::single(80));
         ok(p.net_allow.try_extend_from_slice(alloc, &[rule]));

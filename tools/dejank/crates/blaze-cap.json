@@ -103,6 +103,7 @@
     "notes": "Policy evaluation, grant attenuation, canonical manifests and OS profile synthesis share one no_std rule model. Allocation and brand generation belong to blaze-own."
   },
   "conclusions": [
+    "H557 Scoped policies, replacement tables, manifest sections and Landlock plans through allocation, callbacks and test assertions.",
     "blaze-cap and blaze-keyed have no direct dependency. The capability decoder verifies the digest of its canonical payload independently of keyed memo records.",
     "Static review found no remaining BrandedAlloc::new call in blaze-cap. Existing negative controls exercise all four planted faults under cfg(test).",
     "H180 (#4044) adversarial review found no production panics, overflows, unchecked indexing, Stage-0 traps or finite-enum wildcards. No changes needed.",

@@ -400,7 +400,8 @@
     "H246 reviewed workspace signatures and ARM64 publication and scheduling statically. Public signatures, including pages::encode_par, and atomic orderings are unchanged. No builds, compiler checks or tests ran.",
     "Bounded reader-index pages prevent seal OOM (#3837), Wave-2 intra-crate invariants are hardened (#3890), Kind::wire_byte + try_encode_par landed (#3929), fallible ReaderIndexOverflow try_* APIs + (blaze-drive, blaze-engine) seam hardening landed (#3958), panicking ReaderIndex/ReaderEdits wrappers were retired in #4035 (H164), and H204 closed remaining incremental cache-key/refusal/concurrency/rollback/memory-retention defects plus all Stage-0 slice APIs and finite-enum wildcards.",
     "Remaining open work: migrate crates/blaze-cli/src/engine_answer.rs:4691 from pages::encode_par to pages::try_encode_par so the panicking wrapper can be retired, plus refresh crates/blaze-engine/sim-kept.tapes from v1 to blaze-sim v4 (#3885).",
-    "H523 LLM-first whole-port: glob imports 19->0, unwrap/expect 757->0, finite-enum wildcards ->0 (preserving encode_par public API for blaze-cli). Static review only; no builds or tests run."
+    "H523 LLM-first whole-port: glob imports 19->0, unwrap/expect 757->0, finite-enum wildcards ->0 (preserving encode_par public API for blaze-cli). Static review only; no builds or tests run.",
+    "H557 Reused delta answer buffers, consolidated reader column teardown and migrated test scratch to capability vectors and borrowed slices. Preserved LastAnswer and Engine interfaces. Static review only."
   ],
   "fixes": [
     {

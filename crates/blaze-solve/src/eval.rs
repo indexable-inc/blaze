@@ -257,8 +257,8 @@ pub struct Solver<'a, E = NoDerivation> {
     canon: Canon<'a>,
     decode: Decode<'a>,
     scratch: Scratch<'a>,
-    words: Vec<u32, Alloc<'a>>,
-    tmp: Vec<u32, Alloc<'a>>,
+    words: CapVec<u32>,
+    tmp: CapVec<u32>,
     frames: CapVec<Frame>,
     cands: CapVec<Cand>,
     /// Reusable scratch buffer for `assemble` and `next_cand` so candidate assembly does not
@@ -325,7 +325,7 @@ pub struct Solver<'a, E = NoDerivation> {
     /// repeated shared-goal hits verify and collect interned read ids in O(1) without calling
     /// `Ask::replay`, `Source::fill`, or `ReadLog::intern` again.
     share_verified: Map<Question, (u64, Option<u32>), FixedState, Alloc<'a>>,
-    congruence: Guarded<'a, CongruenceTable>,
+    congruence: CongruenceTable,
     congruence_generation: u64,
     congruence_inputs: Map<u32, CanonTyId, FixedState, Alloc<'a>>,
     congruence_keys: Map<CanonTyId, u32, FixedState, Alloc<'a>>,
@@ -561,6 +561,8 @@ impl<E> Drop for Solver<'_, E> {
         replace_linear(&mut self.env_next, CapVec::new()).drop_with(self.alloc);
         replace_linear(&mut self.env_words, CapVec::new()).drop_with(self.alloc);
         replace_linear(&mut self.env_word_rows, CapVec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.words, CapVec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.tmp, CapVec::new()).drop_with(self.alloc);
         replace_linear(&mut self.frames, CapVec::new()).drop_with(self.alloc);
         replace_linear(&mut self.cands, CapVec::new()).drop_with(self.alloc);
         replace_linear(&mut self.cands_buf, CapVec::new()).drop_with(self.alloc);
@@ -572,6 +574,7 @@ impl<E> Drop for Solver<'_, E> {
         replace_linear(&mut self.origs, CapVec::new()).drop_with(self.alloc);
         replace_linear(&mut self.marker_pool, CapVec::new()).drop_with(self.alloc);
         replace_linear(&mut self.share_hits, CapVec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.congruence, CongruenceTable::new()).drop_with(self.alloc);
         replace_linear(&mut self.congruence_reads, CapVec::new()).drop_with(self.alloc);
         replace_linear(&mut self.congruence_proofs, CapVec::new()).drop_with(self.alloc);
         replace_linear(&mut self.share_key, CapVec::new()).drop_with(self.alloc);
@@ -728,8 +731,8 @@ impl<'a, E: Emit> Solver<'a, E> {
             canon: Canon::new_in(alloc),
             decode: Decode::new_in(alloc),
             scratch: Scratch::new_in(alloc),
-            words: Vec::new_in(alloc),
-            tmp: Vec::new_in(alloc),
+            words: CapVec::new(),
+            tmp: CapVec::new(),
             frames: CapVec::new(),
             cands: CapVec::new(),
             cands_buf: CapVec::new(),
@@ -763,7 +766,7 @@ impl<'a, E: Emit> Solver<'a, E> {
             share_ids: CapVec::new(),
             share_work: fold::VisitDag::new_in(alloc),
             share_verified: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
-            congruence: guard(CongruenceTable::new(), alloc),
+            congruence: CongruenceTable::new(),
             congruence_generation: 0,
             congruence_inputs: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
             congruence_keys: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
@@ -843,7 +846,7 @@ impl<'a, E: Emit> Solver<'a, E> {
             return Err(CongruenceError::Limit);
         }
         let alloc = self.alloc;
-        let (id, _) = with alloc = alloc { self.congruence.0.intern_canon_term(words) }?;
+        let (id, _) = with alloc = alloc { self.congruence.intern_canon_term(words) }?;
         Ok(CanonicalTermId { id, generation: self.congruence_generation })
     }
 
@@ -853,7 +856,7 @@ impl<'a, E: Emit> Solver<'a, E> {
         if self.dbsp_revision != self.congruence_revision() || term.generation != self.congruence_generation {
             return term;
         }
-        CanonicalTermId { id: self.congruence.0.class_id(term.id), generation: term.generation }
+        CanonicalTermId { id: self.congruence.class_id(term.id), generation: term.generation }
     }
 
     #[doc(hidden)]
@@ -865,7 +868,7 @@ impl<'a, E: Emit> Solver<'a, E> {
         // MAX is terminal: no further public IDs can be issued.
         self.congruence_generation = self.congruence_generation.saturating_add(1);
         let alloc = self.alloc;
-        with alloc = alloc { self.congruence.0.clear() }
+        with alloc = alloc { self.congruence.clear() }
         self.congruence_inputs.clear();
         self.congruence_keys.clear();
         self.congruence_reads.clear();
@@ -997,11 +1000,13 @@ impl<'a, E: Emit> Solver<'a, E> {
         // The key: the clauses' canonical words (rule 21), in the given order.
         self.words.clear();
         let mut universe = 0u32;
-        for c in all.iter() {
-            self.words.try_push(c.bound).map_err(|e| SolveError::Allocation(e.why))?;
-            self.canon.clear();
-            self.canon.pred(&*tys, &mut self.words, c.pred)?;
-            universe = universe.max(self.canon.max_universe);
+        with alloc = storage {
+            for c in all.iter() {
+                self.words.try_push(c.bound).map_err(|e| SolveError::Allocation(e.why))?;
+                self.canon.clear();
+                self.canon.pred_into(&*tys, &mut self.words, c.pred)?;
+                universe = universe.max(self.canon.max_universe);
+            }
         }
         let h = crate::search::hash_words(&self.words);
         let mut at = self.env_map.get(&h).copied().unwrap_or(u32::MAX);
@@ -1579,7 +1584,7 @@ impl<'a, E: Emit> Solver<'a, E> {
             self.scratch.stats.canon_skipped += 1;
             return Ok(input);
         }
-        canon::goal_input(tys, &mut self.canon, &mut self.words, mode, goal)?;
+        with alloc = self.alloc { canon::goal_input(tys, &mut self.canon, &mut self.words, mode, goal)?; }
         self.scratch.stats.canonicalized += 1;
         self.scratch.stats.canon_words += crate::len64(self.words.len());
         let input = self.inputs.intern(&self.words)?;
@@ -1838,12 +1843,12 @@ impl<'a, E: Emit> Solver<'a, E> {
 
     fn intern_goal_input(&mut self, input: u32) -> Option<CanonTyId> {
         if let Some(&id) = self.congruence_inputs.get(&input) {
-            return Some(self.congruence.0.class_id(id));
+            return Some(self.congruence.class_id(id));
         }
         let mut words = guard(replace_linear(&mut self.share_key, CapVec::new()), self.alloc);
         let alloc = self.alloc;
         let id = self.key_words(input, &mut words.0).ok().and_then(|()| {
-            with alloc = alloc { self.congruence.0.intern_canon_goal_key(&words.0).ok().map(|(id, _)| id) }
+            with alloc = alloc { self.congruence.intern_canon_goal_key(&words.0).ok().map(|(id, _)| id) }
         });
         swap_linear(&mut self.share_key, &mut words.0);
         if let Some(id) = id {
@@ -1905,23 +1910,23 @@ impl<'a, E: Emit> Solver<'a, E> {
             for _ in 0..2 {
                 let Ok(proof) = u32::try_from(self.congruence_proofs.len()) else { return };
                 let terms = match value {
-                    Some(value) => self.congruence.0.intern_goal_projection_value(key, value),
-                    None => self.congruence.0.intern_goal_projection(key),
+                    Some(value) => self.congruence.intern_goal_projection_value(key, value),
+                    None => self.congruence.intern_goal_projection(key),
                 };
                 let Ok(Some((alias, output))) = terms else { return };
-                let equal = self.congruence.0.equiv(alias, output);
-                if !equal && self.projection_outputs.contains(&self.congruence.0.class_id(alias)) {
+                let equal = self.congruence.equiv(alias, output);
+                if !equal && self.projection_outputs.contains(&self.congruence.class_id(alias)) {
                     // Never use an obsolete alias assignment to equate distinct outputs.
                     self.reset_congruence();
                     continue;
                 }
                 let mut premises = guard(CapVec::new(), storage);
-                if self.congruence.0.explain_goal(key, &mut premises.0).is_err()
-                    || value.is_some_and(|value| self.congruence.0.explain_term(value, &mut premises.0).is_err())
+                if self.congruence.explain_goal(key, &mut premises.0).is_err()
+                    || value.is_some_and(|value| self.congruence.explain_term(value, &mut premises.0).is_err())
                 {
                     return;
                 }
-                if equal && self.congruence.0.explain_equivalence(alias, output, &mut premises.0).is_err() {
+                if equal && self.congruence.explain_equivalence(alias, output, &mut premises.0).is_err() {
                     return;
                 }
                 premises.0.sort_unstable();
@@ -1948,10 +1953,10 @@ impl<'a, E: Emit> Solver<'a, E> {
                 if equal {
                     return;
                 }
-                let mark = self.congruence.0.checkpoint();
-                let output_class = self.congruence.0.class_id(output);
+                let mark = self.congruence.checkpoint();
+                let output_class = self.congruence.class_id(output);
                 let mut depth = depth.saturating_add(1);
-                if self.congruence.0.merge_proven(alias, output, self.congruence_plant, proof).is_ok() {
+                if self.congruence.merge_proven(alias, output, self.congruence_plant, proof).is_ok() {
                     let start = self.congruence_reads.len();
                     self.congruence_reads.extend_from_slice(reads);
                     let mut previous = None;
@@ -1999,7 +2004,7 @@ impl<'a, E: Emit> Solver<'a, E> {
                     self.congruence_proofs.push(ProjectionProof { reads_lo: start, reads_hi: end, depth });
                     let mut conflict = false;
                     self.projection_outputs.insert(output_class);
-                    for (winner, loser) in self.congruence.0.merged_classes_since(mark) {
+                    for (winner, loser) in self.congruence.merged_classes_since(mark) {
                         if self.projection_outputs.remove(&loser) && !self.projection_outputs.insert(winner) {
                             conflict = true;
                         }
@@ -2106,8 +2111,8 @@ impl<'a, E: Emit> Solver<'a, E> {
             let storage = self.alloc;
             let mut proof = guard(CapVec::new(), storage);
             let explains = with alloc = storage {
-                self.congruence.0.explain_goal(key.words, &mut proof.0) == Ok(class)
-                    && self.congruence.0.explain_goal(rep.words, &mut proof.0) == Ok(class)
+                self.congruence.explain_goal(key.words, &mut proof.0) == Ok(class)
+                    && self.congruence.explain_goal(rep.words, &mut proof.0) == Ok(class)
             };
             if !explains || proof.0.is_empty() {
                 return Ok(Shared::Miss);
@@ -3169,9 +3174,11 @@ impl<'a, E: Emit> Solver<'a, E> {
         }
         let end = f.vars_lo.checked_add(f.vars).ok_or(SolveError::Limit(Limit::Table))?;
         let vals = self.origs.get(crate::index(f.vars_lo)..crate::index(end)).ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))?;
-        Ok(self.resps.make_for_input(
-            &*tys, &mut self.canon, &mut self.tmp, vals, &self.resp_goals, certainty, Via::None, f.input_universe,
-        )?)
+        with alloc = self.alloc {
+            Ok(self.resps.make_for_input(
+                &*tys, &mut self.canon, &mut self.tmp, vals, &self.resp_goals, certainty, Via::None, f.input_universe,
+            )?)
+        }
     }
 
     /// Takes a nested goal's answer: applies its response (`instantiate_and_apply_query_response`)
@@ -4302,16 +4309,19 @@ mod env_tests {
         let mut tys = TestTys::new();
         let Ok(world) = World::build(&[]) else { panic!("invalid empty world") };
         let mut reads = Vec::new_in(alloc);
-        let mut clauses = Vec::new_in(alloc);
-        for i in 0..MAX_ENV {
-            clauses.push(Clause { pred: Pred::DynCompatible(Def(u128::from(crate::len64(i)))), bound: 0 });
+        let mut rows = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
+        let clauses = &mut rows.0;
+        with alloc = alloc {
+            for i in 0..MAX_ENV {
+                clauses.push(Clause { pred: Pred::DynCompatible(Def(u128::from(crate::len64(i)))), bound: 0 });
+            }
+            let duplicate = clauses[0];
+            clauses.push(duplicate);
+            let env = solver.env(&mut tys, &world, clauses, &mut reads)?;
+            assert_eq!(solver.env_clauses(env).len(), MAX_ENV);
+            clauses.push(Clause { pred: Pred::DynCompatible(Def(u128::from(crate::len64(MAX_ENV)))), bound: 0 });
         }
-        let duplicate = clauses[0];
-        clauses.push(duplicate);
-        let env = solver.env(&mut tys, &world, &clauses, &mut reads)?;
-        assert_eq!(solver.env_clauses(env).len(), MAX_ENV);
-        clauses.push(Clause { pred: Pred::DynCompatible(Def(u128::from(crate::len64(MAX_ENV)))), bound: 0 });
-        assert_eq!(solver.env(&mut tys, &world, &clauses, &mut reads), Err(Stop::Error(SolveError::Limit(Limit::Table))));
+        assert_eq!(solver.env(&mut tys, &world, clauses, &mut reads), Err(Stop::Error(SolveError::Limit(Limit::Table))));
         Ok(())
     }
 

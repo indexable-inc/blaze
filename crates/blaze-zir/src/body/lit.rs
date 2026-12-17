@@ -3,7 +3,9 @@
 
 use blaze_lex::{Base, Cpu, FrontmatterAllowed, LiteralKind, TokenKind, tokenize};
 use blaze_own::{Alloc, cap};
-use parser::SyntaxKind::{self, *};
+use parser::SyntaxKind::{
+    self, BYTE, BYTE_STRING, CHAR, C_STRING, FALSE_KW, FLOAT_NUMBER, INT_NUMBER, STRING, TRUE_KW,
+};
 
 use crate::body::form::{FloatTy, IntSuffix, IntTy, Lit, UintTy};
 
@@ -211,7 +213,7 @@ pub(crate) fn decode_str_lit(text: &str, out: &mut cap::String, alloc: Alloc<'_>
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{FLOAT_NUMBER, FloatTy, INT_NUMBER, IntSuffix, IntTy, Lit, UintTy, lit_of};
 
     #[test]
     fn integer_suffix_begins_after_radix_digits() -> Result<(), &'static str> {

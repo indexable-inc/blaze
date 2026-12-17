@@ -315,9 +315,11 @@ impl<'s> LastAnswer for &'s ScaleLast {
     }
 
     fn owed_cells(&self) -> Result<cap::Vec<(u32, Serial)>, LastError> using alloc: Alloc<'_> {
-        let mut out = guarded_column(0, alloc);
-        out.extend_from_iter((0..self.shape.owed_cells).map(|cell| (cell, Serial(2))));
-        Ok(LinearGuard::dismiss(out))
+        let mut out = cap::Vec::with_capacity(sat_usize(self.shape.owed_cells));
+        for cell in 0..self.shape.owed_cells {
+            out.push((cell, Serial(2)));
+        }
+        Ok(out)
     }
 
     fn with_findings(&self) -> Result<cap::Vec<(u32, u32)>, LastError> using alloc: Alloc<'_> {

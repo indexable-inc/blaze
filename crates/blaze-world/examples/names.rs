@@ -1900,8 +1900,12 @@ fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io
         // The crate environments (`OUT_DIR`, `rustc-env` pairs) are not joined here: an
         // `env!`/`include!` of them is refused by name in this example (CrateEnv::joined is
         // the command's, names/scope.rs).
-        let mut inputs = GuardedVec::with_capacity_in(world.crates.len(), g());
-        inputs.extend_from_iter(world.crates.iter().map(|c| given(c).map_or(c.input, |outputs| blaze_world::joined(&c.input, outputs, bump))));
+        let mut inputs = world.inputs(g());
+        for (input, krate) in inputs.iter_mut().zip(world.crates.iter()) {
+            if let Some(outputs) = given(krate) {
+                *input = blaze_world::joined(input, outputs, bump);
+            }
+        }
         let inputs = inputs.as_slice();
         if by_owner {
             println!("threads {t}: before the resolve: footprint {:.1} MB, its peak so far {:.1} MB", metric(now_footprint()) / 1e6, metric(max_footprint()) / 1e6);
