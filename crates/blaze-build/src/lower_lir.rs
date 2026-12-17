@@ -1193,22 +1193,134 @@ impl BlockLiveness<'_> {
     }
 }
 
+// For liveness a skipped destructor only transfers control. Retaining its
+// uses would spill the owner or thread a dead allocator through SSA.
+fn executable_stmt(stmt: StmtKind, index: usize, skipped: &[bool]) -> StmtKind {
+    if let StmtKind::DropWith { next, .. } = stmt {
+        if skipped.get(index) == Some(&true) {
+            return StmtKind::Goto(next);
+        }
+    }
+    stmt
+}
+
 fn for_each_air_block_succ(
     view: LoweringView<'_>,
     stmts: Range,
+    skipped: &[bool],
     visit: impl FnMut(u32, bool),
 ) {
     if stmts.start >= stmts.end {
         return;
     }
-    let last = view.statement_at(idx(stmts.end - 1)).kind;
+    let index = idx(stmts.end - 1);
+    let last = executable_stmt(view.statement_at(index).kind, index, skipped);
     blaze_typeck::typed_body::air_stmt_succs(view.cases, last, visit);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DropBlock {
+    Unreachable,
+    Inline,
+    Separate,
+    Visiting,
+    Redirect(usize),
+}
+
+// Keep shared cleanup suffixes and coroutine entry points. A normal
+// continuation reached only by a skipped drop can use its predecessor's
+// SSA values directly, even when AIR block numbers are out of order.
+fn blocks_after_elision(
+    view: LoweringView<'_>, skipped: &[bool], affected: &[Range], plan: Option<CoroutinePlan>,
+) -> Result<Vec<DropBlock>, StageBError> using alloc: Alloc<'_> {
+    let allocation = StageBError::allocation(0, "drop cleanup reachability");
+    let mut seen = scratch(Vec::try_from_elem(DropBlock::Unreachable, view.blocks.len()).map_err(allocation)?, alloc);
+    let mut pending = scratch(Vec::try_with_capacity(view.blocks.len()).map_err(allocation)?, alloc);
+    let mut invalid = false;
+    let mut visit = |target: u32, fold: bool, pending: &mut Vec<usize>| {
+        if let Some(mark) = seen.get_mut(idx(target)) {
+            if *mark == DropBlock::Unreachable {
+                *mark = if fold && view.blocks.get(idx(target)).map_or(false, |b| b.kind == AirBlockKind::Normal) {
+                    DropBlock::Inline
+                } else {
+                    DropBlock::Separate
+                };
+                with alloc = alloc { pending.push(idx(target)); }
+            } else {
+                *mark = DropBlock::Separate;
+            }
+        } else {
+            invalid = true;
+        }
+    };
+    visit(0, false, &mut pending);
+    if let Some(plan) = plan {
+        for root in [Some(plan.unresumed), plan.panic_returned, plan.panic_panicked].into_iter().flatten() {
+            visit(root.0, false, &mut pending);
+        }
+    }
+    while let Some(index) = pending.pop() {
+        let block = view.blocks.get(index).ok_or(StageBError::CoroutineLayout)?;
+        let fold = block.stmts.end.checked_sub(1).and_then(|last| skipped.get(idx(last))) == Some(&true);
+        for_each_air_block_succ(view, block.stmts, skipped, |target, _| visit(target, fold, &mut pending));
+    }
+    if invalid {
+        return Err(StageBError::Unsupported { statement: 0, operation: "drop cleanup successor" });
+    }
+    // A standalone drop can also lead to a shared join. Redirect incoming
+    // edges through chains of such blocks. Their live-ins equal the join's.
+    // Reuse the worklist to compress each path once, keeping a real block
+    // for an all-drop cycle, landing pad or coroutine dispatch target.
+    let error = || StageBError::Unsupported { statement: 0, operation: "drop continuation" };
+    for start in 1..seen.len() {
+        if seen.get(start) != Some(&DropBlock::Separate) {
+            continue;
+        }
+        let mut current = start;
+        let target = loop {
+            let mark = seen.get_mut(current).ok_or_else(error)?;
+            match *mark {
+                DropBlock::Redirect(target) => break target,
+                DropBlock::Visiting => break current,
+                DropBlock::Unreachable => return Err(error()),
+                DropBlock::Separate | DropBlock::Inline => {}
+            }
+            let block = view.blocks.get(current).ok_or_else(error)?;
+            let stmts = block.stmts;
+            if current == 0 || block.kind != AirBlockKind::Normal
+                || stmts.end.checked_sub(stmts.start) != Some(1)
+                || skipped.get(idx(stmts.start)) != Some(&true)
+                || plan.map_or(false, |p| {
+                    [Some(p.unresumed), p.panic_returned, p.panic_panicked]
+                        .into_iter().flatten().any(|root| root.index() == current)
+                })
+            {
+                break current;
+            }
+            let StmtKind::DropWith { place, next, .. } = view.statement_at(idx(stmts.start)).kind else {
+                return Err(error());
+            };
+            // Redirecting this edge would bypass the flag stores on the drop path.
+            if affected.get(place.index()).is_some_and(|range| range.start < range.end) {
+                break current;
+            }
+            *mark = DropBlock::Visiting;
+            pending.push(current);
+            current = next.index();
+        };
+        while let Some(index) = pending.pop() {
+            *seen.get_mut(index).ok_or_else(error)? = DropBlock::Redirect(target);
+        }
+        *seen.get_mut(target).ok_or_else(error)? = DropBlock::Separate;
+    }
+    Ok(LinearGuard::dismiss(seen))
 }
 
 /// Backward bitset liveness over SSA-promoted block-param candidates (`O(B * words)` storage,
 /// worklist fixpoint). Returns a flat `num_blocks * words` `live_in` bitset.
 fn compute_block_liveness(
     view: LoweringView<'_>,
+    skipped: &[bool],
     ssa_locals: &[u32],
     return_local: Option<u32>,
     _stats: &mut StageBStats,
@@ -1321,7 +1433,7 @@ fn compute_block_liveness(
             return Err(StageBError::Unsupported { statement: block.stmts.start, operation: "SSA statements" });
         }
         for stmt_idx in block.stmts.range().rev() {
-            match view.statement_at(stmt_idx).kind {
+            match executable_stmt(view.statement_at(stmt_idx).kind, stmt_idx, skipped) {
                 StmtKind::Assign { dest, value } => {
                     mark_dest_write(dest, use_bits.as_mut_slice(), def_bits.as_mut_slice())?;
                     mark_use_value(value, use_bits.as_mut_slice())?;
@@ -1490,7 +1602,7 @@ fn compute_block_liveness(
     let mut total_edges = 0usize;
     for block in view.blocks {
         let mut error = None;
-        for_each_air_block_succ(view, block.stmts, |succ, _| {
+        for_each_air_block_succ(view, block.stmts, skipped, |succ, _| {
             let succ = idx(succ);
             if total_edges == edge_limit {
                 error = Some("predecessor edge count");
@@ -1521,7 +1633,7 @@ fn compute_block_liveness(
             .map_err(|_| StageBError::Unsupported { statement: 0, operation: "predecessor block" })?;
         let kill = *resume_kill.get(b).ok_or_else(edge_error)?;
         let mut error = None;
-        for_each_air_block_succ(view, block.stmts, |succ, is_resume| {
+        for_each_air_block_succ(view, block.stmts, skipped, |succ, is_resume| {
             let Some(pos) = cursor.get_mut(idx(succ)) else {
                 error = Some(edge_error());
                 return;
@@ -1756,6 +1868,8 @@ using alloc: Alloc<'_> {
         .map_err(|_| StageBError::Unsupported { statement: 0, operation: "return local" })?
         .map(Local);
     let mut drop_cleanup = false;
+    let mut skipped = scratch(Vec::new(), alloc);
+    let mut elided_bump_drops = 0u32;
     for index in 0..view.stmt_len() {
         let row = view.statement_at(index);
         let address = match row.kind {
@@ -1782,12 +1896,29 @@ using alloc: Alloc<'_> {
                 let row = view.places.get(place.index()).ok_or(StageBError::Place { place })?;
                 (cx.needs_drop(row.ty, tys) != NeedsDrop::No).then_some(place)
             }
-            StmtKind::DropWith { place, is_bump_alloc, needs_drop, unwind, .. } => {
-                drop_cleanup |= matches!(unwind, Unwind::Cleanup(_));
-                let row = view.places.get(place.index()).ok_or(StageBError::Place { place })?;
-                let needs = cx.needs_drop(row.ty, tys);
-                (!is_bump_alloc || needs_drop || !matches!(needs, NeedsDrop::No | NeedsDrop::DropWithBumpElidable))
-                    .then_some(place)
+            StmtKind::DropWith { place, unwind, .. } => {
+                let statement = u32::try_from(index).map_err(|_| StageBError::Unsupported {
+                    statement: 0, operation: "contextual drop index",
+                })?;
+                let bump = if let Some(owner) = crate::drop_lower::bump_drop_candidate(row.kind) {
+                    let ty = view.places.get(owner.index()).ok_or(StageBError::Place { place: owner })?.ty;
+                    crate::drop_lower::elides_bump_drop(row.kind, cx.needs_drop(ty, tys))
+                } else {
+                    false
+                };
+                if bump || cx.drop_state(statement)? == DropState::Uninit {
+                    if skipped.is_empty() {
+                        skipped.try_resize(view.stmt_len(), false)
+                            .map_err(StageBError::allocation(statement, "skipped drops"))?;
+                    }
+                    *skipped.get_mut(index).ok_or(StageBError::MissingDropState { statement })? = true;
+                    elided_bump_drops = elided_bump_drops.checked_add(u32::from(bump))
+                        .ok_or(StageBError::Unsupported { statement, operation: "elided bump drop count" })?;
+                    None
+                } else {
+                    drop_cleanup |= matches!(unwind, Unwind::Cleanup(_));
+                    Some(place)
+                }
             }
             StmtKind::Nop
             | StmtKind::TwoPhaseActivate(_)
@@ -1870,15 +2001,22 @@ using alloc: Alloc<'_> {
         }
         drop_slots.push((slot, initialized));
     }
-    let has_landing = hints.has_landing.unwrap_or_else(|| {
-        view.blocks.iter().any(|block| block.kind != AirBlockKind::Normal)
-    });
+    let placement = scratch(if skipped.is_empty() {
+        Vec::new()
+    } else {
+        blocks_after_elision(view, &skipped, &affected, plan)?
+    }, alloc);
+    let mut has_landing = skipped.is_empty() && (drop_cleanup || hints.has_landing == Some(true));
     let mut blocks = scratch(
         Vec::try_with_capacity(view.blocks.len())
             .map_err(StageBError::allocation(0, "block allocation"))?,
         alloc,
     );
-    for block in view.blocks {
+    for (index, block) in view.blocks.iter().enumerate() {
+        if placement.get(index).map_or(false, |p| *p != DropBlock::Separate) {
+            blocks.push(None);
+            continue;
+        }
         let kind = match block.kind {
             AirBlockKind::Normal => BlockKind::Normal,
             AirBlockKind::Cleanup => BlockKind::Cleanup,
@@ -1887,7 +2025,8 @@ using alloc: Alloc<'_> {
         };
         let entry = builder.create_block(kind);
         let body = if kind.is_landing() { builder.create_block(BlockKind::Normal) } else { entry };
-        blocks.push(Blocks { entry, body });
+        has_landing |= kind.is_landing();
+        blocks.push(Some(Blocks { entry, body }));
     }
     let mut call_params = scratch(Vec::new(), alloc);
     let mut call_args = scratch(Vec::new(), alloc);
@@ -1906,9 +2045,11 @@ using alloc: Alloc<'_> {
         root_places: hints.root_places,
         locals: locals.as_mut_slice(),
         blocks: blocks.as_slice(),
+        placement: placement.as_slice(),
+        skipped: skipped.as_slice(),
         drop_slots: drop_slots.as_slice(),
         drop_affected: affected.as_slice(),
-        stats: StageBStats::default(),
+        stats: StageBStats { elided_bump_drops, ..StageBStats::default() },
         opts,
         plan,
         return_local,
@@ -1932,7 +2073,7 @@ using alloc: Alloc<'_> {
         statement: 0,
         address_depth: 0,
     };
-    lower.emit(has_landing || drop_cleanup)?;
+    lower.emit(has_landing)?;
     let mut stats = lower.stats;
     stats.func_sink_op_block_allocs = lower.builder.sink().allocated_op_block_columns();
     let coroutine_shape = match plan {
@@ -2057,7 +2198,9 @@ struct Lower<'a, 'b, 's, A: Allocator + Clone, C, S: Sink<A>> {
     locals: &'a mut [LocalState],
     current_gen: u32,
     root_places: Option<&'a [Option<PlaceId>]>,
-    blocks: &'a [Blocks],
+    blocks: &'a [Option<Blocks>],
+    placement: &'a [DropBlock],
+    skipped: &'a [bool],
     drop_slots: &'a [(SlotId, bool)],
     drop_affected: &'a [Range],
     stats: StageBStats,
@@ -2143,7 +2286,11 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         if block.0 == 0 {
             return Err(self.unsupported("branch to function entry"));
         }
-        self.blocks.get(block.index()).copied().ok_or_else(|| self.unsupported("block target"))
+        let mut index = block.index();
+        if let Some(DropBlock::Redirect(target)) = self.placement.get(index) {
+            index = *target;
+        }
+        self.blocks.get(index).copied().flatten().ok_or_else(|| self.unsupported("block target"))
     }
 
     fn local_layout(&mut self, ty: AirTy) -> Result<LocalLayout, StageBError> {
@@ -2341,7 +2488,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                     ssa_locals.push(index);
                 }
                 let computed = scratch(
-                    compute_block_liveness(self.view, ssa_locals.as_slice(), liveness_return_local, &mut self.stats)?,
+                    compute_block_liveness(self.view, self.skipped, ssa_locals.as_slice(), liveness_return_local, &mut self.stats)?,
                     alloc,
                 );
                 // The entry block receives the function arguments, not live-in parameters.
@@ -2393,7 +2540,10 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         self.builder.set_signature(sig);
         self.builder.set_attrs(attrs);
         for (i, row) in self.view.blocks.iter().copied().enumerate() {
-            let block = *self.blocks.get(i).ok_or_else(|| self.unsupported("entry block"))?;
+            let Some(block) = *self.blocks.get(i).ok_or_else(|| self.unsupported("entry block"))? else {
+                // A skipped drop removed this block or inlined it into its predecessor.
+                continue;
+            };
             if let Some(plan) = self.plan {
                 let id = u32::try_from(i).map_err(|_| StageBError::CoroutineLayout)?;
                 let is_unresumed = plan.unresumed.0 == id;
@@ -2505,11 +2655,27 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
             if row.stmts.start > row.stmts.end || end > self.view.stmt_len() {
                 return Err(self.unsupported("block statement range"));
             }
-            for index in row.stmts.start..row.stmts.end {
+            let mut statements = row.stmts.start..row.stmts.end;
+            while let Some(index) = statements.next() {
                 self.statement = index;
                 let index = usize::try_from(index).map_err(|_| self.unsupported("statement index"))?;
-                let row = *self.view.statement_at(index);
+                let mut row = *self.view.statement_at(index);
                 self.builder.set_loc(self.cx.span_ref(row.span));
+                if self.skipped.get(index) == Some(&true) {
+                    if let StmtKind::DropWith { place, next, .. } = row.kind {
+                        // Even when the destructor is free, the owner is consumed.
+                        self.set_drop_flags(place, false)?;
+                        if self.placement.get(next.index()) == Some(&DropBlock::Inline) {
+                            // Reachable successors without a block have exactly this
+                            // incoming edge. No entry or cycle can be inlined twice.
+                            let target = self.view.blocks.get(next.index())
+                                .ok_or_else(|| self.unsupported("drop continuation"))?;
+                            statements = target.stmts.start..target.stmts.end;
+                            continue;
+                        }
+                    }
+                }
+                row.kind = executable_stmt(row.kind, index, self.skipped);
                 let constructor = match row.kind {
                     StmtKind::Assign { value: Value::Aggregate { kind: AggregateKind::Adt(variant), ty, .. }, .. } => {
                         Some((ty, variant))
@@ -4964,20 +5130,11 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
     }
 
     fn drop_place(
-        &mut self, place: PlaceId, context: Option<Local>, bump: bool, declared_drop: bool,
+        &mut self, place: PlaceId, context: Option<Local>,
         next: AirBlock, unwind: Unwind, liveness: BlockLiveness<'_>,
     ) -> Result<(), StageBError> using alloc: Alloc<'_> {
         let ty = self.place(place)?.ty;
-        let needs = self.cx.needs_drop(ty, self.tys);
-        if context.is_some() && bump && !declared_drop
-            && matches!(needs, NeedsDrop::No | NeedsDrop::DropWithBumpElidable)
-        {
-            self.stats.elided_bump_drops = self.stats.elided_bump_drops.checked_add(1)
-                .ok_or_else(|| self.unsupported("elided bump drop count"))?;
-            self.set_drop_flags(place, false)?;
-            return self.jump(next, liveness);
-        }
-        if context.is_none() && needs == NeedsDrop::No {
+        if context.is_none() && self.cx.needs_drop(ty, self.tys) == NeedsDrop::No {
             self.set_drop_flags(place, false)?;
             return self.jump(next, liveness);
         }
@@ -5174,10 +5331,10 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                 }
             }
             StmtKind::DropPlace { place, next, unwind } => {
-                self.drop_place(place, None, false, false, next, unwind, liveness)?;
+                self.drop_place(place, None, next, unwind, liveness)?;
             }
-            StmtKind::DropWith { place, ctx, is_bump_alloc, needs_drop, next, unwind } => {
-                self.drop_place(place, Some(ctx), is_bump_alloc, needs_drop, next, unwind, liveness)?;
+            StmtKind::DropWith { place, ctx, next, unwind, .. } => {
+                self.drop_place(place, Some(ctx), next, unwind, liveness)?;
             }
             StmtKind::CallPoly { callee, witness_args, using_args, args, dest, next, unwind } => {
                 self.call_poly(callee, witness_args, using_args, args, dest, next, unwind, None, liveness)?;
@@ -5414,16 +5571,21 @@ mod tests {
     }
 
     struct DropFacts {
+        flags: DropFlags<'static>,
         fields: [FieldLayout; 4],
         live: [DropStep; 4],
         live_len: usize,
         drop_row: u32,
         heap_row: u32,
         skip_context: bool,
-        elide_droppable: bool,
+        layout_override: Option<(AirTy, NeedsDrop)>,
     }
 
     impl StageBLowerCx for DropFacts {
+        fn drop_flags(&self) -> DropFlags<'_> {
+            self.flags
+        }
+
         fn layout_of(&mut self, ty: AirTy, _: &PortableTys) -> Result<TypeLayout<'_>, StageBError> {
             let (size, align, kind, fields) = match ty.0 {
                 0 => (0, 1, LayoutKind::Scalar(Ty::NONE), &[][..]),
@@ -5438,7 +5600,12 @@ mod tests {
         }
 
         fn needs_drop(&mut self, ty: AirTy, _: &PortableTys) -> NeedsDrop {
-            if matches!(ty.0, 0 | 6) || (ty.0 == 7 && self.elide_droppable) { NeedsDrop::No }
+            if let Some((owner, layout)) = self.layout_override {
+                if ty == owner {
+                    return layout;
+                }
+            }
+            if matches!(ty.0, 0 | 6) { NeedsDrop::No }
             else { NeedsDrop::Yes }
         }
 
@@ -5462,6 +5629,8 @@ mod tests {
                     steps: &self.live[..self.live_len],
                     variants: &[],
                 })
+            } else if !self.flags.places.is_empty() {
+                DropState::Maybe
             } else if statement == self.heap_row && self.skip_context {
                 DropState::Uninit
             } else {
@@ -5593,10 +5762,11 @@ mod tests {
             let body = LinearGuard::new(body.finish(), |body| body.drop_with(alloc));
             let Ok(checked) = body.verify() else { panic!("invalid fixture AIR") };
             let mut facts = DropFacts {
+                flags: DropFlags::default(),
                 fields: core::array::from_fn(|i| FieldLayout::byte(Some(field_tys[i]), [0, 2, 4, 8][i])),
                 live, live_len, drop_row, heap_row: drop_row + 2,
                 skip_context: plant.has(DropPlant::SkipContext),
-                elide_droppable: plant.has(DropPlant::ElideDroppable),
+                layout_override: plant.has(DropPlant::ElideDroppable).then_some((nontrivial, NeedsDrop::No)),
             };
             if !plant.has(DropPlant::Reverse) {
                 facts.live[..live_len].reverse();
@@ -5630,6 +5800,102 @@ mod tests {
     #[test]
     fn partial_drop_order_and_contextual_elision_dst() {
         controls(Config::cases(64), |tape, plant: DropPlant| drop_case(tape, plant));
+    }
+
+    #[test]
+    fn only_proven_or_consumed_drops_emit_no_instructions_even_with_cleanup() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            for (bump, layout, consumed, elided, shared) in [
+                (true, NeedsDrop::No, false, true, false),
+                (true, NeedsDrop::No, false, true, true),
+                (true, NeedsDrop::DropWithBumpElidable, false, true, false),
+                (true, NeedsDrop::Yes, false, false, false),
+                (true, NeedsDrop::MaybePoly, false, false, false),
+                (false, NeedsDrop::No, false, false, false),
+                (false, NeedsDrop::Yes, true, false, false),
+            ] {
+                let mut tys = PortableTys::new();
+                let unit = tys.push(PortableTy::Unit);
+                let scalar = tys.push(PortableTy::I8);
+                let mut body = AirBodyBuilder::new(tys);
+                add_local(&mut body, unit, LocalKind::Return);
+                let value = add_local(&mut body, scalar, LocalKind::Param(0));
+                add_local(&mut body, scalar, LocalKind::Param(1));
+                let start = u32::from(shared);
+                if shared {
+                    body.cases.push(blaze_typeck::typed_body::SwitchCase { value: 1, target: AirBlock(1) });
+                    add_statement(&mut body, StmtKind::SwitchInt {
+                        on: Operand::Copy(value), cases: Range { start: 0, end: 1 }, otherwise: AirBlock(2),
+                    });
+                    end_block(&mut body, 0);
+                }
+                add_statement(&mut body, StmtKind::DropWith {
+                    place: value, ctx: Local(2), is_bump_alloc: bump, needs_drop: false,
+                    next: AirBlock(start + 1), unwind: Unwind::Cleanup(AirBlock(start + 2)),
+                });
+                end_block(&mut body, start);
+                add_statement(&mut body, StmtKind::Return);
+                end_block(&mut body, start + 1);
+                add_statement(&mut body, StmtKind::Resume);
+                body.blocks.push(BlockDecl {
+                    stmts: Range { start: start + 2, end: start + 3 }, kind: AirBlockKind::Cleanup,
+                });
+                let body = LinearGuard::new(body.finish(), |body| body.drop_with(alloc));
+                let Ok(checked) = body.verify() else { panic!("invalid contextual drop fixture") };
+                let mut facts = DropFacts {
+                    flags: DropFlags::default(),
+                    fields: [FieldLayout::byte(Some(scalar), 0); 4],
+                    live: [DropStep::Field(DropField { place: value, flagged: false }); 4],
+                    live_len: 0, drop_row: u32::MAX, heap_row: start,
+                    skip_context: consumed, layout_override: Some((scalar, layout)),
+                };
+                let lowered = match lower_stage_a_to_b(
+                    &checked, &mut facts, StageBOpts { ptr_bits: 64, conv: Conv::C, coroutine_ty: None },
+                ) {
+                    Ok(lir) => lir,
+                    Err(error) => panic!("contextual drop lowering failed: {error:?}"),
+                };
+                assert_eq!(lowered.stats().elided_bump_drops, u32::from(elided));
+                let view = lowered.view();
+                if elided || consumed {
+                    assert!(view.slots.is_empty());
+                    assert!(view.refs.is_empty());
+                    assert_eq!(view.blocks(), 1 + usize::from(shared));
+                    assert_eq!(view.block(Block(0)).len(), view.params(Block(0)).len() + 1);
+                    assert_eq!(view.op(view.terminator(Block(start))), Op::Return);
+                    if shared {
+                        assert_eq!(view.op(view.terminator(Block(0))), Op::Switch);
+                    }
+                } else {
+                    assert_eq!(view.refs.len(), 1);
+                    assert_eq!(view.op(view.terminator(Block(0))), Op::Invoke);
+                }
+                if elided {
+                    // A shared join also has a path that must retain its initialized flag.
+                    assert_eq!(value, PlaceId(1));
+                    facts.flags = DropFlags {
+                        places: &[PlaceId(1)],
+                        affected: &[Range { start: 0, end: 0 }, Range { start: 0, end: 1 }],
+                    };
+                    let Ok(flagged) = lower_stage_a_to_b(
+                        &checked, &mut facts, StageBOpts { ptr_bits: 64, conv: Conv::C, coroutine_ty: None },
+                    ) else { panic!("flagged contextual drop lowering failed") };
+                    let view = flagged.view();
+                    assert!(view.refs.is_empty());
+                    assert_eq!(view.blocks(), if shared { 3 } else { 1 });
+                    let mut stores = view.block(Block(start)).filter(|&i| view.op(i) == Op::Store);
+                    if !shared {
+                        assert!(stores.next().is_some()); // Parameter initialization.
+                    }
+                    let Some(clear) = stores.next() else { panic!("missing drop flag clear") };
+                    let zero = view.operands(clear).value().index();
+                    assert_eq!(view.op(zero), Op::Iconst);
+                    assert_eq!(view.operands(zero).imm(), 0);
+                    assert_eq!(stores.next(), None);
+                }
+            }
+        }
     }
 
     #[derive(Debug)]
@@ -7843,7 +8109,7 @@ mod tests {
             let Ok(checked) = body.verify() else { panic!("invalid fixture AIR") };
             let ssa_locals = [1u32]; // local 1 == `x`
             let live_in = match compute_block_liveness(
-                checked.as_lowering().view(), &ssa_locals, Some(0), &mut StageBStats::default(),
+                checked.as_lowering().view(), &[], &ssa_locals, Some(0), &mut StageBStats::default(),
             ) {
                 Ok(bits) => scratch(bits, alloc),
                 Err(err) => panic!("liveness analysis failed: {err:?}"),

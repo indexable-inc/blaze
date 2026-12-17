@@ -72,6 +72,152 @@ struct Frame {
     macro_input: Option<RangeU32>,
 }
 
+/// The typed grammar already delimits USING_PARAM at commas and the closing
+/// parenthesis. Recognize only a single bare binding there, preserving all
+/// original tokens and source coordinates, including the contextual name `in`.
+pub(crate) fn shorthand_param(words: &[u32], clause: u32, start: u32, end: u32) -> bool {
+    let kind = |at| words.get(wide(at)).copied().map(parser::word_kind);
+    clause.checked_add(1).is_some_and(|open| open < start && kind(open) == Some(K::L_PAREN))
+        && start.checked_add(1) == Some(end)
+        && matches!(kind(start), Some(K::IDENT | K::IN_KW))
+        && matches!(kind(end), Some(K::COMMA | K::R_PAREN))
+}
+
+/// Source lowering, direct signature/body parsing and macro replay must see
+/// the same events. The parser currently requires an explicit type. Recognize
+/// its complete recovery sequence for a parenthesized shorthand binding,
+/// leaving every other diagnostic and all token coordinates untouched.
+pub(crate) struct BindingStream {
+    at: usize,
+    depth: usize,
+    // PARSER_DEPTH_LIMIT bounds nested clauses. Iterative postfix chains can
+    // still put a clause at an arbitrarily large event depth.
+    clause_depths: [usize; 256],
+    clause_paren: [u64; 4],
+    clause_len: usize,
+    pending: BindingStep,
+}
+
+impl Default for BindingStream {
+    fn default() -> Self {
+        Self {
+            at: 0,
+            depth: 0,
+            clause_depths: [0; 256],
+            clause_paren: [0; 4],
+            clause_len: 0,
+            pending: BindingStep::default(),
+        }
+    }
+}
+
+#[derive(Default)]
+enum BindingStep {
+    #[default]
+    Parser,
+    Name,
+    Ident,
+    Exit,
+}
+
+impl BindingStream {
+    fn current_clause_parenthesized(&self) -> bool {
+        let Some(top) = self.clause_len.checked_sub(1) else { return false };
+        self.clause_depths.get(top) == Some(&(self.depth - 1))
+            && self.clause_paren.get(top / 64)
+                .is_some_and(|&word| word & (1u64 << (top % 64)) != 0)
+    }
+
+    pub(crate) fn next<'a>(&mut self, output: &'a parser::Output) -> Option<OutlineStep<'a>> {
+        match self.pending {
+            BindingStep::Name => {
+                self.pending = BindingStep::Ident;
+                return Some(OutlineStep::Step(Step::Enter { kind: K::NAME }));
+            }
+            BindingStep::Ident => {
+                self.pending = BindingStep::Exit;
+                return Some(OutlineStep::Step(Step::Token { kind: K::IDENT, n_input_tokens: 1 }));
+            }
+            BindingStep::Exit => {
+                self.pending = BindingStep::Parser;
+                return Some(OutlineStep::Step(Step::Exit));
+            }
+            BindingStep::Parser => {}
+        }
+        let (step, next) = output.step(self.at)?;
+        self.at = next;
+        match &step {
+            OutlineStep::Step(Step::Enter { kind }) => {
+                self.depth += 1;
+                if *kind == K::USING_CLAUSE {
+                    if let (Some(depth), Some(paren)) = (
+                        self.clause_depths.get_mut(self.clause_len),
+                        self.clause_paren.get_mut(self.clause_len / 64),
+                    ) {
+                        *depth = self.depth;
+                        let mask = 1u64 << (self.clause_len % 64);
+                        if parenthesized_clause(output, next) {
+                            *paren |= mask;
+                        } else {
+                            *paren &= !mask;
+                        }
+                        self.clause_len += 1;
+                    }
+                } else if *kind == K::USING_PARAM && self.current_clause_parenthesized() {
+                    if let Some(exit) = shorthand_exit(output, next) {
+                        self.at = exit;
+                        self.pending = BindingStep::Name;
+                    }
+                }
+                return Some(step);
+            }
+            OutlineStep::Step(Step::Exit) => {
+                self.depth = self.depth.saturating_sub(1);
+            }
+            OutlineStep::Step(Step::FloatSplit { ends_in_dot }) => {
+                self.depth = self.depth.saturating_sub(if *ends_in_dot { 1 } else { 2 });
+            }
+            OutlineStep::Step(Step::Token { .. } | Step::Error { .. }) | OutlineStep::Lazy { .. } => {
+                return Some(step);
+            }
+        }
+        while let Some(top) = self.clause_len.checked_sub(1) {
+            if self.clause_depths.get(top).is_some_and(|&d| d > self.depth) {
+                self.clause_len = top;
+            } else {
+                break;
+            }
+        }
+        Some(step)
+    }
+}
+
+fn parenthesized_clause(output: &parser::Output, next: usize) -> bool {
+    output.step(next).and_then(|(_, after)| output.step(after))
+        .is_some_and(|(open, _)| matches!(open, OutlineStep::Step(Step::Token { kind: K::L_PAREN, .. })))
+}
+
+fn shorthand_exit(output: &parser::Output, mut at: usize) -> Option<usize> {
+    let mut take = || {
+        let (OutlineStep::Step(step), next) = output.step(at)? else { return None };
+        at = next;
+        Some(step)
+    };
+    let Step::Enter { kind } = take()? else { return None };
+    if kind == K::NAME {
+        if take()? != (Step::Token { kind: K::IDENT, n_input_tokens: 1 }) { return None; }
+    } else if kind != K::ERROR || take()? != (Step::Error { msg: "expected a name" })
+        || take()? != (Step::Token { kind: K::IN_KW, n_input_tokens: 1 })
+    {
+        return None;
+    }
+    if take()? != Step::Exit || take()? != (Step::Error { msg: "expected `:`" })
+        || take()? != (Step::Error { msg: "expected type" }) { return None; }
+    let (OutlineStep::Step(Step::Exit), after) = output.step(at)? else { return None };
+    matches!(output.step(after)?.0, OutlineStep::Step(Step::Token { kind: K::COMMA | K::R_PAREN, .. }))
+        .then_some(at)
+}
+
 /// Parser lowering's reusable temporary storage. The resulting file owns its own columns.
 pub struct OutlineScratch<'a> {
     stack: Guarded<'a, Vec<Frame>>,
@@ -258,7 +404,8 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
     // BPT1 encodes a forest. Node zero is the first actual item, if any.
     let mut topology = crate::BpTreeBuilder::new();
     {
-        for step in output.steps() {
+        let mut steps = BindingStream::default();
+        while let Some(step) = steps.next(&output) {
             // Opaque macro/attribute roots stay one instruction. Remember their exact
             // inner parser events for body lowering, including composite tokens.
             if record_opaque && stack.last().is_some_and(|frame| frame.opaque) {
@@ -513,7 +660,7 @@ fn token_end(file: &ZirFile, token: u32) -> u32 {
 }
 /// Attribute matching reads identifier names. The underlying token spelling
 /// stays intact for macro inputs, diagnostics and fingerprints.
-fn token_text(file: &ZirFile, token: u32) -> &str {
+pub(crate) fn token_text(file: &ZirFile, token: u32) -> &str {
     let Some(range) = file.token_ranges.get(wide(token)) else { return ""; };
     let Some(bytes) = file.strings.get(range.as_range()) else { return ""; };
     let Ok(text) = core::str::from_utf8(bytes) else { return ""; };
@@ -864,9 +1011,9 @@ fn attribute(file: &ZirFile, at: u32) -> (ZirTag, u16) {
         t = next;
     }
     if wide(t) >= file.raw_tokens.len() { return (ZirTag::Attr, 0); }
+    if blaze_member(file, t).is_some() { return (ZirTag::Attr, 0); }
     if qualified_attribute(file, t) {
-        return if token_text(file, t) == "blaze" { (ZirTag::Attr, 0) }
-            else { (ZirTag::MacroCall, item_flags::HAS_NON_INERT_ATTR | item_flags::HAS_MACRO_CALL) };
+        return (ZirTag::MacroCall, item_flags::HAS_NON_INERT_ATTR | item_flags::HAS_MACRO_CALL);
     }
     match token_text(file, t) {
         "cfg" | "cfg_attr" => (ZirTag::CfgGate, item_flags::CFG_GATED),
@@ -881,8 +1028,20 @@ fn attribute(file: &ZirFile, at: u32) -> (ZirTag, u16) {
 
 #[blaze::max_complexity(O(1))]
 fn qualified_attribute(file: &ZirFile, name: u32) -> bool {
-    let Some([_, a, b, ..]) = file.raw_tokens.get(wide(name)..) else { return false; };
+    name.checked_add(1).is_some_and(|at| path_separator(file, at))
+}
+
+fn path_separator(file: &ZirFile, at: u32) -> bool {
+    let Some([a, b, ..]) = file.raw_tokens.get(wide(at)..) else { return false; };
     parser::word_kind(*a) == K::COLON && parser::word_kind(*b) == K::COLON
+}
+
+/// Parser words exclude whitespace and comments. Consume one optional leading
+/// `::` only for the compiler-owned namespace, leaving other absolute paths opaque.
+pub(crate) fn blaze_member(file: &ZirFile, start: u32) -> Option<u32> {
+    let name = if path_separator(file, start) { start.checked_add(2)? } else { start };
+    if token_text(file, name) != "blaze" || !qualified_attribute(file, name) { return None; }
+    name.checked_add(3)
 }
 
 /// Interpret only the attribute's own path and top-level repr arguments. Tokens
@@ -892,29 +1051,26 @@ fn attribute_metadata(file: &ZirFile, start: u32, end: u32, mut metadata: ItemMe
     let inner = words.get(1).is_some_and(|&word| parser::word_kind(word) == K::BANG);
     let Some(name) = start.checked_add(if inner { 3 } else { 2 }) else { return metadata; };
     if name >= end { return metadata; }
-    if qualified_attribute(file, name) {
-        let Some(member) = name.checked_add(3).filter(|&index| index < end) else { return metadata; };
-        if token_text(file, name) == "blaze" {
-            // A longer path is preserved, but is not one of the known attributes.
-            metadata.blaze |= if qualified_attribute(file, member) { blaze_flags::OTHER }
-                else { match token_text(file, member) {
-                    "pure" => blaze_flags::PURE,
-                    "linear" => blaze_flags::LINEAR,
-                    "sans_io" => blaze_flags::SANS_IO,
-                    "consumes" => blaze_flags::CONSUMES,
-                    "capability" => blaze_flags::CAPABILITY,
-                    "noalloc" => blaze_flags::NOALLOC,
-                    "nopanic" => blaze_flags::NOPANIC,
-                    "nonblocking" => blaze_flags::NONBLOCKING,
-                    "hot_loop" => blaze_flags::HOT_LOOP,
-                    "reflect" => blaze_flags::REFLECT,
-                    "args" => blaze_flags::ARGS,
-                    _ => blaze_flags::OTHER,
-                } };
-        }
+    if let Some(member) = blaze_member(file, name).filter(|&index| index < end) {
+        // A longer path is preserved, but is not one of the known attributes.
+        metadata.blaze |= if qualified_attribute(file, member) { blaze_flags::OTHER }
+            else { match token_text(file, member) {
+                "pure" => blaze_flags::PURE,
+                "linear" => blaze_flags::LINEAR,
+                "sans_io" => blaze_flags::SANS_IO,
+                "consumes" => blaze_flags::CONSUMES,
+                "capability" => blaze_flags::CAPABILITY,
+                "noalloc" => blaze_flags::NOALLOC,
+                "nopanic" => blaze_flags::NOPANIC,
+                "nonblocking" => blaze_flags::NONBLOCKING,
+                "hot_loop" => blaze_flags::HOT_LOOP,
+                "reflect" => blaze_flags::REFLECT,
+                "args" => blaze_flags::ARGS,
+                _unknown => blaze_flags::OTHER,
+            } };
         return metadata;
     }
-    if token_text(file, name) != "repr" { return metadata; }
+    if token_text(file, name) != "repr" || qualified_attribute(file, name) { return metadata; }
     let Some([_, open, .., close, bracket]) = file.raw_tokens.get(wide(name)..wide(end)) else {
         metadata.repr.flags |= repr_flags::OTHER;
         return metadata;

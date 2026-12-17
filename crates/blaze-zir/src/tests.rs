@@ -1261,6 +1261,133 @@ fn parse_errors_own_their_messages() {
 }
 
 #[test]
+fn native_entry_headers_preserve_bindings_and_outer_test_markers() -> Result<(), std::string::String> {
+    let text = concat!(
+        "fn main() using (alloc, out, cx, fs, net, clock) {}",
+        "#[blaze::test] fn foo() using (alloc, clock) {}",
+        "#[cfg_attr(a, blaze::test)] fn other() using (in, mut term: Term<'_>,) {}",
+        "fn ordinary(#[blaze::test] arg: u32) {}",
+        "struct S;",
+    );
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let eager = guard(ZirFile::parse(text).map_err(test_error)?, alloc);
+        let lazy = guard(lower_file(text.as_bytes(), Edition::CURRENT, Extensions::NONE)
+            .map_err(test_error)?, alloc);
+        for file in [&*eager, &*lazy] {
+            assert_eq!(file.view().outline().errors().count(), 0);
+            assert_eq!(file.view().outline().source(), text);
+            assert!(file.using_capabilities(ItemIdx(0)).is_some_and(|caps|
+                caps.eq(["alloc", "out", "cx", "fs", "net", "clock"])));
+            assert!(file.using_capabilities(ItemIdx(1)).is_some_and(|caps| caps.eq(["alloc", "clock"])));
+            assert!(file.using_capabilities(ItemIdx(2)).is_some_and(|caps| caps.eq(["in", "term"])));
+            assert!(file.using_capabilities(ItemIdx(3)).is_some_and(|mut caps| caps.next().is_none()));
+            assert!(file.using_capabilities(ItemIdx(4)).is_none());
+            assert!(file.is_blaze_test(ItemIdx(1)));
+            for idx in [0, 2, 3, 4, 5] {
+                assert!(!file.is_blaze_test(ItemIdx(idx)));
+            }
+        }
+        let malformed = guard(ZirFile::parse("fn bad() using (alloc:, clock) {}"), alloc);
+        assert!(matches!(&*malformed, Err(ParseError::Syntax { .. })));
+    }
+    Ok(())
+}
+
+#[test]
+fn absolute_native_tests_are_inert_in_eager_and_lazy_lowering() -> Result<(), std::string::String> {
+    let text = concat!(
+        "#[::blaze::test] fn rooted() {}",
+        "#[ /* a */ :: /* b */ blaze /* c */ :: // d\n test ] fn spaced() {}",
+        "#[::blaze::test::other] fn longer() {}",
+        "#[::other::test] fn foreign() {}",
+        "#[::blaze::r#test] fn raw_member() {}",
+        "#[::r#blaze::r#test] fn raw_path() {}",
+        "#[blaze::r#test] fn relative() {}",
+        "#[::blaze::r#test::other] fn raw_longer() {}",
+    );
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let eager = guard(ZirFile::parse(text).map_err(test_error)?, alloc);
+        let lazy = guard(lower_file(text.as_bytes(), Edition::CURRENT, Extensions::NONE)
+            .map_err(test_error)?, alloc);
+        for file in [&*eager, &*lazy] {
+            let outline = file.view().outline();
+            assert_eq!(outline.errors().count(), 0);
+            for idx in [ItemIdx(0), ItemIdx(1), ItemIdx(4), ItemIdx(5), ItemIdx(6)] {
+                assert!(file.is_blaze_test(idx));
+                let item = outline.item(idx).ok_or("missing native test")?;
+                assert_eq!(item.metadata().blaze, blaze_flags::OTHER);
+                assert_eq!(item.flags() & (item_flags::HAS_NON_INERT_ATTR | item_flags::HAS_MACRO_CALL), 0);
+            }
+            assert!(!file.is_blaze_test(ItemIdx(2)));
+            assert!(!file.is_blaze_test(ItemIdx(3)));
+            assert!(!file.is_blaze_test(ItemIdx(7)));
+            assert_ne!(outline.item(ItemIdx(3)).ok_or("missing foreign test")?.flags()
+                & item_flags::HAS_NON_INERT_ATTR, 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn native_main_shorthand_exposes_canonical_type_spellings() -> Result<(), std::string::String> {
+    check_native_signature(
+        "fn main() using (alloc, out, cx, fs, net, clock) {}",
+        &[
+            ("alloc", "Alloc"), ("out", "Out"), ("cx", "Cx"),
+            ("fs", "Fs"), ("net", "Net"), ("clock", "Clock"),
+        ],
+    )
+}
+
+#[test]
+fn native_using_replays_the_same_signature_and_body_from_text_and_zir() -> Result<(), std::string::String> {
+    check_native_signature(
+        "#[blaze::test] fn reading() using (alloc, in, clock) { let _ = clock; }",
+        &[("alloc", "Alloc"), ("in", "In"), ("clock", "Clock")],
+    )
+}
+
+fn check_native_signature(text: &str, bindings: &[(&str, &str)]) -> Result<(), std::string::String> {
+    let alloc = blaze_own::testing::heap().alloc();
+    let file = guard(with alloc = alloc {
+        lower_file(text.as_bytes(), Edition::CURRENT, Extensions::NONE)
+    }.map_err(test_error)?, alloc);
+    let sig = body::lower_signature(text, body::Edition::E2024, &mut TestCfg, alloc).map_err(test_error)?;
+    let replay = file.lower_item_signature(0, &mut TestCfg, alloc).map_err(test_error)?;
+    for view in [sig.view(), replay.view()] {
+        assert!(view.diags.is_empty());
+        let params = view.rows(view.list(body::head::PARAMS)).map_err(test_error)?;
+        assert_eq!(params.len(), bindings.len());
+        for (&row, &(expected, ty)) in params.iter().zip(bindings) {
+            let param = body::Param::decode(row).map_err(test_error)?;
+            assert!(param.is_using);
+            let name = param.using_name.ok_or("missing capability name")?;
+            assert_eq!(view.name_text(name).map_err(test_error)?, expected);
+            let body::TypeRef::Path(path) = view.ty(param.ty.ok_or("missing capability type")?).map_err(test_error)?
+                else { return Err("expected a capability path".into()) };
+            let path = view.path(path).map_err(test_error)?;
+            let &[segment] = view.segments(path).map_err(test_error)?
+                else { return Err("expected an unqualified path".into()) };
+            let name = body::Segment::decode(segment).map_err(test_error)?.name.ok_or("missing type name")?;
+            assert_eq!(view.name(name).map_err(test_error)?, body::Name::of(ty).0);
+            assert_eq!(view.name_text(name).map_err(test_error)?, ty);
+            assert_eq!(view.name_text_of(body::Name::of(ty)).map_err(test_error)?, Some(ty));
+        }
+    }
+    let direct = body::lower_body(text, body::Edition::E2024, &mut TestCfg, &mut body::NoModule, alloc)
+        .map_err(test_error)?;
+    let loaded = file.lower_item_body(0, &mut TestCfg, &mut body::NoModule, alloc).map_err(test_error)?;
+    for view in [direct.view(), loaded.view()] {
+        assert!(view.diags.is_empty());
+        assert_eq!(usize::try_from(view.list(body::head::PARAMS).len).map_err(test_error)?, bindings.len());
+    }
+    assert_eq!(direct.view().exprs, loaded.view().exprs);
+    Ok(())
+}
+
+#[test]
 fn capability_clauses_lower_in_source_order() -> Result<(), std::string::String> {
     let text = concat!(
         "struct Cap(i64);",

@@ -3337,18 +3337,16 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// Item `i`'s answer from its reads; `hold`: what holds a plain first segment's lookup.
     fn try_item(&mut self, i: ItemId, guess: Option<&Guess<'a>>, hold: Hold) -> Step<Outcome> {
         // A proc-macro crate's harness: no path to read, its expansion its own input.
-        if self.items[idx(i)].harness_call {
+        let Some(item) = self.items.get(idx(i)) else { return Step::Done(Outcome::Failed(Unresolved::NotFound)) };
+        if item.harness_call {
             return Step::Done(Outcome::Called(PROC_MACRO_HARNESS));
         }
-        let (m, kind, glob, binds, ivis) = {
-            let it = &self.items[idx(i)];
-            (it.module, it.kind, it.glob, it.binds, it.vis)
-        };
+        let (m, kind, glob, binds, ivis) = (item.module, item.kind, item.glob, item.binds, item.vis);
         // Reference `items.use.path.edition2018`: "In the 2015 edition, `use` paths are relative
         // to the crate root." and "The 2015 edition does not allow use declarations to reference
         // the extern prelude." So a 2015 import's plain path is `crate::path`: no lexical first
         // segment, no outer scope. A macro call's path stays lexical in every edition.
-        let kind = if kind == PathKind::Plain && self.edition == Edition::E2015 && self.items[idx(i)].call.is_none() && self.plant != CellPlant::Use2015Lexical {
+        let kind = if kind == PathKind::Plain && self.edition == Edition::E2015 && item.call.is_none() && self.plant != CellPlant::Use2015Lexical {
             PathKind::Crate
         } else {
             kind
@@ -3357,7 +3355,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         // by them (rustc's `take_first_attr`, attr-bang-kind-2): once one took the item, every
         // later call on it is that macro's input (inert, never resolved); the keep call is called
         // when none did, its expansion the item itself ([`KEEP_ITEM`]).
-        if let Some(at) = self.items[idx(i)].call.filter(|at| at.shape == CallShape::Attr) {
+        if let Some(at) = item.call.filter(|at| at.shape == CallShape::Attr) {
             match self.item_fate(i, at, guess) {
                 Step::Done(Fate::Open) => {}
                 Step::Done(Fate::Taken) => return Step::Done(Outcome::Inert),
@@ -3407,8 +3405,20 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 }
             }
         }
-        self.items[idx(i)].clamp = None;
-        self.items[idx(i)].seg = 0;
+        let Some(item) = self.items.get_mut(idx(i)) else { return Step::Done(Outcome::Failed(Unresolved::NotFound)) };
+        item.clamp = None;
+        item.seg = 0;
+        // Lower::reject_wildcard preserves the forbidden star as the final
+        // segment of a non-binding import. Fail it before resolving the prefix
+        // so an unavailable dependency cannot turn it into Outcome::Outside.
+        if binds.is_none() && !glob && item.call.is_none()
+            && item.segments.last().is_some_and(|name| name.as_ref() == "*")
+        {
+            let last = item.segments.len().saturating_sub(1);
+            let Ok(segment) = u32::try_from(last) else { return self.unfollowed(i, Unfollowed::Through) };
+            item.seg = segment;
+            return Step::Done(Outcome::Failed(Unresolved::NotFound));
+        }
         // The first segment the walk reads (`::dep` reads its crate from the extern prelude).
         let mut first = 0;
         let mut cur = match kind {

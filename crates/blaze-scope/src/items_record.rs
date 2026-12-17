@@ -771,6 +771,9 @@ impl<'a> CrateNames<'a> {
                 injected.push((name, key));
             }
         }
+        // Keep the same logical edition token as bootstrap's code digest. The
+        // resolved module key lives in the crate root and its spelling is
+        // tracked by root_plan, including a missing preferred bstd module.
         Ok(CodeInventory { prelude: self.implicit.prelude.module(), injected, deps, aliases, expansions })
     }
 }

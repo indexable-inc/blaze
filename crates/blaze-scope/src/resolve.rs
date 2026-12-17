@@ -290,7 +290,7 @@ pub struct CrateInput<'a> {
     /// The Rust edition its syntax is.
     pub edition: Edition,
     /// What it is given without naming it (blaze-unit-graph's `implicit`): under a blaze
-    /// edition its `std` is bstd and its prelude `std::prelude::blaze_2026_11`.
+    /// edition its `std` is bstd and it uses `std::prelude::blaze_2026_11`.
     pub implicit: Implicit,
     /// Its root file's path.
     pub root: &'a str,
@@ -1016,7 +1016,7 @@ fn module_chains<'a, 'r>(
 pub struct CrateNames<'a> {
     pub name: &'a str,
     pub key: CrateItemKey,
-    library_keys: [Option<CrateItemKey>; 3],
+    library_keys: [Option<CrateItemKey>; 4],
     pub edition: Edition,
     pub implicit: Implicit,
     /// For a proc-macro crate, the key its proc-macro runner knows it by
@@ -1419,9 +1419,9 @@ impl<'a> Names<'a> {
 
 impl<'a> Names<'a> {
     // Names::of_crates may assemble earlier solves under a new sysroot.
-    fn library_keys(&self) -> [Option<CrateItemKey>; 3] {
+    fn library_keys(&self) -> [Option<CrateItemKey>; 4] {
         let root = self.graph.sysroot();
-        [root.core, root.alloc, root.std].map(|slot| slot.and_then(|id| self.crates.get(id.index()).map(|owner| owner.key)))
+        root.macro_libraries().map(|slot| slot.and_then(|id| self.crates.get(id.index()).map(|owner| owner.key)))
     }
 
     /// Only the graph's sysroot slots confer trust, never a crate or import name.
@@ -2060,14 +2060,14 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     let index = source;
     let edition = input.edition;
     let root = graph.sysroot();
-    let library_keys = [root.core, root.alloc, root.std].map(|slot| match slot {
+    let library_keys = root.macro_libraries().map(|slot| match slot {
         Some(owner) if owner == id => Some(input.key),
         Some(owner) => built.at(owner.index()).map(|dep| dep.key()),
         None => None,
     });
     // `input.cfg` already holds the build script's `cargo:rustc-cfg`s: the caller joins them
     // (blaze-world's `ScriptOutputs`), as the crate's key does.
-    let cfg = Cfg::from_atoms(input.cfg, alloc);
+    let cfg = Cfg::from_atoms(input.cfg, alloc).with_blaze_edition(input.implicit.std.blaze_edition());
     let mut notes: GuardedVec<'a, NamesNote<'a>> = GuardedVec::new_in(alloc);
 
     // A one-group solve handed the module tree record reads, outlines and lowers its members'
@@ -2600,7 +2600,7 @@ impl fmt::Display for BodySolveError<'_> {
 pub struct BodyDeps<'r, 'a> {
     slots: GuardedVec<'a, Option<Dep<'a>>>,
     // A record-backed body can still have dependencies supplied by a solved graph.
-    library_keys: Option<[Option<CrateItemKey>; 3]>,
+    library_keys: Option<[Option<CrateItemKey>; 4]>,
     // The infallible record constructor retains a refusal until the first solve.
     by_prefix: Result<&'r HashMap<[u8; 8], usize, Alloc<'a>>, &'static str>,
 }
@@ -3229,7 +3229,9 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
 
     let atoms = host.items.cfg_atoms().map_err(|error| BodySolveError::Items { body: at, error })?;
     let root_view = host.names.crate_root();
-    let cfg = Cfg::from_atoms(atoms, alloc).with_cfg_version(root_view.has_feature("cfg_version"));
+    let cfg = Cfg::from_atoms(atoms, alloc)
+        .with_blaze_edition(host.items.std_is().blaze_edition())
+        .with_cfg_version(root_view.has_feature("cfg_version"));
     let crate_root = with alloc = alloc { guard(CrateRootBuilder::from(&root_view), alloc) };
 
     let base_tables = Tables::with_by_place_in(alloc, false);
@@ -3310,7 +3312,7 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
         index: source,
         key: krate_key,
         // Dependency records alone carry no trusted sysroot slots.
-        library_keys: deps.library_keys.as_ref().unwrap_or(&[None; 3]),
+        library_keys: deps.library_keys.as_ref().unwrap_or(&[None; 4]),
         edition,
         blaze_edition: host.items.std_is().blaze_edition(),
         defaults,
@@ -3484,7 +3486,7 @@ fn walked_files<'a, S: SourceTexts<'a>, P: Par>(
         .map_err(|error| NamesError::TreeRecord { krate: input.name, error })?;
     let cfg_version = file_enables_feature(cfg, &set.at(u32_to_usize(root_file)).outline, root_text, "cfg_version", alloc);
     let cfg_with_version = if cfg_version {
-        Some(Cfg::from_atoms(cfg.atoms(), alloc).with_cfg_version(true))
+        Some(cfg.clone().with_cfg_version(true))
     } else {
         None
     };
@@ -3540,7 +3542,7 @@ fn walked_files<'a, S: SourceTexts<'a>, P: Par>(
     let attrs = file_attrs(cfg, &root.outline, root.text, alloc);
     let recursion_limit = effective_recursion_limit(input.name, &attrs)?;
     let tools = crate_tools(&attrs, alloc);
-    let mut low = lower_modules(input.key, input.implicit.entry, input.implicit.proc_macro, edition, cfg, &tools, &set, &tree, listed, notes, par, opts, None, sources.attr_order(), bump)
+    let mut low = lower_modules(input.key, input.implicit, graph.sysroot().bstd == Some(id), edition, cfg, &tools, &set, &tree, listed, notes, par, opts, None, sources.attr_order(), bump)
         .map_err(|error| NamesError::TreeRecord { krate: input.name, error })?;
     let root_attrs = RootAttrs {
         no_std: attrs.no_std,
@@ -3724,7 +3726,7 @@ fn from_tree_record<'a, S: SourceTexts<'a>, P: Par>(
             return Ok(None);
         }
     }
-    let cfg_with_version = cfg_version.then(|| Cfg::from_atoms(cfg.atoms(), alloc).with_cfg_version(true));
+    let cfg_with_version = cfg_version.then(|| cfg.clone().with_cfg_version(true));
     let cfg = cfg_with_version.as_ref().unwrap_or(cfg);
     let mut inline: HashMap<(u32, &'a str), ItemIndex, Alloc<'a>> = HashMap::new_in(alloc);
     let mut indexed = GuardedVec::new_in(alloc);
@@ -3810,7 +3812,7 @@ fn from_tree_record<'a, S: SourceTexts<'a>, P: Par>(
     };
     // The members' notes are kept only when the record holds: a tree made again notes its own.
     let mut own_notes = GuardedVec::<NamesNote<'a>>::new_in(alloc);
-    let mut low = lower_modules(input.key, input.implicit.entry, input.implicit.proc_macro, edition, cfg, &tools, &set, &tree, listed, &mut own_notes, par, opts, Some(at), sources.attr_order(), bump)
+    let mut low = lower_modules(input.key, input.implicit, graph.sysroot().bstd == Some(id), edition, cfg, &tools, &set, &tree, listed, &mut own_notes, par, opts, Some(at), sources.attr_order(), bump)
         .map_err(|error| NamesError::TreeRecord { krate: input.name, error })?;
     // CrateRootView::read verified strict (name, key) order.
     let exports = GuardedVec::from_iter_in(stored_view.macro_exports(), alloc);
@@ -3820,7 +3822,7 @@ fn from_tree_record<'a, S: SourceTexts<'a>, P: Par>(
     if !defining.is_empty() {
         // Their macro table rows alone: their scopes, notes and calls are their records'.
         let mut dropped = GuardedVec::<NamesNote<'a>>::new_in(alloc);
-        let outside = lower_modules(input.key, input.implicit.entry, input.implicit.proc_macro, edition, cfg, &tools, &set, &tree, listed, &mut dropped, par, opts, Some(defining), sources.attr_order(), bump)
+        let outside = lower_modules(input.key, input.implicit, graph.sysroot().bstd == Some(id), edition, cfg, &tools, &set, &tree, listed, &mut dropped, par, opts, Some(defining), sources.attr_order(), bump)
             .map_err(|error| NamesError::TreeRecord { krate: input.name, error })?;
         let found = with alloc = alloc {
             macros_by_module(&outside.tables.macros)
@@ -4014,9 +4016,8 @@ fn module_enums<'d, 'a>(d: &'d DeclsBuilder<&'a str>, enums: &'d HashMap<ItemKey
 #[expect(clippy::too_many_arguments, reason = "module lowering inputs, each named")]
 fn lower_modules<'a, P: Par>(
     krate: CrateItemKey,
-    entry: bool,
-    // `Implicit::proc_macro`: the root's fragment ends with the harness call (D175).
-    harness: bool,
+    implicit: Implicit,
+    is_bstd: bool,
     edition: Edition,
     cfg: &Cfg<'a, 'a>,
     tools: &[&'a str],
@@ -4031,6 +4032,7 @@ fn lower_modules<'a, P: Par>(
     bump: Bump<'a>,
 ) -> Result<Lowering<'a>, TreeRecordError> {
     let alloc = bump.alloc();
+    let Implicit { entry, proc_macro: harness, .. } = implicit;
     // The modules lowered, ascending: every one, or a one-group solve's members.
     let indices: GuardedVec<'a, usize> = only.unwrap_or_else(|| GuardedVec::from_iter_in(0..tree.modules.len(), alloc));
     let mut run_in = |s_alloc: Alloc<'_>| -> Result<Lowering<'a>, TreeRecordError> {
@@ -4132,6 +4134,13 @@ fn lower_modules<'a, P: Par>(
         for (&i, part) in at.iter().zip(parts) {
             let mut part = part.ok_or(TreeRecordError::Malformed { what: "lowering batch index" })?;
             let m = tree.modules.get(i).ok_or(TreeRecordError::Malformed { what: "lowered module index" })?;
+            if is_bstd
+                && m.name.is_some_and(crate::graph::is_blaze_prelude)
+                && m.parent.and_then(|p| tree.modules.get(p)).is_some_and(|p| p.parent == Some(0) && p.name == Some("prelude"))
+            {
+                let offset = m.item.map_or(0, |item| set.at(u32_to_usize(m.file)).outline.item(item).range.start);
+                bind_blaze_prelude(krate, tree, &mut part, Loc { file: m.file, offset })?;
+            }
             out.bodies.extend(part.bodies.iter().copied());
             for rules in part.decls.0.macro_rules.iter() {
                 if rules.export {
@@ -4161,17 +4170,109 @@ fn lower_modules<'a, P: Par>(
     Ok(out)
 }
 
+/// The edition's public bindings, relative to bstd. Make these ordinary re-exports
+/// before solving so the live scope, saved records and group replays all agree.
+/// Fill gaps only. The edition module deliberately exports `boxed::Box`
+/// alongside `Frame`, even when `cap::Box` is also available.
+fn bind_blaze_prelude<'a>(
+    krate: CrateItemKey,
+    tree: &Tree<'a, 'a>,
+    part: &mut Lowered<'a, 'a, '_>,
+    module_loc: Loc,
+) -> Result<(), TreeRecordError> {
+    use blaze_own::DropWith;
+    use blaze_surface::{PathKind, UseDecl, UseForm};
+
+    const BINDINGS: [(&str, &str); 15] = [
+        ("cap", "Vec"), ("cap", "String"), ("cap", "Box"), ("cap", "Map"),
+        ("cap", "Set"), ("cap", "Soa"), ("cap", "OrderMap"), ("cap", "OrderSet"),
+        ("cap", "Alloc"), ("cx", "Cx"), ("fmt", "println"), ("fmt", "print"),
+        ("fmt", "format"), ("safety", "SafeRelPath"), ("safety", "SafeUrl"),
+    ];
+    let alloc = part.decls.1;
+    let decls = &mut part.decls.0;
+    let mut pos = decls.uses.iter().map(|d| d.pos)
+        .chain(decls.mods.iter().map(|d| d.pos))
+        .chain(decls.extern_crates.iter().map(|d| d.pos))
+        .chain(decls.macro_rules.iter().map(|d| d.pos))
+        .chain(decls.calls.iter().map(|d| d.pos))
+        .max().unwrap_or(0);
+    // A glob can import macros alongside values of the same name. Keep only
+    // core's language prelude and forwarding between edition modules.
+    // Compact use locations in lockstep with the declarations.
+    if decls.uses.len() != part.use_locs.len() {
+        return Err(TreeRecordError::Malformed { what: "Blaze prelude use locations" });
+    }
+    let mut kept = 0;
+    for read in 0..decls.uses.len() {
+        let u = decls.uses.get(read).ok_or(TreeRecordError::Malformed { what: "Blaze prelude use" })?;
+        if matches!(u.vis, WrittenVis::Pub) {
+            let segments = u.path.segments.as_slice();
+            if matches!(u.leaf, UseForm::Glob) {
+                let core = matches!((u.path.kind, segments), (PathKind::Plain | PathKind::Abs, ["core", "prelude", _]));
+                let sibling = matches!((u.path.kind, segments),
+                    (PathKind::Super(1), [name]) | (PathKind::Crate, ["prelude", name])
+                        if crate::graph::is_blaze_prelude(name));
+                if !core && !sibling {
+                    continue;
+                }
+            } else if use_binds(u, "vec")
+                || matches!(segments.first().copied(), Some("std" | "alloc" | "vec"))
+                || matches!((u.path.kind, segments), (PathKind::Crate, ["print" | "println" | "format"]))
+            {
+                continue;
+            }
+        }
+        if read != kept {
+            decls.uses.as_mut_slice().swap(kept, read);
+            part.use_locs.swap(kept, read);
+        }
+        kept += 1;
+    }
+    part.use_locs.truncate(kept);
+    while decls.uses.len() > kept {
+        let removed = decls.uses.pop().ok_or(TreeRecordError::Malformed { what: "Blaze prelude use" })?;
+        removed.path.drop_with(alloc);
+        if let WrittenVis::In(path) | WrittenVis::WithoutIn(path) = removed.vis {
+            path.drop_with(alloc);
+        }
+    }
+    // Only public declarations with path-free visibility are removed here.
+    decls.items.retain_mut(|item| {
+        !(matches!(item.vis, WrittenVis::Pub) && item.ns == Namespace::Macros
+            && matches!(item.name, "vec" | "print" | "println" | "format"))
+    });
+    for (source, name) in BINDINGS {
+        let exported = decls.uses.iter().any(|u| matches!(u.vis, WrittenVis::Pub) && use_binds(u, name))
+            || decls.items.iter().any(|item| matches!(item.vis, WrittenVis::Pub) && item.name == name);
+        if !exported && tree.modules.iter().any(|m| m.parent == Some(0) && m.name == Some(source)) {
+            pos = pos.checked_add(1).ok_or(TreeRecordError::TooLong { what: "Blaze prelude import position" })?;
+            let path = crate::task::to_path(false, &["crate", source, name], krate, alloc);
+            let leaf = UseForm::Named { rename: Rename::Same, types_only: false };
+            with alloc = alloc {
+                decls.uses.push(UseDecl { path, leaf, vis: WrittenVis::Pub, pos });
+            }
+            part.use_locs.push(module_loc);
+        }
+    }
+    Ok(())
+}
+
+fn use_binds(u: &blaze_surface::UseDecl<&str, blaze_surface::Path<&str>>, name: &str) -> bool {
+    match u.leaf {
+        blaze_surface::UseForm::Named { rename: Rename::Same, .. } => u.path.segments.last().copied() == Some(name),
+        blaze_surface::UseForm::Named { rename: Rename::To(to), .. } => to == name,
+        blaze_surface::UseForm::Named { rename: Rename::Underscore, .. } | blaze_surface::UseForm::Glob => false,
+    }
+}
+
 /// Whether the root's own text binds `name` in the type namespace: an item, a `mod`, a named
 /// `use` (as its last segment or its rename) or an `extern crate` (the injected one is added
 /// after this is asked).
 fn root_binds_type(root: &DeclsBuilder<&str>, name: &str) -> bool {
     root.items.iter().any(|item| item.ns == Namespace::Types && item.name == name)
         || root.mods.iter().any(|m| m.name == name)
-        || root.uses.iter().any(|u| match &u.leaf {
-            blaze_surface::UseForm::Named { rename: Rename::Same, .. } => u.path.segments.last().map_or(false, |last| *last == name),
-            blaze_surface::UseForm::Named { rename: Rename::To(to), .. } => *to == name,
-            blaze_surface::UseForm::Named { rename: Rename::Underscore, .. } | blaze_surface::UseForm::Glob => false,
-        })
+        || root.uses.iter().any(|u| use_binds(u, name))
         || root.extern_crates.iter().any(|ec| match (&ec.rename, &ec.target) {
             (Rename::To(to), _) => *to == name,
             (Rename::Same, ExternTarget::Dep(dep)) => *dep == name,
@@ -4209,9 +4310,10 @@ fn root_plan<'a>(
         deps.push(blaze_surface::Dep { name: d.name, krate: dep, root });
     }
     let macro_use = externs.macro_use.and_then(|c| root_of(c).map(|it| it.1));
-    // rustc's injected `#[macro_use] extern crate std;` (`core` under `#![no_std]`) is an item
-    // of the root: `crate::std` names it, and in 2015 `use std::..` reads it there.
-    let injected = externs.macro_use.filter(|c| root_of(*c).is_some()).map(|_| if attrs.no_std { "core" } else { "std" });
+    // Blaze still injects the root item `extern crate std` without importing
+    // its macros. Only Rust's `#![no_std]` switches the item to `core`.
+    let cap_prelude = graph.get(id).implicit.std.blaze_edition().filter(|edition| edition.forces_cap_prelude());
+    let injected = externs.std_prelude.map(|_| if attrs.no_std && cap_prelude.is_none() { "core" } else { "std" });
     let prelude = externs.std_prelude.map(|p| {
         let mut why = GuardedString::new_in(alloc);
         let Some(other) = built.at(p.krate.index()) else {
@@ -4224,7 +4326,7 @@ fn root_plan<'a>(
             let tracked = built.lookup_tracked_in(at, Namespace::Types, segment, &mut scratch);
             built.ask(|| tracked.question(at, Namespace::Types, segment));
             match tracked.binding() {
-                Ok(Some(b)) if b.state == BindingState::Determined => at = b.def.key,
+                Ok(Some(b)) if b.state == BindingState::Determined && b.def.kind == DefKind::Module => at = b.def.key,
                 found => {
                     push_fmt(&mut why, format_args!("`{}", other.name()));
                     for s in p.path {
@@ -4250,7 +4352,7 @@ fn push_fmt(out: &mut GuardedString<'_>, args: fmt::Arguments<'_>) {
 // The fill's environment: the crate's records, the finished crates, and what expansions add.
 
 struct Base<'r, 'a, S> {
-    library_keys: &'r [Option<CrateItemKey>; 3],
+    library_keys: &'r [Option<CrateItemKey>; 4],
     index: usize,
     key: CrateItemKey,
     edition: Edition,
@@ -5240,7 +5342,7 @@ impl<'a> ExpansionFile<'a> {
 /// expansion. Any file-reading `include*!` or unsupported/failing proc-macro sets `needs_serial`
 /// so Phase 3 re-runs that single call sequentially on the main thread with the full [`Host`].
 struct ParHost<'r, 's, 'a, S> {
-    library_keys: &'r [Option<CrateItemKey>; 3],
+    library_keys: &'r [Option<CrateItemKey>; 4],
     cfg: &'r Cfg<'a, 'a>,
     blaze_edition: Option<edition::BlazeEdition>,
     crate_env: Option<&'r crate::crate_env::CrateEnv<'a>>,
@@ -5706,7 +5808,7 @@ fn skip_block_builtin(name: &str, input: &str) -> bool {
 /// Read-only wave inputs. Keep the crate-local allocator handles in Base on the
 /// publishing thread, and pass only the shared bump to workers.
 struct ParExpansionCx<'r, 'a, S> {
-    library_keys: &'r [Option<CrateItemKey>; 3],
+    library_keys: &'r [Option<CrateItemKey>; 4],
     index: usize,
     key: CrateItemKey,
     edition: Edition,
@@ -6251,7 +6353,7 @@ fn expand_one_par<'a, S: SourceTexts<'a>>(
 
 /// The outside of an expansion: the crate's cfg, environment, source reads and proc macros.
 struct Host<'r, 'a, S> {
-    library_keys: &'r [Option<CrateItemKey>; 3],
+    library_keys: &'r [Option<CrateItemKey>; 4],
     cfg: &'r Cfg<'a, 'a>,
     blaze_edition: Option<edition::BlazeEdition>,
     file: ExpansionFile<'a>,

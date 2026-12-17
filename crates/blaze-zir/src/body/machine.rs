@@ -2293,8 +2293,40 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         with alloc = self.alloc {
             self.out.buffers.0.names.push(Name::of(text).0);
             self.out.buffers.0.name_ranges.push(Range::new(r.start, r.start));
+            let start = self.out.buffers.0.synthetic_text.len();
+            self.out.buffers.0.synthetic_text.extend_from_slice(text.as_bytes());
+            let end = self.out.buffers.0.synthetic_text.len();
+            self.out.buffers.0.synthetic_names.push((NameIdx(id), start, end));
         }
         NameIdx(id)
+    }
+
+    /// Shorthand names the unqualified capability type with its initial
+    /// capitalized. Use normal path resolution and lifetime elision, keeping
+    /// the binding's source range for diagnostics and hygiene.
+    fn using_type(&mut self, r: Range) -> Option<TypeId> {
+        let raw = r.get(self.text())?;
+        let binding = raw.strip_prefix("r#").unwrap_or(raw);
+        let mut buffer = [0u8; "automation".len()];
+        let bytes = buffer.get_mut(..binding.len())?;
+        if !binding.bytes().all(|b| b.is_ascii_lowercase()) { return None; }
+        bytes.copy_from_slice(binding.as_bytes());
+        bytes.first_mut()?.make_ascii_uppercase();
+        let Ok(spelling) = core::str::from_utf8(bytes) else { return None };
+        let name = self.synth_name(spelling, r);
+        let segment = Segment {
+            kind: SegKind::Ident,
+            name: Some(name),
+            args: List { start: 0, len: 0 },
+            has_args: false,
+            parenthesized: false,
+            return_notation: false,
+            ty: None,
+            trait_: None,
+        };
+        let segments = self.put_rows_of(&[(segment.encode(), r)]);
+        let path = self.put_path(PathRef { segments, absolute: false, scope: None, lang: None }, r);
+        Some(self.put_type(TypeRef::Path(path), r))
     }
 
     pub(crate) fn unhandled(&mut self, kind: SyntaxKind, r: Range, why: Why) {
@@ -2909,7 +2941,15 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             }
             NodeDispatch::UsingParam => {
                 let name_val = self.first(f, V::Name);
-                let ty = self.first(f, V::Type).map(|v| TypeId(v.id));
+                let mut ty = self.first(f, V::Type).map(|v| TypeId(v.id));
+                // As for explicit types, only the signature owns this path.
+                if self.mode == Mode::Signature && ty.is_none() && name_val.is_some_and(|name| name.range == r)
+                    && self.buffers.0.frames.last().is_some_and(|parent|
+                        parent.kind == USING_CLAUSE && self.has_tok(parent, L_PAREN))
+                {
+                    ty = self.using_type(r);
+                    if ty.is_none() { self.diag(DiagKind::Syntax, r); }
+                }
                 let is_mut = self.has_tok(f, MUT_KW);
                 self.done(f);
                 let using_name = name_val.map(|v| NameIdx(v.id));

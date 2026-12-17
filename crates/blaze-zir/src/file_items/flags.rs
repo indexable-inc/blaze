@@ -173,6 +173,10 @@ enum After {
 enum Head {
     /// A name may come next.
     Expect,
+    /// The lexer may deliver a leading `::` as two separate colons.
+    FirstColon,
+    /// Only the compiler-owned namespace can be inert after a leading `::`.
+    Absolute,
     /// `unsafe`: its `(` holds the name.
     Unsafe,
     /// A name, decided by the token after it: `::` makes it a path, `(` after `cfg_attr`
@@ -196,6 +200,20 @@ impl InAttr {
     fn token(&mut self, kind: SyntaxKind, text: &str) -> ItemFlags {
         let mut flags = ItemFlags::NONE;
         let mut opens_cfg_attr = false;
+        if self.head == Head::FirstColon && kind == COLON {
+            self.head = Head::Absolute;
+            return flags;
+        }
+        if matches!(self.head, Head::FirstColon | Head::Absolute) {
+            if self.head == Head::Absolute && kind == IDENT
+                && text.strip_prefix("r#").unwrap_or(text) == blaze_surface::tool_attrs::BLAZE
+            {
+                self.head = name(text);
+                return flags;
+            }
+            flags |= ItemFlags::MACRO_CALL;
+            self.head = Head::Done;
+        }
         if let Head::Name { flags: named, tool, cfg_attr } = self.head {
             self.head = Head::Done;
             if matches!(kind, COLON | COLON2) {
@@ -235,9 +253,12 @@ impl InAttr {
                 name(text)
             } else if kind == UNSAFE_KW {
                 Head::Unsafe
+            } else if kind == COLON {
+                Head::FirstColon
+            } else if kind == COLON2 {
+                Head::Absolute
             } else {
-                // Absolute and keyword-rooted paths cannot name an inert built-in or tool.
-                if matches!(kind, COLON | COLON2 | CRATE_KW | SELF_KW | SUPER_KW) {
+                if matches!(kind, CRATE_KW | SELF_KW | SUPER_KW) {
                     flags |= ItemFlags::MACRO_CALL;
                 }
                 Head::Done

@@ -125,6 +125,8 @@ fn rooted_attributes_require_byte_sensitive_digests() {
 
     check(&[
         ("#[::m::stamp(a+b)] fn f() {}", MACRO),
+        ("#[:: /* root */ blaze::test] fn f() {}", NONE),
+        ("#[::blaze] fn f() {}", MACRO),
         ("#[crate::stamp(a + b)] fn f() {}", MACRO),
         ("#[self::stamp(a+b)] fn f() {}", MACRO),
         ("#[super::stamp(a+b)] fn f() {}", MACRO),

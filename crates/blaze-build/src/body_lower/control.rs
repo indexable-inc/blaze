@@ -1,7 +1,7 @@
 use core::alloc::Allocator;
 
 use blaze_typeck::typed_body::{
-    AirTy, BinOp, Block, BlockKind, BorrowKind, CastKind, ConstKind, LocalKind, Operand, PlaceId, Proj,
+    AirTy, BinOp, Block, BlockKind, BorrowKind, CastKind, ConstKind, LocalKind, Operand, Place, PlaceId, Proj,
     Range, Span, StmtKind, SwitchCase, Value, ref_kind,
 };
 use blaze_own::{Alloc, blaze_int::Cast, cap::Vec};
@@ -64,6 +64,7 @@ using alloc: Alloc<'a> {
         dest: PlaceId,
     ) -> Result<(), BuildError> using alloc: Alloc<'a> {
         let mut mark = self.work.0.live.len();
+        let outer_alloc = self.active_alloc;
         let defer_mark = self.work.0.defers.len();
         let labelled = self
             .body
@@ -121,6 +122,7 @@ using alloc: Alloc<'a> {
         }
         let keep_tail = tail.is_some()
             && suffix.is_none()
+            && !self.body.is_with_block(expr)
             && self.body.expr_edition(expr) != blaze_typeck::Edition::E2024
             && exit.is_none();
         if self.current.is_some() {
@@ -138,6 +140,7 @@ using alloc: Alloc<'a> {
             self.work.0.live.truncate(mark);
         }
         self.work.0.defers.truncate(defer_mark);
+        self.active_alloc = outer_alloc;
         if let Some(exit) = exit {
             self.work.0.targets.pop();
             if self.has_jump(exit)? {
@@ -174,32 +177,63 @@ using alloc: Alloc<'a> {
                         return Err(self.unsupported(otherwise, "a `super let` with an `else` block"));
                     }
                 }
-                self.let_stmt(block, pat, init, else_)
+                self.let_stmt(block, pat, init, else_)?;
+                // The initializer still sees the enclosing capability. Ordinary
+                // bindings named alloc never replace a lexical provider.
+                if self.current.is_some() && self.body.is_with_stmt(stmt)
+                    && matches!(self.pat(pat)?, Pat::Bind { name: blaze_typeck::UsingParam::ALLOC_NAME, .. })
+                {
+                    self.active_alloc = Some(self.binding(pat)?);
+                }
+                Ok(())
             }
         }
     }
 
-    // Do this immediately after schedule, before even the initializer can
-    // build an unwind chain. Both drop_range and unwind_ranges skip None.
-    // Keep StorageLive/Dead and the region edges used by borrow checking.
-    fn schedule_binding(&mut self, place: PlaceId, span: Span) -> Result<(), BuildError> {
+    // A buffer can have trivial Rust glue and still own elements that need
+    // teardown. Prove the payload and the selected library method inert.
+    pub(super) fn bump_payload_needs_drop(
+        &mut self,
+        value: blaze_typeck::PTy,
+        context: blaze_typeck::PTy,
+        explicit: Option<(PatId, PatId)>,
+        receiver: Place,
+        provider: Place,
+    ) -> Result<bool, BuildError> {
         use blaze_typeck::drop_with::{DropItem, DropWithPlan, bump_drop_method, plan_drop_with};
-        use super::DropAction;
-
-        self.schedule(place, true, span)?;
-        let live = self.work.0.live.last().ok_or(malformed("a missing scheduled binding"))?;
-        let DropAction::Context { binding, .. } = live.drop else { return Ok(()) };
         let adts = self.adts;
-        let Some(names) = adts.type_names() else { return Ok(()) };
-        let row = self.place_row(place)?;
-        let local = self.air.0.locals.get(row.local.index()).ok_or(malformed("a contextual drop local"))?;
-        let LocalKind::Var(source) = local.kind else {
-            return Err(malformed("a contextual drop without a variable"));
+        let Some(names) = adts.type_names() else { return Ok(true) };
+        // AIR types are already substituted. Both sides of the proof need
+        // checked bindings, even when the provider came from a using slot.
+        let binding = |place: Place| -> Result<Option<PatId>, BuildError> {
+            if place.parent.is_some() {
+                return Ok(None);
+            }
+            let decl = self.air.0.locals.get(place.local.index()).ok_or(malformed("an AIR drop local"))?;
+            Ok(match decl.kind {
+                LocalKind::Var(id) => Some(PatId(id)),
+                LocalKind::Param(index) => {
+                    let Some(&pat) = self.body.params.get(crate::u32_to_usize(index)) else {
+                        return Ok(None);
+                    };
+                    // Hidden ABI slots and tuple spreading can change indices.
+                    let bound = self.work.0.bindings.get(pat.ix()).copied().flatten();
+                    (bound == Some(self.root_place(place.local)?)).then_some(pat)
+                }
+                LocalKind::Temp(_) | LocalKind::DropFlag(_) | LocalKind::Return => None,
+            })
         };
-        let pat = PatId(source);
-        let owner = self.checked.local_region_owner_of(pat)
-            .ok_or(malformed("a contextual drop without a region owner"))?;
+        let (pat, owner) = if let Some(pair) = explicit {
+            pair
+        } else {
+            let (Some(pat), Some(owner)) = (binding(receiver)?, binding(provider)?) else {
+                return Ok(true);
+            };
+            (pat, owner)
+        };
         let tys = self.checked.types.view();
+        let source = *self.checked.local_ty.get(pat.ix()).ok_or(malformed("a binding type"))?;
+        let owner = *self.checked.local_ty.get(owner.ix()).ok_or(malformed("a region owner type"))?;
         let item = |key| {
             let mut role = DropItem::Unknown;
             if names.item_path(key, &mut |path| role = DropItem::from_path(path)) {
@@ -210,31 +244,30 @@ using alloc: Alloc<'a> {
         };
         // The symbolic walk rejects every nominal field and generic parameter,
         // including ones nested inside tuples, records and arrays.
-        let value = self.ground_row(row.ty)?;
-        let context = self.air.0.locals.get(binding.index()).ok_or(malformed("a drop context binding"))?;
-        let context = self.ground_row(context.ty)?;
         let backing = self.backing;
-        let ground = &mut *self.subst.ground;
+        let mut selection_error = None;
         let plan = plan_drop_with(
             tys,
-            *self.checked.local_ty.get(pat.ix()).ok_or(malformed("a binding type"))?,
-            *self.checked.local_ty.get(owner.ix()).ok_or(malformed("a region owner type"))?,
+            source,
+            owner,
             item,
             |ty| matches!(super::place::symbolic_needs_drop(tys, ty, backing), Ok(false)),
             || {
-                let Ok(target) = adts.drop_with_impl(value, context, ground) else {
-                    // Retain the call. Normal layout resolution reports any error.
-                    return false;
+                let target = match adts.drop_with_impl(value, context, self.subst.ground) {
+                    Ok(target) => target,
+                    Err(error) => {
+                        selection_error = Some(error);
+                        return false;
+                    }
                 };
                 let mut inert = false;
                 names.item_path(target.item, &mut |path| inert = bump_drop_method(path)) && inert
             },
         );
-        if plan == DropWithPlan::ElidedBumpNoDrop {
-            let live = self.work.0.live.last_mut().ok_or(malformed("a missing scheduled binding"))?;
-            live.drop = DropAction::None;
+        if let Some(error) = selection_error {
+            return Err(error);
         }
-        Ok(())
+        Ok(plan != DropWithPlan::ElidedBumpNoDrop)
     }
 
     fn let_stmt(
@@ -250,7 +283,7 @@ using alloc: Alloc<'a> {
         {
             let ty = self.binding_type(pat)?;
             let place = self.declare_var(ty, pat, mutable)?;
-            self.schedule_binding(place, span)?;
+            self.schedule(place, true, span)?;
             if let Some(init) = init {
                 // A reference initializer extends storage through the let scope.
                 let mark = self.work.0.live.len();
@@ -929,7 +962,7 @@ using alloc: Alloc<'a> {
             };
             let ty = self.binding_type(pat)?;
             let place = self.declare_var(ty, pat, ann.mutable)?;
-            self.schedule_binding(place, self.pat_span(pat))?;
+            self.schedule(place, true, self.pat_span(pat))?;
             self.bind(pat, place)?;
         }
         Ok(())
@@ -1052,7 +1085,7 @@ using alloc: Alloc<'a> {
                             self.binding(pat)?
                         } else {
                             let dest = self.declare_var(binding_ty, pat, ann.mutable)?;
-                            self.schedule_binding(dest, span)?;
+                            self.schedule(dest, true, span)?;
                             dest
                         };
                         if let Some(mutbl) = by_ref {

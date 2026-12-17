@@ -42,6 +42,214 @@ use crate::{Abi, Adts, BuildError, Built, Instance, List, PanicConst, Subst, Usi
 
 mod const_data;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ContextualDrop {
+    None,
+    Bound,
+    Missing,
+    Incompatible,
+}
+
+fn alloc_item(names: &dyn crate::type_name::TypeNames, key: ItemKey) -> bool {
+    let mut canonical = false;
+    names.item_path(key, &mut |path| {
+        canonical = matches!(path, "blaze_own::alloc_ref::Alloc" | "blaze_own::Alloc" | "bstd::Alloc");
+    }) && canonical
+}
+
+pub(crate) fn is_canonical_alloc(
+    names: Option<&dyn crate::type_name::TypeNames>,
+    ty: PTy,
+    tys: blaze_typeck::PTys<'_>,
+) -> Result<bool, BuildError> {
+    let PNode::Adt(key, args) = tys.node(ty).map_err(BuildError::Erasure)? else {
+        return Ok(false);
+    };
+    Ok(tys.list(args).map_err(BuildError::Erasure)?.is_empty()
+        && names.is_some_and(|names| alloc_item(names, key)))
+}
+
+/// Per lowering. Ground is append-only. The declaration table can already
+/// contain Alloc from an impl header even when the function has no provider.
+#[derive(Default)]
+pub(crate) struct AllocLookup {
+    canonical: Option<PTy>,
+    ground_prefix: usize,
+    declarations: Option<((usize, usize), usize)>,
+}
+
+impl AllocLookup {
+    fn resolve<W: Adts + ?Sized>(
+        &mut self,
+        adts: &W,
+        mut owner: PNode,
+        ground: &mut blaze_typeck::PortableTys<'_>,
+    ) -> Result<Option<PTy>, BuildError> {
+        if self.canonical.is_some() {
+            return Ok(self.canonical);
+        }
+        let Some(names) = adts.type_names() else { return Ok(None) };
+        let candidate = |node: &PNode| {
+            let PNode::Adt(key, args) = *node else { return None };
+            (args.len == 0 && alloc_item(names, key)).then_some(key)
+        };
+        let tys = ground.view();
+        let mut key = tys.nodes().skip(self.ground_prefix).find_map(candidate);
+        self.ground_prefix = tys.len();
+        // References to a local ADT can have their own impl. Its declaration
+        // table still supplies the canonical identity for selecting on &T.
+        if key.is_none() {
+            let mut remaining = tys.len();
+            while let PNode::Ref(_, inner) = owner {
+                remaining = remaining.checked_sub(1).ok_or(BuildError::Malformed {
+                    what: "a cycle in a contextual drop reference type",
+                })?;
+                owner = tys.node(inner).map_err(BuildError::Erasure)?;
+            }
+        }
+        if let (None, PNode::Adt(item, _)) = (key, owner) {
+            if let Some(adt) = adts.adt(item) {
+                let table = adt.types;
+                let identity = table.identity();
+                let prefix = self.declarations.filter(|(id, _)| *id == identity)
+                    .map_or(0, |(_, len)| len);
+                key = table.nodes().skip(prefix).find_map(candidate);
+                self.declarations = Some((identity, table.len()));
+            }
+        }
+        if let Some(key) = key {
+            self.canonical = Some(ground.intern(PNode::Adt(key, List::EMPTY)).map_err(BuildError::Erasure)?);
+        }
+        Ok(self.canonical)
+    }
+}
+
+pub(crate) fn contextual_drop(
+    adts: &dyn Adts,
+    ty: PTy,
+    context: Option<PTy>,
+    ground: &mut blaze_typeck::PortableTys<'_>,
+    lookup: &mut AllocLookup,
+) -> Result<ContextualDrop, BuildError> {
+    resolve_contextual_drop(adts, ty, context, ground, lookup, |canonical, ground| {
+        // An impl index can know about Alloc even when neither type table
+        // contains it. Only the world can decide whether that impl exists.
+        adts.drop_with_alloc(ty, canonical, ground)
+    })
+}
+
+pub(super) fn implements_drop_with<W: Adts + ?Sized>(
+    adts: &W,
+    ty: PTy,
+    provider: PTy,
+    ground: &mut blaze_typeck::PortableTys<'_>,
+) -> Result<bool, BuildError> {
+    match adts.drop_with_impl(ty, provider, ground) {
+        Ok(_) => Ok(true),
+        Err(BuildError::Select(blaze_typeck::ResolveError::NoImpl { .. })
+            | BuildError::NoLangFn { expr: None, name: "drop_with" }) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// A negative provider lookup only excludes that provider. Retain a separate
+/// obligation for move analysis if Alloc would have supplied a destructor.
+pub(super) fn resolve_contextual_drop<W: Adts + ?Sized>(
+    adts: &W,
+    ty: PTy,
+    context: Option<PTy>,
+    ground: &mut blaze_typeck::PortableTys<'_>,
+    lookup: &mut AllocLookup,
+    required: impl FnOnce(Option<PTy>, &mut blaze_typeck::PortableTys<'_>) -> Result<bool, BuildError>,
+) -> Result<ContextualDrop, BuildError> {
+    let owner = ground.view().node(ty).map_err(BuildError::Erasure)?;
+    // Only these heads have impl buckets. Importing a closure's own body here
+    // could recursively request the body currently being built.
+    if !matches!(owner, PNode::Adt(..) | PNode::Tuple(..) | PNode::Array(..)
+        | PNode::Slice(..) | PNode::Ref(..) | PNode::Ptr(..))
+    {
+        return Ok(ContextualDrop::None);
+    }
+    if let Some(provider) = context {
+        if implements_drop_with(adts, ty, provider, ground)? {
+            return Ok(ContextualDrop::Bound);
+        }
+        if is_canonical_alloc(adts.type_names(), provider, ground.view())? {
+            lookup.canonical = Some(provider);
+            return Ok(ContextualDrop::None);
+        }
+    }
+    let required = required(lookup.resolve(adts, owner, ground)?, ground)?;
+    Ok(if !required {
+        ContextualDrop::None
+    } else if context.is_some() {
+        ContextualDrop::Incompatible
+    } else {
+        ContextualDrop::Missing
+    })
+}
+
+/// Owners with a concrete `DropWith<Alloc>` implementation in blaze-own
+/// or blaze-hash. Their storage can hide a payload requiring teardown.
+fn alloc_container(path: &str) -> bool {
+    use blaze_typeck::drop_with::DropItem;
+
+    match DropItem::from_path(path) {
+        DropItem::Buffer | DropItem::IndexedVec | DropItem::IndexedString | DropItem::Bits
+        | DropItem::Buckets | DropItem::Map | DropItem::Set => true,
+        DropItem::Bump | DropItem::BrandedBump | DropItem::FixedState => false,
+        DropItem::Unknown => matches!(path,
+            "blaze_own::cap::SmallTagCol" | "blaze_own::cap::VecDeque"
+            | "blaze_own::cap::BTreeMap" | "blaze_own::cap::BTreeSet"
+            | "blaze_own::cap::Arc" | "blaze_own::cap::Rc" | "blaze_own::cap::ThinArc"
+            | "blaze_own::cap::ThinStr" | "blaze_own::cap::Heap4" | "blaze_own::cap::BucketWriter"
+            | "blaze_own::cap::FlatMap" | "blaze_own::cap::FlatSet" | "blaze_own::cap::Packed"
+            | "blaze_own::cap::SharedSegs" | "blaze_hash::cap::OrderMap" | "blaze_hash::cap::OrderSet"
+            | "blaze_hash::cap::shared::Map" | "blaze_hash::cap::shared::Set"
+        ),
+    }
+}
+
+pub(crate) fn library_alloc_drop(
+    names: Option<&dyn crate::type_name::TypeNames>,
+    ty: PTy,
+    tys: blaze_typeck::PTys<'_>,
+) -> Result<bool, BuildError> {
+    let PNode::Adt(key, _) = tys.node(ty).map_err(BuildError::Erasure)? else {
+        return Ok(false);
+    };
+    let mut owner = false;
+    Ok(names.is_some_and(|names| names.item_path(key, &mut |path| owner = alloc_container(path))) && owner)
+}
+
+pub(crate) fn library_bump(
+    names: Option<&dyn crate::type_name::TypeNames>,
+    context: PTy,
+    tys: blaze_typeck::PTys<'_>,
+) -> bool {
+    use blaze_typeck::drop_with::DropItem;
+
+    let Some(names) = names else { return false };
+    let role = |key| {
+        let mut role = DropItem::Unknown;
+        if names.item_path(key, &mut |path| role = DropItem::from_path(path)) {
+            role
+        } else {
+            DropItem::Unknown
+        }
+    };
+    let Ok(PNode::Adt(key, args)) = tys.node(context) else { return false };
+    let Ok(args) = tys.list(args) else { return false };
+    let owner = role(key);
+    if owner == DropItem::Bump {
+        return args.is_empty();
+    }
+    let [inner] = args else { return false };
+    owner == DropItem::BrandedBump
+        && matches!(tys.node(*inner), Ok(PNode::Adt(k, params))
+            if role(k) == DropItem::Bump && matches!(tys.list(params), Ok([])))
+}
+
 /// A split plan for AIR whose entry ABI includes a coroutine state pointer.
 #[derive(Clone, Copy, Debug)]
 pub struct AirCoroutine {
@@ -749,7 +957,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             }
             Some(_) | None => None,
         };
-        let (hints, ground_to_air, array_literal_tys, drop_answers) = match direct {
+        let (hints, ground_to_air, array_literal_tys, mut drop_answers) = match direct {
             Some(direct) => (
                 direct.hints,
                 direct.ground_to_air,
@@ -781,17 +989,36 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
                 )
             }
         };
+        // A local with a contextual destructor must be consumed or receive
+        // DropWith. An ordinary DropPlace cannot discharge that obligation.
+        let mut linear_locals = Vec::new_in(alloc);
+        for (index, local) in body.view().locals.iter().enumerate() {
+            if local.drop_context.is_some() {
+                let index = u32::try_from(index).map_err(|_| BuildError::Malformed {
+                    what: "a contextual AIR local index past u32",
+                })?;
+                linear_locals.push(Local(index));
+            }
+        }
         let drops = drop_lower::analyze_with_coroutine(
             body,
             air.ground_types,
             &mut layouts,
             &mut layout_cx,
             adts,
-            &[],
-            coroutine_state,
+            &linear_locals,
+            coroutine_state.zip(coroutine.map(|c| c.plan.unresumed)),
             hints.has_drop,
+            &mut drop_answers,
             alloc,
         )?;
+        // Trivial layout glue may never reach Stage B's drop-state query.
+        // Consumption is still mandatory for a live contextual owner.
+        for obligation in drops.obligations() {
+            if obligation.kind == drop_lower::ObligationKind::LinearConsume {
+                drops.state(obligation.statement).map_err(BuildError::AirStageB)?;
+            }
+        }
         Ok(Self {
             body,
             hints,
@@ -1588,23 +1815,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
     }
 
     fn ground_needs_drop(&mut self, ty: PTy) -> Result<bool, BuildError> {
-        let cx = &mut self.layout_cx;
-        // Primitive scalars own no fields. Keep invalid handles on the checked
-        // walk so they still produce the original drop_facts diagnostic.
-        if matches!(cx.ground.view().node(ty), Ok(PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_))) {
-            return Ok(false);
-        }
-        let adts = self.adts;
-        cached_drop_answer(&mut self.drop_answers, ty, || {
-            crate::drop_facts::needs_drop(
-                ty,
-                cx.ground,
-                cx.facts,
-                adts.lang_adt(LangItem::ManuallyDrop),
-                &mut |ty, ground| adts.drop_impl(ty, ground),
-                cx.scratch,
-            ).map_err(crate::shims::needs_drop_error)
-        })
+        drop_lower::ground_needs_drop(ty, &mut self.layout_cx, self.adts, &mut self.drop_answers)
     }
 
     fn drop_in_place_target(&mut self, ty: PTy) -> Result<DropTarget, BuildError> {
@@ -2907,17 +3118,6 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
     }
 
     fn drop_state(&mut self, statement: u32) -> Result<DropState<'_>, StageBError> {
-        if self.coroutine.map_or(false, |coroutine| {
-            self.body
-                .view()
-                .blocks
-                .get(coroutine.plan.unresumed.index())
-                .map_or(false, |block| block.stmts.range().contains(&u32_to_usize(statement)))
-        }) {
-            // This entry is reached by the external cancellation dispatcher before body entry.
-            // Its state pointer refers to the initialized argument/upvar prefix.
-            return Ok(DropState::Init);
-        }
         self.drops.state(statement)
     }
 
@@ -3073,6 +3273,140 @@ pub(super) fn cached_drop_answer<A: Allocator + Copy>(
     let answer = query()?;
     answers.set(ty, answer);
     Ok(answer)
+}
+
+#[cfg(test)]
+#[test]
+fn contextual_drop_uses_defining_paths_and_arena_backing() {
+    use crate::layout::{LayoutFacts, ReprAttrs, tests::{F, G, World}};
+
+    struct Names;
+    impl crate::type_name::TypeNames for Names {
+        fn item_path(&self, key: ItemKey, out: &mut dyn FnMut(&str)) -> bool {
+            let path = match key.0 {
+                1 => "blaze_own::alloc_ref::Bump",
+                2 => "blaze_own::brand::BrandedBump",
+                3 => "blaze_own::alloc_ref::Alloc",
+                4 => "blaze_own::cap::VecIdx",
+                5 => "other::cap::VecIdx",
+                8 => "app::Alloc",
+                _unknown => return false,
+            };
+            out(path);
+            true
+        }
+    }
+
+    let mut g = G::new();
+    let bump = g.adt(ItemKey(1), &[]);
+    let arena = g.adt(ItemKey(2), &[bump]);
+    let heap = g.adt(ItemKey(3), &[]);
+    let other = g.adt(ItemKey(2), &[heap]);
+    let elem = g.n(PNode::Bool);
+    let index = g.n(PNode::Uint(blaze_typeck::UintTy::U32));
+    let owner = g.adt(ItemKey(4), &[elem, index]);
+    let unrelated = g.adt(ItemKey(5), &[elem, index]);
+    let types = g.t.view();
+    assert!(library_bump(Some(&Names), bump, types));
+    assert!(library_bump(Some(&Names), arena, types));
+    assert!(!library_bump(Some(&Names), heap, types));
+    assert!(!library_bump(Some(&Names), other, types));
+    assert!(matches!(library_alloc_drop(Some(&Names), owner, types), Ok(true)));
+    assert!(matches!(library_alloc_drop(Some(&Names), unrelated, types), Ok(false)));
+
+    // The only Alloc row is in the declaration table, at a different ordinal
+    // from the ground table. A lexical app::Alloc must not hide this impl.
+    struct Decl(World, ItemKey);
+    impl Adts for Decl {
+        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> { self.0.adt(key) }
+        fn facts(&self) -> &dyn LayoutFacts { &self.0 }
+        fn type_names(&self) -> Option<&dyn crate::type_name::TypeNames> { Some(&Names) }
+        fn overflow_checks(&self) -> crate::OverflowChecks { crate::OverflowChecks::Off }
+        fn ub_checks(&self) -> crate::UbChecks { crate::UbChecks::Off }
+        fn drop_impl(
+            &self, _: PTy, _: &mut blaze_typeck::PortableTys<'_>,
+        ) -> Result<Option<ItemKey>, BuildError> { Ok(None) }
+        fn drop_with_impl(
+            &self, ty: PTy, context: PTy, ground: &mut blaze_typeck::PortableTys<'_>,
+        ) -> Result<Instance, BuildError> {
+            if matches!(ground.view().get(ty), Some(PNode::Adt(key, _)) if *key == self.1)
+                && matches!(ground.view().get(context), Some(PNode::Adt(ItemKey(1 | 3), _)))
+            {
+                return Ok(Instance { item: ItemKey(7), args: List::EMPTY });
+            }
+            Err(BuildError::Select(blaze_typeck::ResolveError::NoImpl {
+                trait_: ItemKey(6), item: ItemKey(7),
+            }))
+        }
+    }
+    let mut world = World::default();
+    let custom = world.strukt(0, &[F::Adt0(ItemKey(3))], ReprAttrs::RUST);
+    let adts = Decl(world, custom);
+    let mut ground = G::new();
+    let value = ground.adt(custom, &[]);
+    let shadow = ground.adt(ItemKey(8), &[]);
+    let mut lookup = AllocLookup::default();
+    assert!(matches!(contextual_drop(&adts, value, Some(shadow), &mut ground.t, &mut lookup),
+        Ok(ContextualDrop::Incompatible)));
+    assert!(matches!(adts.drop_with_alloc(value, Some(shadow), &mut ground.t), Ok(true)));
+    assert!(matches!(contextual_drop(&adts, value, None, &mut ground.t, &mut lookup),
+        Ok(ContextualDrop::Missing)));
+
+    // Neither table names Alloc. A provider-specific impl can bind directly
+    // but does not establish a DropWith<Alloc> obligation.
+    let mut world = World::default();
+    let custom = world.strukt(0, &[], ReprAttrs::RUST);
+    let adts = Decl(world, custom);
+    let mut ground = G::new();
+    let value = ground.adt(custom, &[]);
+    let provider = ground.adt(ItemKey(1), &[]);
+    let mut lookup = AllocLookup::default();
+    assert!(matches!(adts.drop_with_alloc(value, Some(provider), &mut ground.t), Ok(true)));
+    assert!(matches!(contextual_drop(&adts, value, Some(provider), &mut ground.t, &mut lookup),
+        Ok(ContextualDrop::Bound)));
+    assert!(matches!(contextual_drop(&adts, value, None, &mut ground.t, &mut lookup),
+        Ok(ContextualDrop::None)));
+    let borrowed = ground.r(value);
+    assert!(matches!(contextual_drop(&adts, borrowed, None, &mut ground.t, &mut lookup),
+        Ok(ContextualDrop::None)));
+}
+
+#[cfg(test)]
+#[test]
+fn contextual_drop_queries_named_impl_index_without_alloc_row() {
+    use crate::layout::{LayoutFacts, tests::{G, World}};
+
+    struct Indexed(World);
+    impl crate::type_name::TypeNames for Indexed {
+        fn item_path(&self, _: ItemKey, out: &mut dyn FnMut(&str)) -> bool {
+            out("app::Owner");
+            true
+        }
+    }
+    impl Adts for Indexed {
+        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> { self.0.adt(key) }
+        fn facts(&self) -> &dyn LayoutFacts { &self.0 }
+        fn type_names(&self) -> Option<&dyn crate::type_name::TypeNames> { Some(self) }
+        fn overflow_checks(&self) -> crate::OverflowChecks { crate::OverflowChecks::Off }
+        fn ub_checks(&self) -> crate::UbChecks { crate::UbChecks::Off }
+        fn drop_impl(
+            &self, _: PTy, _: &mut blaze_typeck::PortableTys<'_>,
+        ) -> Result<Option<ItemKey>, BuildError> { Ok(None) }
+        fn drop_with_alloc(
+            &self, ty: PTy, context: Option<PTy>, ground: &mut blaze_typeck::PortableTys<'_>,
+        ) -> Result<bool, BuildError> {
+            assert_eq!(context, None);
+            Ok(matches!(ground.view().get(ty), Some(PNode::Adt(ItemKey(1), _))))
+        }
+    }
+
+    let mut ground = G::new();
+    let value = ground.adt(ItemKey(1), &[]);
+    let adts = Indexed(World::default());
+    assert!(matches!(
+        contextual_drop(&adts, value, None, &mut ground.t, &mut AllocLookup::default()),
+        Ok(ContextualDrop::Missing)
+    ));
 }
 
 #[cfg(test)]

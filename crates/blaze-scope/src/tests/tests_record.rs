@@ -7,8 +7,10 @@ use std::vec::Vec;
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_own::Alloc;
+use blaze_unit_graph::StdIs;
 
 use super::entry::{Texts, input, resolved};
+use super::macro_edition::caller;
 use crate::resolve::{CrateInput, CrateNames, aligned};
 use crate::tests_record::{ShouldPanic, TestRow, TestsRecord, TestsRecordError, encode};
 
@@ -41,6 +43,44 @@ fn key_named(names: &CrateNames<'_>, name: &str) -> ItemKey {
 
 fn has_module(names: &CrateNames<'_>, name: &str) -> bool {
     names.tree.modules.iter().any(|m| m.name == Some(name))
+}
+
+#[test]
+fn native_tests_keep_capabilities_out_of_the_fixed_record() -> Result<(), TestsRecordError> {
+    static FILES: Texts = Texts(&[&[("/lib.rs", "#![no_core]
+        #[blaze::test] fn f() using (alloc, clock) {}
+        #[blaze::test] fn bounded() where u8: Copy using (out: Out) {}
+        #[cfg_attr(test, ::blaze::test)] fn absolute() using (mut alloc: Alloc<'_>, /* gap */ cx: Cx) {}
+        #[blaze /* comment :: */ ::test] fn bare()\u{200e}using /* gap */ alloc: Alloc<'_>, out: Out {}
+        #[::blaze :: test] fn braced() using // gap
+            { mut/* gap */cx: Cx, r#type: Pair<A, B> } {}
+        #[::blaze::test] fn empty() { let using = 1; }
+    ")]]);
+    let std = StdIs::Bstd(edition::BlazeEdition::Blaze2026_11);
+    let plain = resolved(&[caller("/lib.rs", std)], &FILES);
+    assert!(plain.krate(0).tables.texts.iter().all(|(_, (item, _))| !matches!(item.name, Some("f" | "bounded" | "bare" | "braced" | "empty"))));
+
+    let tested = CrateInput { cfg: &[("test", None)], ..caller("/lib.rs", std) };
+    let names = resolved(&[tested], &FILES);
+    let krate = names.krate(0);
+    assert!(krate.tables.calls.is_empty());
+    let section = encode(krate, Alloc::global())?;
+    assert!(section.refused.is_empty() && section.duplicated.is_empty());
+    let record = TestsRecord::open(aligned(&section.bytes, blaze_own::testing::bump()))?;
+    assert_eq!(record.len(), 6);
+    for (path, expected) in [
+        ("f", &["alloc", "clock"][..]),
+        ("bounded", &["out"][..]),
+        ("absolute", &["alloc", "cx"][..]),
+        ("bare", &["alloc", "out"][..]),
+        ("braced", &["cx", "type"][..]),
+        ("empty", &[][..]),
+    ] {
+        let Some(row) = record.find(path)? else { panic!("missing native test {path}") };
+        assert_eq!(row.key, key_named(krate, path));
+        assert!(row.using_capabilities(krate)?.eq(expected.iter().copied()), "{path}");
+    }
+    Ok(())
 }
 
 /// The Reference, "Testing attributes": "These functions are only compiled when in test mode",

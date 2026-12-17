@@ -1,9 +1,9 @@
 use core::alloc::Allocator;
 
-use blaze_typeck::typed_body::{AirTy, BlockKind, CalleeId, Local, Operand, PlaceId, Proj};
+use blaze_typeck::typed_body::{AirTy, BlockKind, CalleeId, Local, Operand, PlaceId, Proj, Value};
 use blaze_own::{Alloc, cap::Vec};
 use blaze_typeck::env_fields::{Cover, PathError, Step, cover, use_path};
-use blaze_typeck::{CaptureKind, Expr, ExprId, Mutbl, PNode};
+use blaze_typeck::{CaptureKind, Expr, ExprId, Mutbl, PNode, Pat, PatId, Stmt, UsingParam};
 
 use super::{
     AbiParamTy, BuildError, FnTrait, Lower, NonParamLocalKind, closure_method_instance, ix, malformed,
@@ -15,8 +15,21 @@ pub(super) struct CapturePlace {
     pub(super) referent: PlaceId,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum OwnerAlloc {
+    Signature(PatId),
+    None,
+    CheckedParams,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CaptureReceiver {
+    Closure(FnTrait),
+    Coroutine,
+}
+
 impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
-    pub(super) fn closure(&mut self, expr: ExprId, which: FnTrait) -> Result<(), BuildError>
+    pub(super) fn closure(&mut self, expr: ExprId, which: FnTrait, owner_alloc: OwnerAlloc) -> Result<(), BuildError>
 using alloc: Alloc<'a> {
         let Expr::Closure { body, params, is_async, .. } = self.expr(expr)? else {
             return Err(malformed("an AIR closure entry with a non-closure expression"));
@@ -90,9 +103,6 @@ using alloc: Alloc<'a> {
             let param_ty = self.ground_param_type(ty)?;
             self.declare_param(param_ty, ix(i + 1)?, false)?;
         }
-        if which == FnTrait::FnOnce {
-            self.schedule(receiver, false, self.span(expr))?;
-        }
         let closure_place = if which == FnTrait::FnOnce {
             receiver
         } else {
@@ -117,6 +127,7 @@ using alloc: Alloc<'a> {
             self.work.0.capture_fields.push(capture);
             self.work.0.captures.push(CapturePlace { field, referent });
         }
+        self.prepare_captures(expr, CaptureReceiver::Closure(which), owner_alloc)?;
         for (i, &pat) in pats.iter().enumerate() {
             let src = self.root_place(Local(ix(i + 2)?))?;
             self.schedule(src, false, self.pat_span(pat))?;
@@ -127,6 +138,85 @@ using alloc: Alloc<'a> {
             self.return_now(self.span(body))?;
         }
         Ok(())
+    }
+
+    // The provider may be captured after the owner. Resolve it once all
+    // bindings exist, before scheduling either parameters or owned fields.
+    pub(super) fn prepare_captures(
+        &mut self,
+        expr: ExprId,
+        receiver: CaptureReceiver,
+        owner_alloc: OwnerAlloc,
+    ) -> Result<(), BuildError> using alloc: Alloc<'a> {
+        let mut provider = None;
+        for capture in self.work.0.capture_fields.iter() {
+            let pat = capture.base;
+            if !capture.is_whole()
+                || !matches!(self.pat(pat)?, Pat::Bind { name: UsingParam::ALLOC_NAME, .. })
+            {
+                continue;
+            }
+            // Whole captures already carry checked.local_ty[base]. Only consult
+            // checked parameters when the owner signature is unavailable.
+            // scheduled_drop checks the provider type against the owner's DropWith impl.
+            let parameter = match owner_alloc {
+                OwnerAlloc::Signature(binding) => binding == pat,
+                OwnerAlloc::None => false,
+                OwnerAlloc::CheckedParams => self.body.params.contains(&pat),
+            };
+            if parameter || self.checked.call_using_args.iter().any(|arg| arg.binding == pat)
+                || self.body.with_stmts.iter().any(|stmt| {
+                    matches!(self.body.stmts.get(stmt.ix()), Some(Stmt::Let { pat: bound, .. }) if *bound == pat)
+                })
+            {
+                if provider.is_some() {
+                    return Err(self.unsupported(expr, "ambiguous captured allocator providers"));
+                }
+                provider = Some(self.binding(pat)?);
+            }
+        }
+        if let Some(source) = provider {
+            self.active_alloc = Some(self.captured_alloc_local(source, expr, receiver)?);
+        }
+        if matches!(receiver, CaptureReceiver::Closure(FnTrait::FnOnce) | CaptureReceiver::Coroutine) {
+            // The live stack unwinds in reverse. Match tuple field order.
+            for index in (0..self.work.0.capture_fields.len()).rev() {
+                let capture = self.work.0.capture_fields.get(index).ok_or(malformed("a capture field"))?;
+                if capture.how == CaptureKind::ByValue {
+                    let field = self.work.0.captures.get(index).ok_or(malformed("a captured place"))?.field;
+                    self.schedule(field, false, self.span(expr))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // AIR contexts are locals. Materialize only a copyable capability.
+    fn captured_alloc_local(
+        &mut self,
+        source: PlaceId,
+        expr: ExprId,
+        receiver: CaptureReceiver,
+    ) -> Result<PlaceId, BuildError> using alloc: Alloc<'a> {
+        let ty = self.place_row(source)?.ty;
+        if crate::body_layout::is_canonical_alloc(
+            self.adts.type_names(), self.ground_row(ty)?, self.subst.ground.view(),
+        )? || matches!(self.consume(source)?, Operand::Copy(_)) {
+            let dest = self.local_with_identity(ty, NonParamLocalKind::Temp(expr.0), true, None, None)?;
+            match receiver {
+                CaptureReceiver::Closure(_) => {
+                    // The receiver is initialized here, before any body moves.
+                    self.assign(dest, Value::Use(Operand::Copy(source)), self.span(expr))?;
+                }
+                CaptureReceiver::Coroutine => {
+                    let local = self.place_row(dest)?.local;
+                    self.work.0.coroutine_provider = Some((local, source));
+                }
+            }
+            Ok(dest)
+        } else {
+            Ok(source)
+        }
     }
 
     pub(super) fn capture_type(

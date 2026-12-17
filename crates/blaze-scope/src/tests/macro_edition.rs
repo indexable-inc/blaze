@@ -23,6 +23,160 @@ pub(super) fn caller(root: &'static str, std: StdIs) -> CrateInput<'static> {
     krate
 }
 
+fn wildcard_refusal(names: &crate::resolve::Names<'_>, source: &str, edition: edition::BlazeEdition) -> blaze_id::ItemKey {
+    use crate::task::LowerNoteKind;
+    use blaze_surface::ScopeError;
+
+    let notes = names.notes(0);
+    let [NamesNote::Lower(note)] = notes else { panic!("expected one glob refusal, got {notes:?}") };
+    assert_eq!(note.kind, LowerNoteKind::WildcardImport { file: "/k/lib.rs", edition });
+    assert_eq!(note.what, "foo::*");
+    assert_eq!(note.at.file, 0);
+    let Ok(offset) = usize::try_from(note.at.offset) else { panic!("invalid glob offset") };
+    assert_eq!(Some(offset), source.find("use foo"));
+
+    let mut errors = names.krate(0).done.iter().flat_map(|(module, done)| {
+        done.scope.0.errors.iter().map(move |error| (*module, error))
+    });
+    let Some((module, ScopeError::Import { path, segment: 1, .. })) = errors.next() else {
+        panic!("the unused glob must fail resolution at the star");
+    };
+    assert!(path.segments.iter().copied().eq(["foo", "*"]));
+    assert!(errors.next().is_none(), "unexpected additional scope error");
+    module
+}
+
+#[test]
+fn wildcard_imports_follow_the_package_and_report_the_source_tree() {
+    use crate::names::Written;
+    use blaze_surface::PathKind;
+
+    const SOURCE: &str = "#![no_core]\n#![feature(cfg_version)]\nmod foo { pub struct Found; }\nuse foo::*;";
+    static FILES: Texts = Texts(&[&[("/k/lib.rs", SOURCE)]]);
+    for krate in [
+        input("caller", "/k/lib.rs", &[]),
+        caller("/k/lib.rs", StdIs::Rust),
+        caller("/k/lib.rs", StdIs::Bstd(Blaze2026_11)),
+        caller("/k/lib.rs", StdIs::Bstd(edition::BlazeEdition::Blaze2027)),
+    ] {
+        let names = resolved(&[krate], &FILES);
+        let imported = names.item_at(
+            names.root(0),
+            Namespace::Types,
+            Written { kind: PathKind::Plain, segments: &["Found"] },
+            blaze_own::Alloc::global(),
+        );
+        let notes = names.notes(0);
+        match krate.implicit.std {
+            StdIs::Rust => {
+                assert!(notes.is_empty(), "{notes:?}");
+                assert!(names.krate(0).done.values().all(|d| d.scope.0.errors.is_empty()));
+                assert!(imported.is_ok());
+            }
+            StdIs::Bstd(edition) => {
+                assert!(imported.is_err());
+                assert_eq!(wildcard_refusal(&names, SOURCE, edition), names.root(0));
+            }
+        }
+    }
+}
+
+#[test]
+fn unused_block_glob_fails_without_rejecting_the_synthetic_lexical_glob() {
+    use crate::names::{World, Written};
+    use blaze_surface::PathKind;
+
+    const ONLY: &str = "#![no_core]\nmod foo { pub struct Found; }\nfn f() { use foo::*; }";
+    const LOCAL: &str = "#![no_core]\nstruct Outer; mod foo { pub struct Found; }\nfn f() { struct Local; use foo::*; }";
+    static FIRST: Texts = Texts(&[&[("/k/lib.rs", ONLY)]]);
+    static SECOND: Texts = Texts(&[&[("/k/lib.rs", LOCAL)]]);
+    for (source, files) in [(ONLY, &FIRST), (LOCAL, &SECOND)] {
+        let names = resolved(&[caller("/k/lib.rs", StdIs::Bstd(Blaze2026_11))], files);
+        let block = wildcard_refusal(&names, source, Blaze2026_11);
+        // A use-only block has no module of its own. Its enclosing
+        // module owns the refusal, at the original statement's location.
+        assert_eq!(World::<&'static str>::anonymous(&names, block), source == LOCAL);
+        let bound = |name: &str| names.item_at(
+            block, Namespace::Types, Written { kind: PathKind::Plain, segments: &[name] }, blaze_own::Alloc::global(),
+        ).is_ok();
+        assert!(!bound("Found"));
+        if source == LOCAL {
+            assert!(bound("Local"));
+            assert!(bound("Outer"), "the block inherits its surrounding scope");
+        }
+    }
+}
+
+#[test]
+fn const_expression_blocks_reject_local_globs() {
+    const ALIAS: &str = "#![no_core]\nmod foo {} type A = [u8; { use foo::*; 1 }];";
+    const ENUM: &str = "#![no_core]\nmod foo {} enum E { A = { use foo::*; 1 } }";
+    static FIRST: Texts = Texts(&[&[("/k/lib.rs", ALIAS)]]);
+    static SECOND: Texts = Texts(&[&[("/k/lib.rs", ENUM)]]);
+    for (source, files) in [(ALIAS, &FIRST), (ENUM, &SECOND)] {
+        let names = resolved(&[caller("/k/lib.rs", StdIs::Bstd(Blaze2026_11))], files);
+        assert_eq!(wildcard_refusal(&names, source, Blaze2026_11), names.root(0));
+    }
+}
+
+#[test]
+fn incomplete_wildcard_scan_fails_resolution() {
+    use crate::task::LowerNoteKind;
+    use blaze_surface::ScopeError;
+
+    // Balanced input beyond the nested scanner's delimiter budget.
+    let bump = super::SyncFrame::leaked();
+    let source: &str = bump.alloc_str(&std::format!(
+        "#![no_core]\nmod foo {{}} fn f() {{ use foo::*; {}1{}; }}",
+        "(".repeat(1025), ")".repeat(1025),
+    ));
+    let files: &[(&str, &str)] = bump.alloc_slice_copy(&[("/k/lib.rs", source)]);
+    let texts = bump.alloc_val(Texts(bump.alloc_slice_copy(&[files])));
+    let names = resolved(&[caller("/k/lib.rs", StdIs::Bstd(Blaze2026_11))], texts);
+    assert!(names.notes(0).iter().any(|note| matches!(note, NamesNote::Lower(n)
+        if n.kind == LowerNoteKind::ItemNotRead && n.what.contains("wildcard imports"))));
+    assert!(names.krate(0).done.values().any(|d| d.scope.0.errors.iter().any(|error|
+        matches!(error, ScopeError::Import { path, .. } if path.segments.iter().copied().eq(["*"]))
+    )));
+}
+
+#[test]
+fn disabled_local_wildcards_and_generated_lexical_edges_are_not_refusals() {
+    static FILES: Texts = Texts(&[&[("/k/lib.rs", "#![no_core]
+        fn f() {
+            #[cfg(nothing)] { use foo::*; }
+            #[cfg(nothing)] use bar::*;
+        }
+        fn g() { struct Local; }
+    ")]]);
+    let names = resolved(&[caller("/k/lib.rs", StdIs::Bstd(Blaze2026_11))], &FILES);
+    assert!(names.notes(0).is_empty(), "{:?}", names.notes(0));
+    assert!(names.krate(0).done.values().all(|d| d.scope.0.errors.is_empty()));
+}
+
+#[test]
+fn prelude_globs_and_named_siblings_survive_a_nested_glob_refusal() {
+    use crate::task::LowerNoteKind;
+
+    static FILES: Texts = Texts(&[&[("/k/lib.rs", "#![no_core]
+        mod p { pub struct InPrelude; }
+        #[prelude_import] use p::*;
+        mod foo { pub struct Named; pub mod nested { pub struct Hidden; } }
+        use foo::{Named, nested::*};
+        use InPrelude as FromPrelude;
+    ")]]);
+    let names = resolved(&[caller("/k/lib.rs", StdIs::Bstd(Blaze2026_11))], &FILES);
+    let notes = names.notes(0);
+    let [NamesNote::Lower(note)] = notes else { panic!("expected one glob refusal, got {notes:?}") };
+    assert!(matches!(note.kind, LowerNoteKind::WildcardImport { .. }));
+    assert_eq!(note.what, "foo::{Named, nested::*}");
+    let Some(root) = names.krate(0).done.get(&names.root(0)) else { panic!("missing root scope") };
+    let bound = |name: &str| root.scope.0.bindings.iter().any(|b| b.ns == Namespace::Types && b.name == name);
+    assert!(bound("Named"));
+    assert!(bound("FromPrelude"));
+    assert!(!bound("Hidden"));
+}
+
 pub(super) fn refusals(notes: &[NamesNote<'_>], name: &str) -> usize {
     notes.iter().filter(|note| matches!(note, NamesNote::Expand {
         note: ExpandNote::Expand {

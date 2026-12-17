@@ -276,6 +276,16 @@ pub fn script_joined<'a>(
 pub enum UnitsError<'a> {
     /// The toolchain manifest holds no sysroot for the triple.
     NoTarget { triple: &'a str },
+    /// A workspace unit index is outside the graph or its parallel tables.
+    MissingUnitRow { index: usize, rows: usize },
+    /// A target dependency names a row outside its unit table.
+    MissingToolchainRow { index: usize, rows: usize },
+    /// Distinct target libraries in bstd's dependency closure provide the same lang items.
+    AmbiguousProvider { package: &'a str, first: usize, second: usize },
+    /// A dependency on a lang provider must use the target's pinned version.
+    ProviderVersion { package: &'a str, requested: &'a str, pinned: &'a str },
+    /// The pinned provider would remove a feature requested by the graph.
+    ProviderFeature { package: &'a str, feature: &'a str },
     /// A kept crate depends on a unit this list does not keep.
     DependencyNotKept { krate: &'a str, kind: &'static str, dep: &'a str, dep_kind: &'static str, dep_for_host: bool },
     /// A toolchain crate has an unknown package edition.
@@ -303,6 +313,17 @@ impl fmt::Display for UnitsError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             UnitsError::NoTarget { triple } => write!(f, "the toolchain holds no sysroot for `{triple}`"),
+            UnitsError::MissingUnitRow { index, rows } => write!(f, "workspace unit index {index} outside {rows} rows"),
+            UnitsError::MissingToolchainRow { index, rows } => write!(f, "toolchain dependency index {index} outside {rows} target rows"),
+            UnitsError::AmbiguousProvider { package, first, second } => {
+                write!(f, "bstd depends on two providers of `{package}` at toolchain rows {first} and {second}")
+            }
+            UnitsError::ProviderVersion { package, requested, pinned } => {
+                write!(f, "dependency `{package}` requires version {requested}, but the sysroot pins {pinned}")
+            }
+            UnitsError::ProviderFeature { package, feature } => {
+                write!(f, "the pinned sysroot provider `{package}` lacks requested feature `{feature}`")
+            }
             UnitsError::DependencyNotKept { krate, kind, dep, dep_kind, dep_for_host } => write!(
                 f,
                 "crate `{krate}` ({kind}) depends on `{dep}`, a {dep_kind} unit (for host: {dep_for_host}) the workspace's crates do not keep"
@@ -391,12 +412,59 @@ fn unit_crates_in<'a>(
             todo.0.push(at);
         }
     }
+    // Match blaze-cli's lang providers by package and library, never by edge alias.
+    // Only bstd's own dependencies establish pins. A substituted edge itself
+    // roots its pinned row even when no surviving workspace unit needs bstd.
+    let mut providers = [
+        ("blaze-own", "blaze_own", Role::Blaze, None),
+        ("blaze-machine", "blaze_machine", Role::Blaze, None),
+        ("blaze-std", "bstd", Role::Bstd, None),
+    ];
+    let rows = toolchain.units(triple).ok_or(UnitsError::NoTarget { triple })?;
+    let all = GuardedVec::from_iter_in(rows, alloc);
+    let sys = blaze_toolchain::sysroot(&toolchain, triple, false).ok_or(UnitsError::NoTarget { triple })?;
+    let closure = toolchain_closure(&all, GuardedVec::from_iter_in([idx(sys.bstd.0)], alloc))?;
+    for (index, (row, &reachable)) in all.iter().zip(closure.iter()).enumerate() {
+        if reachable && row.kind == ToolchainKind::Lib && !row.for_host {
+            let krate = toolchain.krate(row.krate);
+            for (package, lib, role, pinned) in &mut providers {
+                if krate.name == *package && krate.lib == *lib && krate.role == *role {
+                    if let Some((first, _, _)) = pinned.replace((index, krate.version, *row)) {
+                        return Err(UnitsError::AmbiguousProvider { package: *package, first, second: index });
+                    }
+                }
+            }
+        }
+    }
+    let mut at_of = guard(Vec::from_elem(usize::MAX, units.len()), alloc);
     while let Some(at) = todo.0.pop() {
-        if reached.0[at] {
+        let (Some(seen), Some(slot), Some(u)) = (reached.0.get_mut(at), at_of.0.get_mut(at), units.get(at)) else {
+            return Err(UnitsError::MissingUnitRow { index: at, rows: units.len() });
+        };
+        if *seen || *slot != usize::MAX {
             continue;
         }
-        reached.0[at] = true;
-        let u = &units[at];
+        if u.kind == UnitKind::Lib && !u.for_host && !members.contains_key(&u.package) {
+            let package = u.name.as_str();
+            let provider = providers.iter().find_map(|&(name, lib, _, provider)| {
+                let pinned = provider?;
+                (package == name && u.crate_name.as_str() == lib && lock.package(u.package).name.as_str() == name).then_some(pinned)
+            });
+            if let Some((index, pinned, row)) = provider {
+                let requested = u.version.as_str();
+                if requested != pinned {
+                    return Err(UnitsError::ProviderVersion { package, requested, pinned });
+                }
+                for feature in u.features.iter().map(|f| f.as_str()) {
+                    if !row.features().any(|enabled| enabled == feature) {
+                        return Err(UnitsError::ProviderFeature { package, feature });
+                    }
+                }
+                *slot = index;
+                continue;
+            }
+        }
+        *seen = true;
         if !macro_crates.is_macro_crate(u) {
             todo.0.extend_from_iter(u.deps.iter().map(|d| d.unit.index()));
         }
@@ -422,21 +490,21 @@ fn unit_crates_in<'a>(
     });
 
     let mut crates: GuardedVec<'a, UnitCrate<'a>> = GuardedVec::new_in(alloc);
-    let (sysroot, test_crate) = toolchain_crates(toolchain, triple, rust_std, blaze, rust_test, &mut crates)?;
+    let (sysroot, test_crate) = toolchain_crates(toolchain, triple, sys, &all, at_of.0.as_mut_slice(), rust_std, blaze, rust_test, &mut crates)?;
     let first = crates.len();
 
-    let mut at_of = guard(Vec::from_elem(usize::MAX, units.len()), alloc);
     let mut next = first;
-    for at in 0..units.len() {
+    for (at, slot) in at_of.0.as_mut_slice().iter_mut().enumerate() {
         if reached[at] && kept(at) {
-            at_of.0[at] = next;
+            *slot = next;
             next += 1;
         }
     }
     let at_of = at_of.0.as_slice();
     let mut build_scripts = 0;
     for (at, u) in units.iter().enumerate() {
-        if at_of[at] == usize::MAX {
+        let &slot = at_of.get(at).ok_or(UnitsError::MissingUnitRow { index: at, rows: at_of.len() })?;
+        if slot == usize::MAX || slot < first {
             continue;
         }
         let name = u.crate_name.as_str();
@@ -506,59 +574,75 @@ fn unit_crates_in<'a>(
     Ok(UnitCrates { crates, bins, sysroot, toolchain: first, build_scripts, refused, macro_from, built_for_macro, alloc })
 }
 
+/// Follow target dependencies once per row. Proc macros' dependencies live on the host.
+fn toolchain_closure<'a>(
+    all: &[blaze_toolchain::UnitRow<'a>],
+    mut todo: GuardedVec<'a, usize>,
+) -> Result<GuardedVec<'a, bool>, UnitsError<'a>> {
+    let mut keep = GuardedVec::with_capacity_in(all.len(), todo.allocator());
+    keep.resize(all.len(), false);
+    while let Some(u) = todo.pop() {
+        let Some((seen, row)) = keep.get_mut(u).zip(all.get(u)) else {
+            return Err(UnitsError::MissingToolchainRow { index: u, rows: all.len() });
+        };
+        if !*seen {
+            *seen = true;
+            if row.kind != ToolchainKind::ProcMacro {
+                todo.extend(row.deps().map(|(_, d)| idx(d)));
+            }
+        }
+    }
+    Ok(keep)
+}
+
 /// The toolchain units reachable from core and alloc (and Rust's std when `rust_std`, bstd
 /// when `blaze`) for `triple`'s target side, by the rows' edges (a crate's implied sysroot
 /// edges among them, so std comes in when a crate of the closure names it), pushed onto
-/// `out`; the sysroot's indices among them.
+/// `out`. Remap substituted workspace edges from target rows to output indices.
 fn toolchain_crates<'a>(
     view: ToolchainView<'a>,
     triple: &'a str,
+    sys: blaze_unit_graph::Sysroot,
+    all: &[blaze_toolchain::UnitRow<'a>],
+    substitutions: &mut [usize],
     rust_std: bool,
     blaze: bool,
     rust_test: bool,
     out: &mut GuardedVec<'a, UnitCrate<'a>>,
 ) -> Result<(Sysroot, Option<usize>), UnitsError<'a>> using alloc: Alloc<'a> {
     let no_target = || UnitsError::NoTarget { triple };
-    let sys = blaze_toolchain::sysroot(&view, triple, false).ok_or_else(no_target)?;
     let test_unit = if rust_test { blaze_toolchain::test_unit(&view, triple, false) } else { None };
-    let mut all = guard(Vec::new(), alloc);
-    all.0.extend_from_iter(view.units(triple).ok_or_else(no_target)?);
-    let all = all.0.as_slice();
-    let mut keep = guard(Vec::from_elem(false, all.len()), alloc);
-    let mut todo = guard(Vec::new(), alloc);
-    todo.0.extend_from_iter([idx(sys.core.0), idx(sys.alloc.0)]);
+    let mut todo = GuardedVec::from_iter_in([idx(sys.core.0), idx(sys.alloc.0)], alloc);
+    todo.extend(substitutions.iter().copied().filter(|&u| u != usize::MAX));
     if rust_std {
-        todo.0.push(idx(sys.std.0));
+        todo.push(idx(sys.std.0));
         if let Ok(pm) = usize::try_from(sys.proc_macro.0) {
-            todo.0.push(pm);
+            todo.push(pm);
         }
     }
     if blaze {
-        todo.0.push(idx(sys.bstd.0));
+        todo.push(idx(sys.bstd.0));
     }
     if let Some(tu) = test_unit {
-        todo.0.push(idx(tu.0));
+        todo.push(idx(tu.0));
     }
-    while let Some(u) = todo.0.pop() {
-        if keep.0[u] {
-            continue;
-        }
-        keep.0[u] = true;
-        if all[u].kind != ToolchainKind::ProcMacro {
-            todo.0.extend_from_iter(all[u].deps().map(|(_, d)| idx(d)));
-        }
-    }
+    let keep = toolchain_closure(all, todo)?;
     let kept = |row: &blaze_toolchain::UnitRow<'_>| row.kind == ToolchainKind::ProcMacro || (row.kind == ToolchainKind::Lib && !row.for_host);
     let first = out.len();
     let mut at_of = guard(Vec::from_elem(usize::MAX, all.len()), alloc);
     let mut n = 0;
-    for (u, row) in all.iter().enumerate() {
-        if keep.0[u] && kept(row) {
+    for (u, (row, &reachable)) in all.iter().zip(keep.iter()).enumerate() {
+        if reachable && kept(row) {
             at_of.0[u] = first + n;
             n += 1;
         }
     }
     let at_of = at_of.0.as_slice();
+    for slot in substitutions {
+        if *slot != usize::MAX {
+            *slot = *at_of.get(*slot).ok_or(UnitsError::MissingToolchainRow { index: *slot, rows: at_of.len() })?;
+        }
+    }
     let target_cfg = view.cfg(triple).ok_or_else(no_target)?;
     let mut cfg_base = guard(Vec::new(), alloc);
     cfg_base.0.extend_from_iter(target_cfg);

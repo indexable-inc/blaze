@@ -144,8 +144,10 @@ pub fn outline_token_record<'a>(
     };
     let mut open = vector::<Open>(alloc);
     let mut at = 0u32;
-    for step in output.iter() {
+    let mut steps = crate::lower::BindingStream::default();
+    while let Some(event) = steps.next(&output) {
         let refused = TokenOutlineRefused::Steps { read: at, tokens: count };
+        let parser::OutlineStep::Step(step) = event else { return Err(refused) };
         let exits = match step {
             Step::Enter { kind } => {
                 if open.len() >= super::MAX_OPEN_NODES {
@@ -239,6 +241,7 @@ fn split_fields_and_metatypes_preserve_following_siblings_and_item_extents() -> 
     for text in [
         "fn first() { x.0.1 } fn next() {}",
         "fn first() { x.0. field } fn next() {}",
+        "fn first() using (alloc, in) {} fn next() {}",
         "comptime fn first(T: type) -> type { T } fn next() {}",
     ] {
         let storage = TestArena::new(TestArenaOpts { .. });

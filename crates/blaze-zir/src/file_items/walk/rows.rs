@@ -1282,6 +1282,24 @@ impl Sink for Rows<'_, '_, '_> {
             above.holds |= frame.holds || is_item(kind);
             parent = Some((above.shape, above.start));
         }
+        // Only at completion does this sink know the node is a USING_PARAM.
+        // Mirror lower.rs's shorthand recognition in the persisted diagnostics.
+        if kind == SyntaxKind::USING_PARAM && parent.is_some_and(|(_, clause)|
+            crate::lower::shorthand_param(self.words, clause, frame.start, at))
+        {
+            let end = self.offset_before(at);
+            let start = self.offset_before(frame.start);
+            let is_input = self.words.get(wide(frame.start))
+                .is_some_and(|&word| parser::word_kind(word) == SyntaxKind::IN_KW);
+            while let Some(error) = self.out.errors.last() {
+                let message = self.out.message(error);
+                let missing_type = error.range.start == end && matches!(message, "expected `:`" | "expected type");
+                let input_name = is_input && error.range.start == start && message == "expected a name";
+                if !missing_type && !input_name { break; }
+                self.out.messages.truncate(wide(error.message.start));
+                let _ = self.out.errors.pop();
+            }
+        }
         let mut node = Node { kind, holds: frame.holds, start: frame.start, end: at, kept: 0 };
         match frame.shape {
             Shape::Plain => {

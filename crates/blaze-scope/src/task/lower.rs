@@ -260,6 +260,8 @@ impl fmt::Display for Target<'_> {
 pub struct Cfg<'s, 'a> {
     atoms: GuardedVec<'a, (&'s str, Option<&'s str>)>,
     cfg_version: bool,
+    // The package policy survives syntax-edition changes in individual files and expansions.
+    blaze_edition: Option<edition::BlazeEdition>,
 }
 
 /// The most nested a predicate this reads may be (`all(any(not(..)))`): past it, unread.
@@ -342,6 +344,11 @@ impl<'s, 'a> Cfg<'s, 'a> {
         self
     }
 
+    pub(crate) fn with_blaze_edition(mut self, edition: Option<edition::BlazeEdition>) -> Self {
+        self.blaze_edition = edition;
+        self
+    }
+
     /// Whether `#![feature(cfg_version)]` is active for this cfg.
     pub fn cfg_version_enabled(&self) -> bool {
         self.cfg_version
@@ -351,7 +358,7 @@ impl<'s, 'a> Cfg<'s, 'a> {
     fn from_owned(mut atoms: GuardedVec<'a, (&'s str, Option<&'s str>)>) -> Cfg<'s, 'a> {
         atoms.sort_unstable();
         atoms.dedup();
-        Cfg { atoms, cfg_version: false }
+        Cfg { atoms, cfg_version: false, blaze_edition: None }
     }
 
     /// What the configuration is, as a key's part: the sorted atoms, so equal atoms give equal
@@ -519,6 +526,24 @@ impl<'s, 'a> Cfg<'s, 'a> {
         }
     }
 
+    /// Normalize the native test marker before both tool checks and test discovery.
+    /// Read the original content since a comment can end the contiguous path in `head`.
+    pub(crate) fn native_attr<'t>(&self, content: &'t str) -> &'t str {
+        let content = unraw(skip_attr_trivia(content));
+        if self.blaze_edition.is_some_and(|edition| edition.forces_native_entry_and_test()) {
+            let relative = skip_attr_trivia(content.strip_prefix("::").unwrap_or(content));
+            if let Some(tail) = relative.strip_prefix("blaze").map(skip_attr_trivia)
+                .and_then(|s| s.strip_prefix("::")).map(skip_attr_trivia)
+                .and_then(|s| s.strip_prefix("test")).map(skip_attr_trivia)
+            {
+                if tail.is_empty() || tail.starts_with('(') {
+                    return "test";
+                }
+            }
+        }
+        head(content)
+    }
+
     /// Reads one attribute's content (`cfg(..)`, `path = ".."`, `derive(..)`, ...) into
     /// `attrs`, a true `cfg_attr`'s attributes in its place, in order.
     pub fn attr<'t>(&self, attrs: &mut Attrs<'t, '_>, content: &'t str, stack: &mut GuardedVec<'_, &'t str>) {
@@ -537,8 +562,9 @@ impl<'s, 'a> Cfg<'s, 'a> {
             if content.is_empty() {
                 continue;
             }
-            let name = prelude_attr(head(content));
-            if let Some(path) = cells_answer(head(content)) {
+            let path = self.native_attr(content);
+            let name = prelude_attr(path);
+            if let Some(path) = cells_answer(path) {
                 attrs.checks.push(path);
             }
             match name {
@@ -1482,14 +1508,106 @@ impl<'t> SplitTop<'t> {
     pub fn new(text: &'t str) -> SplitTop<'t> {
         SplitTop { text, at: 0, start: 0, paren_depth: 0, angle_depth: 0 }
     }
-}
 
-impl<'t> Iterator for SplitTop<'t> {
-    type Item = &'t str;
+    /// Read only the signature after the function name. An empty clause still
+    /// selects native entry, so distinguish it from a missing clause.
+    pub(crate) fn using_parameters(signature: &'t str) -> Option<impl Iterator<Item = &'t str>> {
+        let mut scan = Self::new(signature);
+        scan.top_byte(b'(')?;
+        scan.top_byte(b')')?;
+        let tail = skip_attr_trivia(signature.get(scan.at..)?);
+        let tail = if let Some(ret) = tail.strip_prefix("->") {
+            ret.get(Self::new(ret).clause_start(true)?..)?
+        } else {
+            tail
+        };
+        let after_effects = Self::after_effect_row(tail);
+        let tail = after_effects.unwrap_or(tail);
+        let clause = if let Some(bounds) = tail.strip_prefix("where").filter(|s| !s.starts_with(blaze_unicode::is_xid_continue)) {
+            let next = bounds.get(Self::new(bounds).clause_start(true)?..)?;
+            if after_effects.is_none() { Self::after_effect_row(next).unwrap_or(next) } else { next }
+        } else {
+            tail
+        };
+        let rest = clause.strip_prefix("using").filter(|s| !s.starts_with(blaze_unicode::is_xid_continue))?;
+        let rest = skip_attr_trivia(rest);
+        let params = if let Some(inner) = rest.strip_prefix('(') {
+            inner.get(..Self::new(inner).top_byte(b')')?)?
+        } else if let Some(inner) = rest.strip_prefix('{') {
+            inner.get(..Self::new(inner).top_byte(b'}')?)?
+        } else {
+            let end = Self::new(rest).clause_start(false).unwrap_or(rest.len());
+            let bare = rest.get(..end)?;
+            if !bare.is_empty() {
+                capability_name(bare, true)?;
+            }
+            bare
+        };
+        Some(Self::new(params).map_while(|param| capability_name(param, false)))
+    }
 
-    fn next(&mut self) -> Option<&'t str> {
+    fn after_effect_row(text: &'t str) -> Option<&'t str> {
+        let row = skip_attr_trivia(text.strip_prefix(['/', '!'])?);
+        let tail = if let Some(inner) = row.strip_prefix('{') {
+            let mut scan = Self::new(inner);
+            scan.top_byte(b'}')?;
+            inner.get(scan.at..)?
+        } else {
+            signature_ident(row)?.1
+        };
+        Some(skip_attr_trivia(tail))
+    }
+
+    /// Stop at the first clause, before looking inside any contract predicate.
+    /// A return type or trait bound can itself be named `using`, including a qualified path.
+    fn clause_start(&mut self, scanning_type: bool) -> Option<usize> {
         let text = self.text;
-        let bytes = text.as_bytes();
+        let mut can_end_type = !scanning_type;
+        let mut after_bang = false;
+        let mut after_ampersand = false;
+        let mut after_fn = false;
+        let mut after_fn_params = false;
+        let mut word_end = 0;
+        self.top_matching(|at, byte| {
+            if at < word_end {
+                return false;
+            }
+            if byte == b';' || (byte == b'{' && !after_bang) {
+                return true;
+            }
+            let Some((prefix, rest)) = text.split_at_checked(at) else { return false };
+            if rest.starts_with(char::is_whitespace) || rest.starts_with(['\u{200e}', '\u{200f}']) {
+                return false;
+            }
+            after_bang = byte == b'!';
+            let len = rest.find(|c| !blaze_unicode::is_xid_continue(c)).unwrap_or(rest.len());
+            let Some((word, suffix)) = rest.split_at_checked(len) else { return false };
+            word_end = at + len;
+            let clause = can_end_type && (word == "where"
+                || (scanning_type && (word == "using" || Self::after_effect_row(rest).is_some()))
+                || (!scanning_type && !after_fn_params && rest.starts_with("->"))
+                || (matches!(word, "requires" | "recommends" | "ensures" | "decreases" | "invariant")
+                    && !skip_attr_trivia(suffix).starts_with([':', '<'])));
+            // top_matching skips through the closing ')' after visiting '('.
+            after_fn_params = after_fn && byte == b'(';
+            after_fn = matches!(word, "fn" | "Fn" | "FnMut" | "FnOnce");
+            // A lifetime can finish a bound, but a reference still needs its referent.
+            can_end_type = !(after_ampersand && prefix.ends_with('\'')) && !(byte == b'>' && prefix.ends_with('-'))
+                && !matches!(byte, b':' | b'&' | b'*' | b'+' | b'#' | b'\'')
+                && !matches!(word, "mut" | "const" | "dyn" | "impl");
+            if byte != b'\'' {
+                after_ampersand = byte == b'&';
+            }
+            clause
+        })
+    }
+
+    fn top_byte(&mut self, wanted: u8) -> Option<usize> {
+        self.top_matching(|_, c| c == wanted)
+    }
+
+    fn top_matching(&mut self, mut wanted: impl FnMut(usize, u8) -> bool) -> Option<usize> {
+        let bytes = self.text.as_bytes();
         while self.at < bytes.len() {
             let at = self.at;
             if let Some(next_at) = skip_attr_token_or_comment(bytes, at) {
@@ -1498,6 +1616,9 @@ impl<'t> Iterator for SplitTop<'t> {
             }
             let c = *bytes.get(at)?;
             self.at += 1;
+            if self.paren_depth == 0 && self.angle_depth == 0 && wanted(at, c) {
+                return Some(at);
+            }
             match c {
                 b'(' | b'[' | b'{' => self.paren_depth += 1,
                 b')' | b']' | b'}' => self.paren_depth = self.paren_depth.saturating_sub(1),
@@ -1505,13 +1626,47 @@ impl<'t> Iterator for SplitTop<'t> {
                 b'>' if self.paren_depth == 0 && (at == 0 || !matches!(bytes.get(at - 1), Some(b'-' | b'='))) => {
                     self.angle_depth = self.angle_depth.saturating_sub(1);
                 }
-                b',' if self.paren_depth == 0 && self.angle_depth == 0 => {
-                    let part = text.get(self.start..at)?;
-                    self.start = at + 1;
-                    return Some(part);
-                }
                 _ => {}
             }
+        }
+        None
+    }
+}
+
+fn signature_ident(text: &str) -> Option<(&str, &str)> {
+    let text = unraw(text);
+    let first = text.chars().next()?;
+    if first != '_' && !blaze_unicode::is_xid_start(first) {
+        return None;
+    }
+    let end = text.find(|c| !blaze_unicode::is_xid_continue(c)).unwrap_or(text.len());
+    text.split_at_checked(end)
+}
+
+/// A capability name, optionally mutable or raw, followed by a type or the
+/// end of a shorthand parameter. Comments may separate any two tokens.
+fn capability_name(param: &str, typed: bool) -> Option<&str> {
+    let param = skip_attr_trivia(param);
+    let param = param.strip_prefix("mut").filter(|s| !s.starts_with(blaze_unicode::is_xid_continue))
+        .map(skip_attr_trivia).unwrap_or(param);
+    let (name, tail) = signature_ident(param)?;
+    let tail = skip_attr_trivia(tail);
+    if (!typed && tail.is_empty()) || (tail.starts_with(':') && !tail.starts_with("::")) {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+impl<'t> Iterator for SplitTop<'t> {
+    type Item = &'t str;
+
+    fn next(&mut self) -> Option<&'t str> {
+        let text = self.text;
+        if let Some(at) = self.top_byte(b',') {
+            let part = text.get(self.start..at)?;
+            self.start = at + 1;
+            return Some(part);
         }
         if self.start < text.len() {
             let part = text.get(self.start..)?;
@@ -2543,9 +2698,7 @@ pub struct CallSrc<'t> {
     pub on: Option<&'t str>,
 }
 
-/// The attribute macro a blaze-edition binary's root `fn main` is the input of when none is
-/// written (D104; blaze-unit-graph `Implicit::entry`): bstd's `#[bstd::main]`, which the edition
-/// names `std`. Absolute, so no item of the program shadows it.
+/// Legacy implicit entry macro (D104). Native Blaze entries bypass this call.
 pub const IMPLICIT_MAIN: &str = "::std::main";
 
 /// The proc-macro harness call's path (D175, [`CallRole::ProcMacroHarness`]): a word no path
@@ -2735,86 +2888,44 @@ pub struct BodySrc<'t> {
 }
 
 impl<'t> BodySrc<'t> {
-    /// The entry for an item of `detail` and `text`, if its body or head const blocks may
-    /// write an item or macro block.
+    /// The expression-bearing text and whether it may write an item or macro block.
     ///
     /// For `Impl`, `header` is the impl header without its `{ ... }` assoc-item body; for
     /// `Trait`, `blaze_zir::nested::trait_head(text)` strips its `{ ... }` assoc-item
     /// body; for every other item form (`Fn`, `Const`, `Static`, `TypeAlias`, `TraitAlias`,
     /// `Struct`, `Enum`, `Union`, and associated members), the whole item text is scanned.
-    #[expect(clippy::too_many_arguments, reason = "internal body source constructor forwarding lowering fields")]
     fn of(
         detail: ItemDetail,
         sig: &'t str,
         impl_header: Option<&'t str>,
-        key: ItemKey,
-        module: ItemKey,
         text: &'t str,
-        loc: Loc,
-        written: &'t str,
-        depth: u32,
-        place: (ItemKey, u32),
-        marks: Option<crate::crate_roots::TextMarks<'t>>,
-        tokens: FragmentTokens<'_, 't>,
-    ) -> Option<BodySrc<'t>> {
-        let scan_text: &'t str = match detail {
+    ) -> Option<(&'t str, bool)> {
+        Some(match detail {
             ItemDetail::Fn { body_holds_items }
             | ItemDetail::Const { body_holds_items }
-            | ItemDetail::Static { body_holds_items } => {
-                if (body_holds_items && blaze_zir::nested::may_write_block(text))
-                    || blaze_zir::nested::has_writing_block(sig)
-                {
-                    text
-                } else {
-                    return None;
-                }
-            }
+            | ItemDetail::Static { body_holds_items } => (
+                text,
+                (body_holds_items && blaze_zir::nested::may_write_block(text))
+                    || blaze_zir::nested::has_writing_block(sig),
+            ),
             ItemDetail::TypeAlias | ItemDetail::TraitAlias => {
-                if blaze_zir::nested::has_writing_block(text) {
-                    text
-                } else {
-                    return None;
-                }
+                (text, blaze_zir::nested::has_writing_block(text))
             }
             ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union => {
-                if blaze_zir::nested::adt_has_writing_block(text) {
-                    text
-                } else {
-                    return None;
-                }
+                (text, blaze_zir::nested::adt_has_writing_block(text))
             }
             ItemDetail::Trait => {
                 let head = blaze_zir::nested::trait_head(text);
-                if blaze_zir::nested::has_writing_block(head) {
-                    head
-                } else {
-                    return None;
-                }
+                (head, blaze_zir::nested::has_writing_block(head))
             }
             ItemDetail::Impl => {
                 let header = impl_header?;
-                if blaze_zir::nested::has_writing_block(header) {
-                    header
-                } else {
-                    return None;
-                }
+                (header, blaze_zir::nested::has_writing_block(header))
             }
             ItemDetail::Mod { .. } | ItemDetail::Use { .. } | ItemDetail::ExternCrate { .. }
             | ItemDetail::ExternBlock { .. } | ItemDetail::MacroRules { .. } | ItemDetail::MacroDef
             | ItemDetail::MacroCall { .. } | ItemDetail::Variant { .. } | ItemDetail::Field { .. }
             | ItemDetail::Error | ItemDetail::Unhandled { .. } => return None,
-        };
-        Some(BodySrc {
-            key,
-            module,
-            text: scan_text,
-            loc,
-            written,
-            included_dir: None,
-            depth,
-            place,
-            marks,
-            tokens: tokens.get_for_body(),
         })
     }
 }
@@ -2883,6 +2994,8 @@ pub enum LowerNoteKind<'t> {
     DerivePathNotRead,
     UseWithoutTree,
     UseTreeNotRead,
+    /// A user glob in a Blaze package. The note carries the use tree and source offset.
+    WildcardImport { file: &'t str, edition: edition::BlazeEdition },
     PreludeImportNotOneGlob,
     MacroRulesWithoutBody,
     MacroWithoutBody,
@@ -2908,6 +3021,9 @@ impl fmt::Display for LowerNoteKind<'_> {
             LowerNoteKind::DerivePathNotRead => f.write_str("derive path not read"),
             LowerNoteKind::UseWithoutTree => f.write_str("use without a tree"),
             LowerNoteKind::UseTreeNotRead => f.write_str("use tree not read"),
+            LowerNoteKind::WildcardImport { file, edition } => {
+                write!(f, "{} forbids wildcard imports in {file}. Import each name explicitly", edition.manifest())
+            }
             LowerNoteKind::PreludeImportNotOneGlob => f.write_str("#[prelude_import] that is not one glob"),
             LowerNoteKind::MacroRulesWithoutBody => f.write_str("macro_rules! without a body"),
             LowerNoteKind::MacroWithoutBody => f.write_str("macro without a body"),
@@ -2995,10 +3111,8 @@ pub struct LowerCx<'c, 'p, W: ?Sized> {
     pub walked: &'c W,
     /// Where its procedural macros are declared from.
     pub procs: ProcDecls<'p>,
-    /// D104: this is the root module's own fragment of a crate whose `Implicit::entry` is set:
-    /// its top-level `fn main` is [`IMPLICIT_MAIN`]'s input unless an attribute macro is
-    /// written on it or the file exports its own entry ([`exports_entry`]). False for every
-    /// other module and every expansion.
+    /// The root fragment of a crate with `Implicit::entry` set. Only legacy entries use
+    /// [`IMPLICIT_MAIN`], subject to written attributes and [`exports_entry`].
     pub entry: bool,
     /// D175: this is the root module's own fragment of a proc-macro crate
     /// (`Implicit::proc_macro`): it ends with the crate's harness call
@@ -3379,10 +3493,31 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
     }
 
     fn body(&mut self, item: &Item, key: ItemKey, whole: &'t str, impl_header: Option<&'t str>) {
-        let Some(mut body) = BodySrc::of(
-            item.detail, item.text(self.text, item.signature), impl_header, key, self.module, whole,
-            self.loc(item.range.start), self.written, self.depth, (self.owner, self.pos), self.marks, self.tokens,
+        let Some((text, writes)) = BodySrc::of(
+            item.detail, item.text(self.text, item.signature), impl_header, whole,
         ) else { return };
+        // A block containing only a use does not need a rendered module.
+        if let Some(edition) = self.cfg.blaze_edition
+            && edition.denies_glob_imports()
+            && text.contains("use") && text.contains('*')
+        {
+            self.local_wildcards(text, edition, item.range.start);
+        }
+        if !writes {
+            return;
+        }
+        let mut body = BodySrc {
+            key,
+            module: self.module,
+            text,
+            loc: self.loc(item.range.start),
+            written: self.written,
+            included_dir: None,
+            depth: self.depth,
+            place: (self.owner, self.pos),
+            marks: self.marks,
+            tokens: self.tokens.get_for_body(),
+        };
         if self.copies.is_some() {
             // Keep the slice indexed by the writer's marks and tokens. Carry its
             // physical start separately, including for a trimmed impl header.
@@ -3401,6 +3536,94 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
             body.loc.offset = from;
         }
         self.out.bodies.push(body);
+    }
+
+    fn local_wildcards(&mut self, whole: &'t str, edition: edition::BlazeEdition, item_start: u32) {
+        use blaze_zir::nested::{NestedEnd, NestedKind, scan};
+
+        let mut pending = GuardedVec::new_in(self.scratch);
+        pending.push(whole);
+        while let Some(text) = pending.pop() {
+            let nested = with alloc = self.scratch { scan(text) };
+            if nested.end != NestedEnd::Whole {
+                let at = crate::expansion_origins::offset_in(self.text, text).unwrap_or(item_start);
+                self.note(LowerNoteKind::ItemNotRead, at, "incomplete block scan while checking wildcard imports");
+                self.failed_import(to_path_marked(false, &[], None, self.krate, self.alloc), at);
+                return;
+            }
+            // Written blocks go through ItemDetail::Use with their copied file
+            // offsets. Only inspect items that the renderer will omit.
+            let written = crate::expanded_blocks::written(&nested, self.scratch);
+            for local in nested.items.iter().filter(|local| {
+                written.get(wide(local.block)) == Some(&false)
+                    && matches!(local.kind, NestedKind::Use | NestedKind::Fn | NestedKind::Const | NestedKind::Static)
+            }) {
+                let Some(part) = local.range.get(text).filter(|s| s.contains('*') && s.contains("use")) else { continue };
+                let mut gated = GuardedString::new_in(self.scratch);
+                let mut parent = Some(local.block);
+                while let Some(block) = parent.and_then(|b| nested.blocks.get(wide(b))) {
+                    for range in [block.attrs, block.elem_attrs] {
+                        crate::expanded_blocks::emit_cfg_attrs(text, range, &mut gated, &mut |_| {}, self.scratch);
+                    }
+                    parent = block.parent;
+                }
+                let prefix = gated.len();
+                let source = if gated.is_empty() {
+                    part
+                } else {
+                    gated.push_str(part);
+                    gated.as_str()
+                };
+                let outline = blaze_zir::file_items::outline_item(source, self.edition, self.scratch);
+                let Some(item) = outline.items().first() else { continue };
+                let attrs = item_attrs(self.cfg, &outline, item, source, self.scratch);
+                if !attrs.cfg_ok || attrs.prelude_import {
+                    continue;
+                }
+                if local.kind != NestedKind::Use {
+                    pending.push(part);
+                    continue;
+                }
+                let ItemDetail::Use { tree: Some(tree) } = item.detail else { continue };
+                let Some(at) = crate::expansion_origins::offset_in(self.text, part) else { continue };
+                let range = item.in_file(tree).to_usize();
+                let Some(tree_text) = range.start.checked_sub(prefix)
+                    .and_then(|start| part.get(start..start.checked_add(range.len())?)) else {
+                    self.note(LowerNoteKind::UseTreeNotRead, at, part);
+                    continue;
+                };
+                if let Some(leaves) = use_leaves(tree_text, self.scratch) {
+                    self.reject_wildcard(&leaves, edition, at, tree_text);
+                } else {
+                    self.note(LowerNoteKind::UseTreeNotRead, at, tree_text);
+                }
+            }
+        }
+    }
+
+    /// Keep one failed import site per tree. A refused star is a literal path
+    /// segment, never a glob edge or a binding. Cells fails at that segment
+    /// even if nobody reads the name.
+    fn reject_wildcard(&mut self, leaves: &[UseLeaf<'t, '_>], edition: edition::BlazeEdition, at: u32, tree: &'t str) {
+        let Some(leaf) = leaves.iter().find(|leaf| matches!(leaf.form, UseForm::Glob)) else { return };
+        self.note(LowerNoteKind::WildcardImport { file: self.written, edition }, at, tree);
+        let mark = leaf.segments.first().and_then(|s| self.mark_of(s));
+        self.failed_import(to_path_marked(leaf.abs, &leaf.segments, mark, self.krate, self.alloc), at);
+    }
+
+    fn failed_import(&mut self, mut path: Path<&'t str>, at: u32) {
+        let pos = self.next_pos();
+        with alloc = self.alloc {
+            path.segments.push("*");
+            self.out.decls.0.uses.push(UseDecl {
+                path,
+                leaf: UseForm::Named { rename: Rename::Underscore, types_only: false },
+                vis: WrittenVis::Private,
+                pos,
+            });
+        }
+        let loc = self.loc(at);
+        self.out.use_locs.push(loc);
     }
 
     fn note(&mut self, kind: LowerNoteKind<'t>, offset: u32, what: &'t str) {
@@ -3575,14 +3798,17 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         // macros, so the attribute can change the function's body, which no name outside the
         // crate reads, and not what the crate exports. Its call is not made.
         let proc_fn = attrs.proc_macro.is_some() && matches!(item.detail, ItemDetail::Fn { .. });
-        // D104: a blaze binary's root `fn main` with no attribute macro written is the input of
-        // `std::main`, as if `#[::std::main]` stood outermost: the same call as a written one.
+        // Blaze builds the host wrapper directly only for a native capability
+        // signature. A plain main still supplies the implicit attribute's input.
         let implicit = self.entry
             && !proc_fn
             && attrs.attr_macro.is_none()
             && item.parent.is_none()
             && name == Some("main")
-            && matches!(item.detail, ItemDetail::Fn { .. });
+            && matches!(item.detail, ItemDetail::Fn { .. })
+            && !(self.cfg.blaze_edition.is_some_and(|edition| edition.forces_native_entry_and_test()) && item.name.is_some_and(|r| {
+                SplitTop::using_parameters(item.text(text, Range::new(r.end, item.signature.end))).is_some()
+            }));
         // rustc's `take_first_attr` takes attributes in written order, a derive among them: the
         // first taker written after a derive (a path `::derive_where::derive_where_visited` is
         // always one) runs after that derive, on the item the derive saw. And in an expansion a
@@ -3827,7 +4053,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                     return false;
                 };
                 let tree_text = item.text(text, tree);
-                let Some(leaves) = use_leaves(tree_text, self.scratch) else {
+                let Some(mut leaves) = use_leaves(tree_text, self.scratch) else {
                     self.note(LowerNoteKind::UseTreeNotRead, at, tree_text);
                     return false;
                 };
@@ -3842,6 +4068,16 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                         }
                     }
                     return false;
+                }
+                // Only the renderer's leading lexical edge is exempt. A second
+                // identical use written by the caller is still a wildcard.
+                let lexical = self.out.decls.0.uses.is_empty()
+                    && item.parent.and_then(|p| self.outline.items().get(p.at()))
+                        .is_some_and(|parent| ModuleOrigin::of_item(parent, self.synthetic_blocks).is_block())
+                    && tree_text == "super::*";
+                if let Some(edition) = self.cfg.blaze_edition.filter(|edition| !lexical && edition.denies_glob_imports()) {
+                    self.reject_wildcard(&leaves, edition, at, tree_text);
+                    leaves.retain(|leaf| !matches!(leaf.form, UseForm::Glob));
                 }
                 for leaf in leaves {
                     let pos = self.next_pos();

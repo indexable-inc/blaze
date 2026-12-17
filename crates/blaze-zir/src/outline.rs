@@ -144,7 +144,8 @@ impl<'a> Outline<'a> {
                 .with_verification(self.verification());
             let output = TopEntryPoint::Expr.parse(input);
             let mut at = range.start;
-            for step in output.steps() {
+            let mut steps = crate::lower::BindingStream::default();
+            while let Some(step) = steps.next(&output) {
                 match step {
                     OutlineStep::Step(Step::Error { msg }) => {
                         let byte = if at == range.start { start } else {
@@ -197,6 +198,46 @@ impl<'a> Outline<'a> {
         };
         core::iter::successors(first, move |&item| topology.next_sibling(item))
             .map(move |idx| OutlineItem { outline: self, idx: ItemIdx(idx) })
+    }
+}
+
+impl ZirFile {
+    /// The function's capability bindings in ABI declaration order. A function
+    /// without a clause yields an empty iterator. Non-functions return None.
+    pub fn using_capabilities(&self, item: ItemIdx) -> Option<impl Iterator<Item = &str>> {
+        let view = self.view();
+        let item = view.outline().item(item)?;
+        if item.kind() != ItemKind::Fn { return None; }
+        Some(item.direct_nodes().filter_map(move |inst| {
+            if view.tags.get(inst) != Some(&ZirTag::UsingClause.byte()) { return None; }
+            let Ok(start) = u32::try_from(inst) else { return None };
+            let Ok(size) = u32::try_from(*view.data.get(inst)? >> 32) else { return None };
+            Some(RangeU32 { start, end: start.checked_add(size)? })
+        }).flat_map(move |range| OutlineItem::child_nodes(view, range)).filter_map(move |inst| {
+            if view.tags.get(inst) != Some(&ZirTag::Capability.byte()) { return None; }
+            let mut tokens = view.inst_tokens.get(inst)?.as_range();
+            let first = tokens.next()?;
+            let index = if view.raw_token_text(first) == "mut" { tokens.next()? } else { first };
+            let name = view.raw_token_text(index);
+            Some(name.strip_prefix("r#").unwrap_or(name))
+        }))
+    }
+
+    /// Only an outer attribute directly on the function selects the native harness.
+    pub fn is_blaze_test(&self, item: ItemIdx) -> bool {
+        let view = self.view();
+        let Some(item) = view.outline().item(item) else { return false };
+        item.kind() == ItemKind::Fn && item.direct_nodes().any(|inst| {
+            view.tags.get(inst) == Some(&ZirTag::Attr.byte())
+                && view.inst_tokens.get(inst).is_some_and(|tokens| {
+                    let Some(start) = tokens.start.checked_add(2) else { return false };
+                    let Some(member) = crate::lower::blaze_member(self, start) else { return false };
+                    member.checked_add(2) == Some(tokens.end)
+                        && tokens.as_range().take(2).map(|i| view.raw_token_text(i)).eq(["#", "["])
+                        && crate::lower::token_text(self, member) == "test"
+                        && tokens.as_range().next_back().is_some_and(|i| view.raw_token_text(i) == "]")
+                })
+        })
     }
 }
 
@@ -348,6 +389,10 @@ impl<'a> OutlineItem<'a> {
     fn direct_nodes(self) -> impl Iterator<Item = usize> + 'a {
         let view = self.outline.view;
         let nodes = view.item_sig_range.get(wide(self.idx.0)).copied().unwrap_or_default();
+        Self::child_nodes(view, nodes)
+    }
+
+    fn child_nodes(view: ZirView<'a>, nodes: RangeU32) -> impl Iterator<Item = usize> + 'a {
         let first = nodes.start.saturating_add(1);
         core::iter::successors((first < nodes.end).then_some(first), move |&at| {
             let tag = *view.tags.get(wide(at))?;
