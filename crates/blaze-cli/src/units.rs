@@ -1877,7 +1877,8 @@ fn shipped_std_use_allow(root: &str) -> bool {
         if hatch && line.contains("blaze::std_use") && !stack_is_test {
             return true;
         }
-        stack_is_test |= line.starts_with("#[cfg(test)]") || line.starts_with("#[cfg(all(test");
+        stack_is_test |= line.starts_with("#[cfg(test)]")
+            || line.strip_prefix("#[cfg(all(test").is_some_and(|tail| matches!(tail.trim_start().chars().next(), Some(',' | ')')));
     }
     false
 }
@@ -3161,6 +3162,8 @@ version = \"0.1.0\"
                 root_marks_gate(&root, false)
             };
             assert_eq!(gate("#[cfg(test)]"), StdGate::Met(StdMet::CoreOnly), "a test-only hatch is the test side");
+            assert_eq!(gate("#[cfg(all(test, unix))]"), StdGate::Met(StdMet::CoreOnly));
+            assert_eq!(gate("#[cfg(all(test_support, unix))]"), StdGate::NotMet, "a shipped cfg may start with test");
             assert_eq!(gate("#[cfg(all(not(test), feature = \"std\"))]"), StdGate::NotMet, "`all(not(test), ..)` is shipped");
             assert_eq!(gate("#[cfg(test)]\nmod tests;\n"), StdGate::NotMet, "a `cfg(test)` on another item does not reach the hatch");
         }

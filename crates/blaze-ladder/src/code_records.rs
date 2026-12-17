@@ -2056,7 +2056,7 @@ mod entry_tests {
     }
 
     #[test]
-    fn aarch64_vector_predicate_select_uses_the_general_selector() {
+    fn aarch64_vector_predicate_select_uses_the_direct_selector() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut builder = Builder::new_in(64, alloc);
         let sig = builder.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
@@ -2079,8 +2079,8 @@ mod entry_tests {
         let (record, _, _, attempt) = crate::must_ok(emit_code_record_for_machine_with_profile_and_abi_tracked(
             func.verified(), &names, Routines::NONE, &[], EmitProfile::Fast,
             OptRecordAbiOpts::for_machine_fast(machine), alloc,
-        ), "general selector emits the vector-predicate function");
-        assert_eq!(attempt, Some(DirectIselAttempt::Unsupported));
+        ), "direct selector emits the vector-predicate function");
+        assert_eq!(attempt, Some(DirectIselAttempt::Hit));
         assert!(!crate::must_ok(read_record(&record), "sealed AArch64 record").code().is_empty());
     }
 

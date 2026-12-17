@@ -2002,6 +2002,8 @@ pub struct FnHead<'n> {
     pub inputs: OwnedVec<'static, PTy>,
     /// Full signature column. Typeck slices off implicit receivers and capabilities.
     pub input_names: OwnedVec<'static, Option<Name>>,
+    /// Hashed names alone cannot recover an underscore prefix.
+    pub positional_opt_out: OwnedVec<'static, bool>,
     pub output: PTy,
     /// Trailing `using` capability parameters (`fn f(..) using a: T, ...`), each naming its
     /// index in `inputs`.
@@ -2074,6 +2076,7 @@ impl<'n> FnHead<'n> {
             legacy_const_generics: OwnedVec::new_in(alloc),
             inputs: OwnedVec::new_in(alloc),
             input_names: OwnedVec::new_in(alloc),
+            positional_opt_out: OwnedVec::new_in(alloc),
             using_params: OwnedVec::new_in(alloc),
             explicit_empty_using: false,
             return_regions: OwnedVec::new_in(alloc),
@@ -9291,6 +9294,9 @@ impl<'n> Store<'n> {
         let input_names = with alloc = alloc { tc::extract_param_names_from_zir(v) }
             .map_err(|why| Why::Program(format!("cannot read parameter names: {why:?}").into_boxed_str(), Range::new(0, 0)))?;
         let input_names = Covariant::new(input_names, alloc);
+        let positional_opt_out = with alloc = alloc { tc::extract_param_positional_opt_out_from_zir(v) }
+            .map_err(|why| Why::Program(format!("cannot read positional opt-outs: {why:?}").into_boxed_str(), Range::new(0, 0)))?;
+        let positional_opt_out = Covariant::new(positional_opt_out, alloc);
         for (k, &n) in param_rows.iter().enumerate() {
             let prm = lf::Param::decode(n)?;
             // `...` (last, blaze-zir's grammar): no input; `c_variadic` below records it.
@@ -9959,6 +9965,7 @@ impl<'n> Store<'n> {
                 legacy_const_generics,
                 inputs,
                 input_names,
+                positional_opt_out,
                 output,
                 using_params,
                 explicit_empty_using,

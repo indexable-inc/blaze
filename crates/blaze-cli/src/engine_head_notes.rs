@@ -635,7 +635,14 @@ fn const_words(fail: &ConstFail, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         ConstFail::Diag { code, .. } => write!(f, "a body its value needs has error {code}"),
         ConstFail::Eval(what) => write!(f, "the evaluator refused: {what}"),
         ConstFail::NotConstFn { shown, .. } => write!(f, "it calls `{shown}`, which is no const fn"),
-        other => write!(f, "the evaluator refused ({})", Variant(other)),
+        ConstFail::Literal { .. } | ConstFail::MissingRecord { .. } | ConstFail::UnknownIntrinsic { .. }
+        | ConstFail::Steps { .. } | ConstFail::Nested { .. } | ConstFail::NotUsize { .. }
+        | ConstFail::TooManyLengths { .. } | ConstFail::AdtRow { .. } | ConstFail::TraitConstNoSelf { .. }
+        | ConstFail::NoImplConst { .. } | ConstFail::NoTraitConst { .. } | ConstFail::QPathType { .. }
+        | ConstFail::QPathCycle { .. } | ConstFail::QPathDepth { .. } | ConstFail::QPathKey { .. }
+        | ConstFail::NotConstBlock { .. } | ConstFail::NotPromoted { .. } | ConstFail::Projection { .. }
+        | ConstFail::SelectConst { .. } | ConstFail::UnstableConstFn { .. } | ConstFail::FnFact { .. }
+        | ConstFail::Cycle { .. } => write!(f, "the evaluator refused ({})", Variant(fail)),
     }
 }
 

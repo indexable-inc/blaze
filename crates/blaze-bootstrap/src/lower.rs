@@ -19,7 +19,7 @@ use blaze_ids::{ContentId, Hasher};
 use blaze_lir::func::{FnAttrs, Inline};
 use blaze_own::{Alloc, DropWith, LinearGuard, cap};
 use blaze_scope::names::{PathError, Resolved, Why, Written};
-use blaze_scope::resolve::{CrateNames, Names};
+use blaze_scope::resolve::{At, CrateNames, Names};
 use blaze_surface::{DefKind, ItemDetail, Namespace, PathKind};
 use blaze_typeck::dyn_compat::{FnFacts, MemberFacts, MemberShape, Receiver};
 use blaze_typeck::zir::{Refused, parse_pattern_type, pattern_type};
@@ -463,6 +463,30 @@ impl<'a> ParamScope<'a> {
 /// Optional resolver for named/path constants and type alias definitions during signature lowering.
 pub trait LowerContext<'n> {
     fn names(&self) -> &'n Names<'n>;
+    fn crate_extensions(&self) -> &[edition::Extensions];
+
+    /// Reparsed types and constants use the grammar of the enclosing source file.
+    fn extensions_for(&self, krate: usize, owner: Option<ScopeItemKey>) -> Option<edition::Extensions> {
+        let defaults = *self.crate_extensions().get(krate)?;
+        let names = self.names();
+        let c = *names.crates().get(krate)?;
+        let place = owner.and_then(|key| {
+            names.place(key).or_else(|| {
+                let container = self.items().get(&to_tc_key(key))?.container?;
+                names.place(self.items().get(&container)?.scope_key)
+            })
+        });
+        let Some(place) = place else { return Some(defaults) };
+        if place.krate != krate {
+            return None;
+        }
+        let path = match place.at {
+            At::File(file) => c.files.get(crate::index(file))?.path,
+            At::Expansion(call) => c.tables.calls.get(&call)?.written,
+        };
+        Some(edition::default_extensions_for_path(path, defaults))
+    }
+
     /// A body-local item takes precedence over a module value or parameter.
     fn local_value(&self, owner: ItemKey, block: ScopeId, name: Name) -> Option<ItemKey>;
     /// Whether a nearer block declaration or import hides a type parameter.
@@ -2144,13 +2168,19 @@ pub fn lower_type_ref<'n>(
             let mut expand = blaze_zir::body::by_name::ByName::with_names(lookup, host, alloc);
             let mut cfg = crate::front::CrateCfg(&caller.cfg);
             let edition = caller.edition;
+            let extensions = ctx.extensions_for(krate, owner)
+                .ok_or_else(|| refusal("missing language extensions for type macro"))?;
             let lowered = match ctx.text_marks() {
                 Some(marks) => {
                     let marked = blaze_zir::body::mark_site::ItemMarks::of(text, marks)
                         .map_err(|_| refusal("type macro outside its marked text"))?;
-                    blaze_zir::body::lower_type_text_expanding_marked(marked, edition, &mut cfg, &mut expand, alloc)
+                    blaze_zir::body::lower_type_text_expanding_marked_with_extensions(
+                        marked, edition, extensions, &mut cfg, &mut expand, alloc,
+                    )
                 }
-                None => blaze_zir::body::lower_type_text_expanding(text, edition, &mut cfg, &mut expand, alloc),
+                None => blaze_zir::body::lower_type_text_expanding_with_extensions(
+                    text, edition, extensions, &mut cfg, &mut expand, alloc,
+                ),
             }.map_err(|_| refusal("invalid type macro input"))?;
             let expanded = lowered.view();
             if expand.findings().iter().any(|finding| matches!(

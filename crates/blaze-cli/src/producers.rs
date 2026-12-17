@@ -295,7 +295,7 @@ fn compiled_subsystem_code_ids_with(inputs: &ProducerInputs) -> Result<Subsystem
             Row::Lowering => roots(row, &const { [
                 code_id_of(blaze_zir::body::lower_body_expanding_marked_in_context_with_extensions),
                 code_id_of(blaze_zir::body::lower_signature_in_context_with_extensions_and_scratch),
-                code_id_of(blaze_zir::body::lower_anon_const_expanding_with_marks),
+                code_id_of(blaze_zir::body::lower_anon_const_expanding_with_marks_and_extensions),
             ] }),
             Row::BodyChecker => roots(row, &const { [
                 code_id_of(front2::tables::task::check_body_item),
@@ -675,14 +675,18 @@ mod tests {
                 let native = spec.name == "native" && matches!(name, "blaze-lir" | "blaze-export");
                 assert_eq!(closure.contains(name), backend || native, "{}: {name}", spec.name);
             }
-            for name in ["blaze-cli", "blaze-screen", "blaze-cli-spec", "blaze-api", "blaze-code-db",
+            // Ladder uses the driver, whose cfg planner uses tool-rt's guarded scratch.
+            for name in ["blaze-driver", "blaze-tool-rt", "blaze-screen", "blaze-cli-spec"] {
+                assert_eq!(closure.contains(name), backend, "{}: {name}", spec.name);
+            }
+            for name in ["blaze-cli", "blaze-api", "blaze-code-db",
                          "blaze-causal", "blaze-env", "blaze-remote"] {
                 assert!(!closure.contains(name), "{}: {name}", spec.name);
             }
-            // blaze-std declares report and optional git as normal dependencies.
-            // A crate-grain graph must include both wherever std is reachable.
-            for name in ["blaze-report", "blaze-git"] {
-                let via_std = matches!(spec.name, "units" | "file-items" | "lint" | "names" | "scripts" | "scripts-driver");
+            // The manifest walk includes optional dependencies such as git and cad
+            // wherever blaze-std is reachable.
+            for name in ["blaze-report", "blaze-git", "blaze-cad"] {
+                let via_std = backend || matches!(spec.name, "units" | "file-items" | "lint" | "names" | "scripts" | "scripts-driver");
                 assert_eq!(closure.contains(name), via_std, "{}: {name}", spec.name);
             }
             let digest = |data: &Inputs<'_>| digest_for_spec_with_crate_digests(spec, &closure, data).unwrap_or_else(|why| panic!("producer fixture: {why:?}"));
