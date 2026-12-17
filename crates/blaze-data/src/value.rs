@@ -403,7 +403,10 @@ impl<A: Allocator> Value<A> {
                 };
                 loop {
                     value = match open.pop() {
-                        None => return value,
+                        None => {
+                            open.free();
+                            return value;
+                        }
                         Some(CopyFrame::List(rest, mut list)) => {
                             list.push_value(value);
                             if let Some((child, tail)) = rest.split_first() {

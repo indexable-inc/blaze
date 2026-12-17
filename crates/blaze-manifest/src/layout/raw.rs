@@ -61,8 +61,10 @@ impl Drop for RawWorkspace<'_> {
     fn drop(&mut self) {
         let alloc = *self.globs.allocator();
         take_option(&mut self.members).drop_with(alloc);
-        for patterns in self.globs.values_mut() {
-            replace_linear(patterns, CapVec::new()).drop_with(alloc);
+        with alloc = alloc {
+            for patterns in self.globs.values_mut() {
+                replace_linear(patterns, CapVec::new()).drop_with(alloc);
+            }
         }
         replace_linear(&mut self.dependencies, CapVec::new()).drop_with(alloc);
     }
@@ -546,7 +548,11 @@ impl<'s, 'a> Reader<'s, 'a> {
             Ok(out)
         };
         let mut workspace = RawWorkspace {
-            members: None,
+            members: if ws.get("members").is_some() {
+                Some(LinearGuard::dismiss(entries("members", "workspace.members")?))
+            } else {
+                None
+            },
             prefixes: BTreeMap::new_in(self.alloc),
             globs: BTreeMap::new_in(self.alloc),
             edition: None,
@@ -555,9 +561,6 @@ impl<'s, 'a> Reader<'s, 'a> {
             meta: core::array::from_fn(|_| None),
             resolver: None,
         };
-        if ws.get("members").is_some() {
-            workspace.members = Some(LinearGuard::dismiss(entries("members", "workspace.members")?));
-        }
         if ws.get("exclude").is_some() {
             let excluded = entries("exclude", "workspace.exclude")?;
             for (entry, at) in excluded.iter() {
@@ -607,7 +610,7 @@ impl<'s, 'a> Reader<'s, 'a> {
         }
         if let Some(deps) = ws.get("dependencies") {
             self.deps(deps, "workspace.dependencies", DepKind::Normal, None, &mut workspace.dependencies)?;
-            workspace.dependencies.sort_unstable_by(|a, b| a.key.as_str().cmp(b.key.as_str()));
+            workspace.dependencies.as_mut_slice().sort_unstable_by(|a, b| a.key.as_str().cmp(b.key.as_str()));
         }
         workspace.resolver = self.resolver(ws, "workspace.resolver")?;
         Ok(workspace)
@@ -724,7 +727,8 @@ impl<'s, 'a> Reader<'s, 'a> {
                 return Err(self.expected(list, "bin", "an array of tables (`[[bin]]`)"));
             }
             for bin in list.children() {
-                with alloc = self.alloc { bins.push(self.target(bin, "bin")?); }
+                let target = self.target(bin, "bin")?;
+                with alloc = self.alloc { bins.push(target); }
             }
         }
         let autotests = self.opt_bool(package, "autotests")?;
@@ -738,7 +742,8 @@ impl<'s, 'a> Reader<'s, 'a> {
                     return Err(self.expected(list, key, "an array of tables (`[[test]]`, `[[example]]`, `[[bench]]`)"));
                 }
                 for table in list.children() {
-                    with alloc = self.alloc { extras.push(self.extra(table, key, kind)?); }
+                    let extra = self.extra(table, key, kind)?;
+                    with alloc = self.alloc { extras.push(extra); }
                 }
             }
         }
@@ -946,7 +951,8 @@ impl<'s, 'a> Reader<'s, 'a> {
     ) -> Result<(), LayoutError<'a>> {
         self.table(deps, key)?;
         for dep in deps.children() {
-            with alloc = self.alloc { out.push(self.dep(dep, key, kind, target)?); }
+            let row = self.dep(dep, key, kind, target)?;
+            with alloc = self.alloc { out.push(row); }
         }
         Ok(())
     }
@@ -1234,21 +1240,22 @@ mod tests {
     }
 
     #[test]
-    fn wide_inline_dependencies_and_bounded_metadata_depth() {
+    fn wide_inline_dependencies_and_bounded_metadata_depth() -> Result<(), Box<dyn std::error::Error>> {
         let mut text = String::from("dependencies = {");
         for i in 0..4096 {
             if i != 0 {
                 text.push(',');
             }
-            write!(text, " d{i} = '1'").unwrap();
+            write!(text, " d{i} = '1'")?;
         }
         text.push_str(" }\n[package]\nname = 'p'\n");
-        let package = parse(&text).unwrap().package.unwrap();
+        let package = parse(&text)?.package.ok_or("missing package in wide manifest")?;
         assert_eq!(package.dependencies.len(), 4096);
         assert!(package.dependencies.iter().all(|dep| dep.span.start == 0));
         text.push_str("[package.metadata]\nx = ");
         text.push_str(&"[".repeat(4096));
         text.push_str(&"]".repeat(4096));
         assert!(matches!(parse(&text), Err(LayoutError::Toml { error, .. }) if matches!(error.what, blaze_toml::What::TooDeep { .. })));
+        Ok(())
     }
 }

@@ -778,10 +778,13 @@ fn lossy_agrees(tape: &Tape, plant: impl Planted<LossyPlant>) -> Result<(), Brok
             got_keys.extend_from_iter(decoded.unknown.sorted().map(|(k, _)| k));
             let mut want_keys = cap::Vec::new();
             want_keys.extend_from_iter(want_unknown.sorted().map(|(k, _)| k));
-            return Err(Broken::Oracle(LossyBroken::UnknownMismatch {
+            let mismatch = LossyBroken::UnknownMismatch {
                 got_keys: format(heap(), format_args!("{got_keys:?}")),
                 want_keys: format(heap(), format_args!("{want_keys:?}")),
-            }));
+            };
+            got_keys.free();
+            want_keys.free();
+            return Err(Broken::Oracle(mismatch));
         }
     }
 
@@ -799,12 +802,16 @@ fn lossy_agrees(tape: &Tape, plant: impl Planted<LossyPlant>) -> Result<(), Brok
             }
         }
         if !decoded.defaulted.iter().map(String::as_str).eq(want_defaulted.iter().copied()) {
-            return Err(Broken::Oracle(LossyBroken::DefaultedMismatch {
+            let mismatch = LossyBroken::DefaultedMismatch {
                 got: format(heap(), format_args!("{:?}", decoded.defaulted)),
                 want: format(heap(), format_args!("{want_defaulted:?}")),
-            }));
+            };
+            want_defaulted.free();
+            return Err(Broken::Oracle(mismatch));
         }
-        !want_defaulted.is_empty()
+        let any = !want_defaulted.is_empty();
+        want_defaulted.free();
+        any
     };
 
     // Oracle 3: Helper flags.

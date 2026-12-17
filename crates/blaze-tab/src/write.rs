@@ -9,7 +9,7 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_data::{Map, Step, Value};
-use blaze_own::{Alloc, DropWith, Erased, Int as _, String, cap, replace_linear};
+use blaze_own::{Alloc, DropWith, Erased, Int as _, LinearGuard, String, cap, replace_linear};
 
 use crate::{Limits, append_path_step, is_bare_key, is_bare_value};
 
@@ -262,7 +262,10 @@ fn render<'a, A: Allocator>(
     out: &mut impl Output,
     options: WriteOptions,
 ) -> Result<(), WriteError<Alloc<'a>>> using alloc: Alloc<'a> {
-    let mut stack = cap::Vec::<WriteFrame<'_, 'a, A>>::new();
+    let mut frames = LinearGuard::new(cap::Vec::<WriteFrame<'_, 'a, A>>::new(), move |frames| {
+        frames.drop_with_fn(alloc, drop)
+    });
+    let stack = &mut *frames;
     let mut pending: Option<&Value<A>> = Some(value);
     let mut depth: usize = 0;
     let mut tables = TableSizes::default();
@@ -271,7 +274,7 @@ fn render<'a, A: Allocator>(
         if let Some(current) = pending.take() {
             if depth >= options.most_depth && matches!(current, Value::List(_) | Value::Map(_)) {
                 return Err(WriteError {
-                    path: format_write_path(&stack, options.keys),
+                    path: format_write_path(stack.as_slice(), options.keys),
                     storage: alloc,
                     what: WriteWhat::TooDeep { most: options.most_depth },
                 });
@@ -291,7 +294,7 @@ fn render<'a, A: Allocator>(
                     } else if let Some(cols) = detect_table(items, options, &mut tables) {
                         if depth.saturating_add(2) > options.most_depth {
                             let mut error = WriteError {
-                                path: format_write_path(&stack, options.keys),
+                                path: format_write_path(stack.as_slice(), options.keys),
                                 storage: alloc,
                                 what: WriteWhat::TooDeep { most: options.most_depth },
                             };
@@ -299,7 +302,7 @@ fn render<'a, A: Allocator>(
                             return Err(error);
                         }
                         out.push_str("[[");
-                        for (i, &(col, _)) in cols.cells.iter().enumerate() {
+                        for (i, &(col, _)) in cols.cells.as_slice().iter().enumerate() {
                             if i > 0 {
                                 out.push(' ');
                             }
@@ -327,7 +330,8 @@ fn render<'a, A: Allocator>(
             continue;
         }
 
-        let Some(frame) = stack.last_mut() else {
+        let top = stack.len().saturating_sub(1);
+        let Some(frame) = stack.get_mut_at(top) else {
             return Ok(());
         };
 
@@ -393,7 +397,7 @@ fn render<'a, A: Allocator>(
                         // header in every row can rescan long common prefixes.
                         for (key, value) in map.iter() {
                             if let Some(&index) = cols.positions.get(key) {
-                                if let Some((_, cell)) = cols.cells.get_mut(index) {
+                                if let Some((_, cell)) = cols.cells.get_mut_at(index) {
                                     *cell = Some(value);
                                 }
                             }
@@ -417,7 +421,7 @@ fn render<'a, A: Allocator>(
                     }
                 } else {
                     let col_idx = usize::from(*col);
-                    if let Some((_, cell)) = cols.cells.get_mut(col_idx) {
+                    if let Some((_, cell)) = cols.cells.get_mut_at(col_idx) {
                         *col += 1;
                         if col_idx > 0 {
                             out.push(' ');
@@ -459,7 +463,8 @@ fn detect_table<'v, 'a, A: Allocator>(
         return None;
     }
 
-    let mut positions = cap::BTreeMap::new();
+    // Own both buffers before the first fallible step, including table rejection.
+    let mut cols = Columns { alloc, positions: cap::BTreeMap::new(), cells: cap::Vec::new() };
     let mut total_present: usize = 0;
     let mut header_bytes = 0usize;
     let mut copied_keys = tables.copied_keys;
@@ -470,8 +475,8 @@ fn detect_table<'v, 'a, A: Allocator>(
         total_present = total_present.checked_add(map.len())?;
         for (k, _) in map.iter() {
             copied_keys = copied_keys.checked_add(k.len())?;
-            let next = positions.len();
-            if !positions.contains_key(k) {
+            let next = cols.positions.len();
+            if !cols.positions.contains_key(k) {
                 if next >= Limits::MOST_COLUMNS {
                     return None;
                 }
@@ -480,13 +485,13 @@ fn detect_table<'v, 'a, A: Allocator>(
                 if header_bytes > Limits::MOST_HEADER_BYTES {
                     return None;
                 }
-                let _ = positions.insert(k, next);
+                let _ = cols.positions.insert(k, next);
                 min_bytes = min_bytes.checked_add(k.len())?;
             }
         }
     }
 
-    let col_count = positions.len();
+    let col_count = cols.positions.len();
     if col_count == 0 {
         return None;
     }
@@ -520,18 +525,18 @@ fn detect_table<'v, 'a, A: Allocator>(
     if copied_keys > Limits::copied_key_budget(min_bytes) {
         return None;
     }
-    let mut cells = cap::Vec::with_capacity(col_count.min(256));
+    cols.cells.reserve(col_count.min(256));
     for _ in 0..col_count {
-        cells.push(("", None));
+        cols.cells.push(("", None));
     }
-    for (sorted, (&name, position)) in positions.iter_mut().enumerate() {
+    for (sorted, (&name, position)) in cols.positions.iter_mut().enumerate() {
         if options.keys == KeyOrder::Sorted {
             *position = sorted;
         }
-        cells.get_mut(*position)?.0 = name;
+        cols.cells.get_mut_at(*position)?.0 = name;
     }
     *tables = TableSizes { copied_keys, min_bytes };
-    Some(Columns { alloc, positions, cells })
+    Some(cols)
 }
 
 pub(super) fn meets_coverage(total_present: usize, total_cells: usize, min_coverage_pct: u8) -> bool {
@@ -565,7 +570,7 @@ fn format_write_path<'v, 'a, A: Allocator>(
                 if *in_row {
                     append_path_step(&mut out, Step::Index(row.widen_to::<usize>()));
                     if *col > 0 {
-                        if let Some(&(col_name, _)) = cols.cells.get(usize::from(*col) - 1) {
+                        if let Some(&(col_name, _)) = cols.cells.as_slice().get(usize::from(*col) - 1) {
                             append_path_step(&mut out, Step::Key(col_name));
                         }
                     }
@@ -576,13 +581,14 @@ fn format_write_path<'v, 'a, A: Allocator>(
     path
 }
 
+const SPACES: &str = "                                ";
+
 fn write_indent(out: &mut impl Output, indent: u8, depth: usize) {
     out.push('\n');
-    const SPACES: &str = "                                ";
     let mut spaces = depth.saturating_mul(usize::from(indent));
     while spaces >= SPACES.len() {
         out.push_str(SPACES);
-        spaces -= SPACES.len();
+        spaces = spaces.saturating_sub(SPACES.len());
     }
     if let Some(tail) = SPACES.get(..spaces) {
         out.push_str(tail);

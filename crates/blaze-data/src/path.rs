@@ -277,13 +277,16 @@ impl<'v, 'p, A: Allocator + Clone> Cursor<'v, 'p, A> {
                     extra.push(key);
                 }
             }
-            if !extra.is_empty() {
+            let result = if extra.is_empty() {
+                Ok(())
+            } else {
                 let mut error = self.error(Shape::UnknownFields { count: extra.len() });
                 note_unknown(&mut error.note, "field", extra.as_slice(), asked.names.iter().copied());
-                return Err(error);
-            }
+                Err(error)
+            };
+            extra.free();
+            result
         }
-        Ok(())
     }
 
     pub fn value(&self) -> &'v Value<A> {

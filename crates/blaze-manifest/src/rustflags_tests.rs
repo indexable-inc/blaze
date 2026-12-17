@@ -34,19 +34,20 @@ fn chosen(files: &[&str], env: RustflagsEnv<'_>, atoms: &[(&str, Option<&str>)],
 const BUILD: &str = "[build]\nrustflags = [\"--cfg=tokio_unstable\"]\n";
 
 #[test]
-fn merged_lists_keep_argument_order_and_free_partial_values() {
+fn merged_lists_keep_argument_order_and_free_partial_values() -> Result<(), String> {
     let counting = blaze_own::testing::Counting::new(blaze_own::testing::heap().alloc());
     let erased = blaze_own::Erased::new(&counting);
     {
         let mut config = RustflagsConfig::new(erased.handle());
-        config.read("a", "[build]\nrustflags='first'\n[target.t]\nrustflags=['a']").unwrap();
-        config.read("b", "[build]\nrustflags='second'\n[target.t]\nrustflags=['b', 'c']").unwrap();
+        config.read("a", "[build]\nrustflags='first'\n[target.t]\nrustflags=['a']").map_err(|e| e.to_string())?;
+        config.read("b", "[build]\nrustflags='second'\n[target.t]\nrustflags=['b', 'c']").map_err(|e| e.to_string())?;
         assert!(matches!(config.read("c", "[target.t]\nrustflags='mixed'"), Err(RustflagsError::Mixed { .. })));
         assert!(matches!(config.read("d", "[target.t]\nrustflags=['partial', 1]"), Err(RustflagsError::NotFlags { .. })));
-        let chosen = choose(&config, RustflagsEnv::default(), "t", &[], LIB, erased.handle()).unwrap();
+        let chosen = choose(&config, RustflagsEnv::default(), "t", &[], LIB, erased.handle()).map_err(|e| e.to_string())?;
         assert!(chosen.not_applied.iter().map(|flag| flag.as_str()).eq(["a", "b", "c"]));
     }
     counting.assert_empty();
+    Ok(())
 }
 
 /// ORACLE: `[build] rustflags` reaches the unit's cfg. CONTROL (rule 23): the same file with
@@ -110,7 +111,7 @@ fn a_cfg_table_matched_by_a_flag_joins_on_the_second_turn() {
 /// An included file is read first, the including one after: arrays join in that order, a
 /// string replaces, a string over an array is refused by key.
 #[test]
-fn config_files_merge_as_cargo_merges_them() {
+fn config_files_merge_as_cargo_merges_them() -> Result<(), RustflagsError<'static>> {
     let more = "[build]\nrustflags = [\"--cfg=b\"]\n";
     assert_eq!(chosen(&["[build]\nrustflags = [\"--cfg=a\"]\n", more], RustflagsEnv::default(), &APPLE, LIB).map(|c| c.1), Ok(vec!["a".into(), "b".into()]));
     assert_eq!(chosen(&["[build]\nrustflags = \"--cfg a\"\n", "[build]\nrustflags = \"--cfg b -C opt-level=1\"\n"], RustflagsEnv::default(), &APPLE, LIB).map(|c| (c.1, c.2)), Ok((vec!["b".into()], vec!["-C".into(), "opt-level=1".into()])));
@@ -118,49 +119,52 @@ fn config_files_merge_as_cargo_merges_them() {
     assert!(mixed.contains("build.rustflags"), "{mixed}");
     let alloc = blaze_own::testing::heap().alloc();
     let tempo = "include = [{ path = \"orb.toml\", optional = true }]\n[alias]\nx = \"run\"\n";
-    let includes = RustflagsConfig::includes(".cargo/config.toml", tempo, alloc).expect("tempo's include");
+    let includes = RustflagsConfig::includes(".cargo/config.toml", tempo, alloc)?;
     assert_eq!(includes.iter().map(|i| (i.path.as_str(), i.optional)).collect::<Vec<_>>(), [("orb.toml", true)]);
     let file = ".cargo/config.toml";
-    let paths = RustflagsConfig::includes(file, "include = './more//flags.toml'", alloc).expect("relative include");
+    let paths = RustflagsConfig::includes(file, "include = './more//flags.toml'", alloc)?;
     assert_eq!(paths.iter().map(|i| i.path.as_str()).collect::<Vec<_>>(), ["more/flags.toml"]);
     for raw in ["", ".", "/root", "../flags", "a/../flags", "C:/flags", "a\\flags", "flags.toml/", "flags.toml/."] {
         let text = format!("include = '{raw}'");
         assert!(matches!(RustflagsConfig::includes(file, &text, alloc), Err(RustflagsError::Include { .. })), "{raw:?}");
     }
+    Ok(())
 }
 
 #[test]
-fn escaped_cfg_values_are_owned_by_the_unit() {
+fn escaped_cfg_values_are_owned_by_the_unit() -> Result<(), RustflagsError<'static>> {
     let alloc = blaze_own::testing::heap().alloc();
     let config = RustflagsConfig::new(alloc);
     let env = RustflagsEnv { encoded: Some("--cfg\x1fkey=\"a\\\"b\\n\""), ..RustflagsEnv::default() };
-    let chosen = choose(&config, env, TRIPLE, &APPLE, LIB, alloc).expect("escaped --cfg");
+    let chosen = choose(&config, env, TRIPLE, &APPLE, LIB, alloc)?;
     let [(name, value)] = chosen.cfg.as_slice() else { panic!("expected one cfg atom") };
     assert_eq!((name.as_str(), value.as_ref().map(|v| v.as_str())), ("key", Some("a\"b\n")));
     assert!(matches!(cfg_spec(r#"all(key="a\"b")"#, alloc), Err(CfgSpecError::NotOneAtom)));
+    Ok(())
 }
 
 #[test]
-fn escaped_cfg_values_allow_exactly_16_kib_of_decoded_text() {
+fn escaped_cfg_values_allow_exactly_16_kib_of_decoded_text() -> Result<(), CfgSpecError> {
     use blaze_cond::ParseError;
 
     let alloc = blaze_own::testing::heap().alloc();
     let prefix = "x".repeat(16_383);
     let spec = format!(r#"key="{prefix}\n""#);
-    let (_, value) = cfg_spec(&spec, alloc).expect("16 KiB decoded");
-    assert_eq!(value.expect("a value").as_str(), format!("{prefix}\n"));
+    let (_, value) = cfg_spec(&spec, alloc)?;
+    assert_eq!(value.as_ref().map(|v| v.as_str()), Some(format!("{prefix}\n").as_str()));
     for len in [16_385, 20_000] {
         let over = format!(r#"key="{}\n""#, "x".repeat(len - 1));
         assert!(matches!(cfg_spec(&over, alloc), Err(CfgSpecError::Parse(ParseError::NeedsArena { .. }))));
     }
+    Ok(())
 }
 
 /// The one `--cfg` parser reads `name` and `name="value"` by the cfg grammar; a predicate, two
 /// names or a lone `--cfg` is refused naming the flags' source.
 #[test]
-fn a_cfg_spec_is_one_atom() {
+fn a_cfg_spec_is_one_atom() -> Result<(), CfgSpecError> {
     let alloc = blaze_own::testing::heap().alloc();
-    let (name, value) = cfg_spec("feature = \"x y\"", alloc).expect("a pair");
+    let (name, value) = cfg_spec("feature = \"x y\"", alloc)?;
     assert_eq!((name.as_str(), value.as_ref().map(|v| v.as_str())), ("feature", Some("x y")));
     assert!(matches!(cfg_spec("all(a)", alloc), Err(CfgSpecError::NotOneAtom)));
     assert!(matches!(cfg_spec("a b", alloc), Err(CfgSpecError::Parse(_))));
@@ -170,20 +174,22 @@ fn a_cfg_spec_is_one_atom() {
     let merged = RustflagsEnv { build: Some("--cfg x"), ..RustflagsEnv::default() };
     assert!(matches!(choose(&config, merged, TRIPLE, &APPLE, LIB, alloc), Err(RustflagsError::NotMerged { var: "CARGO_BUILD_RUSTFLAGS" })));
     assert_eq!(target_variable("aarch64-apple-darwin", alloc).as_str(), "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS");
+    Ok(())
 }
 
 #[test]
-fn string_sources_join_segments_and_leave_cfg_literals_for_the_cfg_parser() {
+fn string_sources_join_segments_and_leave_cfg_literals_for_the_cfg_parser() -> Result<(), String> {
     let plain = "'' \"\" pre'x y'\"z\"\tC:\\tools\\bin a\\ b\n--cfg key=\"one two\" --cfg=other=\"a\\\"b\" --cfg 'feature=\"x y\"'";
     let env = RustflagsEnv { plain: Some(plain), ..RustflagsEnv::default() };
-    let (_, cfg, other, _) = chosen(&[], env, &APPLE, LIB).expect("plain flags");
+    let (_, cfg, other, _) = chosen(&[], env, &APPLE, LIB)?;
     assert_eq!(cfg, ["key=\"one two\"", "other=\"a\"b\"", "feature=\"x y\""]);
     assert_eq!(other, ["", "", "prex yz", "C:\\tools\\bin", "a b"]);
 
     let text = "[build]\nrustflags = '--cfg=key=\"one two\" -L\"a b\"'\n";
-    let (_, cfg, other, _) = chosen(&[text], RustflagsEnv::default(), &APPLE, LIB).expect("config flags");
+    let (_, cfg, other, _) = chosen(&[text], RustflagsEnv::default(), &APPLE, LIB)?;
     assert_eq!(cfg, ["key=\"one two\""]);
     assert_eq!(other, ["-La b"]);
+    Ok(())
 }
 
 #[test]
@@ -200,14 +206,14 @@ rustflags = "\u0061b 'bad"
 }
 
 #[test]
-fn malformed_string_flags_fail_but_delimited_arguments_are_literal() {
+fn malformed_string_flags_fail_but_delimited_arguments_are_literal() -> Result<(), String> {
     for plain in ["bad'", "bad\"", "bad\\", "bad\0arg", "--cfg key=\"bad\\", "--cfg ''"] {
         let env = RustflagsEnv { plain: Some(plain), ..RustflagsEnv::default() };
         assert!(chosen(&[], env, &APPLE, LIB).is_err(), "{plain:?}");
     }
     let encoded = "\x1fa b\x1f\x1f'\x1f\\\x1f";
     let env = RustflagsEnv { encoded: Some(encoded), plain: Some("bad'"), ..RustflagsEnv::default() };
-    let (_, _, args, _) = chosen(&[], env, &APPLE, LIB).expect("encoded argv");
+    let (_, _, args, _) = chosen(&[], env, &APPLE, LIB)?;
     assert_eq!(args, ["", "a b", "", "'", "\\", ""]);
     for encoded in ["a\x1fb\0", "--cfg\x1f", "--cfg\x1f\x1fkey"] {
         let env = RustflagsEnv { encoded: Some(encoded), ..RustflagsEnv::default() };
@@ -216,4 +222,5 @@ fn malformed_string_flags_fail_but_delimited_arguments_are_literal() {
     for text in ["[build]\nrustflags = '\"bad'\n", "[build]\nrustflags = [\"bad\\u0000\"]\n"] {
         assert!(chosen(&[text], RustflagsEnv::default(), &APPLE, LIB).is_err());
     }
+    Ok(())
 }

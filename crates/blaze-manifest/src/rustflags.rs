@@ -154,7 +154,7 @@ impl<'a> RustflagsConfig<'a> {
                     let mut value = value_of(file, key, flags, alloc)?;
                     match self.tables.binary_search_by(|(k, _)| k.as_str().cmp(key)) {
                         Ok(at) => {
-                            let (_, old) = self.tables.get_mut(at).ok_or_else(|| RustflagsError::NotFlags {
+                            let (_, old) = self.tables.get_mut_at(at).ok_or_else(|| RustflagsError::NotFlags {
                                 file: String::from_str_in(file, alloc),
                                 key: String::from_str_in(key, alloc),
                                 at: flags.span().start,

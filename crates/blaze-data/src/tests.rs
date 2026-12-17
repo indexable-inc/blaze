@@ -3,7 +3,7 @@
 
 use core::{alloc::Allocator, fmt};
 
-use blaze_own::{Alloc, String, Vec, cap, planted::Planted, replace_linear, text::format};
+use blaze_own::{Alloc, DropWith, LinearGuard, String, Vec, cap, planted::Planted, replace_linear, text::format};
 use blaze_sim::{Broken, Config, Expect, NoPlant, Plant, Tape, controls};
 
 use crate::test_support::{err, ok, some};
@@ -177,18 +177,17 @@ impl FromValue<Heap> for Run {
         c.fields(|f| {
             let suite = f.take("suite")?;
             let timeout_minutes = f.take_opt("timeout_minutes")?.unwrap_or(300);
-            with alloc = heap() {
-                let mut ids = cap::Vec::new();
-                if let Some(field) = f.cursor_opt("ids")? {
-                    if !field.is_null() {
-                        field.each(|item| {
-                            with alloc = heap() { ids.push(item.get::<String<Heap>>()?); }
-                            Ok::<(), ShapeError<Heap>>(())
-                        })?;
-                    }
+            let mut ids = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(heap()));
+            if let Some(field) = f.cursor_opt("ids")? {
+                if !field.is_null() {
+                    field.each(|item| {
+                        let id = item.get::<String<Heap>>()?;
+                        with alloc = heap() { ids.push(id); }
+                        Ok::<(), ShapeError<Heap>>(())
+                    })?;
                 }
-                Ok(Run { suite, timeout_minutes, ids })
             }
+            Ok(Run { suite, timeout_minutes, ids: LinearGuard::dismiss(ids) })
         })
     }
 }
@@ -397,6 +396,7 @@ fn length_first_paths_follow_the_open_maps() {
             }
         }
         assert_eq!(paths.as_slice(), &[text("a[0].b"), text("a[0].long"), text("last")]);
+        paths.free();
     }
 }
 
@@ -540,7 +540,7 @@ fn map_agrees(tape: &Tape, plant: impl Planted<DataPlant>) -> Result<(), Broken<
     let mut model = keys.map(|key| (key, None::<u64>));
     model.sort_unstable();
     with alloc = heap() {
-        let mut first_seen = cap::Vec::<&str>::new();
+        let mut first_seen = LinearGuard::new(cap::Vec::<&str>::new(), |v| v.drop_with(heap()));
         let ops = tape.vec(0..=24, "ops", |t| (t.coin("remove"), *t.one_of(&keys, "key"), t.range(0..100, "n")));
         for (remove, key, n) in ops {
             let (_, slot) = some(model.iter_mut().find(|(k, _)| *k == key));
@@ -558,22 +558,22 @@ fn map_agrees(tape: &Tape, plant: impl Planted<DataPlant>) -> Result<(), Broken<
                 }
             }
         }
-        let mut sorted = cap::Vec::new();
+        let mut sorted = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(heap()));
         sorted.extend_from_iter(map.sorted().map(|(k, v)| (k, v.as_u64().unwrap_or(u64::MAX))));
-        let mut want = cap::Vec::new();
+        let mut want = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(heap()));
         want.extend_from_iter(model.iter().filter_map(|(k, v)| v.map(|n| (*k, n))));
-        if sorted != want {
+        if sorted.as_slice() != want.as_slice() {
             return Err(Broken::Oracle(MapBroken::SortedDiffers {
-                sorted: format(heap(), format_args!("{sorted:?}")),
-                want: format(heap(), format_args!("{want:?}")),
+                sorted: format(heap(), format_args!("{:?}", sorted.as_slice())),
+                want: format(heap(), format_args!("{:?}", want.as_slice())),
             }));
         }
-        let mut order = cap::Vec::new();
+        let mut order = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(heap()));
         order.extend_from_iter(map.iter().map(|(k, _)| k));
-        if order != first_seen {
+        if order.as_slice() != first_seen.as_slice() {
             return Err(Broken::Oracle(MapBroken::OrderDiffers {
-                order: format(heap(), format_args!("{order:?}")),
-                want: format(heap(), format_args!("{first_seen:?}")),
+                order: format(heap(), format_args!("{:?}", order.as_slice())),
+                want: format(heap(), format_args!("{:?}", first_seen.as_slice())),
             }));
         }
     }

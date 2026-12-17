@@ -335,8 +335,8 @@ impl<'t, 'id> Document<'t, 'id> {
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
         let erased = Erased::new(alloc.alloc());
         with alloc = erased.handle() {
-            let Document { text: _, nodes, arena, datetimes, index } = self;
-            let Nodes { rows, _brand: _ } = nodes;
+            let Document { text: _text, nodes, arena, datetimes, index } = self;
+            let Nodes { rows, _brand } = nodes;
             rows.free();
             arena.free();
             datetimes.free();
@@ -370,12 +370,15 @@ impl<'t, 'id> Document<'t, 'id> {
     /// Share the parser's duplicate index with readers and batches of edits.
     pub(crate) fn child(&self, parent: u32, key: &str) -> Option<u32> {
         let wanted = Some((parent, key.len(), key));
+        let nodes = &self.nodes;
+        let source = self.text;
+        let arena = self.arena.as_str();
         let ids = self.index.as_slice();
         let mut end = ids.len();
         while end != 0 {
             let start = end & (end - 1);
             let run = ids.get(start..end)?;
-            let slot = run.binary_search_by_key(&wanted, |&id| Self::order(&self.nodes, self.text, self.arena.as_str(), id));
+            let slot = run.binary_search_by_key(&wanted, |&id| Self::order(nodes, source, arena, id));
             if let Ok(i) = slot {
                 return run.get(i).copied();
             }
@@ -400,25 +403,26 @@ pub struct Item<'d, 't, 'id> {
     pub(crate) id: u32,
 }
 
+const EMPTY_ROOT: NodeRef<'static> = NodeRef {
+    kind: &Kind::Table,
+    origin: &Origin::Header,
+    parent: &NONE,
+    key: &Text::EMPTY,
+    key_span: &Span { start: 0, end: 0 },
+    span: &Span { start: 0, end: 0 },
+    payload: &0,
+    first_child: &NONE,
+    last_child: &NONE,
+    child_count: &0,
+    next_sibling: &NONE,
+};
+
 impl<'d, 't, 'id> Item<'d, 't, 'id> {
     // Only the parser creates nodes. A published document always has row zero,
     // and links only name rows already pushed. Keep the infallible view total
     // with the representation of an empty document's root.
     #[inline]
     fn row(&self) -> NodeRef<'d> {
-        const EMPTY_ROOT: NodeRef<'static> = NodeRef {
-            kind: &Kind::Table,
-            origin: &Origin::Header,
-            parent: &NONE,
-            key: &Text::EMPTY,
-            key_span: &Span { start: 0, end: 0 },
-            span: &Span { start: 0, end: 0 },
-            payload: &0,
-            first_child: &NONE,
-            last_child: &NONE,
-            child_count: &0,
-            next_sibling: &NONE,
-        };
         self.doc.nodes.get(widen(self.id)).unwrap_or(EMPTY_ROOT)
     }
 
@@ -489,7 +493,7 @@ impl<'d, 't, 'id> Item<'d, 't, 'id> {
     pub fn as_datetime(&self) -> Option<&'d Datetime> {
         match self.kind() {
             Kind::Datetime => match usize::try_from(self.payload()) {
-                Ok(index) => self.doc.datetimes.get(index),
+                Ok(index) => self.doc.datetimes.as_slice().get(index),
                 Err(_) => None,
             },
             Kind::Table | Kind::Array | Kind::Integer | Kind::Float | Kind::String | Kind::Bool => None,

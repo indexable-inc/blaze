@@ -135,11 +135,8 @@ impl<'v, A: Allocator, S: Allocator + Clone> Walk<'v, A, S> {
                 let perm = self.indices.len();
                 with alloc = storage.handle() {
                     if self.order == Order::LengthFirst {
-                        self.indices.reserve(map.len());
-                        for i in 0..map.len() {
-                            self.indices.push(i);
-                        }
-                        // Only pushes have occurred since recording the old length.
+                        self.indices.extend_from_iter(0..map.len());
+                        // Sort only the newly appended indices, preserving the parent maps.
                         let (_, indices) = self.indices.as_mut_slice().split_at_mut(perm);
                         indices.sort_unstable_by_key(|&i| map.entry_at(i).map(|(key, _)| (key.len(), key)));
                     }

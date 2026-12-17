@@ -112,7 +112,7 @@ impl<T, A: Allocator> Decoded<T, A> {
         with alloc = storage.handle() {
             let mut stack = cap::Vec::<(&Map<A>, usize, usize)>::new();
             stack.push((&self.unknown, 0, 0));
-            while let Some((map, idx, saved_len)) = stack.last_mut() {
+            while let Some((map, idx, saved_len)) = stack.as_mut_slice().last_mut() {
                 if let Some((key, val)) = map.entry_at(*idx) {
                     *idx += 1;
                     let before_len = path.len();
@@ -135,6 +135,7 @@ impl<T, A: Allocator> Decoded<T, A> {
                     path.truncate(restore);
                 }
             }
+            stack.free();
         }
         out
     }
@@ -388,6 +389,7 @@ impl<'f, 'v, 'p, A: Allocator + Clone> LossyFields<'f, 'v, 'p, A> {
                 }
             }
             unknown.append_disjoint(&mut pending);
+            pending.free();
         }
 
         if plant.has(LossyPlant::DropDefaultedPath) {
@@ -482,6 +484,8 @@ pub fn merge_unknown_into_planted<A: Allocator + Clone>(
                 }
             }
         }
+        pending.free();
+        stack.free();
     }
 }
 

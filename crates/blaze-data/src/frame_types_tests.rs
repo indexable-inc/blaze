@@ -13,11 +13,14 @@ fn a_cap_vec_writes_what_a_slice_writes() {
             let new = cap::Vec::from_slice(&items);
             let expected = items.as_slice().to_value(alloc);
             assert_eq!(ToValue::to_value(&new, alloc), expected);
+            new.free();
             let compact = cap::CompactVec::from_slice(&items);
             assert_eq!(ToValue::to_value(&compact, alloc), expected);
+            compact.free();
             let empty = cap::CompactVec::<u32>::new();
             let no_items: [u32; 0] = [];
             assert_eq!(ToValue::to_value(&empty, alloc), no_items.as_slice().to_value(alloc));
+            empty.free();
         }
     });
 }
@@ -31,8 +34,10 @@ fn a_cap_string_writes_what_a_str_writes() {
                 let new = cap::String::from_str(text);
                 let expected = text.to_value(alloc);
                 assert_eq!(ToValue::to_value(&new, alloc), expected, "{text:?}");
+                new.free();
                 let compact = cap::CompactString::from_str(text);
                 assert_eq!(ToValue::to_value(&compact, alloc), expected, "{text:?}");
+                compact.free();
             }
         }
     });
@@ -45,6 +50,7 @@ fn a_box_writes_what_its_value_writes() {
         with alloc = alloc {
             let text = cap::Box::new("boxed");
             assert_eq!(ToValue::to_value(&text, alloc), "boxed".to_value(alloc));
+            text.free();
             let mut list = LinearGuard::new(
                 cap::Box::new(cap::Vec::new()),
                 |b: cap::Box<cap::Vec<i64>>| {
@@ -71,6 +77,7 @@ fn a_flat_set_writes_its_sorted_values() {
             }
 
             assert_eq!(ToValue::to_value(&set, alloc), [1u8, 3, 5, 9].to_value(alloc));
+            set.free();
         }
     });
 }
@@ -88,13 +95,17 @@ fn a_flat_map_writes_a_map_in_key_order() {
             assert_eq!(map.insert("b", 2), Some(0));
 
             let new = ToValue::to_value(&map, alloc);
+            map.free();
             let expected = [("a", 1u32), ("b", 2), ("c", 3)].map(|(k, v)| (k, v.to_value(alloc)));
             assert!(new.as_map().is_some_and(|m| m.iter().eq(expected.iter().map(|(k, v)| (*k, v)))));
             let value = {
                 let key = cap::String::from_str("k");
                 let mut keyed = cap::FlatMap::new();
                 assert_eq!(keyed.insert(key.as_str(), true), None);
-                ToValue::to_value(&keyed, alloc)
+                let value = ToValue::to_value(&keyed, alloc);
+                keyed.free();
+                key.free();
+                value
             };
             assert!(value.as_map().is_some_and(|m| m.iter().eq([("k", &true.to_value(alloc))])));
         }

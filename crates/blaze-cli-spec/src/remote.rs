@@ -240,12 +240,10 @@ pub fn detect_remote_context<'a>(
     line_before_cursor: &str,
     alloc: Alloc<'a>,
 ) -> Option<RemoteContext<'a>> {
-    let mut tokens = Vec::new();
+    let mut tokens = LinearGuard::new(Vec::<Token<'_>>::new(), |tokens| tokens.drop_with(alloc));
     let trailing_ws = scan_command_words(line_before_cursor, |start, raw| {
         with alloc = alloc { tokens.push(Token { raw, start }) }
-    });
-    let mut tokens = LinearGuard::new(tokens, |tokens| tokens.drop_with(alloc));
-    let trailing_ws = trailing_ws?;
+    })?;
 
     let (active_text, replace_start) = if trailing_ws {
         ("", line_before_cursor.len())
@@ -366,8 +364,8 @@ fn current_command_segment(line: &str) -> Option<(usize, &str)> {
 
 /// Visit raw arguments of the last command with absolute byte offsets, excluding
 /// redirections and their operands. Returns true for a fresh argument slot.
-pub fn visit_command_words<'s>(line: &'s str, mut visit: impl FnMut(usize, &'s str)) -> bool {
-    scan_command_words(line, &mut visit) == Some(true)
+pub fn visit_command_words<'s>(line: &'s str, visit: impl FnMut(usize, &'s str)) -> bool {
+    scan_command_words(line, visit) == Some(true)
 }
 
 /// None means the cursor belongs to a redirection, even before its operand starts.

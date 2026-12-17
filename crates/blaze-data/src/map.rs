@@ -13,11 +13,19 @@ use core::alloc::Allocator;
 use core::{fmt, mem, ops::ControlFlow};
 
 use blaze_own::{
-    Alloc, AllocFailure, BTreeMap, Erased, String, cap::Vec, replace_linear,
+    Alloc, AllocFailure, BTreeMap, Erased, String, cap::Vec, replace_linear, swap_linear,
     planted::{NoPlant, Planted},
 };
 
 use crate::{DataPlant, Value};
+
+/// Reverse a pop buffer without ever moving an owned value out of its slot pair.
+pub(crate) fn reverse_linear<#[blaze::linear] T>(mut items: &mut [T]) {
+    while let [first, middle @ .., last] = items {
+        swap_linear(first, last);
+        items = middle;
+    }
+}
 
 pub struct Map<A: Allocator> {
     entries: Vec<(String<A>, Value<A>)>,
@@ -77,13 +85,13 @@ impl<A: Allocator + Clone> MapBuilder<A> {
         }
         if let Some(index) = self.position(key.as_str()) {
             let len = self.map.len();
-            let entry = self.map.entries.get_mut(index).ok_or(MapBuildError::InvalidIndex { index, len })?;
+            let entry = self.map.entries.get_mut_at(index).ok_or(MapBuildError::InvalidIndex { index, len })?;
             entry.1 = value;
             return Ok(());
         }
         let storage = self.map.allocator().clone();
         if self.keys.is_empty() {
-            for (index, (name, _)) in self.map.entries.iter_mut().enumerate() {
+            for (index, (name, _)) in self.map.entries.as_mut_slice().iter_mut().enumerate() {
                 let name = mem::replace(name, String::new_in(storage.clone()));
                 let _previous = self.keys.try_insert(name, index).map_err(|r| r.why)?;
             }
@@ -103,7 +111,7 @@ impl<A: Allocator + Clone> MapBuilder<A> {
             self.map.order.try_reserve(self.keys.len())?;
             let len = self.map.len();
             for (key, index) in self.keys {
-                let entry = self.map.entries.get_mut(index).ok_or(MapBuildError::InvalidIndex { index, len })?;
+                let entry = self.map.entries.get_mut_at(index).ok_or(MapBuildError::InvalidIndex { index, len })?;
                 entry.0 = key;
                 self.map.order.push(index);
             }
@@ -188,19 +196,19 @@ impl<A: Allocator> Map<A> {
 
     pub fn get_mut(&mut self, key: &str) -> Option<&mut Value<A>> {
         let index = self.position(key)?;
-        self.entries.get_mut(index).map(|(_, value)| value)
+        self.entries.get_mut_at(index).map(|(_, value)| value)
     }
 
     #[cfg(not(blaze_stage0_rustc))]
     pub(crate) fn get_mut_by(&mut self, cmp: impl FnMut(&str) -> core::cmp::Ordering) -> Option<&mut Value<A>> {
         let (_, index) = self.find_by(cmp).ok()?;
-        self.entries.get_mut(index).map(|(_, value)| value)
+        self.entries.get_mut_at(index).map(|(_, value)| value)
     }
 
     #[cfg(not(blaze_stage0_rustc))]
     pub(crate) fn into_entries(mut self) -> impl Iterator<Item = (String<A>, Value<A>)> {
-        self.entries.reverse();
-        core::iter::from_fn(move || self.pop_for_drop())
+        reverse_linear(self.entries.as_mut_slice());
+        IntoEntries(self)
     }
 
     pub fn contains_key(&self, key: &str) -> bool {
@@ -225,7 +233,7 @@ impl<A: Allocator> Map<A> {
         value: Value<A>,
     ) -> Result<Option<Value<A>>, AllocFailure> {
         match self.find(key.as_str()) {
-            Ok((_, index)) => Ok(self.entries.get_mut(index).map(|(_, old)| mem::replace(old, value))),
+            Ok((_, index)) => Ok(self.entries.get_mut_at(index).map(|(_, old)| mem::replace(old, value))),
             Err(slot) => {
                 let erased = Erased::new(&self.storage);
                 with alloc = Alloc::of(&erased) {
@@ -259,14 +267,14 @@ impl<A: Allocator> Map<A> {
         with alloc = Alloc::of(&erased) {
             self.order.reserve(more.len());
             self.entries.reserve(more.len());
-            more.reverse();
+            reverse_linear(more.as_mut_slice());
             while let Some(entry) = more.pop() {
                 self.order.push(self.entries.len());
                 self.entries.push(entry);
             }
         }
         let entries = &self.entries;
-        self.order.sort_unstable_by_key(|&i| entries.get(i).map(|(key, _)| key.as_str()));
+        self.order.as_mut_slice().sort_unstable_by_key(|&i| entries.get(i).map(|(key, _)| key.as_str()));
     }
 
     /// [`Map::insert`] with a control's plant: [`DataPlant::DuplicateOnHit`] adds a present key
@@ -279,7 +287,7 @@ impl<A: Allocator> Map<A> {
     ) -> Option<Value<A>> {
         match self.find(key.as_str()) {
             Ok((_, index)) if !plant.has(DataPlant::DuplicateOnHit) => {
-                Some(mem::replace(&mut self.entries.get_mut(index)?.1, value))
+                Some(mem::replace(&mut self.entries.get_mut_at(index)?.1, value))
             }
             Ok((slot, _)) | Err(slot) => {
                 self.insert_at(slot, key, value);
@@ -303,7 +311,7 @@ impl<A: Allocator> Map<A> {
     pub fn remove(&mut self, key: &str) -> Option<Value<A>> {
         let (slot, _) = self.find(key).ok()?;
         let index = self.order.remove_shift(slot);
-        for i in self.order.iter_mut() {
+        for i in self.order.as_mut_slice() {
             if *i > index {
                 *i -= 1;
             }
@@ -318,7 +326,7 @@ impl<A: Allocator> Map<A> {
 
     /// Values in insertion order, mutably.
     pub fn values_mut(&mut self) -> impl ExactSizeIterator<Item = (&str, &mut Value<A>)> + '_ {
-        self.entries.iter_mut().map(|(k, v)| (k.as_str(), v))
+        self.entries.as_mut_slice().iter_mut().map(|(k, v)| (k.as_str(), v))
     }
 
     /// Entries sorted by key bytes (code-point order).
@@ -356,7 +364,7 @@ impl<A: Allocator> Map<A> {
 
     /// The slot that `pop_for_drop` will remove, also usable after the index is cleared.
     pub(crate) fn last_mut_for_drop(&mut self) -> Option<&mut Value<A>> {
-        self.entries.last_mut().map(|(_, value)| value)
+        self.entries.as_mut_slice().last_mut().map(|(_, value)| value)
     }
 
     pub fn copy_in<B: Allocator + Clone>(&self, alloc: B) -> Map<B> {
@@ -370,6 +378,19 @@ impl<A: Allocator> Map<A> {
                 }
             }
         }
+    }
+}
+
+/// The map owns the remaining entries if a merge stops early.
+#[cfg(not(blaze_stage0_rustc))]
+struct IntoEntries<A: Allocator>(Map<A>);
+
+#[cfg(not(blaze_stage0_rustc))]
+impl<A: Allocator> Iterator for IntoEntries<A> {
+    type Item = (String<A>, Value<A>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.pop_for_drop()
     }
 }
 
