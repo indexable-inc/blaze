@@ -4,7 +4,7 @@
 //! scope backed by a compile-time invariant lifetime `'r`:
 //!
 //! - [`LexicalRegion<'r>`]: invariant-lifetime bump handle handing out [`Alloc`], [`Bump`],
-//!   guarded [`cap::Box`], and typed frame allocations that cannot escape the closure.
+//!   [`FrameBox`], and typed frame allocations that cannot escape the closure.
 //! - [`with_region`]: runs a `for<'r>` closure over a [`Frame`], resetting and trimming committed
 //!   memory down to `keep_committed` on exit or panic unwind via [`Frame::reset_guard`].
 //! - [`with_nested_region`] & [`LexicalRegion::nested`]: exclusive sub-regions that roll back
@@ -14,7 +14,7 @@
 
 use core::{fmt, marker::PhantomData};
 
-use blaze_own::{Alloc, Bump, DropWith, LinearGuard, cap};
+use blaze_own::{Alloc, Bump, FrameBox};
 
 use crate::frame::{Frame, Marker};
 
@@ -115,14 +115,11 @@ impl LexicalRegion<'_> {
         self.frame.alloc_str(text)
     }
 
-    /// Boxes `value` in this region as a guarded [`cap::Box`].
+    /// Boxes `value` with a region borrow on the owner itself. Dropping the
+    /// box runs the destructor, and rollback reclaims its storage.
     #[inline]
-    pub fn boxed<T>(&self, value: T) -> LinearGuard<cap::Box<T>, impl FnOnce(cap::Box<T>) + '_> {
-        let bump = self.bump();
-        let boxed = with alloc = self.alloc() {
-            cap::Box::new(value)
-        };
-        LinearGuard::new(boxed, move |boxed| boxed.drop_with(bump))
+    pub fn boxed<'a, T: 'a>(&'a self, value: T) -> FrameBox<'a, T> {
+        FrameBox::new_in(&self.arena(), value)
     }
 
     /// Bytes currently in use in the underlying frame.
@@ -245,7 +242,7 @@ mod tests {
             let second_inner = outer.nested(|inner2| {
                 let b = inner2.boxed(7u64);
                 assert!(inner2.used() > used_after_outer);
-                **b
+                *b
             });
             assert_eq!(outer.used(), used_after_outer);
 
@@ -255,6 +252,29 @@ mod tests {
         assert_eq!(total, 60 + (63 * 64 / 2) + 7);
         assert_eq!(frame.used(), 0);
         assert!(frame.committed() <= CHUNK);
+    }
+
+    #[test]
+    fn boxed_owner_borrows_the_frame_and_drops_before_rollback() {
+        use core::cell::Cell;
+
+        struct CountDrop<'a>(&'a Cell<usize>);
+        impl Drop for CountDrop<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+
+        let drops = Cell::new(0);
+        let mut frame = Frame::new(Tag::Other).expect("reserve test frame");
+        with_region(&mut frame, 0, |region| {
+            let owner: blaze_own::FrameBox<'_, _> = region.boxed(CountDrop(&drops));
+            assert_eq!(drops.get(), 0);
+            drop(owner);
+            assert_eq!(drops.get(), 1);
+        });
+        assert_eq!(drops.get(), 1);
+        assert_eq!(frame.used(), 0);
     }
 
     #[test]

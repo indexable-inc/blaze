@@ -152,7 +152,10 @@ fn claim() -> &'static Slot {
 
 /// The oldest epoch a thread in a task began at; `u64::MAX` when none is in a task.
 fn oldest() -> u64 {
-    SCANS.with(|scans| scans.set(scans.get().wrapping_add(1)));
+    // Modeled TLS counters end before destructors. Still perform the scan.
+    match SCANS.try_with(|scans| scans.set(scans.get().wrapping_add(1))) {
+        Ok(()) | Err(_) => {}
+    }
     fence(Ordering::SeqCst);
     let mut oldest = u64::MAX;
     for block in blocks() {
@@ -177,7 +180,21 @@ impl Drop for Local {
             // A later TLS destructor can still use a guard it owns. Keep the slot
             // pinned until the last such guard drops, even after LOCAL is gone.
             if self.depth.get() != 0 {
-                slot.parked.store(self.depth.get(), Ordering::Relaxed);
+                #[cfg(not(blaze_check))]
+                {
+                    let moved = LATE.try_with(|late| {
+                        if late.slot.get().is_some() {
+                            return false;
+                        }
+                        late.slot.set(Some(slot));
+                        late.depth.set(self.depth.get());
+                        true
+                    });
+                    // A platform without surviving TLS can still release detached guards.
+                    if !matches!(moved, Ok(true)) {
+                        slot.parked.store(self.depth.get(), Ordering::Relaxed);
+                    }
+                }
             } else {
                 slot.since.store(OUT, Ordering::Release);
                 slot.taken.store(false, Ordering::Release);
@@ -187,18 +204,49 @@ impl Drop for Local {
 }
 
 thread_local! {
+    #[cfg(not(blaze_check))]
     static LOCAL: Local = const { Local { slot: Cell::new(None), depth: Cell::new(0) } };
+    // Destructor-free native TLS stays accessible when another destructor
+    // re-enters reclaim after LOCAL's teardown. Never cache an idle slot here.
+    #[cfg(not(blaze_check))]
+    static LATE: ManuallyDrop<Local> = const {
+        ManuallyDrop::new(Local { slot: Cell::new(None), depth: Cell::new(0) })
+    };
     /// How many scans of every slot this thread has made ([`scans`]).
     static SCANS: Cell<u64> = const { Cell::new(0) };
 }
+
+#[cfg(not(blaze_check))]
+#[inline]
+fn with_local<R>(f: impl Fn(&Local) -> R) -> R {
+    LATE.with(|late| {
+        // A resurrected LOCAL must never shadow an outstanding task.
+        if late.slot.get().is_some() {
+            return f(late);
+        }
+        match LOCAL.try_with(&f) {
+            Ok(value) => value,
+            Err(_destroyed) => f(late),
+        }
+    })
+}
+
+#[cfg(blaze_check)]
+use sync::with_local;
+#[cfg(all(test, blaze_check))]
+use sync::LOCAL;
 
 /// How many times this thread has scanned every thread's slot (each [`Grace::passed`],
 /// [`Horizon::now`] and [`Limbo::collect`] that held anything): a scan reads a line per thread
 /// and per parked task, so a lock other threads wait on must not cover one (its holder takes
 /// a [`Horizon`] before it locks), and a debug build of a hot lock's holder checks the count
 /// did not move while it held it (hir-ty's solver cache table). The count wraps at `u64::MAX`.
+/// Returns zero during modeled teardown, when the counter no longer exists.
 pub fn scans() -> u64 {
-    SCANS.with(Cell::get)
+    match SCANS.try_with(Cell::get) {
+        Ok(count) => count,
+        Err(_destroyed) => 0,
+    }
 }
 
 /// This thread is in a task: what it reads from a shared table stays valid until the
@@ -222,7 +270,7 @@ pub struct Guard {
 /// could release a slot while a protected borrow is still live.
 #[inline(never)]
 pub fn enter() -> Guard {
-    LOCAL.with(|local| {
+    with_local(|local| {
         let depth = local.depth.get();
         let slot = match local.slot.get() {
             Some(slot) if depth != 0 => slot,
@@ -280,7 +328,7 @@ fn begin(local: &Local) -> &'static Slot {
 /// [`unpark`] or [`end_parked`].
 #[inline(never)]
 pub unsafe fn park() -> Option<NonZeroUsize> {
-    LOCAL.with(|local| {
+    with_local(|local| {
         let depth = local.depth.get();
         if depth == 0 {
             return None;
@@ -305,7 +353,7 @@ pub unsafe fn park() -> Option<NonZeroUsize> {
 /// and protected borrows must already be abandoned as required by [`end_parked`].
 #[inline(never)]
 pub unsafe fn unpark(parked: NonZeroUsize) {
-    LOCAL.with(|local| {
+    with_local(|local| {
         let depth = local.depth.get();
         if depth != 0 {
             // SAFETY: the synchronized word is consumed only here on refusal,
@@ -354,29 +402,53 @@ unsafe fn parked_slot(parked: NonZeroUsize) -> &'static Slot {
 
 /// Whether this thread is in a task.
 pub fn in_task() -> bool {
-    LOCAL.with(|local| local.depth.get() > 0)
+    with_local(|local| local.depth.get() > 0)
 }
 
 impl Drop for Guard {
     /// Out of line, as [`enter`] is.
     #[inline(never)]
     fn drop(&mut self) {
-        // A later TLS destructor can encounter a freshly initialized LOCAL on
-        // platforms that permit resurrection. Never decrement another slot's depth.
-        let left = LOCAL.try_with(|local| {
-            if local.slot.get().is_some_and(|slot| ptr::eq(slot, self.slot)) {
+        #[cfg(blaze_check)]
+        {
+            with_local(|local| {
+                assert!(local.slot.get().is_some_and(|slot| ptr::eq(slot, self.slot)));
                 leave(local);
-                return true;
-            }
-            false
-        });
-        if matches!(left, Ok(true)) {
-            return;
+            });
         }
-        // Local::drop detached this thread's remaining guards to their slot.
-        if self.slot.parked.fetch_sub(1, Ordering::Relaxed) == 1 {
-            self.slot.since.store(OUT, Ordering::Release);
-            self.slot.taken.store(false, Ordering::Release);
+        #[cfg(not(blaze_check))]
+        {
+            // A later TLS destructor can encounter a freshly initialized LOCAL on
+            // platforms that permit resurrection. Never decrement another slot's depth.
+            let left = LOCAL.try_with(|local| {
+                if local.slot.get().is_some_and(|slot| ptr::eq(slot, self.slot)) {
+                    leave(local);
+                    return true;
+                }
+                false
+            });
+            if matches!(left, Ok(true)) {
+                return;
+            }
+            let late_left = LATE.try_with(|late| {
+                if !late.slot.get().is_some_and(|slot| ptr::eq(slot, self.slot)) {
+                    return false;
+                }
+                leave(late);
+                if late.depth.get() == 0 {
+                    late.slot.set(None);
+                    self.slot.taken.store(false, Ordering::Release);
+                }
+                true
+            });
+            if matches!(late_left, Ok(true)) {
+                return;
+            }
+            // No TLS was available to receive this thread's remaining guards.
+            if self.slot.parked.fetch_sub(1, Ordering::Relaxed) == 1 {
+                self.slot.since.store(OUT, Ordering::Release);
+                self.slot.taken.store(false, Ordering::Release);
+            }
         }
     }
 }

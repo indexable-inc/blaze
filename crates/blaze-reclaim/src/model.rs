@@ -207,3 +207,40 @@ fn model_a_horizon_taken_before_a_lock_frees_nothing_retired_after_it() {
         assert_eq!(drops.load(Ordering::Relaxed), 2);
     });
 }
+
+#[test]
+fn model_guards_survive_both_tls_drop_orders() {
+    struct Last(core::cell::Cell<Option<super::Guard>>);
+
+    impl Drop for Last {
+        fn drop(&mut self) {
+            let Some(outer) = self.0.take() else { return };
+            let grace = Grace::start();
+            let inner = enter();
+            assert!(core::ptr::eq(inner.slot, outer.slot));
+            drop(outer);
+            // SAFETY: suspend the only task and resume immediately on the same thread.
+            let word = unsafe { super::park() }.expect("late task is active");
+            assert!(!super::in_task());
+            assert!(!grace.passed());
+            // SAFETY: the unique word has not been consumed and the thread is idle.
+            unsafe { super::unpark(word) };
+            drop(inner);
+            assert!(grace.passed());
+            assert!(super::pinned(super::in_task));
+        }
+    }
+
+    blaze_check::thread_local! {
+        static LAST: Last = const { Last(core::cell::Cell::new(None)) };
+    }
+    for register_first in [true, false] {
+        model(move || {
+            if register_first {
+                LAST.with(|_| ());
+            }
+            let guard = enter();
+            LAST.with(|last| last.0.set(Some(guard)));
+        });
+    }
+}

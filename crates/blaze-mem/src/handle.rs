@@ -154,41 +154,44 @@ impl<T> Slab<T> {
         self.entries.tag()
     }
 
-    /// Places the value `make` builds from its own handle.
+    /// Places the value `make` builds from its own handle. If `make` unwinds,
+    /// the handle it received stays stale even after this slot is reused.
     pub fn try_insert_with(
         &mut self,
         make: impl FnOnce(Handle<T>) -> T,
     ) -> Result<Handle<T>, MemError> {
-        if self.free != NONE {
-            let index = self.free;
-            let tag = self.tag();
-            let entry = self.entries.get_mut(crate::index(index)).ok_or(MemError::TooLarge {
-                tag,
-                what: "a slab's free slot index",
-                wanted: crate::index(index),
-            })?;
-            let generation = entry.generation + 1;
-            let handle = Handle { index, generation, _of: PhantomData };
-            let value = make(handle);
-            self.free = entry.next;
-            entry.value.write(value);
-            entry.generation = generation;
-            self.len += 1;
-            return Ok(handle);
+        if self.free == NONE {
+            let index = self.entries.len();
+            let slot = match u32::try_from(index) {
+                Ok(slot) if slot != NONE => slot,
+                Ok(_) | Err(_) => return Err(MemError::TooLarge {
+                    tag: self.tag(),
+                    what: "a slab's slot count",
+                    wanted: index,
+                }),
+            };
+            self.entries.try_push(Entry { generation: 0, next: NONE, value: MaybeUninit::uninit() })?;
+            self.free = slot;
         }
-        let index = self.entries.len();
-        let index = match u32::try_from(index) {
-            Ok(slot) if slot != NONE => slot,
-            Ok(_) | Err(_) => return Err(MemError::TooLarge {
-                tag: self.tag(),
-                what: "a slab's slot count",
-                wanted: index,
-            }),
-        };
-        let handle = Handle { index, generation: 1, _of: PhantomData };
-        self.entries.reserve(1)?;
+        let index = self.free;
+        let tag = self.tag();
+        let entry = self.entries.get_mut(crate::index(index)).ok_or(MemError::TooLarge {
+            tag,
+            what: "a slab's free slot index",
+            wanted: crate::index(index),
+        })?;
+        let generation = entry.generation + 1;
+        let handle = Handle { index, generation, _of: PhantomData };
+        // The callback can publish the handle before panicking. Leave the slot
+        // vacant at the next even generation, or retire it on its last use.
+        match generation.checked_add(1) {
+            Some(next) => entry.generation = next,
+            None => self.free = entry.next,
+        }
         let value = make(handle);
-        self.entries.push(Entry { generation: 1, next: NONE, value: MaybeUninit::new(value) });
+        self.free = entry.next;
+        entry.value.write(value);
+        entry.generation = generation;
         self.len += 1;
         Ok(handle)
     }

@@ -770,8 +770,8 @@ pub fn completion_port(threads: u32) -> Result<OwnedHandle, WinError> {
     Ok(unsafe { OwnedHandle::from_raw(raw) })
 }
 
-/// Queries a child process's exit code (`GetExitCodeProcess`): `Ok(None)` while `STILL_ACTIVE`,
-/// `Ok(Some(code))` once exited.
+/// Queries a child with query and synchronization access. Returns `Ok(None)`
+/// while running and `Ok(Some(code))` once exited, including exit code 259.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn child_exit(process: Handle) -> Result<Option<u32>, WinError> {

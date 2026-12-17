@@ -71,6 +71,18 @@
         "crates/blaze-reclaim/src/lib.rs",
         "crates/blaze-reclaim/src/model.rs"
       ]
+    },
+    {
+      "lane": "H484",
+      "severity": "P1",
+      "summary": "Allow a late TLS destructor to enter a task after LOCAL teardown without aborting.",
+      "mechanism": "Prefer an outstanding late task over resurrected TLS. Model active tasks by execution and thread through simultaneous key destruction. Diagnostic scan counts end with the modeled counter. Teardown regressions cover nesting, deferred collection, park/resume and release.",
+      "files": [
+        "crates/blaze-reclaim/src/sync.rs",
+        "crates/blaze-reclaim/src/model.rs",
+        "crates/blaze-reclaim/src/lib.rs",
+        "crates/blaze-reclaim/src/tests.rs"
+      ]
     }
   ],
   "open": [
@@ -100,6 +112,7 @@
     "H254 static audit found no #4086 source changes or broken callers. All requested Stage-0 patterns clear. Reviewed pin/scan fences, release/acquire slot reuse, checked epoch increments and grace bounds. No new ordering issue or D180/libSystem change. Hosted TLS constraint remains.",
     "H269 static audit. Replaced pointer provenance APIs with Stage-0 casts. Limbo::retire_with reserves storage before unlinking and starts grace afterward. collect_passed reserves before removal and compacts survivors in order. Collection restores minimum grace on destructor unwind. D180 and the 89-row libSystem ratchet unchanged. Compilation, tests and linked parity unchecked.",
     "H313 static six-rule audit. Limbo::collect_passed uses retain_mut and moves passed values into preallocated storage without indexing, retaining the ownership check. Survivor order, minimum grace and deferred destruction are preserved. Kept the guard-depth check to prevent premature reclamation and the busy-thread unpark panic to protect the active task after releasing the rejected park word. Park words use pointer-width casts. No narrowing casts, finite-enum wildcards or listed Stage-0 traps remain. Zero production #[allow( attributes remain. No compilation or tests run.",
-    "H437 static audit of all four source files found no remaining listed blaze-2026.11 blockers. Production expect calls 2→0, RegionVec 0→0, macro_rules! 0→0, as casts 0→0. Remaining unwrap and expect calls are inside tests. No build, lint execution or tests run."
+    "H437 static audit of all four source files found no remaining listed blaze-2026.11 blockers. Production expect calls 2→0, RegionVec 0→0, macro_rules! 0→0, as casts 0→0. Remaining unwrap and expect calls are inside tests. No build, lint execution or tests run.",
+    "H484 static audit. No #4316 regression found. Reviewed slot publication, epoch ordering, retirement allocation failures and destructor unwind. Fixed pre-existing TLS re-entry without changing fences or edition readiness. Compilation and tests unchecked in Horde mode."
   ]
 }

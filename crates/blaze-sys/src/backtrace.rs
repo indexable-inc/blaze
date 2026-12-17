@@ -33,29 +33,10 @@ pub(crate) fn read_frame(stack: Stack, at: u64) -> Option<(u64, u64)> {
     {
         use crate::linux::{IoSliceMut, getpid, task::{RemoteSlice, process_vm_readv}};
         let remote = RemoteSlice { base: usize::from_ne_bytes(at.to_ne_bytes()), len: bytes.len() };
+        // StackRange has public numeric bounds. They cannot prove that an
+        // aligned address is mapped, even when the kernel denies self-reads.
         match process_vm_readv(getpid(), &mut [IoSliceMut::new(&mut bytes)], &[remote]) {
             Ok(16) => {}
-            Err(crate::Errno::Perm | crate::Errno::NoSys) => {
-                let (next, ret): (u64, u64);
-                // SAFETY: both words are aligned and wholly within this thread's
-                // live stack above SP. Use volatile machine loads because a saved
-                // FP can point into padding, which is not a Rust u64 object.
-                unsafe {
-                    #[cfg(target_arch = "aarch64")]
-                    core::arch::asm!(
-                        "ldp {next}, {ret}, [{at}]",
-                        at = in(reg) at, next = out(reg) next, ret = out(reg) ret,
-                        options(readonly, nostack, preserves_flags),
-                    );
-                    #[cfg(target_arch = "x86_64")]
-                    core::arch::asm!(
-                        "mov {next}, [{at}]", "mov {ret}, [{at} + 8]",
-                        at = in(reg) at, next = out(reg) next, ret = out(reg) ret,
-                        options(readonly, nostack, preserves_flags),
-                    );
-                }
-                return Some((next, ret));
-            }
             Ok(_) | Err(_) => return None,
         }
     }
@@ -126,8 +107,8 @@ fn registers() -> (u64, u64) {
 /// is never followed out of the stack. A `stack` that does not hold the current stack pointer
 /// ends it at once with [`Stop::Bounds`] and depth 0.
 ///
-/// Cost: one checked 16-byte copy per frame. Linux uses local loads when the
-/// kernel copy is denied or unavailable. Never allocates, never panics. On failure
+/// Cost: one checked 16-byte copy per frame. A denied or incomplete kernel
+/// copy ends the walk at [`Stop::Bounds`]. Never allocates, never panics. On failure
 /// there is no error to give: the [`Captured::stop`] names the rule that ended the walk, and
 /// nothing else is tried.
 /// replaces libc::backtrace
@@ -188,6 +169,15 @@ mod tests {
         assert_eq!(read_frame(bounds, bounds.high), None);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn numeric_bounds_do_not_authorize_a_local_frame_load() {
+        let bounds = Stack { low: 0, high: u64::MAX };
+        let at = u64::MAX - 31;
+        assert!(bounds.holds_record(at));
+        assert_eq!(read_frame(bounds, at), None);
+    }
+
     #[inline(never)]
     fn two_deep(stack: StackRange, into: &mut [usize]) -> Captured {
         core::hint::black_box(one_deep(stack, into))
@@ -206,6 +196,23 @@ mod tests {
         let stack = own_stack();
         let mut room = [0usize; 64];
         let took = two_deep(stack, &mut room);
+        #[cfg(target_os = "linux")]
+        {
+            use crate::linux::{IoSliceMut, getpid, task::{RemoteSlice, process_vm_readv}};
+            // Probe a separate, known-readable word to distinguish a sandbox
+            // refusal from a broken frame chain.
+            let word = [1u8; 16];
+            let remote = RemoteSlice { base: word.as_ptr().expose_provenance(), len: word.len() };
+            let mut copy = [0u8; 16];
+            let result = process_vm_readv(getpid(), &mut [IoSliceMut::new(&mut copy)], &[remote]);
+            if matches!(result, Err(crate::Errno::Perm | crate::Errno::NoSys)) {
+                assert_eq!(took, Captured { depth: 0, stop: Stop::Bounds });
+                assert_eq!(room, [0; 64]);
+                return;
+            }
+            assert_eq!(result, Ok(16));
+            assert_eq!(copy, word);
+        }
         assert!(took.depth >= 3, "{took:?}");
         assert!(room[..took.depth].iter().all(|it| *it != 0), "{room:?}");
         assert!(room[took.depth..].iter().all(|it| *it == 0), "past the depth: {room:?}");

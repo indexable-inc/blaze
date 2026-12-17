@@ -646,7 +646,13 @@ pub enum Wait {
 #[blaze::nopanic]
 pub fn wait_for_single_object(handle: Handle, timeout_ms: u32) -> Result<Wait, WinError> {
     let owned = super::foundation::duplicate_handle(handle, false)?;
-    // SAFETY: only this scope owns the duplicate, so it cannot close during the wait.
+    wait_owned(&owned, timeout_ms)
+}
+
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn wait_owned(owned: &super::OwnedHandle, timeout_ms: u32) -> Result<Wait, WinError> {
+    // SAFETY: the borrowed owner keeps the handle open throughout the wait.
     // Windows checks the object type and SYNCHRONIZE access. Capture errors before drop.
     match unsafe { WaitForSingleObject(owned.handle(), timeout_ms) } {
         WAIT_OBJECT_0 => Ok(Wait::Signaled),
@@ -704,15 +710,51 @@ pub fn exit_process(code: u32) -> ! {
     unsafe { ExitProcess(code) }
 }
 
-/// `GetExitCodeProcess`: returns `Ok(None)` while `process` is still running (`STILL_ACTIVE`),
-/// or `Ok(Some(code))` once it has terminated.
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn query_exit_code(owned: &super::OwnedHandle) -> Result<u32, WinError> {
+    let mut code = 0u32;
+    // SAFETY: the owner keeps the handle live and code is a writable DWORD.
+    unsafe { GetExitCodeProcess(owned.handle(), core::ptr::addr_of_mut!(code)) }.ok()?;
+    Ok(code)
+}
+
+/// Returns `Ok(None)` while running and `Ok(Some(code))` on exit, including exit code 259.
+/// Requires a duplicable process handle with query and synchronization access.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn process_exit_code(process: Handle) -> Result<Option<u32>, WinError> {
-    let mut code = 0u32;
-    // SAFETY: `code` is a live `u32` written by `GetExitCodeProcess`.
-    unsafe { GetExitCodeProcess(process, core::ptr::addr_of_mut!(code)) }.ok()?;
-    if code == STILL_ACTIVE { Ok(None) } else { Ok(Some(code)) }
+    let owned = super::foundation::duplicate_handle(process, false)?;
+    // Query first to reject non-process handles before waiting (e.g. a mutex).
+    let code = query_exit_code(&owned)?;
+    if code != STILL_ACTIVE {
+        return Ok(Some(code));
+    }
+    // The process may have exited between query and poll. Read the final code
+    // only after observing the signal, using the same duplicate throughout.
+    exit_after_poll(wait_owned(&owned, 0)?, || query_exit_code(&owned))
+}
+
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn exit_after_poll<#[blaze::noalloc] #[blaze::nopanic] F: FnOnce() -> Result<u32, WinError>>(
+    poll: Wait,
+    query: F,
+) -> Result<Option<u32>, WinError> {
+    match poll {
+        Wait::TimedOut => Ok(None),
+        Wait::Signaled => query().map(Some),
+        Wait::Abandoned => Err(WinError(WAIT_ABANDONED)),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn signaled_process_can_exit_with_still_active() {
+    assert_eq!(exit_after_poll(Wait::Signaled, || Ok(STILL_ACTIVE)), Ok(Some(259)));
+    assert_eq!(exit_after_poll(Wait::Signaled, || Ok(42)), Ok(Some(42)));
+    assert_eq!(exit_after_poll(Wait::TimedOut, || Ok(42)), Ok(None));
+    assert_eq!(exit_after_poll(Wait::Signaled, || Err(WinError(5))), Err(WinError(5)));
 }
 
 /// `TerminateProcess`: forcibly ends `process` with `exit_code`.
@@ -925,7 +967,9 @@ pub fn spawn_with_stdio(spec: SpawnStdio<'_>) -> Result<super::SpawnedProcess, W
 }
 
 /// Probes whether a Windows process with `pid` is currently alive via
-/// `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `GetExitCodeProcess`.
+/// `OpenProcess(PROCESS_SYNCHRONIZE)` and a zero-duration wait.
+/// If synchronization is denied, limited query access can still prove exit
+/// for codes other than 259. Treat ambiguous or inaccessible PIDs as alive.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn is_process_alive(pid: u32) -> Result<bool, WinError> {
@@ -933,7 +977,12 @@ pub fn is_process_alive(pid: u32) -> Result<bool, WinError> {
         return Ok(false);
     }
     // SAFETY: `OpenProcess` takes only plain integers; invalid PIDs return `Handle::NULL`.
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, Bool::FALSE, pid) };
+    let mut handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, Bool::FALSE, pid) };
+    let query_only = handle.is_null() && WinError::last().code() == super::foundation::ERROR_ACCESS_DENIED;
+    if query_only {
+        // SAFETY: same arguments as above with a distinct access right.
+        handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, Bool::FALSE, pid) };
+    }
     if handle.is_null() {
         let err = WinError::last();
         return match err.code() {
@@ -942,9 +991,19 @@ pub fn is_process_alive(pid: u32) -> Result<bool, WinError> {
             _ => Err(err),
         };
     }
-    let result = process_exit_code(handle).map(|code| code.is_none());
-    // SAFETY: `handle` was just opened by `OpenProcess` above and has no other owner.
-    let closed = unsafe { super::foundation::close_handle(handle) };
+    // SAFETY: OpenProcess transferred a fresh, uniquely owned process handle.
+    let owned = unsafe { super::OwnedHandle::from_raw(handle) };
+    let result = if query_only {
+        query_exit_code(&owned).map(|code| code == STILL_ACTIVE)
+    } else {
+        match wait_owned(&owned, 0) {
+            Ok(Wait::TimedOut) => Ok(true),
+            Ok(Wait::Signaled) => Ok(false),
+            Ok(Wait::Abandoned) => Err(WinError(WAIT_ABANDONED)),
+            Err(error) => Err(error),
+        }
+    };
+    let closed = super::close(owned);
     result.and_then(|alive| closed.map(|()| alive))
 }
 

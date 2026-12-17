@@ -219,6 +219,41 @@ fn only_the_outermost_guard_ends_a_task() {
 }
 
 #[test]
+fn a_late_tls_destructor_can_nest_and_start_another_task() {
+    struct Last(Cell<Option<(Guard, Arc<AtomicBool>)>>);
+
+    impl Drop for Last {
+        fn drop(&mut self) {
+            let Some((outer, done)) = self.0.take() else { return };
+            let mut limbo = Limbo::new();
+            limbo.retire(());
+            let inner = enter();
+            let nested = ptr::eq(outer.slot, inner.slot);
+            drop(outer);
+            let protected = in_task() && limbo.collect() == 0;
+            drop(inner);
+            let idle = !in_task();
+            let reentered = pinned(in_task);
+            let released = LATE.with(|late| late.slot.get().is_none());
+            done.store(nested && protected && idle && reentered && released, Ordering::Release);
+        }
+    }
+
+    std::thread_local! {
+        static LAST: Last = const { Last(Cell::new(None)) };
+    }
+    let done = flag();
+    let finished = Arc::clone(&done);
+    thread::spawn(move || {
+        // Register LAST first so reverse-order teardown destroys LOCAL first.
+        LAST.with(|last| last.0.set(Some((enter(), finished))));
+    })
+    .join()
+    .unwrap();
+    assert!(done.load(Ordering::Acquire));
+}
+
+#[test]
 fn a_task_resumed_on_another_thread_keeps_its_original_epoch() {
     let (word, slot, epoch) = thread::spawn(|| {
         let guard = enter();

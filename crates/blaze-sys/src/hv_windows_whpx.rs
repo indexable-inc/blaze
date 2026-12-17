@@ -12,7 +12,7 @@
 //!   anonymous.
 //! - [`WhpxGuestMemoryVm`] owns `vm: WhpxVm` before `ram: AnonymousPrivateGuestRam` so Rust's
 //!   field drop order guarantees `WHvDeletePartition` completes before `VirtualFree`, and
-//!   borrowing `&mut self` for host RAM writes statically prevents aliasing live `WhpxVcpu<'_>`
+//!   borrowing `&mut self` for every host RAM view statically prevents aliasing live `WhpxVcpu<'_>`
 //!   execution.
 
 use crate::hv_pure::{
@@ -218,7 +218,7 @@ impl WhpxVm {
 /// Safe bundle owning a [`WhpxVm`] together with its [`AnonymousPrivateGuestRam`].
 ///
 /// Field declaration order guarantees `vm` (`WHvDeletePartition`) ALWAYS drops before `ram`
-/// (`VirtualFree`), and `&mut self` on [`Self::ram_mut`] statically prevents host RAM mutation
+/// (`VirtualFree`), and `&mut self` on both host views prevents host RAM access
 /// while any [`WhpxVcpu<'_>`] borrows `&self`.
 pub struct WhpxGuestMemoryVm {
     vm: WhpxVm,
@@ -247,8 +247,7 @@ impl WhpxGuestMemoryVm {
         access: HvMemoryAccess,
     ) -> Result<(), WhpxError> {
         // SAFETY: field drop order keeps the allocation live through partition deletion,
-        // and &mut self excludes existing vCPUs and host borrows. Subsequent guest
-        // execution also requires excluding the shared ram() view (see ram).
+        // and both host views require an exclusive borrow that excludes every vCPU.
         unsafe { self.vm.map_gpa(&self.ram, host_offset, guest_gpa, size_in_bytes, access) }
     }
 
@@ -259,11 +258,19 @@ impl WhpxGuestMemoryVm {
         self.vm.unmap_gpa(guest_gpa, size_in_bytes)
     }
 
-    /// No vCPU may execute while this read-only host view is live. The shared
-    /// receiver on both this method and `create_vcpu` does not enforce that rule.
+    /// Even a read-only host view must exclude vCPUs because the guest can write.
+    ///
+    /// ```compile_fail
+    /// use blaze_sys::hv_windows_whpx::WhpxGuestMemoryVm;
+    /// fn overlap(vm: &mut WhpxGuestMemoryVm) -> usize {
+    ///     let bytes = vm.ram();
+    ///     let _vp = vm.create_vcpu(0);
+    ///     bytes.len()
+    /// }
+    /// ```
     #[blaze::noalloc]
     #[blaze::nopanic]
-    pub fn ram(&self) -> &[u8] {
+    pub fn ram(&mut self) -> &[u8] {
         self.ram.as_slice()
     }
 
@@ -275,12 +282,19 @@ impl WhpxGuestMemoryVm {
     }
 
     /// Creates one scoped virtual processor borrowing `&self`.
-    /// End all host `ram()` borrows before running it, even though both receivers are shared.
+    /// Multiple vCPUs may coexist, excluding both host RAM views.
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn create_vcpu(&self, vp_index: u32) -> Result<WhpxVcpu<'_>, WhpxError> {
         self.vm.create_vcpu(vp_index)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn both_host_views_require_exclusive_vm_access() {
+    let _: fn(&mut WhpxGuestMemoryVm) -> &[u8] = WhpxGuestMemoryVm::ram;
+    let _: fn(&mut WhpxGuestMemoryVm) -> &mut [u8] = WhpxGuestMemoryVm::ram_mut;
 }
 
 /// Scoped Windows Hypervisor Platform virtual processor (`WHvDeleteVirtualProcessor` on Drop).

@@ -806,7 +806,8 @@ impl CopyRange {
     /// One step: up to `len` bytes from `from` at `from_at` to `to` at `to_at` (neither
     /// descriptor's position moves); how many were copied, 0 at `from`'s end. The caller
     /// loops. `buffer` is the buffered form's room (unused by the other); an empty one is
-    /// [`Errno::Inval`] there.
+    /// [`Errno::Inval`] there. Keep destination status flags stable across the call.
+    /// An append-only destination cannot implement an explicit output offset.
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn step(self, from: Fd, from_at: u64, to: Fd, to_at: u64, len: u64, buffer: &mut [u8]) -> Result<usize, Errno> {
@@ -818,21 +819,22 @@ impl CopyRange {
                 if room.is_empty() && len > 0 {
                     return Err(Errno::Inval);
                 }
-                let read = pread(from, room, from_at)?;
-                let bytes = room.get(..read).ok_or(Errno::Overflow)?;
-                let mut done = 0usize;
-                while let Some(left) = bytes.get(done..).filter(|left| !left.is_empty()) {
-                    let offset = to_at.checked_add(raw::wide(done)).ok_or(Errno::Overflow)?;
-                    let wrote = pwrite(to, left, offset)?;
-                    if wrote == 0 {
-                        return Err(Errno::NoSpc);
-                    }
-                    if wrote > left.len() {
-                        return Err(Errno::Overflow);
-                    }
-                    done = done.wrapping_add(wrote);
+                // Unlike copy_file_range, Linux pwrite silently appends on O_APPEND.
+                if super::fdctl::status_flags(to)?.contains(OpenFlags::APPEND) {
+                    return Err(Errno::BadF);
                 }
-                Ok(read)
+                let read = pread(from, room, from_at)?;
+                if read == 0 {
+                    return Ok(0);
+                }
+                let bytes = room.get(..read).ok_or(Errno::Overflow)?;
+                // Return a short write immediately. A second write could fail
+                // (including EINTR) and hide the prefix already copied.
+                match pwrite(to, bytes, to_at)? {
+                    0 => Err(Errno::NoSpc),
+                    wrote if wrote <= read => Ok(wrote),
+                    _ => Err(Errno::Overflow),
+                }
             }
         }
     }

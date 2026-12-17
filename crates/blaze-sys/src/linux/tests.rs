@@ -1623,6 +1623,36 @@ fn every_copy_form_answers_alike() {
     assert_eq!(CopyRange::choose(&facts, false), Ok(CopyRange::Buffered), "across file systems");
 }
 
+#[test]
+fn buffered_copy_reports_a_short_write_before_another_syscall() {
+    let scratch = Scratch::new("slot-short-copy");
+    let from = scratch_file(&scratch, "from", b"abcd");
+    let to = scratch_file(&scratch, "to", b"");
+    // Only the child gets a limit. Its first write can copy two bytes,
+    // while another write at the limit would raise SIGXFSZ.
+    let status = in_fresh_child(|| {
+        let limit = host::Rlimit { rlim_cur: 2, rlim_max: 2 };
+        if host::prlimit64(0, host::Resource::FSIZE, Some(&limit)).is_err() {
+            return 1;
+        }
+        let copied = slot::CopyRange::Buffered.step(from.fd(), 0, to.fd(), 0, 4, &mut [0; 4]);
+        if copied == Ok(2) { 0 } else { 2 }
+    });
+    assert_eq!(status, 0);
+    assert_eq!(std::fs::read(scratch.path.join("to")).unwrap(), b"ab");
+}
+
+#[test]
+fn buffered_copy_refuses_append_before_changing_the_destination() {
+    let scratch = Scratch::new("slot-append-copy");
+    let from = scratch_file(&scratch, "from", b"abcd");
+    let to = scratch_file(&scratch, "to", b"initial");
+    fdctl::set_status_flags(to.fd(), OpenFlags::APPEND).unwrap();
+    let copied = slot::CopyRange::Buffered.step(from.fd(), 0, to.fd(), 0, 4, &mut [0; 4]);
+    assert_eq!(copied, Err(Errno::BadF));
+    assert_eq!(std::fs::read(scratch.path.join("to")).unwrap(), b"initial");
+}
+
 /// Every form of counting resident pages counts the same pages of a file just written.
 #[test]
 fn every_resident_pages_form_answers_alike() {

@@ -220,25 +220,25 @@ impl<A: Allocator + Clone> Keyed<A> {
         }
     }
 
-    /// Hashes again the nodes on `key`'s path, after its entry was set or removed: the path
-    /// is a node for as deep as another entry shares the prefix, and no node below.
-    fn refresh(&mut self, key: &Hash) {
-        let mut deepest = None;
+    /// Count the branch levels after the edit and how many need a new node.
+    /// A fresh key turns each singleton prefix it shares into a branch.
+    fn path(&self, key: &Hash, inserting: bool) -> (u16, usize) {
+        let mut levels = 0;
+        let mut additional = 0;
         for depth in 0..BITS {
-            if !matches!(self.under(key, depth), Under::Many) {
-                break;
+            match self.under(key, depth) {
+                Under::Many => {}
+                Under::One(_) if inserting => additional += 1,
+                Under::One(_) | Under::Nothing => break,
             }
-            deepest = Some(depth);
+            levels += 1;
         }
-        // A prefix that two entries shared before and one or none does now keeps no node.
-        // Such prefixes are the ones just below the deepest, each longer than the last.
-        for depth in deepest.map_or(0, |it| it + 1)..BITS {
-            if self.nodes.remove(&(depth, bounds(key, depth).0)).is_none() {
-                break;
-            }
-        }
-        let Some(deepest) = deepest else { return };
-        for depth in (0..=deepest).rev() {
+        (levels, additional)
+    }
+
+    /// Recompute the edited path from its deepest branch to the root.
+    fn refresh(&mut self, key: &Hash, levels: u16) {
+        for depth in (0..levels).rev() {
             let (low, high) = bounds(key, depth);
             // The half whose next bit is 0 holds `low`, the other `high`.
             let left = self.hash_under(&low, depth + 1);
@@ -250,12 +250,18 @@ impl<A: Allocator + Clone> Keyed<A> {
 
     /// `key` now has `value`; whether that changed the set.
     pub fn set(&mut self, key: Hash, value: Hash) -> bool {
-        if self.entries.get(&key).is_some_and(|it| it.0 == value) {
+        let previous = self.entries.get(&key);
+        if previous.is_some_and(|it| it.0 == value) {
             return false;
         }
-        self.hashed = self.hashed.saturating_add(64);
+        // A refused growth must not leave a new leaf under an old root.
+        let (levels, additional) = self.path(&key, previous.is_none());
+        if additional != 0 {
+            self.nodes.reserve(additional);
+        }
         self.entries.insert(key, (value, leaf(&key, &value)));
-        self.refresh(&key);
+        self.hashed = self.hashed.saturating_add(64);
+        self.refresh(&key, levels);
         true
     }
 
@@ -270,7 +276,14 @@ impl<A: Allocator + Clone> Keyed<A> {
                 return true;
             }
         }
-        self.refresh(key);
+        let (levels, _) = self.path(key, false);
+        // The prefixes that ceased to branch are contiguous below the new path.
+        for depth in levels..BITS {
+            if self.nodes.remove(&(depth, bounds(key, depth).0)).is_none() {
+                break;
+            }
+        }
+        self.refresh(key, levels);
         true
     }
 
@@ -377,6 +390,28 @@ mod tests {
         let mut key = [0; 32];
         (key[0], key[31]) = (top << 6, end);
         key
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn refused_branch_growth_preserves_entries_and_root() {
+        use blaze_own::testing::FailAt;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let alloc = FailAt::never(TestHeap);
+        let mut kept = Keyed::new_in(&alloc);
+        let (a, b, c) = (keyed(0, 0), keyed(3, 0), keyed(0, 1));
+        kept.set(a, [1; 32]);
+        kept.set(b, [2; 32]);
+        let before = kept.root();
+        // The third key shares 255 bits with a, forcing the node table to grow.
+        alloc.fail_at(alloc.seen());
+        assert!(catch_unwind(AssertUnwindSafe(|| kept.set(c, [3; 32]))).is_err());
+        assert_eq!(kept.get(&c), None);
+        assert_eq!(kept.nodes(), 1);
+        assert_eq!(kept.root(), before);
+        assert!(kept.set(c, [3; 32]));
+        assert_eq!(kept.root(), whole([(a, [1; 32]), (b, [2; 32]), (c, [3; 32])]).root());
     }
 
     /// A control of [`a_keyed_set_kept_by_edits_is_the_set_made_whole`]: with a removal that

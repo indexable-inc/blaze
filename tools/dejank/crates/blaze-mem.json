@@ -201,6 +201,29 @@
         "crates/blaze-mem/src/scratch.rs",
         "crates/blaze-mem/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H484",
+      "severity": "P1",
+      "summary": "Keep boxed values tied to frame rollback and confine the new destructor panic test to unwinding builds.",
+      "mechanism": "PR #4316 allowed dismissing a guard to extract a box that could outlive its frame. LexicalRegion::boxed now returns FrameBox carrying the borrow. Added a typed owner and drop test. Guarded the RegionColumn panic test with cfg(panic = \"unwind\") and covered tail reuse under either panic strategy.",
+      "files": [
+        "crates/blaze-mem/src/lexical_region.rs",
+        "crates/blaze-mem/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H484",
+      "severity": "P1",
+      "summary": "Prevent stale slab handles after constructor panic and preserve whole-range Linux eviction accounting.",
+      "mechanism": "Reserve the next vacant generation or retire the slot before invoking the constructor. Bound process_madvise batches by MAX_RW_COUNT, retain checked address addition, advise oversized runs individually and keep partial ranges charged. Skip empty ranges on Linux and macOS. Covered fresh and reused slab slots, mixed empty ranges and sparse ranges crossing the Linux iovec limit.",
+      "files": [
+        "crates/blaze-mem/src/handle.rs",
+        "crates/blaze-mem/src/os.rs",
+        "crates/blaze-mem/src/region.rs",
+        "crates/blaze-mem/src/region/tests.rs",
+        "crates/blaze-mem/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -219,6 +242,7 @@
     "H254 static audit of #4086 found no broken callers. Frame and Marker IDs are private u64 values. TableRefused stays u32. Checked relaxed CAS reserves disjoint ranges without wrap. TLS issuance need not follow global order. Replaced try_update, six div_ceil calls and one is_none_or. Added zero and maximum-size rounding assertions. Remaining Stage-0 patterns clear. No D180 or libSystem changes.",
     "H269 static audit. Replaced pointer address APIs for Stage-0. Reservations release mappings on unwind. Linux fixed moves use raw mremap. Frame growth commits before attachment and failed refill preserves the old tail. Child header refusal returns MemError. Unix push and push_host share reservation before mutation. Frame and ArenaLocal bulk-copy slices even for zero-sized elements. D180 and the 89-row libSystem ratchet unchanged. Compilation, tests and linked parity unchecked.",
     "H313 static six-rule audit. Reworked arena, frame, chunk, pool and root accesses with bounded traversal and checked conversions. Replaced newer pointer, layout and unwind APIs for Stage-0. The setting_path guard checks NUL termination at compile time only for constant Linux path literals. Kept fail-closed guards for infallible allocation, invalid ownership or frame use, exhausted identities, corrupt allocator state, stalled locks and OS failures without an error channel. Zero production #[allow( attributes remain. No compilation or tests run.",
-    "H437 static audit: RegionVec 42→0, BBox 4→0 (last caller migrated to guarded cap::Box), macro_rules! 3→0 and as casts 0→0. Edition readiness remains false. RedundantAutoDerive covers 97 trait entries in 19 derives on all-public-field structs. Keep these for the current Rust edition until the edition switch. No compilation or tests run."
+    "H437 static audit: RegionVec 42→0, BBox 4→0 (last caller migrated to guarded cap::Box), macro_rules! 3→0 and as casts 0→0. Edition readiness remains false. RedundantAutoDerive covers 97 trait entries in 19 derives on all-public-field structs. Keep these for the current Rust edition until the edition switch. No compilation or tests run.",
+    "H484 static audit of PR #4316 and memory safety fixed lexical owner escape, panic-test configuration, stale slab handles and Linux eviction accounting. Compilation and tests remain unchecked in Horde mode."
   ]
 }

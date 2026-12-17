@@ -114,13 +114,36 @@ fn the_kernel_gives_a_sparse_regions_pages_back() {
     for at in (0..4).chain(8..10) {
         write_page(&region, at * PAGE, 0x5A);
     }
-    // SAFETY: the pages just reused, which nothing references.
-    let given = unsafe { region.evict(&[0..4 * PAGE, 8 * PAGE..10 * PAGE]) }.expect("evict");
+    let end = region.reserved();
+    // SAFETY: the pages just reused, which nothing references. The empty
+    // ranges at either boundary own no pages.
+    let given = unsafe { region.evict(&[0..0, 0..4 * PAGE, end..end, 8 * PAGE..10 * PAGE]) }.expect("evict");
     assert_eq!(given, 6 * PAGE);
     #[cfg(target_os = "linux")]
     {
         assert_eq!(resident(&region, 0, 10 * PAGE), 0, "the batch left the resident set");
         assert_eq!(ends_of(&region, 0), [0; 16]);
+    }
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[test]
+fn sparse_eviction_keeps_whole_ranges_across_linux_iovec_limit() {
+    // Two 1 GiB ranges together exceed MAX_RW_COUNT. The third exceeds
+    // it by itself. Touch only the last page of each sparse range.
+    let gib = 1usize << 30;
+    let region = Region::reserve_sparse(4 * gib, Tag::Other).expect("reserve");
+    let ranges = [0..gib, gib..2 * gib, 2 * gib..4 * gib];
+    for range in &ranges {
+        region.reuse(range.start, range.len()).expect("reuse");
+        write_page(&region, range.end - PAGE, 0x5a);
+    }
+    // SAFETY: these disjoint, whole, held ranges have no live references.
+    let given = unsafe { region.evict(&ranges) }.expect("evict");
+    assert_eq!(given, 4 * gib);
+    assert_eq!(region.held(), 0);
+    for range in &ranges {
+        assert_eq!(ends_of(&region, range.end - PAGE), [0; 16]);
     }
 }
 
