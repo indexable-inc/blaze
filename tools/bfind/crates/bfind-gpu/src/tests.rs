@@ -520,12 +520,21 @@ fn check_launch_enforces_workgroup_and_padded_bounds() {
     );
 
     // Unpadded output buffer for Grid::cover(10, 64) triggers OutputTooSmall in raw check_launch
-    // (64 threads launched > 10 elements) — documenting why tail-guarded dispatch pads proof length.
+    // (64 threads launched > 10 elements). A covered launch uses the actual buffer length.
     let tail_grid = Grid::cover(10, WORKGROUP_SIZE);
     assert_eq!(
         check_launch(&trigram_bloom_filter::ENTRY, tail_grid, 10),
         Err(LaunchError::OutputTooSmall { required: 64, actual: 10 })
     );
+
+    let mut scores = [9.0; 3];
+    let params = pack_bm25_query_params(1.0, 1.0, -2.0, 0.0);
+    let stats = [pack_bm25_doc_stats(2.0, 2.0, 1.0, 0.25)];
+    let proof = dispatch_bm25_batch(&params, &stats, &mut scores).expect("tail-guarded batch");
+    assert!(proof.is_tail_guarded());
+    assert_eq!(proof.item_count(), 1);
+    assert_eq!(proof.output_len(), scores.len());
+    assert_eq!(scores, [0.25, 9.0, 9.0]);
 
     // Empty batch (0 docs) dispatches 0 groups cleanly.
     let mut empty_scores: [f32; 0] = [];
@@ -535,4 +544,14 @@ fn check_launch_enforces_workgroup_and_padded_bounds() {
     let mut empty_matches: [u32; 0] = [];
     dispatch_trigram_filter(&[], &[uvec4(0, 0, 0, 0), uvec4(0, 0, 0, 0)], &mut empty_matches)
         .expect("empty bloom batch succeeds");
+}
+
+#[test]
+fn shader_allocations_report_failure() {
+    let tiny = Inline::<16>::new();
+    assert!(emit_all_msl_in(&tiny).is_err());
+    for kernel in KernelId::ALL {
+        assert!(emit_kernel_msl_in(kernel, &tiny).is_err());
+        assert!(emit_kernel_wgsl_in(kernel, &tiny).is_err());
+    }
 }

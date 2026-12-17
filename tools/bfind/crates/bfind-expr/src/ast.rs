@@ -1,7 +1,7 @@
 //! Unified query AST (`QueryExpr`), field/kind enums, ranking hints (`QueryHints`), and
 //! SIMD anchor helpers shared across human and LLM query modes.
 
-use blaze_own::{Box as OwnBox, SharedAlloc, String as OwnString, Vec as OwnVec};
+use blaze_own::{AllocFailure, Box as OwnBox, SharedAlloc, String as OwnString, Vec as OwnVec};
 use blaze_search::engine::DEFAULT_RRF_K;
 
 use crate::explain::explain_ast;
@@ -217,76 +217,107 @@ pub enum QueryExpr<'a> {
 impl<'a> QueryExpr<'a> {
     /// Constructs a [`QueryExpr::Term`] with precomputed ASCII lowercase text and rarest-byte SIMD anchor.
     pub fn term(raw_str: &str, fuzzy_max_dist: u8, boost: f32, alloc: SharedAlloc<'a>) -> Self {
-        let raw = string_from_str(raw_str, alloc);
-        let lower = to_ascii_lowercase_in(raw_str, alloc);
+        Self::try_term(raw_str, fuzzy_max_dist, boost, alloc).expect("failed to allocate query term")
+    }
+
+    pub(crate) fn try_term(
+        raw_str: &str,
+        fuzzy_max_dist: u8,
+        boost: f32,
+        alloc: SharedAlloc<'a>,
+    ) -> Result<Self, AllocFailure> {
+        let raw = OwnString::try_from_str_in(raw_str, alloc)?;
+        let mut lower = raw.try_clone_in(alloc)?;
+        lower.as_mut_str().make_ascii_lowercase();
         let bytes = lower.as_bytes();
         let anchor_idx = pick_rarest_byte_index(bytes);
         let anchor_lo = bytes.get(anchor_idx).copied().unwrap_or(0);
-        let anchor_hi = if anchor_lo.is_ascii_lowercase() {
-            anchor_lo - 32
-        } else {
-            anchor_lo
-        };
-        Self::Term { raw, lower, anchor_idx, anchor_lo, anchor_hi, fuzzy_max_dist, boost }
+        let anchor_hi = anchor_lo.to_ascii_uppercase();
+        Ok(Self::Term { raw, lower, anchor_idx, anchor_lo, anchor_hi, fuzzy_max_dist, boost })
     }
 
     /// Constructs a [`QueryExpr::Phrase`] from phrase text, splitting on ASCII whitespace into lowercase words.
     pub fn phrase(raw_text: &str, max_slop: u16, boost: f32, alloc: SharedAlloc<'a>) -> Self {
+        Self::try_phrase(raw_text, max_slop, boost, alloc).expect("failed to allocate query phrase")
+    }
+
+    pub(crate) fn try_phrase(
+        raw_text: &str,
+        max_slop: u16,
+        boost: f32,
+        alloc: SharedAlloc<'a>,
+    ) -> Result<Self, AllocFailure> {
         let trimmed = raw_text.trim();
-        let raw_lower = to_ascii_lowercase_in(trimmed, alloc);
+        let mut raw_lower = OwnString::try_from_str_in(trimmed, alloc)?;
+        raw_lower.as_mut_str().make_ascii_lowercase();
         let mut words = OwnVec::new_in(alloc);
-        for word in trimmed.split_ascii_whitespace() {
-            if !word.is_empty() {
-                let _ = words.try_push(to_ascii_lowercase_in(word, alloc));
-            }
+        for word in raw_lower.as_str().split_ascii_whitespace() {
+            let lower = OwnString::try_from_str_in(word, alloc)?;
+            words.try_push(lower).map_err(|err| err.why)?;
         }
-        Self::Phrase { words, raw_lower, max_slop, boost }
+        Ok(Self::Phrase { words, raw_lower, max_slop, boost })
     }
 
     /// Constructs a flattened conjunction, unwrapping single-element conjunctions.
     pub fn and(items: OwnVec<QueryExpr<'a>, SharedAlloc<'a>>, alloc: SharedAlloc<'a>) -> Self {
+        Self::try_and(items, alloc).expect("failed to allocate query conjunction")
+    }
+
+    pub(crate) fn try_and(
+        items: OwnVec<QueryExpr<'a>, SharedAlloc<'a>>,
+        alloc: SharedAlloc<'a>,
+    ) -> Result<Self, AllocFailure> {
         let mut flat = OwnVec::new_in(alloc);
         for item in items {
             match item {
                 Self::And(children) => {
                     for child in children {
-                        let _ = flat.try_push(child);
+                        flat.try_push(child).map_err(|err| err.why)?;
                     }
                 }
-                other => {
-                    let _ = flat.try_push(other);
+                other @ (Self::Or(_) | Self::Not(_) | Self::Term { .. } | Self::Phrase { .. }
+                | Self::Regex { .. } | Self::Field { .. } | Self::Range(_) | Self::SimilarTo { .. }) => {
+                    flat.try_push(other).map_err(|err| err.why)?;
                 }
             }
         }
         if flat.len() == 1 {
             if let Some(only) = flat.pop() {
-                return only;
+                return Ok(only);
             }
         }
-        Self::And(flat)
+        Ok(Self::And(flat))
     }
 
     /// Constructs a flattened disjunction, unwrapping single-element disjunctions.
     pub fn or(items: OwnVec<QueryExpr<'a>, SharedAlloc<'a>>, alloc: SharedAlloc<'a>) -> Self {
+        Self::try_or(items, alloc).expect("failed to allocate query disjunction")
+    }
+
+    pub(crate) fn try_or(
+        items: OwnVec<QueryExpr<'a>, SharedAlloc<'a>>,
+        alloc: SharedAlloc<'a>,
+    ) -> Result<Self, AllocFailure> {
         let mut flat = OwnVec::new_in(alloc);
         for item in items {
             match item {
                 Self::Or(children) => {
                     for child in children {
-                        let _ = flat.try_push(child);
+                        flat.try_push(child).map_err(|err| err.why)?;
                     }
                 }
-                other => {
-                    let _ = flat.try_push(other);
+                other @ (Self::And(_) | Self::Not(_) | Self::Term { .. } | Self::Phrase { .. }
+                | Self::Regex { .. } | Self::Field { .. } | Self::Range(_) | Self::SimilarTo { .. }) => {
+                    flat.try_push(other).map_err(|err| err.why)?;
                 }
             }
         }
         if flat.len() == 1 {
             if let Some(only) = flat.pop() {
-                return only;
+                return Ok(only);
             }
         }
-        Self::Or(flat)
+        Ok(Self::Or(flat))
     }
 
     /// Wraps `inner` in [`QueryExpr::Not`].
@@ -372,13 +403,13 @@ impl<'a> QueryExpr<'a> {
 
     /// If `self` is a `kind:<k>` field expression with a single term, returns its parsed [`FileKind`].
     pub fn as_file_kind(&self) -> Option<FileKind> {
-        match self {
-            Self::Field { field: FieldKind::Kind, inner } => match inner.as_ref() {
-                Self::Term { lower, .. } => FileKind::parse(lower.as_str()),
-                _ => None,
-            },
-            _ => None,
-        }
+        let Self::Field { field: FieldKind::Kind, inner } = self else {
+            return None;
+        };
+        let Self::Term { lower, .. } = inner.as_ref() else {
+            return None;
+        };
+        FileKind::parse(lower.as_str())
     }
 
     /// Deterministic BLAKE3 content fingerprint of this AST's canonical explanation form.
@@ -467,18 +498,13 @@ pub const fn fold_ascii(b: u8) -> u8 {
 
 /// Copies `text` into an allocator-backed [`OwnString`].
 pub fn string_from_str<'a>(text: &str, alloc: SharedAlloc<'a>) -> OwnString<SharedAlloc<'a>> {
-    let mut out = OwnString::new_in(alloc);
-    let _ = out.try_push_str(text);
-    out
+    OwnString::from_str_in(text, alloc)
 }
 
 /// Lowers `text` into an allocator-backed ASCII-folded [`OwnString`] (preserving valid non-ASCII UTF-8).
 pub fn to_ascii_lowercase_in<'a>(text: &str, alloc: SharedAlloc<'a>) -> OwnString<SharedAlloc<'a>> {
-    let mut out = OwnString::new_in(alloc);
-    let _ = out.try_reserve(text.len());
-    for ch in text.chars() {
-        let _ = out.try_push(ch.to_ascii_lowercase());
-    }
+    let mut out = string_from_str(text, alloc);
+    out.as_mut_str().make_ascii_lowercase();
     out
 }
 

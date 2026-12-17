@@ -3,6 +3,8 @@
 //! (`line:column rule`, in scan order), fixing it gives `good.fixture` (unchanged when the rules
 //! have no rewrites), and every `good*.fixture` reports nothing and needs no fix.
 
+#![forbid(unsafe_code)]
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 

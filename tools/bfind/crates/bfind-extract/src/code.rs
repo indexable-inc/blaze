@@ -119,6 +119,7 @@ pub fn extract_code_symbols<'a>(
 }
 
 /// Extract code symbols from `source` under explicit [`CodeExtractConfig`] bounds.
+/// If allocation fails, return the prefix of complete symbols collected so far.
 pub fn extract_code_symbols_with_config<'a>(
     source: &[u8],
     lang: CodeLang,
@@ -170,10 +171,11 @@ impl<'a> Emitter<'a, '_> {
             return;
         };
         let mut owned = OwnString::new_in(self.alloc);
-        if owned.try_push_str(text).is_err() {
-            return;
+        if owned.try_push_str(text).is_err()
+            || self.out.try_push(CodeSymbol { kind, name: owned, line_no }).is_err()
+        {
+            self.max = self.out.len();
         }
-        let _ = self.out.try_push(CodeSymbol { kind, name: owned, line_no });
     }
 
     fn push_two_parts(&mut self, kind: SymbolKind, a: &[u8], sep: &str, b: &[u8], line_no: u32) {
@@ -189,16 +191,17 @@ impl<'a> Emitter<'a, '_> {
         if a_str.is_empty() || b_str.is_empty() {
             return;
         }
-        let mut owned = OwnString::new_in(self.alloc);
-        if owned.try_push_str(a_str).is_err() {
+        if a_str.len().saturating_add(sep.len()).saturating_add(b_str.len()) > MAX_SYMBOL_NAME_LEN {
+            self.push_bytes(kind, a_trim, line_no);
             return;
         }
-        if owned.len().saturating_add(sep.len()).saturating_add(b_str.len()) <= MAX_SYMBOL_NAME_LEN {
-            if owned.try_push_str(sep).is_err() || owned.try_push_str(b_str).is_err() {
-                return;
-            }
+        let mut buf = [0u8; MAX_SYMBOL_NAME_LEN];
+        let len = append_buf(&mut buf, 0, a_trim);
+        let len = append_buf(&mut buf, len, sep.as_bytes());
+        let len = append_buf(&mut buf, len, b_trim);
+        if let Some(name) = buf.get(..len) {
+            self.push_bytes(kind, name, line_no);
         }
-        let _ = self.out.try_push(CodeSymbol { kind, name: owned, line_no });
     }
 }
 
@@ -268,7 +271,7 @@ impl<'src> Lexer<'src> {
         self.peeked = None;
         match memchr(b'\n', self.rest) {
             Some(pos) => {
-                let (line, tail) = self.rest.split_at_checked(pos).unwrap_or((self.rest, b""));
+                let (line, tail) = self.rest.split_at(pos);
                 self.rest = tail.strip_prefix(b"\n").unwrap_or(tail);
                 self.line_no = self.line_no.saturating_add(1);
                 self.at_line_start = true;
@@ -284,20 +287,11 @@ impl<'src> Lexer<'src> {
     }
 
     fn skip_line_comment(&mut self) {
-        match memchr(b'\n', self.rest) {
-            Some(pos) => {
-                if let Some((_, tail)) = self.rest.split_at_checked(pos) {
-                    self.rest = tail;
-                } else {
-                    self.rest = b"";
-                }
-            }
-            None => self.rest = b"",
-        }
+        self.rest = memchr(b'\n', self.rest).and_then(|pos| self.rest.get(pos..)).unwrap_or(b"");
     }
 
     fn skip_block_comment(&mut self, nested: bool) {
-        let mut depth: u32 = 1;
+        let mut depth: usize = 1;
         while !self.rest.is_empty() && depth > 0 {
             let next_pos = memchr2(b'*', b'/', self.rest);
             let Some(pos) = next_pos else {
@@ -305,12 +299,12 @@ impl<'src> Lexer<'src> {
                 self.rest = b"";
                 return;
             };
-            let (skipped, tail) = self.rest.split_at_checked(pos).unwrap_or((self.rest, b""));
+            let (skipped, tail) = self.rest.split_at(pos);
             self.bump_newlines(skipped);
             if let Some(after) = tail.strip_prefix(b"*/") {
                 depth = depth.saturating_sub(1);
                 self.rest = after;
-            } else if nested && let Some(after) = tail.strip_prefix(b"/*") {
+            } else if let Some(after) = tail.strip_prefix(b"/*").filter(|_| nested) {
                 depth = depth.saturating_add(1);
                 self.rest = after;
             } else if let Some((_, after)) = tail.split_first() {
@@ -343,11 +337,7 @@ impl<'src> Lexer<'src> {
                 return start;
             };
             scanned = scanned.saturating_add(pos);
-            let Some((_, tail)) = cur.split_at_checked(pos) else {
-                self.rest = b"";
-                return start;
-            };
-            let Some((&b, after)) = tail.split_first() else {
+            let Some((&b, after)) = cur.get(pos..).and_then(|tail| tail.split_first()) else {
                 self.rest = b"";
                 return start;
             };
@@ -386,7 +376,7 @@ impl<'src> Lexer<'src> {
                 self.rest = b"";
                 return start;
             };
-            let (before, tail) = cur.split_at_checked(pos).unwrap_or((cur, b""));
+            let (before, tail) = cur.split_at(pos);
             // Count consecutive trailing backslashes right before delimiter.
             let backslashes = before.iter().rev().take_while(|&&b| b == b'\\').count();
             self.bump_newlines(before);
@@ -423,7 +413,7 @@ impl<'src> Lexer<'src> {
                 self.rest = b"";
                 return Some(content_start);
             };
-            let (before, tail) = cur.split_at_checked(pos).unwrap_or((cur, b""));
+            let (before, tail) = cur.split_at(pos);
             self.bump_newlines(before);
             let after_quote = tail.strip_prefix(b"\"").unwrap_or(b"");
             let trailing_hashes = after_quote.iter().take(hashes).filter(|&&b| b == b'#').count();
@@ -515,8 +505,8 @@ impl<'src> Lexer<'src> {
                     let line_no = self.line_no;
                     let was_start = self.at_line_start;
                     self.at_line_start = false;
-                    if matches!(self.lang, CodeLang::Python)
-                        && let Some(after_triple) = self.rest.strip_prefix(b"\"\"\"")
+                    if let (CodeLang::Python, Some(after_triple)) =
+                        (self.lang, rest.strip_prefix(b"\"\"\""))
                     {
                         self.rest = after_triple;
                         let lit = self.scan_triple_quoted(b"\"\"\"");
@@ -538,8 +528,8 @@ impl<'src> Lexer<'src> {
                     let line_no = self.line_no;
                     let was_start = self.at_line_start;
                     self.at_line_start = false;
-                    if matches!(self.lang, CodeLang::Python)
-                        && let Some(after_triple) = self.rest.strip_prefix(b"'''")
+                    if let (CodeLang::Python, Some(after_triple)) =
+                        (self.lang, rest.strip_prefix(b"'''"))
                     {
                         self.rest = after_triple;
                         let lit = self.scan_triple_quoted(b"'''");
@@ -601,11 +591,9 @@ impl<'src> Lexer<'src> {
                     }
                     if matches!(self.lang, CodeLang::Rust)
                         && (b == b'b' || b == b'c')
-                        && let Some(after_prefix) = self.rest.get(1..)
-                        && after_prefix.starts_with(b"r")
+                        && tail.starts_with(b"r")
                     {
-                        let saved = self.rest;
-                        self.rest = after_prefix;
+                        self.rest = tail;
                         if let Some(lit) = self.try_scan_rust_raw_string() {
                             return Some(Token {
                                 kind: TokenKind::StrLit(lit),
@@ -613,14 +601,14 @@ impl<'src> Lexer<'src> {
                                 at_line_start: was_start,
                             });
                         }
-                        self.rest = saved;
+                        self.rest = rest;
                     }
                     let len = self
                         .rest
                         .iter()
                         .take_while(|&&ch| is_ident_continue(ch, self.lang))
                         .count();
-                    let (ident, after) = self.rest.split_at_checked(len).unwrap_or((self.rest, b""));
+                    let (ident, after) = self.rest.split_at(len);
                     self.rest = after;
                     return Some(Token {
                         kind: TokenKind::Ident(ident),
@@ -716,7 +704,7 @@ fn skip_balanced<'src>(lexer: &mut Lexer<'src>, open: u8, close: u8, max_steps: 
         match tok.kind {
             TokenKind::Punct(b) if b == open => depth = depth.saturating_add(1),
             TokenKind::Punct(b) if b == close => depth = depth.saturating_sub(1),
-            _ => {}
+            TokenKind::Ident(_) | TokenKind::StrLit(_) | TokenKind::Punct(_) | TokenKind::Newline => {}
         }
     }
 }
@@ -788,9 +776,10 @@ fn extract_rust(lexer: &mut Lexer<'_>, emitter: &mut Emitter<'_, '_>) {
             }
             b"static" => {
                 let next = lexer.next_non_newline();
-                let target = match next {
-                    Some(Token { kind: TokenKind::Ident(b"mut"), .. }) => lexer.next_non_newline(),
-                    other => other,
+                let target = if matches!(next, Some(Token { kind: TokenKind::Ident(b"mut"), .. })) {
+                    lexer.next_non_newline()
+                } else {
+                    next
                 };
                 if let Some(Token { kind: TokenKind::Ident(name), line_no, .. }) = target {
                     if let Some(Token { kind: TokenKind::Punct(b':'), .. }) =
@@ -878,7 +867,7 @@ fn read_rust_type_head<'src>(lexer: &mut Lexer<'src>) -> Option<&'src [u8]> {
                 }
                 return last_ident;
             }
-            _ => return last_ident,
+            TokenKind::Punct(_) | TokenKind::StrLit(_) | TokenKind::Newline => return last_ident,
         }
     }
     last_ident
@@ -913,7 +902,7 @@ fn extract_rust_use(lexer: &mut Lexer<'_>, emitter: &mut Emitter<'_, '_>, line_n
             TokenKind::Punct(b'*') => {
                 len = append_buf(&mut buf, len, b"*");
             }
-            _ => break,
+            TokenKind::Punct(_) | TokenKind::StrLit(_) | TokenKind::Newline => break,
         }
     }
     // Strip trailing `::` left before `{`
@@ -1007,7 +996,7 @@ fn extract_jsts(lexer: &mut Lexer<'_>, emitter: &mut Emitter<'_, '_>) {
                 }
                 _ => {}
             },
-            _ => {}
+            TokenKind::Punct(_) | TokenKind::StrLit(_) | TokenKind::Newline => {}
         }
     }
 }
@@ -1024,7 +1013,7 @@ fn classify_jsts_const_rhs(lexer: &mut Lexer<'_>, brace_depth: u32) -> Option<Sy
                 break;
             }
             TokenKind::Punct(b';' | b',' | b')' | b'{') => return None,
-            _ => {
+            TokenKind::Ident(_) | TokenKind::StrLit(_) | TokenKind::Punct(_) | TokenKind::Newline => {
                 let _ = lexer.next_non_newline();
             }
         }
@@ -1060,7 +1049,7 @@ fn classify_jsts_const_rhs(lexer: &mut Lexer<'_>, brace_depth: u32) -> Option<Sy
                         break;
                     }
                     TokenKind::Punct(b';' | b'{') => break,
-                    _ => {
+                    TokenKind::Ident(_) | TokenKind::StrLit(_) | TokenKind::Punct(_) | TokenKind::Newline => {
                         let _ = lexer.next_non_newline();
                     }
                 }
@@ -1078,7 +1067,7 @@ fn classify_jsts_const_rhs(lexer: &mut Lexer<'_>, brace_depth: u32) -> Option<Sy
             }
             if brace_depth == 0 { Some(SymbolKind::Const) } else { None }
         }
-        _ => {
+        TokenKind::Punct(_) | TokenKind::StrLit(_) | TokenKind::Newline => {
             if brace_depth == 0 { Some(SymbolKind::Const) } else { None }
         }
     }
@@ -1101,7 +1090,7 @@ fn extract_jsts_import(lexer: &mut Lexer<'_>, emitter: &mut Emitter<'_, '_>, lin
                 return;
             }
             TokenKind::Punct(b';') => return,
-            _ => {}
+            TokenKind::Ident(_) | TokenKind::Punct(_) | TokenKind::Newline => {}
         }
     }
 }
@@ -1181,7 +1170,7 @@ fn read_dotted_path(lexer: &mut Lexer<'_>, buf: &mut [u8; MAX_SYMBOL_NAME_LEN]) 
                 let _ = lexer.next_token();
                 len = append_buf(buf, len, b".");
             }
-            _ => break,
+            TokenKind::Ident(_) | TokenKind::StrLit(_) | TokenKind::Punct(_) | TokenKind::Newline => break,
         }
     }
     len
@@ -1241,7 +1230,8 @@ fn extract_go(lexer: &mut Lexer<'_>, emitter: &mut Emitter<'_, '_>) {
                     let kind = match lexer.peek_non_newline().map(|t| t.kind) {
                         Some(TokenKind::Ident(b"struct")) => SymbolKind::Struct,
                         Some(TokenKind::Ident(b"interface")) => SymbolKind::Interface,
-                        _ => SymbolKind::Type,
+                        Some(TokenKind::Ident(_) | TokenKind::Punct(_) | TokenKind::StrLit(_) | TokenKind::Newline)
+                        | None => SymbolKind::Type,
                     };
                     emitter.push_bytes(kind, name, line_no);
                 }
@@ -1255,7 +1245,8 @@ fn extract_go(lexer: &mut Lexer<'_>, emitter: &mut Emitter<'_, '_>) {
                     let _ = lexer.next_non_newline();
                     extract_go_const_block(lexer, emitter);
                 }
-                _ => {}
+                Some(Token { kind: TokenKind::Punct(_) | TokenKind::StrLit(_) | TokenKind::Newline, .. })
+                | None => {}
             },
             b"import" => match lexer.peek_non_newline() {
                 Some(Token { kind: TokenKind::StrLit(pkg), line_no, .. }) => {
@@ -1283,11 +1274,11 @@ fn extract_go(lexer: &mut Lexer<'_>, emitter: &mut Emitter<'_, '_>) {
                             TokenKind::StrLit(pkg) => {
                                 emitter.push_bytes(SymbolKind::Import, pkg, inner.line_no);
                             }
-                            _ => {}
+                            TokenKind::Ident(_) | TokenKind::Punct(_) | TokenKind::Newline => {}
                         }
                     }
                 }
-                _ => {}
+                Some(Token { kind: TokenKind::Punct(_) | TokenKind::Newline, .. }) | None => {}
             },
             _ => {}
         }
@@ -1309,7 +1300,7 @@ fn extract_go_const_block(lexer: &mut Lexer<'_>, emitter: &mut Emitter<'_, '_>) 
                 emitter.push_bytes(SymbolKind::Const, name, tok.line_no);
                 expect_ident = false;
             }
-            _ => expect_ident = false,
+            TokenKind::Ident(_) | TokenKind::Punct(_) | TokenKind::StrLit(_) => expect_ident = false,
         }
     }
 }
@@ -1442,7 +1433,7 @@ fn extract_cpp(lexer: &mut Lexer<'_>, emitter: &mut Emitter<'_, '_>) {
                     saw_type_prefix = true;
                 }
             }
-            _ => {}
+            TokenKind::Punct(_) | TokenKind::StrLit(_) | TokenKind::Newline => {}
         }
     }
 }
@@ -1466,7 +1457,7 @@ fn looks_like_cpp_fn_body(lexer: &mut Lexer<'_>) -> bool {
             TokenKind::Punct(b'>') => {
                 let _ = lexer.next_non_newline();
             }
-            _ => return false,
+            TokenKind::Ident(_) | TokenKind::StrLit(_) | TokenKind::Punct(_) | TokenKind::Newline => return false,
         }
     }
     false
@@ -1527,7 +1518,7 @@ fn extract_cpp_typedef(lexer: &mut Lexer<'_>, emitter: &mut Emitter<'_, '_>, lin
             TokenKind::Punct(b';') => break,
             TokenKind::Punct(b'{') => skip_balanced(lexer, b'{', b'}', 256),
             TokenKind::Ident(ident) => last_ident = Some(ident),
-            _ => {}
+            TokenKind::Punct(_) | TokenKind::StrLit(_) | TokenKind::Newline => {}
         }
     }
     if let Some(name) = last_ident {
@@ -1564,9 +1555,7 @@ fn extract_shell(lexer: &mut Lexer<'_>, emitter: &mut Emitter<'_, '_>) {
             TokenKind::Ident(b"export" | b"readonly") => {
                 if let Some(Token { kind: TokenKind::Ident(name), line_no, .. }) = lexer.peek() {
                     let _ = lexer.next_token();
-                    if !name.starts_with(b"-") {
-                        emitter.push_bytes(SymbolKind::Const, name, line_no);
-                    }
+                    emitter.push_bytes(SymbolKind::Const, name, line_no);
                 }
             }
             TokenKind::Ident(b"declare") => {
@@ -1588,12 +1577,6 @@ fn extract_shell(lexer: &mut Lexer<'_>, emitter: &mut Emitter<'_, '_>) {
                                 }
                             }
                         }
-                        TokenKind::Ident(flag) if flag.starts_with(b"-") => {
-                            let _ = lexer.next_token();
-                            if memchr(b'r', flag).is_some() {
-                                is_readonly = true;
-                            }
-                        }
                         TokenKind::Ident(name) => {
                             let _ = lexer.next_token();
                             if is_readonly {
@@ -1601,7 +1584,7 @@ fn extract_shell(lexer: &mut Lexer<'_>, emitter: &mut Emitter<'_, '_>) {
                             }
                             break;
                         }
-                        _ => break,
+                        TokenKind::Punct(_) | TokenKind::StrLit(_) | TokenKind::Newline => break,
                     }
                 }
             }
@@ -1615,7 +1598,7 @@ fn extract_shell(lexer: &mut Lexer<'_>, emitter: &mut Emitter<'_, '_>) {
                     }
                 }
             }
-            _ => {}
+            TokenKind::Ident(_) | TokenKind::StrLit(_) | TokenKind::Punct(_) | TokenKind::Newline => {}
         }
     }
 }

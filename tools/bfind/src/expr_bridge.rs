@@ -227,8 +227,9 @@ impl<'a> CompiledQuery<'a> {
             }
             None => (format_parsed_display(&parsed, alloc), parsed.branches.is_empty()),
         };
-        let display_str = raw_input.unwrap_or(display_query.as_str());
-        let mut acc = BridgeAcc::new(display_str, case_sensitive, hints, alloc);
+        let raw = OwnString::try_from_str_in(display_query.as_str(), alloc)
+            .map_err(|_| allocation_error())?;
+        let mut acc = BridgeAcc::new(alloc);
         for ext in extra_exts {
             let mut s = OwnString::new_in(alloc);
             s.try_push_str(ext.as_str()).map_err(|_| allocation_error())?;
@@ -292,7 +293,7 @@ impl<'a> CompiledQuery<'a> {
             || has_termless_branch;
 
         let legacy = Query {
-            raw: acc.raw,
+            raw,
             terms: acc.terms,
             clause_count: acc.clause_count,
             phrases: acc.phrases,
@@ -584,7 +585,6 @@ fn raw_uses_strict_boolean_syntax(input: &str) -> bool {
 }
 
 struct BridgeAcc<'a> {
-    raw: OwnString<SharedAlloc<'a>>,
     terms: OwnVec<QueryTerm<'a>, SharedAlloc<'a>>,
     clause_count: u16,
     phrases: OwnVec<OwnString<SharedAlloc<'a>>, SharedAlloc<'a>>,
@@ -607,21 +607,11 @@ struct BridgeAcc<'a> {
     lang_filters: OwnVec<OwnString<SharedAlloc<'a>>, SharedAlloc<'a>>,
     has_metadata_or_range_filter: bool,
     alloc: SharedAlloc<'a>,
-    _case_sensitive: bool,
-    _hints: QueryHints,
 }
 
 impl<'a> BridgeAcc<'a> {
-    fn new(
-        raw_str: &str,
-        case_sensitive: bool,
-        hints: QueryHints,
-        alloc: SharedAlloc<'a>,
-    ) -> Self {
-        let mut raw = OwnString::new_in(alloc);
-        let _ = raw.try_push_str(raw_str);
+    fn new(alloc: SharedAlloc<'a>) -> Self {
         Self {
-            raw,
             terms: OwnVec::new_in(alloc),
             clause_count: 0,
             phrases: OwnVec::new_in(alloc),
@@ -644,8 +634,6 @@ impl<'a> BridgeAcc<'a> {
             lang_filters: OwnVec::new_in(alloc),
             has_metadata_or_range_filter: false,
             alloc,
-            _case_sensitive: case_sensitive,
-            _hints: hints,
         }
     }
 
@@ -828,13 +816,7 @@ impl<'a> BridgeAcc<'a> {
                             }
                         }
                     }
-                    Some(FieldKind::Path) if on_top_and => {
-                        let p = lower.as_str().trim();
-                        if !p.is_empty() {
-                            let _ = self.path_filters.try_push(to_ascii_lowercase_in(p, self.alloc));
-                        }
-                    }
-                    Some(FieldKind::Dir) if on_top_and => {
+                    Some(FieldKind::Path | FieldKind::Dir) if on_top_and => {
                         let p = lower.as_str().trim();
                         if !p.is_empty() {
                             let _ = self.path_filters.try_push(to_ascii_lowercase_in(p, self.alloc));

@@ -32,7 +32,7 @@ pub(crate) fn checked_metadata(path: &Path) -> io::Result<fs::Metadata> {
     let mut last = None;
     for part in path.components() {
         if part == std::path::Component::ParentDir {
-            return Err(io::Error::other("parent traversal in input path"));
+            return Err(io::Error::new(io::ErrorKind::Other, "parent traversal in input path"));
         }
         prefix.push(part);
         if matches!(part, std::path::Component::Prefix(_)) {
@@ -43,15 +43,15 @@ pub(crate) fn checked_metadata(path: &Path) -> io::Result<fs::Metadata> {
         {
             use std::os::windows::fs::MetadataExt;
             if meta.file_attributes() & 0x400 != 0 {
-                return Err(io::Error::other("reparse point in input path"));
+                return Err(io::Error::new(io::ErrorKind::Other, "reparse point in input path"));
             }
         }
         if meta.is_symlink() {
-            return Err(io::Error::other("symbolic link in input path"));
+            return Err(io::Error::new(io::ErrorKind::Other, "symbolic link in input path"));
         }
         last = Some(meta);
     }
-    last.ok_or_else(|| io::Error::other("empty input path"))
+    last.ok_or_else(|| io::Error::new(io::ErrorKind::Other, "empty input path"))
 }
 
 pub(crate) fn open_regular(path: &Path, write: bool) -> io::Result<(fs::File, fs::Metadata)> {
@@ -79,19 +79,19 @@ pub(crate) fn open_regular(path: &Path, write: bool) -> io::Result<(fs::File, fs
     // Avoid opening known devices. Only the descriptor check below establishes
     // what we actually opened if the directory entry changed in the meantime.
     if !checked_metadata(path)?.is_file() {
-        return Err(io::Error::other("expected a regular file"));
+        return Err(io::Error::new(io::ErrorKind::Other, "expected a regular file"));
     }
     let file = options.open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
-        return Err(io::Error::other("expected a regular file"));
+        return Err(io::Error::new(io::ErrorKind::Other, "expected a regular file"));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let current = checked_metadata(path)?;
         if current.dev() != metadata.dev() || current.ino() != metadata.ino() {
-            return Err(io::Error::other("file changed while opening"));
+            return Err(io::Error::new(io::ErrorKind::Other, "file changed while opening"));
         }
     }
     Ok((file, metadata))
@@ -99,14 +99,14 @@ pub(crate) fn open_regular(path: &Path, write: bool) -> io::Result<(fs::File, fs
 
 pub(crate) fn read_regular(path: &Path, limit: usize) -> io::Result<(Vec<u8>, fs::Metadata)> {
     let (file, metadata) = open_regular(path, false)?;
-    let limit64 = u64::try_from(limit).map_err(io::Error::other)?;
+    let limit64 = u64::try_from(limit).map_err(|error| io::Error::new(io::ErrorKind::Other, error))?;
     if metadata.len() > limit64 {
-        return Err(io::Error::other("input exceeds byte budget"));
+        return Err(io::Error::new(io::ErrorKind::Other, "input exceeds byte budget"));
     }
     let mut bytes = Vec::new();
     file.take(limit64.saturating_add(1)).read_to_end(&mut bytes)?;
     if bytes.len() > limit {
-        return Err(io::Error::other("input grew beyond byte budget"));
+        return Err(io::Error::new(io::ErrorKind::Other, "input grew beyond byte budget"));
     }
     Ok((bytes, metadata))
 }
@@ -125,7 +125,7 @@ impl Budget {
 
     pub fn entry(&mut self, path: &Path) -> Result<(), SourceError> {
         self.paths = self.paths.checked_sub(128 + path.as_os_str().len())
-            .ok_or_else(|| walk_error(path, io::Error::other("path budget exceeded")))?;
+            .ok_or_else(|| walk_error(path, io::Error::new(io::ErrorKind::Other, "path budget exceeded")))?;
         Ok(())
     }
 }
@@ -156,7 +156,7 @@ pub(crate) fn files(root: &Path, out: &mut Vec<PathBuf>, budget: &mut Budget) ->
     while let Some((dir, absolute, depth)) = pending.pop() {
         layers.truncate(depth);
         if !checked_metadata(&absolute).map_err(|source| walk_error(&dir, source))?.is_dir() {
-            return Err(walk_error(&dir, io::Error::other("directory changed during walk")));
+            return Err(walk_error(&dir, io::Error::new(io::ErrorKind::Other, "directory changed during walk")));
         }
         if checkout.is_some() {
             layers.extend(Layer::read(&absolute, budget)?);
@@ -177,7 +177,7 @@ pub(crate) fn files(root: &Path, out: &mut Vec<PathBuf>, budget: &mut Budget) ->
             let is_dir = kind.is_dir();
             let entry_absolute = absolute.join(&name);
             if excluded(&layers, &entry_absolute, is_dir, &mut budget.steps)
-                .ok_or_else(|| walk_error(&entry_absolute, io::Error::other("glob work limit exceeded")))?
+                .ok_or_else(|| walk_error(&entry_absolute, io::Error::new(io::ErrorKind::Other, "glob work limit exceeded")))?
             {
                 continue;
             }
@@ -254,7 +254,7 @@ impl Layer {
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_symlink() => return Ok(None),
             Ok(meta) if !meta.is_file() => {
-                return Err(walk_error(&path, io::Error::other("expected a regular .gitignore file")));
+                return Err(walk_error(&path, io::Error::new(io::ErrorKind::Other, "expected a regular .gitignore file")));
             }
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -264,7 +264,7 @@ impl Layer {
         budget.ignore -= text.len();
         let lines = text.iter().filter(|&&c| c == b'\n').count();
         budget.ignore = budget.ignore.checked_sub(lines * 32)
-            .ok_or_else(|| walk_error(&path, io::Error::other("ignore pattern budget exceeded")))?;
+            .ok_or_else(|| walk_error(&path, io::Error::new(io::ErrorKind::Other, "ignore pattern budget exceeded")))?;
         let patterns = text.split(|&c| c == b'\n').filter_map(Pattern::parse).collect();
         Ok(Some(Self { base: dir.to_path_buf(), patterns }))
     }

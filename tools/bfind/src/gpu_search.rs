@@ -6,19 +6,21 @@
 //! - `cosine_similarity_64` via [`rank_similar_via_gpu`] for `similar:<path>` visual search
 //! - `trigram_bloom_filter` via [`screen_trigram_bloom_via_gpu`] for `--gpu-filter` pre-screening
 //! - `bm25_batch_score` via [`score_bm25_batch_via_gpu`] for batched Okapi BM25F scoring
-//! - MSL 2.4 & WGSL shader emission via [`emit_all_msl_text`] and [`format_gpu_info`]
+//! - MSL 2.4 & WGSL shader sizes via [`try_format_gpu_info`]
 
-use core::fmt::Write as _;
+use core::fmt::{self, Write};
 
 use bfind_extract::visual_descriptor_rgba;
 use bfind_gpu::{
-    COSINE_DIMS, DispatchError, KernelId, MAX_BLOOM_CLAUSES, WORKGROUP_SIZE, clause_mask_256,
-    dispatch_bm25_batch_in, dispatch_cosine_batch_in, dispatch_trigram_filter_in, emit_all_msl_in,
-    emit_kernel_msl_in, emit_kernel_wgsl_in, pack_bm25_doc_stats, pack_bm25_query_params,
+    BLOOM_WORDS_UVEC4, COSINE_DIMS, COSINE_LANES, DispatchError, KernelId, MAX_BLOOM_CLAUSES,
+    WORKGROUP_SIZE, clause_mask_256, dispatch_bm25_batch_in, dispatch_cosine_batch_in,
+    dispatch_trigram_filter_in, emit_kernel_msl, emit_kernel_wgsl, pack_bm25_doc_stats, pack_bm25_query_params,
     pack_embedding_64, pack_trigram_bloom_256,
 };
 use blaze_deflate::{Limits as DeflateLimits, MAX_RATIO, unzlib};
 use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
+use gpu::compute::{Grid, LaunchError};
+use gpu::emit::StackWriter;
 use gpu::prelude::{UVec4, Vec4};
 
 const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
@@ -36,7 +38,7 @@ const MAX_IDAT_COMPRESSED: usize = 2 * 1024 * 1024;
 /// Returns `None` for unsupported formats (JPEG/WebP, interlaced/16-bit PNGs, or oversized PNGs)
 /// rather than substituting fabricated pixels from encoded container bytes.
 pub fn extract_visual_descriptor(bytes: &[u8], alloc: SharedAlloc<'_>) -> Option<[f32; COSINE_DIMS]> {
-    if bytes.len() < PNG_SIG.len() || !bytes.starts_with(&PNG_SIG) {
+    if !bytes.starts_with(&PNG_SIG) {
         return None;
     }
     decode_png_visual_descriptor(bytes, alloc)
@@ -165,6 +167,16 @@ fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
+/// Reject an unrepresentable padded dispatch before packing any documents.
+fn packed_len(count: usize, stride: usize) -> Result<usize, DispatchError> {
+    let overflow = DispatchError::DocumentCountOverflow { count };
+    let n = u32::try_from(count).map_err(|_| overflow)?;
+    if Grid::cover(n, WORKGROUP_SIZE).total_threads().is_none() {
+        return Err(DispatchError::Launch(LaunchError::GridOverflow));
+    }
+    count.checked_mul(stride).ok_or(overflow)
+}
+
 /// Dispatches `bfind-gpu`'s `#[gpu::kernel]` [`bfind_gpu::cosine_similarity_64`] across `doc_descs`.
 pub fn rank_similar_via_gpu<'a>(
     query_desc: &[f32; COSINE_DIMS],
@@ -176,8 +188,7 @@ pub fn rank_similar_via_gpu<'a>(
     }
     let query_packed = pack_embedding_64(query_desc);
     let mut docs_packed: OwnVec<Vec4, SharedAlloc<'a>> =
-        OwnVec::try_with_capacity_in(doc_descs.len().checked_mul(16)
-            .ok_or(DispatchError::DocumentCountOverflow { count: doc_descs.len() })?, alloc)?;
+        OwnVec::try_with_capacity_in(packed_len(doc_descs.len(), COSINE_LANES)?, alloc)?;
     for desc in doc_descs.iter() {
         let packed = pack_embedding_64(desc);
         docs_packed.try_extend_from_slice(&packed)?;
@@ -194,21 +205,25 @@ pub fn screen_trigram_bloom_via_gpu<'a>(
     clauses_terms: &[&[&[u8]]],
     alloc: SharedAlloc<'a>,
 ) -> Result<OwnVec<u32, SharedAlloc<'a>>, DispatchError> {
+    if clauses_terms.len() > MAX_BLOOM_CLAUSES as usize {
+        return Err(DispatchError::TooManyClauses {
+            got: clauses_terms.len(),
+            max: MAX_BLOOM_CLAUSES,
+        });
+    }
     if doc_texts.is_empty() || clauses_terms.is_empty() {
         return Ok(OwnVec::new_in(alloc));
     }
     let mut doc_blooms: OwnVec<UVec4, SharedAlloc<'a>> =
-        OwnVec::try_with_capacity_in(doc_texts.len().checked_mul(2)
-            .ok_or(DispatchError::DocumentCountOverflow { count: doc_texts.len() })?, alloc)?;
+        OwnVec::try_with_capacity_in(packed_len(doc_texts.len(), BLOOM_WORDS_UVEC4)?, alloc)?;
     for text in doc_texts.iter() {
         let [w0, w1] = pack_trigram_bloom_256(text);
         doc_blooms.try_extend_from_slice(&[w0, w1])?;
     }
 
-    let capped_clauses = clauses_terms.len().min(MAX_BLOOM_CLAUSES as usize);
     let mut clause_masks: OwnVec<UVec4, SharedAlloc<'a>> =
-        OwnVec::try_with_capacity_in(capped_clauses * 2, alloc)?;
-    for terms in clauses_terms.iter().take(capped_clauses) {
+        OwnVec::try_with_capacity_in(clauses_terms.len() * BLOOM_WORDS_UVEC4, alloc)?;
+    for terms in clauses_terms {
         let [w0, w1] = clause_mask_256(terms);
         clause_masks.try_extend_from_slice(&[w0, w1])?;
     }
@@ -230,42 +245,49 @@ pub fn score_bm25_batch_via_gpu<'a>(
     }
     let params = pack_bm25_query_params(idf_exact, idf_prefix, k1, 0.0);
     let mut packed: OwnVec<Vec4, SharedAlloc<'a>> =
-        OwnVec::try_with_capacity_in(docs_stats.len(), alloc)?;
+        OwnVec::try_with_capacity_in(packed_len(docs_stats.len(), 1)?, alloc)?;
     for &(tf_exact, tf_prefix, dl_norm, path_prior) in docs_stats.iter() {
         packed.try_extend_from_slice(&[pack_bm25_doc_stats(tf_exact, tf_prefix, dl_norm, path_prior)])?;
     }
     dispatch_bm25_batch_in(&params, packed.as_slice(), alloc)
 }
 
-/// Emits all three Metal Shading Language 2.4 compute kernels from `bfind-gpu`.
-pub fn emit_all_msl_text<'a>(alloc: SharedAlloc<'a>) -> OwnString<SharedAlloc<'a>> {
-    emit_all_msl_in(alloc).unwrap_or_else(|_| OwnString::new_in(alloc))
+struct ShaderBytes(usize);
+
+impl Write for ShaderBytes {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.0 = self.0.checked_add(text.len()).ok_or(fmt::Error)?;
+        Ok(())
+    }
 }
 
-/// Formats a crisp summary of all registered `bfind-gpu` compute kernels, workgroup sizes,
-/// buffer bindings, and emitted MSL 2.4 + WGSL shader sizes.
+/// Returns an empty string if formatting fails. Use [`try_format_gpu_info`] to report failures.
 pub fn format_gpu_info<'a>(alloc: SharedAlloc<'a>) -> OwnString<SharedAlloc<'a>> {
-    let mut out = OwnString::new_in(alloc);
-    let _ = writeln!(
+    try_format_gpu_info(alloc).unwrap_or_else(|_| OwnString::new_in(alloc))
+}
+
+/// Count emitted shader bytes without allocating the shaders themselves.
+pub fn try_format_gpu_info<'a>(alloc: SharedAlloc<'a>) -> Result<OwnString<SharedAlloc<'a>>, fmt::Error> {
+    let mut out = StackWriter::<1024>::new();
+    writeln!(
         out,
         "bfind-gpu compute kernels (crates/gpu · #[gpu::kernel] · workgroup_size={WORKGROUP_SIZE})"
-    );
+    )?;
     for kid in KernelId::ALL {
         let desc = kid.entry_desc();
-        let threads = desc.threads().unwrap_or([WORKGROUP_SIZE, 1, 1]);
-        let msl_len = emit_kernel_msl_in(kid, alloc).map_or(0, |s| s.len());
-        let wgsl_len = emit_kernel_wgsl_in(kid, alloc).map_or(0, |s| s.len());
-        let _ = writeln!(
+        let [x, y, z] = desc.threads().ok_or(fmt::Error)?;
+        let mut msl = ShaderBytes(0);
+        let mut wgsl = ShaderBytes(0);
+        emit_kernel_msl(kid, &mut msl)?;
+        emit_kernel_wgsl(kid, &mut wgsl)?;
+        writeln!(
             out,
-            "  - {:<22} threads=({},{},{})  params={}  MSL={}B  WGSL={}B",
+            "  - {:<22} threads=({x},{y},{z})  params={}  MSL={}B  WGSL={}B",
             desc.name,
-            threads[0],
-            threads[1],
-            threads[2],
             desc.params.len(),
-            msl_len,
-            wgsl_len,
-        );
+            msl.0,
+            wgsl.0,
+        )?;
     }
-    out
+    OwnString::try_from_str_in(out.as_str(), alloc).map_err(|_| fmt::Error)
 }

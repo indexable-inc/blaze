@@ -107,10 +107,10 @@ pub fn extract_pdf<'a>(data: &[u8], limits: PdfLimits, alloc: SharedAlloc<'a>) -
         return doc;
     }
 
-    doc.title = extract_info_field(data, b"/Title", alloc);
-    doc.author = extract_info_field(data, b"/Author", alloc);
-    doc.subject = extract_info_field(data, b"/Subject", alloc);
-    doc.keywords = extract_info_field(data, b"/Keywords", alloc);
+    doc.title = extract_info_field(data, b"/Title", alloc, &mut doc.warnings);
+    doc.author = extract_info_field(data, b"/Author", alloc, &mut doc.warnings);
+    doc.subject = extract_info_field(data, b"/Subject", alloc, &mut doc.warnings);
+    doc.keywords = extract_info_field(data, b"/Keywords", alloc, &mut doc.warnings);
     doc.page_count = count_pages(data);
 
     if limits.max_output_bytes == 0 || limits.max_streams == 0 {
@@ -164,6 +164,7 @@ fn extract_info_field<'a>(
     data: &[u8],
     key: &[u8],
     alloc: SharedAlloc<'a>,
+    warnings: &mut OwnVec<PdfWarning, SharedAlloc<'_>>,
 ) -> Option<OwnString<SharedAlloc<'a>>> {
     for pos in memmem::find_iter(data, key).take(64) {
         let after_key = data.get(pos.saturating_add(key.len())..)?;
@@ -177,15 +178,22 @@ fn extract_info_field<'a>(
         let val_start = skip_pdf_ws(after_key);
         let mut raw = OwnVec::new_in(alloc);
         let parsed = match val_start.first() {
-            Some(&b'(') => parse_literal_string(val_start, &mut raw, MAX_META_BYTES).is_some(),
+            Some(&b'(') => parse_literal_string(val_start, &mut raw, MAX_META_BYTES),
             Some(&b'<') if !val_start.starts_with(b"<<") => {
-                parse_hex_string(val_start, &mut raw, MAX_META_BYTES).is_some()
+                parse_hex_string(val_start, &mut raw, MAX_META_BYTES)
             }
-            _ => false,
+            Some(_) | None => continue,
         };
-        if parsed && !raw.is_empty() {
+        if let Err(warning) = parsed {
+            push_warning_once(warnings, warning);
+            return None;
+        }
+        if !raw.is_empty() {
             let mut out = OwnString::new_in(alloc);
-            decode_pdf_bytes_into(raw.as_slice(), &mut out, MAX_META_BYTES);
+            if let Err(warning) = decode_pdf_bytes_into(raw.as_slice(), &mut out, MAX_META_BYTES) {
+                push_warning_once(warnings, warning);
+                return None;
+            }
             if !out.is_empty() {
                 return Some(out);
             }
@@ -203,9 +211,7 @@ fn count_pages(data: &[u8]) -> u32 {
         let Some(after) = data.get(pos.saturating_add(5)..) else {
             break;
         };
-        if let Some(&b) = after.first()
-            && is_pdf_regular(b)
-        {
+        if matches!(after.first(), Some(&b) if is_pdf_regular(b)) {
             continue;
         }
         let trimmed = skip_pdf_ws(after);
@@ -270,56 +276,31 @@ fn contains_name(haystack: &[u8], name: &[u8]) -> bool {
         match haystack.get(end) {
             None => return true,
             Some(&b) if !is_pdf_regular(b) => return true,
-            _ => {}
+            Some(_) => {}
         }
     }
     false
 }
 
 fn find_enclosing_dict_start(haystack: &[u8]) -> Option<usize> {
-    if haystack.len() < 2 {
-        return None;
-    }
-    let mut depth: i32 = 0;
-    let mut seen_close = false;
-    let mut i = haystack.len() - 1;
-    while i >= 1 {
-        let pair = [haystack[i - 1], haystack[i]];
-        if pair == *b">>" {
+    let mut rest = haystack;
+    let mut depth = 0usize;
+    while let Some((_, before_last)) = rest.split_last() {
+        if let Some(before) = rest.strip_suffix(b">>") {
+            // Each level consumes two bytes of the bounded lookback window.
             depth += 1;
-            seen_close = true;
-            if i >= 2 {
-                i -= 2;
-                continue;
+            rest = before;
+        } else if let Some(before) = rest.strip_suffix(b"<<") {
+            if depth <= 1 {
+                return Some(before.len());
             }
-            break;
+            depth -= 1;
+            rest = before;
+        } else {
+            rest = before_last;
         }
-        if pair == *b"<<" {
-            if seen_close {
-                depth -= 1;
-                if depth <= 0 {
-                    return Some(i - 1);
-                }
-            } else {
-                return Some(i - 1);
-            }
-            if i >= 2 {
-                i -= 2;
-                continue;
-            }
-            break;
-        }
-        i -= 1;
     }
-    rfind_bytes(haystack, b"<<")
-}
-
-fn rfind_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    let mut last = None;
-    for pos in memmem::find_iter(haystack, needle) {
-        last = Some(pos);
-    }
-    last
+    memmem::find_iter(haystack, b"<<").last()
 }
 
 fn extract_all_streams<'a>(
@@ -401,19 +382,10 @@ fn extract_all_streams<'a>(
             break;
         }
 
-        match kind {
-            StreamKind::Uncompressed => {
-                let capped = raw_stream
-                    .get(..limits.max_stream_decoded_bytes)
-                    .unwrap_or(raw_stream);
-                extract_text_from_content_stream(
-                    capped,
-                    limits.max_output_bytes,
-                    alloc,
-                    &mut doc.text,
-                    &mut doc.warnings,
-                );
-            }
+        let content = match kind {
+            StreamKind::Uncompressed => raw_stream
+                .get(..limits.max_stream_decoded_bytes)
+                .unwrap_or(raw_stream),
             StreamKind::FlateDecode => {
                 inflated.clear();
                 let trimmed_input = skip_leading_newlines(raw_stream);
@@ -423,21 +395,27 @@ fn extract_all_streams<'a>(
                     most_header: 0,
                 };
                 match unzlib_prefix(trimmed_input, deflate_limits, alloc, &mut inflated) {
-                    Ok(_) => {
-                        extract_text_from_content_stream(
-                            inflated.as_slice(),
-                            limits.max_output_bytes,
-                            alloc,
-                            &mut doc.text,
-                            &mut doc.warnings,
-                        );
-                    }
-                    Err(_) => {
-                        push_warning(&mut doc.warnings, PdfWarning::DeflateError);
+                    Ok(_) => inflated.as_slice(),
+                    Err(error) => {
+                        let warning = if matches!(error.why, blaze_deflate::Why::Alloc(_)) {
+                            PdfWarning::AllocationFailed
+                        } else {
+                            PdfWarning::DeflateError
+                        };
+                        push_warning(&mut doc.warnings, warning);
+                        continue;
                     }
                 }
             }
-            StreamKind::Skip => {}
+            StreamKind::Skip => continue,
+        };
+        if let Err(warning) = extract_text_from_content_stream(
+            content,
+            limits.max_output_bytes,
+            alloc,
+            &mut doc.text,
+        ) {
+            push_warning_once(&mut doc.warnings, warning);
         }
     }
 }
@@ -463,8 +441,7 @@ fn extract_text_from_content_stream<'a>(
     max_output_bytes: usize,
     alloc: SharedAlloc<'a>,
     out: &mut OwnString<SharedAlloc<'a>>,
-    warnings: &mut OwnVec<PdfWarning, SharedAlloc<'a>>,
-) {
+) -> Result<(), PdfWarning> {
     let mut rest = stream;
     let mut in_text = false;
     let mut block_wrote = false;
@@ -472,14 +449,12 @@ fn extract_text_from_content_stream<'a>(
     let mut has_pending_str = false;
     let mut pending_array = OwnString::new_in(alloc);
     let mut has_pending_array = false;
-    let mut prev_num: Option<i64> = None;
     let mut last_num: Option<i64> = None;
     let mut tokens: usize = 0;
 
     while !rest.is_empty() && tokens < MAX_TOKENS_PER_STREAM {
         if out.len() >= max_output_bytes {
-            push_warning_once(warnings, PdfWarning::OutputTruncated);
-            break;
+            return Err(PdfWarning::OutputTruncated);
         }
 
         rest = skip_pdf_ws(rest);
@@ -499,13 +474,8 @@ fn extract_text_from_content_stream<'a>(
             b'(' => {
                 pending_str.clear();
                 let cap = max_output_bytes.saturating_sub(out.len()).min(65_536);
-                match parse_literal_string(rest, &mut pending_str, cap) {
-                    Some(next) => {
-                        rest = next;
-                        has_pending_str = true;
-                    }
-                    None => break,
-                }
+                rest = parse_literal_string(rest, &mut pending_str, cap)?;
+                has_pending_str = true;
             }
             b'<' => {
                 if let Some(after_dict) = rest.strip_prefix(b"<<") {
@@ -513,13 +483,8 @@ fn extract_text_from_content_stream<'a>(
                 } else {
                     pending_str.clear();
                     let cap = max_output_bytes.saturating_sub(out.len()).min(65_536);
-                    match parse_hex_string(rest, &mut pending_str, cap) {
-                        Some(next) => {
-                            rest = next;
-                            has_pending_str = true;
-                        }
-                        None => break,
-                    }
+                    rest = parse_hex_string(rest, &mut pending_str, cap)?;
+                    has_pending_str = true;
                 }
             }
             b'>' => {
@@ -528,13 +493,8 @@ fn extract_text_from_content_stream<'a>(
             b'[' => {
                 pending_array.clear();
                 let cap = max_output_bytes.saturating_sub(out.len()).min(65_536);
-                match parse_tj_array(tail, &mut pending_array, cap, alloc) {
-                    Some(next) => {
-                        rest = next;
-                        has_pending_array = !pending_array.is_empty();
-                    }
-                    None => break,
-                }
+                rest = parse_tj_array(tail, &mut pending_array, cap, alloc)?;
+                has_pending_array = !pending_array.is_empty();
             }
             b']' | b'{' | b'}' | b')' => {
                 rest = tail;
@@ -544,20 +504,14 @@ fn extract_text_from_content_stream<'a>(
                 let name_len = tail.iter().take_while(|&&ch| is_pdf_regular(ch)).count();
                 rest = tail.get(name_len..).unwrap_or(b"");
             }
-            b'\'' => {
+            b'\'' | b'"' => {
                 rest = tail;
                 if in_text && has_pending_str {
-                    append_separator(out, '\n', max_output_bytes);
-                    append_decoded(pending_str.as_slice(), out, max_output_bytes, warnings);
-                    block_wrote = true;
-                    has_pending_str = false;
-                }
-            }
-            b'"' => {
-                rest = tail;
-                if in_text && has_pending_str {
-                    append_separator(out, '\n', max_output_bytes);
-                    append_decoded(pending_str.as_slice(), out, max_output_bytes, warnings);
+                    append_separator(out, '\n', max_output_bytes)?;
+                    if out.len() >= max_output_bytes && !pending_str.is_empty() {
+                        return Err(PdfWarning::OutputTruncated);
+                    }
+                    decode_pdf_bytes_into(pending_str.as_slice(), out, max_output_bytes)?;
                     block_wrote = true;
                     has_pending_str = false;
                 }
@@ -565,11 +519,10 @@ fn extract_text_from_content_stream<'a>(
             _ => {
                 // Regular token: number or operator.
                 let tok_len = rest.iter().take_while(|&&ch| is_pdf_regular(ch)).count();
-                let (tok, after) = rest.split_at_checked(tok_len).unwrap_or((rest, b""));
+                let (tok, after) = rest.split_at(tok_len);
                 rest = after;
 
                 if let Some(num) = parse_pdf_number_int(tok) {
-                    prev_num = last_num;
                     last_num = Some(num);
                     continue;
                 }
@@ -583,7 +536,7 @@ fn extract_text_from_content_stream<'a>(
                     }
                     b"ET" => {
                         if in_text && block_wrote {
-                            append_separator(out, '\n', max_output_bytes);
+                            append_separator(out, '\n', max_output_bytes)?;
                         }
                         in_text = false;
                         block_wrote = false;
@@ -591,39 +544,38 @@ fn extract_text_from_content_stream<'a>(
                         has_pending_array = false;
                     }
                     b"Tj" if in_text && has_pending_str => {
-                        append_decoded(pending_str.as_slice(), out, max_output_bytes, warnings);
+                        decode_pdf_bytes_into(pending_str.as_slice(), out, max_output_bytes)?;
                         block_wrote = true;
                         has_pending_str = false;
                     }
                     b"TJ" if in_text && has_pending_array => {
-                        append_str_bounded(
-                            pending_array.as_str(),
-                            out,
-                            max_output_bytes,
-                            warnings,
-                        );
+                        if pending_array.len() > max_output_bytes.saturating_sub(out.len()) {
+                            crate::append_bounded(pending_array.as_str().chars(), out, max_output_bytes)
+                                .map_err(|_| PdfWarning::AllocationFailed)?;
+                            return Err(PdfWarning::OutputTruncated);
+                        }
+                        out.try_push_str(pending_array.as_str()).map_err(|_| PdfWarning::AllocationFailed)?;
                         block_wrote = true;
                         has_pending_array = false;
                     }
                     b"T*" if in_text && block_wrote => {
-                        append_separator(out, '\n', max_output_bytes);
+                        append_separator(out, '\n', max_output_bytes)?;
                     }
                     b"Td" | b"TD" if in_text && block_wrote => {
                         let sep = match last_num {
                             Some(dy) if dy != 0 => '\n',
-                            _ => ' ',
+                            Some(_) | None => ' ',
                         };
-                        append_separator(out, sep, max_output_bytes);
-                        let _ = prev_num;
+                        append_separator(out, sep, max_output_bytes)?;
                     }
                     _ => {
-                        prev_num = None;
                         last_num = None;
                     }
                 }
             }
         }
     }
+    Ok(())
 }
 
 /// Parse a PDF literal string `(...)` starting at `(`. Returns remaining slice after `)`.
@@ -631,15 +583,15 @@ fn parse_literal_string<'d>(
     input: &'d [u8],
     out: &mut OwnVec<u8, SharedAlloc<'_>>,
     max_bytes: usize,
-) -> Option<&'d [u8]> {
-    let mut rest = input.strip_prefix(b"(")?;
-    let mut depth: u32 = 1;
+) -> Result<&'d [u8], PdfWarning> {
+    let mut rest = input.strip_prefix(b"(").ok_or(PdfWarning::MalformedStream)?;
+    let mut depth: usize = 1;
 
     while let Some((&b, tail)) = rest.split_first() {
         match b {
             b'\\' => {
                 let Some((&esc, after_esc)) = tail.split_first() else {
-                    return Some(b"");
+                    return Ok(b"");
                 };
                 rest = after_esc;
                 let decoded = match esc {
@@ -659,29 +611,27 @@ fn parse_literal_string<'d>(
                     b'0'..=b'7' => {
                         let mut val: u16 = (esc - b'0').widen_to::<u16>();
                         for _ in 0..2 {
-                            if let Some((&d, next_d)) = rest.split_first()
-                                && matches!(d, b'0'..=b'7')
-                            {
-                                val = val * 8 + (d - b'0').widen_to::<u16>();
-                                rest = next_d;
-                            } else {
+                            let Some((&d, next_d)) = rest.split_first() else {
+                                break;
+                            };
+                            if !matches!(d, b'0'..=b'7') {
                                 break;
                             }
+                            val = val * 8 + (d - b'0').widen_to::<u16>();
+                            rest = next_d;
                         }
                         Some((val & 0xFF).truncate_to::<u8>())
                     }
                     other => Some(other),
                 };
-                if let Some(byte) = decoded
-                    && out.len() < max_bytes
-                {
-                    let _ = out.try_push(byte);
+                if let Some(byte) = decoded.filter(|_| out.len() < max_bytes) {
+                    out.try_push(byte).map_err(|_| PdfWarning::AllocationFailed)?;
                 }
             }
             b'(' => {
                 depth = depth.saturating_add(1);
                 if out.len() < max_bytes {
-                    let _ = out.try_push(b'(');
+                    out.try_push(b'(').map_err(|_| PdfWarning::AllocationFailed)?;
                 }
                 rest = tail;
             }
@@ -689,21 +639,21 @@ fn parse_literal_string<'d>(
                 depth = depth.saturating_sub(1);
                 rest = tail;
                 if depth == 0 {
-                    return Some(rest);
+                    return Ok(rest);
                 }
                 if out.len() < max_bytes {
-                    let _ = out.try_push(b')');
+                    out.try_push(b')').map_err(|_| PdfWarning::AllocationFailed)?;
                 }
             }
             other => {
                 if out.len() < max_bytes {
-                    let _ = out.try_push(other);
+                    out.try_push(other).map_err(|_| PdfWarning::AllocationFailed)?;
                 }
                 rest = tail;
             }
         }
     }
-    Some(b"")
+    Ok(b"")
 }
 
 /// Parse a PDF hex string `<...>` starting at `<`. Returns remaining slice after `>`.
@@ -711,19 +661,17 @@ fn parse_hex_string<'d>(
     input: &'d [u8],
     out: &mut OwnVec<u8, SharedAlloc<'_>>,
     max_bytes: usize,
-) -> Option<&'d [u8]> {
-    let mut rest = input.strip_prefix(b"<")?;
+) -> Result<&'d [u8], PdfWarning> {
+    let mut rest = input.strip_prefix(b"<").ok_or(PdfWarning::MalformedStream)?;
     let mut high: Option<u8> = None;
 
     while let Some((&b, tail)) = rest.split_first() {
         rest = tail;
         if b == b'>' {
-            if let Some(hi) = high
-                && out.len() < max_bytes
-            {
-                let _ = out.try_push(hi << 4);
+            if let Some(hi) = high.filter(|_| out.len() < max_bytes) {
+                out.try_push(hi << 4).map_err(|_| PdfWarning::AllocationFailed)?;
             }
-            return Some(rest);
+            return Ok(rest);
         }
         if is_pdf_whitespace(b) {
             continue;
@@ -735,13 +683,13 @@ fn parse_hex_string<'d>(
             None => high = Some(nib),
             Some(hi) => {
                 if out.len() < max_bytes {
-                    let _ = out.try_push((hi << 4) | nib);
+                    out.try_push((hi << 4) | nib).map_err(|_| PdfWarning::AllocationFailed)?;
                 }
                 high = None;
             }
         }
     }
-    Some(b"")
+    Ok(b"")
 }
 
 /// Parse a PDF `TJ` array body starting right after `[` until `]`.
@@ -750,29 +698,29 @@ fn parse_tj_array<'d, 'a>(
     out: &mut OwnString<SharedAlloc<'a>>,
     max_bytes: usize,
     alloc: SharedAlloc<'a>,
-) -> Option<&'d [u8]> {
+) -> Result<&'d [u8], PdfWarning> {
     let mut raw = OwnVec::<u8, SharedAlloc<'a>>::new_in(alloc);
     let mut items: usize = 0;
 
     while !rest.is_empty() && items < 16_384 {
         rest = skip_pdf_ws(rest);
         let Some((&b, tail)) = rest.split_first() else {
-            return Some(b"");
+            return Ok(b"");
         };
         items += 1;
         match b {
-            b']' => return Some(tail),
+            b']' => return Ok(tail),
             b'(' => {
                 raw.clear();
                 let cap = max_bytes.saturating_sub(out.len());
                 rest = parse_literal_string(rest, &mut raw, cap)?;
-                decode_pdf_bytes_into(raw.as_slice(), out, max_bytes);
+                decode_pdf_bytes_into(raw.as_slice(), out, max_bytes)?;
             }
             b'<' if !rest.starts_with(b"<<") => {
                 raw.clear();
                 let cap = max_bytes.saturating_sub(out.len());
                 rest = parse_hex_string(rest, &mut raw, cap)?;
-                decode_pdf_bytes_into(raw.as_slice(), out, max_bytes);
+                decode_pdf_bytes_into(raw.as_slice(), out, max_bytes)?;
             }
             _ => {
                 let len = rest.iter().take_while(|&&ch| is_pdf_regular(ch)).count();
@@ -780,17 +728,15 @@ fn parse_tj_array<'d, 'a>(
                     rest = tail;
                     continue;
                 }
-                let (tok, after) = rest.split_at_checked(len).unwrap_or((rest, b""));
+                let (tok, after) = rest.split_at(len);
                 rest = after;
-                if let Some(kern) = parse_pdf_number_int(tok)
-                    && kern <= -120
-                {
-                    append_separator(out, ' ', max_bytes);
+                if matches!(parse_pdf_number_int(tok), Some(kern) if kern <= -120) {
+                    append_separator(out, ' ', max_bytes)?;
                 }
             }
         }
     }
-    Some(rest)
+    Ok(rest)
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -837,67 +783,47 @@ fn parse_pdf_number_int(tok: &[u8]) -> Option<i64> {
     Some(if neg { acc.saturating_neg() } else { acc })
 }
 
-fn decode_pdf_bytes_into(raw: &[u8], out: &mut OwnString<SharedAlloc<'_>>, max_bytes: usize) {
+fn decode_pdf_bytes_into(
+    raw: &[u8],
+    out: &mut OwnString<SharedAlloc<'_>>,
+    max_bytes: usize,
+) -> Result<(), PdfWarning> {
     if let Some(bytes) = raw.strip_prefix(&[0xFE, 0xFF]) {
-        push_clean_chars(crate::utf16be(bytes), out, max_bytes);
+        push_clean_chars(crate::utf16be(bytes), out, max_bytes)
     } else if let Ok(s) = core::str::from_utf8(raw) {
-        push_clean_chars(s.chars(), out, max_bytes);
+        push_clean_chars(s.chars(), out, max_bytes)
     } else {
         // Interpret bytes as Latin-1 / PDFDocEncoding code points.
-        push_clean_chars(raw.iter().copied().map(char::from), out, max_bytes);
+        push_clean_chars(raw.iter().copied().map(char::from), out, max_bytes)
     }
 }
 
-fn push_clean_chars(chars: impl Iterator<Item = char>, out: &mut OwnString<SharedAlloc<'_>>, max_bytes: usize) {
+fn push_clean_chars(
+    chars: impl Iterator<Item = char>,
+    out: &mut OwnString<SharedAlloc<'_>>,
+    max_bytes: usize,
+) -> Result<(), PdfWarning> {
     let cleaned = chars.map(|ch| match ch {
         '\r' => '\n',
         c if c.is_control() && c != '\n' && c != '\t' && c != '\0' => ' ',
         c => c,
     });
-    crate::append_bounded(cleaned, out, max_bytes);
+    crate::append_bounded(cleaned, out, max_bytes).map_err(|_| PdfWarning::AllocationFailed)
 }
 
-fn append_separator(out: &mut OwnString<SharedAlloc<'_>>, sep: char, max_bytes: usize) {
-    if out.is_empty() {
-        return;
-    }
-    if let Some(last) = out.as_str().chars().next_back()
-        && (last == '\n' || (sep == ' ' && last.is_whitespace()))
-    {
-        return;
+fn append_separator(
+    out: &mut OwnString<SharedAlloc<'_>>,
+    sep: char,
+    max_bytes: usize,
+) -> Result<(), PdfWarning> {
+    let Some(last) = out.as_str().chars().next_back() else {
+        return Ok(());
+    };
+    if last == '\n' || (sep == ' ' && last.is_whitespace()) {
+        return Ok(());
     }
     if out.len().saturating_add(sep.len_utf8()) <= max_bytes {
-        let _ = out.try_push(sep);
+        out.try_push(sep).map_err(|_| PdfWarning::AllocationFailed)?;
     }
-}
-
-fn append_decoded(
-    raw: &[u8],
-    out: &mut OwnString<SharedAlloc<'_>>,
-    max_bytes: usize,
-    warnings: &mut OwnVec<PdfWarning, SharedAlloc<'_>>,
-) {
-    let before = out.len();
-    decode_pdf_bytes_into(raw, out, max_bytes);
-    if out.len() >= max_bytes && out.len() == before && !raw.is_empty() {
-        push_warning_once(warnings, PdfWarning::OutputTruncated);
-    }
-}
-
-fn append_str_bounded(
-    text: &str,
-    out: &mut OwnString<SharedAlloc<'_>>,
-    max_bytes: usize,
-    warnings: &mut OwnVec<PdfWarning, SharedAlloc<'_>>,
-) {
-    for ch in text.chars() {
-        if out.len().saturating_add(ch.len_utf8()) > max_bytes {
-            push_warning_once(warnings, PdfWarning::OutputTruncated);
-            return;
-        }
-        if out.try_push(ch).is_err() {
-            push_warning_once(warnings, PdfWarning::AllocationFailed);
-            return;
-        }
-    }
+    Ok(())
 }

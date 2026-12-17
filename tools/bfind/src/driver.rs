@@ -373,11 +373,11 @@ pub fn parallel_walk(
     let mut merged_stats = CorpusStats::default();
     let batches = worker_results.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
     let total_cap: usize = batches.iter().map(|(v, _)| v.len()).sum();
-    let _ = merged_cands.try_reserve(total_cap);
+    merged_cands.try_reserve(total_cap).map_err(|_| "cannot allocate walk candidates")?;
     for (cands, stats) in batches {
         merged_stats.merge(&stats);
         for c in cands.into_iter() {
-            let _ = merged_cands.try_push(c);
+            merged_cands.try_push(c).map_err(|_| "cannot merge walk candidates")?;
         }
     }
     merged_stats.hit_limit = *shared.hit_limit_reason.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -453,6 +453,13 @@ fn read_and_extract_snippets(
     scan_content(data, query, 2, alloc).map(|c| c.snippets)
 }
 
+/// Reserve one visit without wrapping or charging attempts beyond the limit.
+fn claim_visit(visited: &AtomicU64, limit: u64) -> bool {
+    visited.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+        if count < limit { Some(count + 1) } else { None }
+    }).is_ok()
+}
+
 fn process_directory(
     shared: &SharedState<'_>,
     task: DirTask,
@@ -461,8 +468,7 @@ fn process_directory(
     local_stats: &mut CorpusStats,
     alloc: SharedAlloc<'static>,
 ) {
-    let dcount = shared.dirs_visited.fetch_add(1, Ordering::Relaxed) + 1;
-    if dcount > shared.cfg.max_dirs {
+    if !claim_visit(&shared.dirs_visited, shared.cfg.max_dirs) {
         shared.record_limit("max_dirs");
         return;
     }
@@ -554,12 +560,12 @@ fn process_directory(
             };
             if dir_ok {
                 record_path_df(local_stats, pm, shared.query.terms.len());
-                let mut rp = OwnString::new_in(alloc);
-                let _ = rp.try_push_str(&task.rel_path);
-                let mut pb = OwnString::new_in(alloc);
-                let _ = pb.try_push_str(current_project_bucket);
+                let Ok((rp, pb)) = candidate_paths(&task.rel_path, current_project_bucket, alloc) else {
+                    shared.record_limit("cannot allocate candidate paths");
+                    return;
+                };
                 let extra_score = if !pm.any_hit() { 8.0 } else { 0.0 };
-                let _ = local_cands.try_push(Candidate {
+                if local_cands.try_push(Candidate {
                     kind: EntryKind::Dir,
                     rel_path: rp,
                     project_bucket: pb,
@@ -573,7 +579,10 @@ fn process_directory(
                     extra_score,
                     extra_boost: 1.0,
                     meta_snippets: OwnVec::new_in(alloc),
-                });
+                }).is_err() {
+                    shared.record_limit("cannot allocate directory candidate");
+                    return;
+                }
             }
         }
     }
@@ -610,7 +619,8 @@ fn process_directory(
             break;
         }
         let Some(name) = ent.name(&scratch.name_pool) else {
-            continue;
+            shared.record_limit("invalid entry name");
+            break;
         };
 
         if !shared.cfg.include_hidden && name.starts_with('.') {
@@ -644,8 +654,7 @@ fn process_directory(
             continue;
         }
 
-        let fcount = shared.files_visited.fetch_add(1, Ordering::Relaxed) + 1;
-        if fcount > shared.cfg.max_files {
+        if !claim_visit(&shared.files_visited, shared.cfg.max_files) {
             shared.record_limit("max_files");
             break;
         }
@@ -692,11 +701,11 @@ fn process_directory(
             alloc,
         ) {
             record_file_df(local_stats, path_match, rich.content.as_ref(), shared.query.terms.len());
-            let mut rp = OwnString::new_in(alloc);
-            let _ = rp.try_push_str(child_rel);
-            let mut pb = OwnString::new_in(alloc);
-            let _ = pb.try_push_str(current_project_bucket);
-            let _ = local_cands.try_push(Candidate {
+            let Ok((rp, pb)) = candidate_paths(child_rel, current_project_bucket, alloc) else {
+                shared.record_limit("cannot allocate candidate paths");
+                break;
+            };
+            if local_cands.try_push(Candidate {
                 kind: EntryKind::File,
                 rel_path: rp,
                 project_bucket: pb,
@@ -710,7 +719,10 @@ fn process_directory(
                 extra_score: rich.extra_score,
                 extra_boost: rich.extra_boost,
                 meta_snippets: rich.meta_snippets,
-            });
+            }).is_err() {
+                shared.record_limit("cannot allocate file candidate");
+                break;
+            }
         }
     }
 
@@ -744,24 +756,25 @@ fn load_ignores(
     if !has_gitignore && !has_dot_ignore {
         return Ok(inherited);
     }
-    let mut stack = (*inherited).clone();
-    for (present, name) in [(has_gitignore, c".gitignore"), (has_dot_ignore, c".ignore")] {
+    let mut stack = inherited;
+    let files: [(bool, &[u8]); 2] = [(has_gitignore, b".gitignore\0"), (has_dot_ignore, b".ignore\0")];
+    for (present, name) in files {
         if present {
+            let name = SysPath::from_bytes_with_nul(name).ok_or("invalid ignore filename")?;
             let bytes = read_small_file_at(dir_fd, name, MAX_GITIGNORE_BYTES + 1)
                 .ok_or("cannot read ignore file")?;
             if bytes.len() > MAX_GITIGNORE_BYTES {
                 return Err("ignore file exceeds 128 KiB");
             }
-            if !stack.push_gitignore_bytes(prefix, &bytes, alloc) {
+            if !Arc::make_mut(&mut stack).push_gitignore_bytes(prefix, &bytes, alloc) {
                 return Err("cannot allocate ignore rules");
             }
         }
     }
-    Ok(Arc::new(stack))
+    Ok(stack)
 }
 
-fn read_small_file_at(dir_fd: Fd, name: &core::ffi::CStr, cap: usize) -> Option<Vec<u8>> {
-    let sys_path = SysPath::new(name);
+fn read_small_file_at(dir_fd: Fd, sys_path: SysPath<'_>, cap: usize) -> Option<Vec<u8>> {
     let flags = OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NO_FOLLOW | OpenFlags::NONBLOCK;
     let fd = openat(dir_fd, sys_path, flags, 0).ok()?;
     let mut out = Vec::new();
@@ -769,6 +782,16 @@ fn read_small_file_at(dir_fd: Fd, name: &core::ffi::CStr, cap: usize) -> Option<
     let _ = close(fd);
     out.truncate(filled?);
     Some(out)
+}
+
+fn candidate_paths<'a>(
+    path: &str,
+    project: &str,
+    alloc: SharedAlloc<'a>,
+) -> Result<(OwnString<SharedAlloc<'a>>, OwnString<SharedAlloc<'a>>), &'static str> {
+    let path = OwnString::try_from_str_in(path, alloc).map_err(|_| "cannot allocate candidate path")?;
+    let project = OwnString::try_from_str_in(project, alloc).map_err(|_| "cannot allocate project path")?;
+    Ok((path, project))
 }
 
 fn record_path_df(stats: &mut CorpusStats, pm: PathMatchSummary, term_count: usize) {
@@ -839,10 +862,11 @@ fn list_dir_entries<F: FnMut(RawEntry<'_>)>(dir_fd: Fd, buf: &mut [u8], mut put:
         return Err(Errno::Inval);
     };
     loop {
-        // SAFETY: The directory owner lives through this call. The initialized repr(C)
-        // attrlist and the 4-byte-aligned output slice are disjoint, exclusively borrowed
-        // and live for the call. The kernel writes at most buf.len() bytes and retains
-        // neither pointer. All output bytes are initialized even on buffer reuse.
+        // SAFETY: The directory owner outlives the call. Both pointers come directly
+        // from disjoint, live, exclusive storage: an initialized repr(C) attrlist and
+        // a nonempty, 4-byte-aligned slice of initialized bytes. Darwin writes at most
+        // buf.len() bytes synchronously and retains neither pointer. We copy packed
+        // fields from checked byte ranges, never forming unaligned typed references.
         let count = unsafe {
             proc::getattrlistbulk(
                 dir_fd.raw(),
@@ -1709,7 +1733,7 @@ pub fn parallel_walk_and_build_index(
     builder.reserve_hint(total_dirs, total_files, total_tris);
 
     let mut merged_cands = OwnVec::new_in(alloc);
-    let _ = merged_cands.try_reserve(total_cands);
+    merged_cands.try_reserve(total_cands).map_err(|_| "cannot allocate index candidates")?;
     let mut merged_stats = CorpusStats::default();
     let mut total_files_read = 0u64;
     let mut total_bytes_read = 0u64;
@@ -1719,7 +1743,7 @@ pub fn parallel_walk_and_build_index(
         total_files_read = total_files_read.saturating_add(batch.files_read);
         total_bytes_read = total_bytes_read.saturating_add(batch.bytes_read);
         for c in batch.cands.into_iter() {
-            let _ = merged_cands.try_push(c);
+            merged_cands.try_push(c).map_err(|_| "cannot merge index candidates")?;
         }
         for d in batch.dirs {
             builder.add_dir(
@@ -1786,8 +1810,7 @@ fn process_directory_for_build(
     batch: &mut BuildBatch,
     alloc: SharedAlloc<'static>,
 ) {
-    let dcount = shared.dirs_visited.fetch_add(1, Ordering::Relaxed) + 1;
-    if dcount > shared.cfg.max_dirs {
+    if !claim_visit(&shared.dirs_visited, shared.cfg.max_dirs) {
         shared.record_limit("max_dirs");
         return;
     }
@@ -1892,12 +1915,12 @@ fn process_directory_for_build(
                 };
                 if dir_ok {
                     record_path_df(&mut batch.stats, pm, q.terms.len());
-                    let mut rp = OwnString::new_in(alloc);
-                    let _ = rp.try_push_str(&task.rel_path);
-                    let mut pb = OwnString::new_in(alloc);
-                    let _ = pb.try_push_str(current_project_bucket);
+                    let Ok((rp, pb)) = candidate_paths(&task.rel_path, current_project_bucket, alloc) else {
+                        shared.record_limit("cannot allocate candidate paths");
+                        return;
+                    };
                     let extra_score = if !pm.any_hit() { 8.0 } else { 0.0 };
-                    let _ = batch.cands.try_push(Candidate {
+                    if batch.cands.try_push(Candidate {
                         kind: EntryKind::Dir,
                         rel_path: rp,
                         project_bucket: pb,
@@ -1911,7 +1934,10 @@ fn process_directory_for_build(
                         extra_score,
                         extra_boost: 1.0,
                         meta_snippets: OwnVec::new_in(alloc),
-                    });
+                    }).is_err() {
+                        shared.record_limit("cannot allocate directory candidate");
+                        return;
+                    }
                 }
             }
         }
@@ -1946,7 +1972,8 @@ fn process_directory_for_build(
             break;
         }
         let Some(name) = ent.name(&scratch.name_pool) else {
-            continue;
+            shared.record_limit("invalid entry name");
+            break;
         };
 
         if !shared.cfg.include_hidden && name.starts_with('.') {
@@ -1979,8 +2006,7 @@ fn process_directory_for_build(
             continue;
         }
 
-        let fcount = shared.files_visited.fetch_add(1, Ordering::Relaxed) + 1;
-        if fcount > shared.cfg.max_files {
+        if !claim_visit(&shared.files_visited, shared.cfg.max_files) {
             shared.record_limit("max_files");
             break;
         }
@@ -2127,11 +2153,11 @@ fn process_directory_for_build(
                 };
                 if let Some(rich) = rich_opt {
                     record_file_df(&mut batch.stats, path_match, rich.content.as_ref(), cq.legacy.terms.len());
-                    let mut rp = OwnString::new_in(alloc);
-                    let _ = rp.try_push_str(child_rel);
-                    let mut pb = OwnString::new_in(alloc);
-                    let _ = pb.try_push_str(current_project_bucket);
-                    let _ = batch.cands.try_push(Candidate {
+                    let Ok((rp, pb)) = candidate_paths(child_rel, current_project_bucket, alloc) else {
+                        shared.record_limit("cannot allocate candidate paths");
+                        break;
+                    };
+                    if batch.cands.try_push(Candidate {
                         kind: EntryKind::File,
                         rel_path: rp,
                         project_bucket: pb,
@@ -2145,7 +2171,10 @@ fn process_directory_for_build(
                         extra_score: rich.extra_score,
                         extra_boost: rich.extra_boost,
                         meta_snippets: rich.meta_snippets,
-                    });
+                    }).is_err() {
+                        shared.record_limit("cannot allocate file candidate");
+                        break;
+                    }
                 }
             }
         }
@@ -2351,8 +2380,7 @@ fn process_directory_for_refresh(
     batch: &mut RefreshBatch,
     alloc: SharedAlloc<'static>,
 ) {
-    let dcount = shared.dirs_visited.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-    if dcount > shared.cfg.max_dirs {
+    if !claim_visit(&shared.dirs_visited, shared.cfg.max_dirs) {
         shared.record_limit("max_dirs");
         return;
     }
@@ -2487,8 +2515,7 @@ fn process_directory_for_refresh(
             continue;
         }
 
-        let fcount = shared.files_visited.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-        if fcount > shared.cfg.max_files {
+        if !claim_visit(&shared.files_visited, shared.cfg.max_files) {
             shared.record_limit("max_files");
             break;
         }
@@ -2734,12 +2761,9 @@ pub fn search_with_index(
                 };
                 if dir_ok {
                     record_path_df(&mut dir_stats, pm, term_count);
-                    let mut rp = OwnString::new_in(alloc);
-                    let _ = rp.try_push_str(d.rel_path);
-                    let mut pb = OwnString::new_in(alloc);
-                    let _ = pb.try_push_str(d.project_bucket);
+                    let (rp, pb) = candidate_paths(d.rel_path, d.project_bucket, alloc)?;
                     let extra_score = if !pm.any_hit() { 8.0 } else { 0.0 };
-                    let _ = dir_cands.try_push(Candidate {
+                    dir_cands.try_push(Candidate {
                         kind: EntryKind::Dir,
                         rel_path: rp,
                         project_bucket: pb,
@@ -2753,7 +2777,7 @@ pub fn search_with_index(
                         extra_score,
                         extra_boost: 1.0,
                         meta_snippets: OwnVec::new_in(alloc),
-                    });
+                    }).map_err(|_| "cannot allocate directory candidate")?;
                 }
             }
         }
@@ -2870,7 +2894,7 @@ pub fn search_with_index(
 
     for ch in path_chunks {
         for c in ch.dir_cands.into_iter() {
-            let _ = merged_cands.try_push(c);
+            merged_cands.try_push(c).map_err(|_| "cannot merge directory candidates")?;
         }
         path_hits.extend(ch.path_hits);
         excluded_ids.extend(ch.excluded_ids);
@@ -2959,7 +2983,7 @@ pub fn search_with_index(
             truncated_by_budget = plan.truncated_by_budget;
             term_df_upper = plan.term_df_upper;
 
-            to_scan.reserve(plan.file_ids.len());
+            to_scan.try_reserve(plan.file_ids.len()).map_err(|_| "cannot allocate scan plan")?;
             let mut ex_pos = 0usize;
             for &fid in plan.file_ids.iter() {
                 while excluded_ids.get(ex_pos).is_some_and(|id| *id < fid) {
@@ -3207,11 +3231,8 @@ pub fn search_with_index(
             continue;
         };
         record_file_df(&mut stats, pm, content_opt.as_ref(), term_count);
-        let mut rp = OwnString::new_in(alloc);
-        let _ = rp.try_push_str(rec.rel_path);
-        let mut pb = OwnString::new_in(alloc);
-        let _ = pb.try_push_str(rec.project_bucket);
-        let _ = merged_cands.try_push(Candidate {
+        let (rp, pb) = candidate_paths(rec.rel_path, rec.project_bucket, alloc)?;
+        merged_cands.try_push(Candidate {
             kind: EntryKind::File,
             rel_path: rp,
             project_bucket: pb,
@@ -3225,7 +3246,7 @@ pub fn search_with_index(
             extra_score,
             extra_boost,
             meta_snippets,
-        });
+        }).map_err(|_| "cannot allocate file candidate")?;
     }
 
     // When large-corpus budget trimmed common single-clause terms, keep BM25F IDF corpus-accurate!
@@ -4230,20 +4251,17 @@ pub fn search_similar_images(
         if sim <= 0.05 {
             continue;
         }
-        let mut rp = OwnString::new_in(alloc);
-        let _ = rp.try_push_str(&ent.rel_path);
-        let mut pb = OwnString::new_in(alloc);
-        let _ = pb.try_push_str(&ent.project_bucket);
+        let (rp, pb) = candidate_paths(&ent.rel_path, &ent.project_bucket, alloc)?;
         let mut snip_text = OwnString::new_in(alloc);
         let _ = write!(snip_text, "[similar: {:.3} · bfind-gpu:cosine_similarity_64]", sim);
         let mut meta_snippets = OwnVec::new_in(alloc);
-        let _ = meta_snippets.try_push(Snippet {
+        meta_snippets.try_push(Snippet {
             line_no: 1,
             text: snip_text,
             distinct_clauses: 1,
             has_phrase: false,
-        });
-        let _ = cands.try_push(Candidate {
+        }).map_err(|_| "cannot allocate image snippet")?;
+        cands.try_push(Candidate {
             kind: EntryKind::File,
             rel_path: rp,
             project_bucket: pb,
@@ -4257,7 +4275,7 @@ pub fn search_similar_images(
             extra_score: sim * 100.0,
             extra_boost: 1.0,
             meta_snippets,
-        });
+        }).map_err(|_| "cannot allocate image candidate")?;
     }
 
     Ok((cands, stats))
@@ -4405,7 +4423,7 @@ where
 /// enforcing hard search constraints (`--max-depth`, `type:`, `ext:`, `path:`, `size:`, `mtime:`,
 /// `kind:`, `--content-only`).
 ///
-/// Costs ZERO work when `navboost_doc_ids` is empty or all voted docs are already in `candidates`.
+/// Avoid a filesystem walk when every voted document is already a candidate.
 pub fn inject_navboost_candidates(
     canonical_root: &Path,
     root_prefix: &str,
@@ -4415,9 +4433,9 @@ pub fn inject_navboost_candidates(
     cfg: WalkConfig,
     candidates: &mut OwnVec<Candidate<'static>, SharedAlloc<'static>>,
     alloc: SharedAlloc<'static>,
-) {
+) -> Result<(), String> {
     if navboost_doc_ids.is_empty() {
-        return;
+        return Ok(());
     }
 
     // Find which voted DocIds are not yet present in `candidates`.
@@ -4427,11 +4445,12 @@ pub fn inject_navboost_candidates(
             .iter()
             .any(|c| doc_id_for_rel_path(root_prefix, c.rel_path.as_str()) == doc_id);
         if !already {
+            missing.try_reserve(1).map_err(|_| "cannot allocate voted document IDs")?;
             missing.push(doc_id);
         }
     }
     if missing.is_empty() {
-        return;
+        return Ok(());
     }
 
     let now_secs = now_unix_secs();
@@ -4476,7 +4495,7 @@ pub fn inject_navboost_candidates(
                         rec.size,
                         rec.file_class,
                         alloc,
-                    );
+                    )?;
                 }
             }
         }
@@ -4516,17 +4535,19 @@ pub fn inject_navboost_candidates(
                         0,
                         FileClass::OtherText,
                         alloc,
-                    );
+                    )?;
                 }
             }
         }
-        return;
+        return Ok(());
     }
 
     // Unindexed search keeps the same visit limit and directory ordering.
-    let Ok(root_path) = path_to_cstring(canonical_root) else { return };
-    let Ok(root) = open_dir_fd(CWD, &root_path) else { return };
+    let root_path = path_to_cstring(canonical_root)?;
+    let root = open_dir_fd(CWD, &root_path)
+        .map_err(|e| format!("{}: cannot open directory for voted documents: {e}", canonical_root.display()))?;
     let mut remaining = cfg.max_files.min(200_000);
+    let mut result = Ok(());
     walk_auxiliary(root.fd(), cfg, alloc, |dir_fd, rel, name, depth, ent| {
         if remaining == 0 {
             return false;
@@ -4557,13 +4578,14 @@ pub fn inject_navboost_candidates(
         if compiled.passes_fast_meta(
             ent.is_dir, rel, name, ext, u32::from(depth), size, mtime_secs, now_secs, class,
         ) {
-            push_navboost_candidate(
+            result = push_navboost_candidate(
                 candidates, kind, rel, bfind::tokenize::default_project_bucket(rel),
                 depth, false, mtime_secs, size, class, alloc,
             );
         }
-        !missing.is_empty() && remaining != 0
+        result.is_ok() && !missing.is_empty() && remaining != 0
     });
+    result.map_err(String::from)
 }
 
 fn push_navboost_candidate(
@@ -4577,12 +4599,9 @@ fn push_navboost_candidate(
     file_size: u64,
     file_class: FileClass,
     alloc: SharedAlloc<'static>,
-) {
-    let mut rp = OwnString::new_in(alloc);
-    let _ = rp.try_push_str(rel_path);
-    let mut pb = OwnString::new_in(alloc);
-    let _ = pb.try_push_str(project_bucket);
-    let _ = candidates.try_push(Candidate {
+) -> Result<(), &'static str> {
+    let (rp, pb) = candidate_paths(rel_path, project_bucket, alloc)?;
+    candidates.try_push(Candidate {
         kind,
         rel_path: rp,
         project_bucket: pb,
@@ -4596,7 +4615,7 @@ fn push_navboost_candidate(
         extra_score: 0.0,
         extra_boost: 1.0,
         meta_snippets: OwnVec::new_in(alloc),
-    });
+    }).map_err(|_| "cannot allocate voted candidate")
 }
 
 /// Extracts bounded recent git co-change groups for `EntityGraph::add_cochange_group` when
@@ -4652,6 +4671,15 @@ pub fn extract_git_cochange_groups(canonical_root: &Path, root_prefix: &str) -> 
 mod driver_tests {
     use super::*;
     use bfind::signals::ActorKind;
+
+    #[test]
+    fn visit_limit_cannot_wrap() {
+        let count = AtomicU64::new(u64::MAX - 1);
+        assert!(claim_visit(&count, u64::MAX));
+        assert!(!claim_visit(&count, u64::MAX));
+        assert_eq!(count.load(Ordering::Relaxed), u64::MAX);
+        assert!(!claim_visit(&AtomicU64::new(0), 0));
+    }
 
     fn unique_tmp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

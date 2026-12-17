@@ -15,7 +15,7 @@
 use blaze_own::{Box as OwnBox, SharedAlloc, String as OwnString, Vec as OwnVec};
 
 use crate::ast::{
-    DEFAULT_FUZZY_DIST, DEFAULT_NEAR_SLOP, FieldKind, FileKind, QueryExpr, string_from_str,
+    DEFAULT_FUZZY_DIST, DEFAULT_NEAR_SLOP, FieldKind, FileKind, QueryExpr,
     to_ascii_lowercase_in,
 };
 use crate::error::ParseError;
@@ -133,8 +133,9 @@ impl<'t, 'a> Parser<'t, 'a> {
     }
 
     fn advance_char(&mut self) -> Option<char> {
-        let ch = self.rest.chars().next()?;
-        self.rest = &self.rest[ch.len_utf8()..];
+        let mut chars = self.rest.chars();
+        let ch = chars.next()?;
+        self.rest = chars.as_str();
         Some(ch)
     }
 
@@ -152,7 +153,7 @@ impl<'t, 'a> Parser<'t, 'a> {
     /// Checks whether `rest` starts with exact keyword `kw` followed by a token boundary.
     fn consume_keyword(&mut self, kw: &str) -> bool {
         if let Some(after) = self.rest.strip_prefix(kw) {
-            let boundary = after.chars().next().is_none_or(is_keyword_boundary);
+            let boundary = after.chars().next().map_or(true, is_keyword_boundary);
             if boundary {
                 self.rest = after;
                 return true;
@@ -167,7 +168,7 @@ impl<'t, 'a> Parser<'t, 'a> {
             return true;
         }
         if let Some(after) = self.rest.strip_prefix("OR") {
-            return after.chars().next().is_none_or(is_keyword_boundary);
+            return after.chars().next().map_or(true, is_keyword_boundary);
         }
         false
     }
@@ -189,31 +190,20 @@ impl<'t, 'a> Parser<'t, 'a> {
     /// Attempts to consume `NEAR/N` (case-insensitive) or uppercase `NEAR`.
     fn consume_near(&mut self) -> Result<Option<u16>, ParseError> {
         let start_offset = self.offset();
-        let head = self
-            .rest
-            .char_indices()
-            .find(|&(_, ch)| is_near_stopper(ch))
-            .map_or(self.rest, |(idx, _)| &self.rest[..idx]);
-
+        let end = self.rest.find(is_keyword_boundary).unwrap_or(self.rest.len());
+        let (head, tail) = self.rest.split_at(end);
         if head == "NEAR" {
-            self.rest = &self.rest[head.len()..];
+            self.rest = tail;
             return Ok(Some(DEFAULT_NEAR_SLOP));
         }
-
-        if head.len() >= 5 {
-            if let Some((prefix, slop_part)) = head.split_once('/') {
-                if prefix.eq_ignore_ascii_case("NEAR") {
-                    if slop_part.is_empty() {
-                        return Err(ParseError::InvalidNearSlop { offset: start_offset + prefix.len() + 1 });
-                    }
-                    let slop = parse_u16_strict(slop_part)
-                        .ok_or(ParseError::InvalidNearSlop { offset: start_offset + prefix.len() + 1 })?;
-                    self.rest = &self.rest[head.len()..];
-                    return Ok(Some(slop));
-                }
+        if let Some((prefix, digits)) = head.split_once('/') {
+            if prefix.eq_ignore_ascii_case("NEAR") {
+                let slop = parse_u16_strict(digits)
+                    .ok_or(ParseError::InvalidNearSlop { offset: start_offset + prefix.len() + 1 })?;
+                self.rest = tail;
+                return Ok(Some(slop));
             }
         }
-
         Ok(None)
     }
 
@@ -226,9 +216,10 @@ impl<'t, 'a> Parser<'t, 'a> {
 
     /// Precedence 1: `and_expr (('OR' | '|') and_expr)*`
     fn parse_or(&mut self, depth: usize) -> Result<QueryExpr<'a>, ParseError> {
+        let offset = self.offset();
         let first = self.parse_and(depth)?;
         let mut branches = OwnVec::new_in(self.alloc);
-        let _ = branches.try_push(first);
+        branches.try_push(first).map_err(|_| ParseError::AllocationFailed { offset })?;
 
         loop {
             self.skip_ws();
@@ -239,18 +230,20 @@ impl<'t, 'a> Parser<'t, 'a> {
             if self.is_eof() || self.peek_char() == Some(')') {
                 return Err(ParseError::ExpectedExpr { offset: self.offset() });
             }
+            let item_offset = self.offset();
             let rhs = self.parse_and(depth)?;
-            let _ = branches.try_push(rhs);
+            branches.try_push(rhs).map_err(|_| ParseError::AllocationFailed { offset: item_offset })?;
         }
 
-        Ok(QueryExpr::or(branches, self.alloc))
+        QueryExpr::try_or(branches, self.alloc).map_err(|_| ParseError::AllocationFailed { offset })
     }
 
     /// Precedence 2: `near_expr (['AND'] near_expr)*`
     fn parse_and(&mut self, depth: usize) -> Result<QueryExpr<'a>, ParseError> {
+        let offset = self.offset();
         let first = self.parse_near(depth)?;
         let mut items = OwnVec::new_in(self.alloc);
-        let _ = items.try_push(first);
+        items.try_push(first).map_err(|_| ParseError::AllocationFailed { offset })?;
 
         loop {
             self.skip_ws();
@@ -263,11 +256,12 @@ impl<'t, 'a> Parser<'t, 'a> {
                     return Err(ParseError::ExpectedExpr { offset: self.offset() });
                 }
             }
+            let item_offset = self.offset();
             let next = self.parse_near(depth)?;
-            let _ = items.try_push(next);
+            items.try_push(next).map_err(|_| ParseError::AllocationFailed { offset: item_offset })?;
         }
 
-        Ok(QueryExpr::and(items, self.alloc))
+        QueryExpr::try_and(items, self.alloc).map_err(|_| ParseError::AllocationFailed { offset })
     }
 
     /// Precedence 3: `unary_expr (('NEAR/N' | 'NEAR') unary_expr)*`
@@ -296,25 +290,20 @@ impl<'t, 'a> Parser<'t, 'a> {
         self.skip_ws();
         let offset = self.offset();
 
-        if self.rest.starts_with('!') || self.rest.starts_with('-') {
-            self.check_depth(depth, offset)?;
-            let _ = self.advance_char();
-            self.skip_ws();
-            if self.is_eof() || self.peek_char() == Some(')') || self.peek_is_or() {
-                return Err(ParseError::ExpectedExpr { offset: self.offset() });
+        let symbol = self.rest.starts_with('!') || self.rest.starts_with('-');
+        if symbol || self.consume_keyword("NOT") {
+            if symbol {
+                let _ = self.advance_char();
             }
-            let inner = self.parse_unary(depth + 1)?;
-            return Ok(QueryExpr::not(inner, self.alloc));
-        }
-
-        if self.consume_keyword("NOT") {
             self.check_depth(depth, offset)?;
             self.skip_ws();
             if self.is_eof() || self.peek_char() == Some(')') || self.peek_is_or() {
                 return Err(ParseError::ExpectedExpr { offset: self.offset() });
             }
             let inner = self.parse_unary(depth + 1)?;
-            return Ok(QueryExpr::not(inner, self.alloc));
+            let inner = OwnBox::try_new_in(inner, self.alloc)
+                .map_err(|_| ParseError::AllocationFailed { offset })?;
+            return Ok(QueryExpr::Not(inner));
         }
 
         self.parse_primary(depth)
@@ -374,33 +363,28 @@ impl<'t, 'a> Parser<'t, 'a> {
         Ok(inner)
     }
 
-    fn parse_quoted_phrase(&mut self) -> Result<QueryExpr<'a>, ParseError> {
+    fn quoted_text(&mut self) -> Result<OwnString<SharedAlloc<'a>>, ParseError> {
         let start_offset = self.offset();
-        let _ = self.advance_char(); // consume opening '"'
-
+        let _ = self.advance_char(); // opening quote
         let mut text = OwnString::new_in(self.alloc);
         let mut escaped = false;
-        let mut closed_at: Option<usize> = None;
-
-        for (idx, ch) in self.rest.char_indices() {
-            if escaped {
-                let _ = text.try_push(ch);
-                escaped = false;
-            } else if ch == '\\' {
+        while let Some(ch) = self.advance_char() {
+            if !escaped && ch == '"' {
+                return Ok(text);
+            }
+            if !escaped && ch == '\\' {
                 escaped = true;
-            } else if ch == '"' {
-                closed_at = Some(idx);
-                break;
             } else {
-                let _ = text.try_push(ch);
+                text.try_push(ch).map_err(|_| ParseError::AllocationFailed { offset: start_offset })?;
+                escaped = false;
             }
         }
+        Err(ParseError::UnterminatedQuote { start_offset })
+    }
 
-        let Some(end_idx) = closed_at else {
-            return Err(ParseError::UnterminatedQuote { start_offset });
-        };
-        self.rest = &self.rest[end_idx + 1..];
-
+    fn parse_quoted_phrase(&mut self) -> Result<QueryExpr<'a>, ParseError> {
+        let start_offset = self.offset();
+        let text = self.quoted_text()?;
         if text.as_str().trim().is_empty() {
             return Err(ParseError::EmptyPhrase { offset: start_offset });
         }
@@ -427,40 +411,33 @@ impl<'t, 'a> Parser<'t, 'a> {
             }
         }
 
-        Ok(QueryExpr::phrase(text.as_str(), max_slop, boost, self.alloc))
+        QueryExpr::try_phrase(text.as_str(), max_slop, boost, self.alloc)
+            .map_err(|_| ParseError::AllocationFailed { offset: start_offset })
     }
 
     fn parse_regex(&mut self) -> Result<QueryExpr<'a>, ParseError> {
         let start_offset = self.offset();
         let _ = self.advance_char(); // consume opening '/'
 
+        let allocation_failed = ParseError::AllocationFailed { offset: start_offset };
         let mut pattern = OwnString::new_in(self.alloc);
         let mut escaped = false;
-        let mut closed_at: Option<usize> = None;
-
-        for (idx, ch) in self.rest.char_indices() {
+        loop {
+            let ch = self.advance_char().ok_or(ParseError::UnterminatedRegex { start_offset })?;
             if escaped {
-                if ch == '/' {
-                    let _ = pattern.try_push('/');
-                } else {
-                    let _ = pattern.try_push('\\');
-                    let _ = pattern.try_push(ch);
+                if ch != '/' {
+                    pattern.try_push('\\').map_err(|_| allocation_failed)?;
                 }
+                pattern.try_push(ch).map_err(|_| allocation_failed)?;
                 escaped = false;
             } else if ch == '\\' {
                 escaped = true;
             } else if ch == '/' {
-                closed_at = Some(idx);
                 break;
             } else {
-                let _ = pattern.try_push(ch);
+                pattern.try_push(ch).map_err(|_| allocation_failed)?;
             }
         }
-
-        let Some(end_idx) = closed_at else {
-            return Err(ParseError::UnterminatedRegex { start_offset });
-        };
-        self.rest = &self.rest[end_idx + 1..];
 
         if pattern.is_empty() {
             return Err(ParseError::EmptyRegex { offset: start_offset });
@@ -493,7 +470,8 @@ impl<'t, 'a> Parser<'t, 'a> {
         }
         let (extra_fuzzy, boost) = self.parse_term_modifiers()?;
         let dist = extra_fuzzy.unwrap_or(DEFAULT_FUZZY_DIST);
-        Ok(QueryExpr::term(word, dist, boost, self.alloc))
+        QueryExpr::try_term(word, dist, boost, self.alloc)
+            .map_err(|_| ParseError::AllocationFailed { offset: start_offset })
     }
 
     /// Parses either a prefixed operator (`field:...`, `size:...`, `similar:...`) or a plain term.
@@ -516,7 +494,8 @@ impl<'t, 'a> Parser<'t, 'a> {
             return Err(ParseError::ExpectedExpr { offset: start_offset });
         }
         let (fuzzy_opt, boost) = self.parse_term_modifiers()?;
-        Ok(QueryExpr::term(word, fuzzy_opt.unwrap_or(0), boost, self.alloc))
+        QueryExpr::try_term(word, fuzzy_opt.unwrap_or(0), boost, self.alloc)
+            .map_err(|_| ParseError::AllocationFailed { offset: start_offset })
     }
 
     fn peek_single_colon_prefix(&self) -> Option<(&'t str, &'t str)> {
@@ -530,8 +509,8 @@ impl<'t, 'a> Parser<'t, 'a> {
         if colon_idx == 0 {
             return None;
         }
-        let prefix = &self.rest[..colon_idx];
-        let after = &self.rest[colon_idx + 1..];
+        let (prefix, rest) = self.rest.split_at(colon_idx);
+        let after = rest.strip_prefix(':')?;
         // Double colon `std::fmt` is a Rust path term, not a field prefix!
         if after.starts_with(':') {
             return None;
@@ -564,7 +543,9 @@ impl<'t, 'a> Parser<'t, 'a> {
             inner
         };
 
-        Ok(QueryExpr::field(field, validated_inner, self.alloc))
+        let inner = OwnBox::try_new_in(validated_inner, self.alloc)
+            .map_err(|_| ParseError::AllocationFailed { offset: val_offset })?;
+        Ok(QueryExpr::Field { field, inner })
     }
 
     /// Parses a single field value or comma-separated OR list (`ext:rs,ts`, `kind:video,image`).
@@ -576,7 +557,7 @@ impl<'t, 'a> Parser<'t, 'a> {
         let mut alts = OwnVec::new_in(self.alloc);
         loop {
             let item_offset = self.offset();
-            let raw_word = self.take_while(|c| is_field_value_char(c));
+            let raw_word = self.take_while(is_field_value_char);
             let cleaned = if field == FieldKind::Ext {
                 raw_word.trim_start_matches('.')
             } else {
@@ -589,7 +570,10 @@ impl<'t, 'a> Parser<'t, 'a> {
                 });
             }
             let (fuzzy_opt, boost) = self.parse_term_modifiers()?;
-            let _ = alts.try_push(QueryExpr::term(cleaned, fuzzy_opt.unwrap_or(0), boost, self.alloc));
+            let allocation_failed = ParseError::AllocationFailed { offset: item_offset };
+            let term = QueryExpr::try_term(cleaned, fuzzy_opt.unwrap_or(0), boost, self.alloc)
+                .map_err(|_| allocation_failed)?;
+            alts.try_push(term).map_err(|_| allocation_failed)?;
 
             if let Some(after_comma) = self.rest.strip_prefix(',') {
                 self.rest = after_comma;
@@ -606,7 +590,8 @@ impl<'t, 'a> Parser<'t, 'a> {
         if alts.is_empty() {
             return Err(ParseError::ExpectedFieldValue { offset: val_offset, field: field.as_str() });
         }
-        Ok(QueryExpr::or(alts, self.alloc))
+        QueryExpr::try_or(alts, self.alloc)
+            .map_err(|_| ParseError::AllocationFailed { offset: val_offset })
     }
 
     fn parse_range_expr(&mut self, kind: RangePrefix) -> Result<QueryExpr<'a>, ParseError> {
@@ -631,28 +616,7 @@ impl<'t, 'a> Parser<'t, 'a> {
     fn parse_similar_expr(&mut self) -> Result<QueryExpr<'a>, ParseError> {
         let val_offset = self.offset();
         if self.peek_char() == Some('"') {
-            let start_offset = self.offset();
-            let _ = self.advance_char();
-            let mut path = OwnString::new_in(self.alloc);
-            let mut escaped = false;
-            let mut closed_at: Option<usize> = None;
-            for (idx, ch) in self.rest.char_indices() {
-                if escaped {
-                    let _ = path.try_push(ch);
-                    escaped = false;
-                } else if ch == '\\' {
-                    escaped = true;
-                } else if ch == '"' {
-                    closed_at = Some(idx);
-                    break;
-                } else {
-                    let _ = path.try_push(ch);
-                }
-            }
-            let Some(end_idx) = closed_at else {
-                return Err(ParseError::UnterminatedQuote { start_offset });
-            };
-            self.rest = &self.rest[end_idx + 1..];
+            let path = self.quoted_text()?;
             if path.as_str().trim().is_empty() {
                 return Err(ParseError::ExpectedFieldValue { offset: val_offset, field: "similar" });
             }
@@ -663,7 +627,9 @@ impl<'t, 'a> Parser<'t, 'a> {
         if raw.is_empty() {
             return Err(ParseError::ExpectedFieldValue { offset: val_offset, field: "similar" });
         }
-        Ok(QueryExpr::SimilarTo { path: string_from_str(raw, self.alloc) })
+        let path = OwnString::try_from_str_in(raw, self.alloc)
+            .map_err(|_| ParseError::AllocationFailed { offset: val_offset })?;
+        Ok(QueryExpr::SimilarTo { path })
     }
 
     /// Parses optional trailing `~N` / `~` and `^boost` modifiers in either order.
@@ -729,56 +695,46 @@ fn merge_near_operands<'a>(
     offset: usize,
     alloc: SharedAlloc<'a>,
 ) -> Result<QueryExpr<'a>, ParseError> {
-    let mut words = OwnVec::new_in(alloc);
-    let mut raw_lower = OwnString::new_in(alloc);
-    let mut combined_slop = slop;
-    let mut boost = 1.0f32;
-
-    append_near_operand(lhs, &mut words, &mut raw_lower, &mut combined_slop, &mut boost, offset)?;
-    append_near_operand(rhs, &mut words, &mut raw_lower, &mut combined_slop, &mut boost, offset)?;
-
-    Ok(QueryExpr::Phrase { words, raw_lower, max_slop: combined_slop, boost })
-}
-
-fn append_near_operand<'a>(
-    expr: QueryExpr<'a>,
-    words: &mut OwnVec<OwnString<SharedAlloc<'a>>, SharedAlloc<'a>>,
-    raw_lower: &mut OwnString<SharedAlloc<'a>>,
-    combined_slop: &mut u16,
-    boost: &mut f32,
-    offset: usize,
-) -> Result<(), ParseError> {
-    match expr {
-        QueryExpr::Term { lower, boost: tb, .. } => {
-            if !raw_lower.is_empty() {
-                let _ = raw_lower.try_push(' ');
-            }
-            let _ = raw_lower.try_push_str(lower.as_str());
-            let _ = words.try_push(lower);
-            *boost *= tb;
-            Ok(())
+    let allocation_failed = ParseError::AllocationFailed { offset };
+    // Reuse the accumulated phrase so a long NEAR chain doesn't copy its prefix on each step.
+    let (mut words, mut raw_lower, mut combined_slop, mut boost) = match lhs {
+        QueryExpr::Phrase { words, raw_lower, max_slop, boost } => {
+            (words, raw_lower, max_slop.max(slop), boost)
         }
-        QueryExpr::Phrase {
-            words: pwords,
-            raw_lower: prl,
-            max_slop,
-            boost: pb,
-        } => {
-            if !raw_lower.is_empty() {
-                let _ = raw_lower.try_push(' ');
-            }
-            let _ = raw_lower.try_push_str(prl.as_str());
-            for w in pwords {
-                let _ = words.try_push(w);
-            }
-            if max_slop > *combined_slop {
-                *combined_slop = max_slop;
-            }
-            *boost *= pb;
-            Ok(())
+        QueryExpr::Term { lower, boost, .. } => {
+            let mut words = OwnVec::new_in(alloc);
+            let raw_lower = lower.try_clone_in(alloc).map_err(|_| allocation_failed)?;
+            words.try_push(lower).map_err(|_| allocation_failed)?;
+            (words, raw_lower, slop, boost)
         }
-        _ => Err(ParseError::ExpectedTermAfterNear { offset }),
+        QueryExpr::And(_) | QueryExpr::Or(_) | QueryExpr::Not(_) | QueryExpr::Regex { .. }
+        | QueryExpr::Field { .. } | QueryExpr::Range(_) | QueryExpr::SimilarTo { .. } => {
+            return Err(ParseError::ExpectedTermAfterNear { offset });
+        }
+    };
+    if !raw_lower.is_empty() {
+        raw_lower.try_push(' ').map_err(|_| allocation_failed)?;
     }
+    match rhs {
+        QueryExpr::Term { lower, boost: weight, .. } => {
+            raw_lower.try_push_str(lower.as_str()).map_err(|_| allocation_failed)?;
+            words.try_push(lower).map_err(|_| allocation_failed)?;
+            boost *= weight;
+        }
+        QueryExpr::Phrase { words: more, raw_lower: text, max_slop, boost: weight } => {
+            raw_lower.try_push_str(text.as_str()).map_err(|_| allocation_failed)?;
+            for word in more {
+                words.try_push(word).map_err(|_| allocation_failed)?;
+            }
+            combined_slop = combined_slop.max(max_slop);
+            boost *= weight;
+        }
+        QueryExpr::And(_) | QueryExpr::Or(_) | QueryExpr::Not(_) | QueryExpr::Regex { .. }
+        | QueryExpr::Field { .. } | QueryExpr::Range(_) | QueryExpr::SimilarTo { .. } => {
+            return Err(ParseError::ExpectedTermAfterNear { offset });
+        }
+    }
+    Ok(QueryExpr::Phrase { words, raw_lower, max_slop: combined_slop, boost })
 }
 
 fn validate_and_normalize_kind_expr<'a>(
@@ -786,40 +742,41 @@ fn validate_and_normalize_kind_expr<'a>(
     offset: usize,
     alloc: SharedAlloc<'a>,
 ) -> Result<QueryExpr<'a>, ParseError> {
+    let allocation_failed = ParseError::AllocationFailed { offset };
     match expr {
         QueryExpr::Term { lower, fuzzy_max_dist, boost, .. } => {
             let kind = FileKind::parse(lower.as_str()).ok_or(ParseError::InvalidFileKind { offset })?;
-            Ok(QueryExpr::term(kind.as_str(), fuzzy_max_dist, boost, alloc))
+            QueryExpr::try_term(kind.as_str(), fuzzy_max_dist, boost, alloc)
+                .map_err(|_| allocation_failed)
         }
         QueryExpr::And(items) => {
             let mut out = OwnVec::new_in(alloc);
             for item in items {
-                let _ = out.try_push(validate_and_normalize_kind_expr(item, offset, alloc)?);
+                let item = validate_and_normalize_kind_expr(item, offset, alloc)?;
+                out.try_push(item).map_err(|_| allocation_failed)?;
             }
-            Ok(QueryExpr::and(out, alloc))
+            QueryExpr::try_and(out, alloc).map_err(|_| allocation_failed)
         }
         QueryExpr::Or(items) => {
             let mut out = OwnVec::new_in(alloc);
             for item in items {
-                let _ = out.try_push(validate_and_normalize_kind_expr(item, offset, alloc)?);
+                let item = validate_and_normalize_kind_expr(item, offset, alloc)?;
+                out.try_push(item).map_err(|_| allocation_failed)?;
             }
-            Ok(QueryExpr::or(out, alloc))
+            QueryExpr::try_or(out, alloc).map_err(|_| allocation_failed)
         }
         QueryExpr::Not(inner) => {
             let v = validate_and_normalize_kind_expr(OwnBox::into_inner(inner), offset, alloc)?;
-            Ok(QueryExpr::not(v, alloc))
+            let inner = OwnBox::try_new_in(v, alloc).map_err(|_| allocation_failed)?;
+            Ok(QueryExpr::Not(inner))
         }
-        _ => Err(ParseError::InvalidFileKind { offset }),
+        QueryExpr::Phrase { .. } | QueryExpr::Regex { .. } | QueryExpr::Field { .. }
+        | QueryExpr::Range(_) | QueryExpr::SimilarTo { .. } => Err(ParseError::InvalidFileKind { offset }),
     }
 }
 
 #[inline]
 fn is_keyword_boundary(ch: char) -> bool {
-    ch.is_ascii_whitespace() || ch == '(' || ch == ')' || ch == '|' || ch == '"'
-}
-
-#[inline]
-fn is_near_stopper(ch: char) -> bool {
     ch.is_ascii_whitespace() || ch == '(' || ch == ')' || ch == '|' || ch == '"'
 }
 

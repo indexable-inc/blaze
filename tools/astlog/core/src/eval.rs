@@ -19,9 +19,9 @@ use crate::error::{Error, SourceError};
 use crate::program::{Atom, MatchAtom, Program, TreeSitter};
 
 #[derive(Debug, PartialEq, Eq, Hash)]
-struct MatchKey {
+struct MatchKey<'a> {
     lang: Lang,
-    query: String,
+    query: &'a str,
 }
 
 /// Shared across all queries, including repeated source probes during joins.
@@ -53,7 +53,7 @@ impl QueryBudget {
 /// The corpus with every `match` query of a program run over it.
 pub(crate) struct TreeFacts<'a> {
     corpus: &'a Corpus,
-    matches: HashMap<MatchKey, Vec<Row<NodeRef>>, Global>,
+    matches: HashMap<MatchKey<'a>, Vec<Row<NodeRef>>, Global>,
     budget: QueryBudget,
 }
 
@@ -64,7 +64,7 @@ impl<'a> TreeFacts<'a> {
     ///
     /// Fails on an invalid tree-sitter query, a query using `#` predicates, a capture index the
     /// compiled query does not know, or a match that leaves a capture out.
-    pub(crate) fn new(program: &Program, corpus: &'a Corpus) -> Result<Self, Error> {
+    pub(crate) fn new(program: &'a Program, corpus: &'a Corpus) -> Result<Self, Error> {
         let mut matches = HashMap::new_in(Global);
         let budget = QueryBudget { steps: Cell::new(100_000_000), cells: Cell::new(8_000_000) };
         // The engine's own row limit only takes effect after materialization.
@@ -79,7 +79,7 @@ impl<'a> TreeFacts<'a> {
             let Atom::Match(m) = &source.value else {
                 continue;
             };
-            let key = MatchKey { lang: m.lang, query: m.query.clone() };
+            let key = MatchKey { lang: m.lang, query: &m.query };
             if let blaze_hash::hash_map::Entry::Vacant(entry) = matches.entry(key) {
                 let rows = materialize(corpus, m, source.line, remaining, &budget)?;
                 remaining -= rows.len();
@@ -166,7 +166,7 @@ impl Facts for TreeFacts<'_> {
         match atom {
             Atom::Match(m) => {
                 self.budget.spend(line, m.query.len())?;
-                let key = MatchKey { lang: m.lang, query: m.query.clone() };
+                let key = MatchKey { lang: m.lang, query: &m.query };
                 let rows = self.matches.get(&key).ok_or_else(|| {
                     Error::Internal {
                         what: format!("match query at line {line} was not materialized"),

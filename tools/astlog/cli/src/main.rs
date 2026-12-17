@@ -187,11 +187,12 @@ fn parse(mut args: Args) -> Result<Parsed, ArgError> {
             let (rules, paths) = rules_and_paths(args, false)?;
             Command::Suppressions { rules, paths, json }
         }
-        _ => {
+        "fix" => {
             let write = args.switch(&["--write"])?;
             let (rules, paths) = rules_and_paths(args, true)?;
             Command::Fix { rules, paths, write }
         }
+        name => return Err(ArgError::UnknownCommand { name: name.to_owned(), commands: COMMANDS }),
     };
     Ok(Parsed::Run(command))
 }
@@ -208,12 +209,15 @@ fn command_help(name: &str) -> Result<&'static str, ArgError> {
     }
 }
 
-/// The `<RULES>` positional and the paths after it, which `required` says may not be none.
+/// Read `<RULES>` and its paths. Only commands with optional paths default to `.`.
 fn rules_and_paths(mut args: Args, required: bool) -> Result<(PathBuf, Vec<PathBuf>), ArgError> {
     let rules = args.positional().ok_or(ArgError::Missing { what: "<RULES>" })?;
-    let paths: Vec<PathBuf> = args.finish()?.into_iter().map(PathBuf::from).collect();
-    if required && paths.is_empty() {
-        return Err(ArgError::Missing { what: "<PATHS>..." });
+    let mut paths: Vec<PathBuf> = args.finish()?.into_iter().map(PathBuf::from).collect();
+    if paths.is_empty() {
+        if required {
+            return Err(ArgError::Missing { what: "<PATHS>..." });
+        }
+        paths.push(PathBuf::from("."));
     }
     Ok((PathBuf::from(rules), paths))
 }
@@ -308,8 +312,7 @@ fn run(command: &Command, alloc: Alloc<'static>) -> Result<(), Error> {
             Ok(())
         }
         Command::Scan { rules, paths, json, error } => {
-            let paths = if paths.is_empty() { vec![PathBuf::from(".")] } else { paths.clone() };
-            let analysis = load(rules, &paths)?;
+            let analysis = load(rules, paths)?;
             let findings = analysis.findings()?;
             if *json {
                 print_findings_json(&findings, alloc)?;
@@ -322,8 +325,7 @@ fn run(command: &Command, alloc: Alloc<'static>) -> Result<(), Error> {
             }
         }
         Command::Suppressions { rules, paths, json } => {
-            let paths = if paths.is_empty() { vec![PathBuf::from(".")] } else { paths.clone() };
-            let analysis = load(rules, &paths)?;
+            let analysis = load(rules, paths)?;
             let suppressed = analysis.suppressed()?;
             if *json {
                 print_suppressed_json(&suppressed, alloc)?;
@@ -361,9 +363,9 @@ fn write_rewrites(analysis: &Analysis) -> Result<(), Error> {
         let fail = |source| Error::WriteFixed { path: fixed.path.clone(), source };
         let index = files
             .binary_search_by(|file| file.path.cmp(&fixed.path))
-            .map_err(|_| fail(io::Error::other("rewrite has no original in the corpus")))?;
+            .map_err(|_| fail(io::Error::new(io::ErrorKind::Other, "rewrite has no original in the corpus")))?;
         let original = files.get(index)
-            .ok_or_else(|| fail(io::Error::other("invalid original file index")))?;
+            .ok_or_else(|| fail(io::Error::new(io::ErrorKind::Other, "invalid original file index")))?;
         let meta = original.rewrite_metadata().map_err(fail)?;
         check_snapshot(&original.metadata, &meta).map_err(fail)?;
         #[cfg(unix)]
@@ -373,7 +375,7 @@ fn write_rewrites(analysis: &Analysis) -> Result<(), Error> {
         let change = (original.text.as_str(), fixed.content.as_str());
         if let Some(previous) = seen.insert(key, change) {
             if previous != change {
-                return Err(fail(io::Error::other("conflicting rewrites for the same file")));
+                return Err(fail(io::Error::new(io::ErrorKind::Other, "conflicting rewrites for the same file")));
             }
         } else if change.0 != change.1 {
             pending.push((original, change.1));
@@ -388,12 +390,12 @@ fn write_rewrites(analysis: &Analysis) -> Result<(), Error> {
 
 fn check_snapshot(expected: &fs::Metadata, actual: &fs::Metadata) -> io::Result<()> {
     if !actual.is_file() || actual.permissions().readonly() {
-        return Err(io::Error::other("expected a writable regular file"));
+        return Err(io::Error::new(io::ErrorKind::Other, "expected a writable regular file"));
     }
     #[cfg(unix)]
     {
         if actual.nlink() != 1 || actual.mode() & 0o7000 != 0 {
-            return Err(io::Error::other("refusing a hard-linked, set-ID or sticky file"));
+            return Err(io::Error::new(io::ErrorKind::Other, "refusing a hard-linked, set-ID or sticky file"));
         }
         if expected.dev() != actual.dev()
             || expected.ino() != actual.ino()
@@ -403,15 +405,15 @@ fn check_snapshot(expected: &fs::Metadata, actual: &fs::Metadata) -> io::Result<
             || expected.ctime() != actual.ctime()
             || expected.ctime_nsec() != actual.ctime_nsec()
         {
-            return Err(io::Error::other("file identity or metadata changed"));
+            return Err(io::Error::new(io::ErrorKind::Other, "file identity or metadata changed"));
         }
     }
     #[cfg(windows)]
     if expected.created()? != actual.created()? {
-        return Err(io::Error::other("file creation time changed"));
+        return Err(io::Error::new(io::ErrorKind::Other, "file creation time changed"));
     }
     if expected.len() != actual.len() || expected.modified()? != actual.modified()? {
-        return Err(io::Error::other("file changed after analysis"));
+        return Err(io::Error::new(io::ErrorKind::Other, "file changed after analysis"));
     }
     Ok(())
 }
@@ -455,7 +457,7 @@ fn write_fixed(original: &SourceFile, content: &str) -> io::Result<()> {
         options.custom_flags(0o4000); // O_NONBLOCK
         let directory = options.open(parent)?;
         if !directory.metadata()?.is_dir() {
-            return Err(Error::other("rewrite parent is no longer a directory"));
+            return Err(Error::new(io::ErrorKind::Other, "rewrite parent is no longer a directory"));
         }
         directory
     };
@@ -464,7 +466,7 @@ fn write_fixed(original: &SourceFile, content: &str) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     let anchored = {
         use std::os::fd::AsRawFd;
-        let name = path.file_name().ok_or_else(|| Error::other("missing rewrite filename"))?;
+        let name = path.file_name().ok_or_else(|| Error::new(io::ErrorKind::Other, "missing rewrite filename"))?;
         PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd())).join(name)
     };
     #[cfg(target_os = "linux")]
@@ -476,7 +478,7 @@ fn write_fixed(original: &SourceFile, content: &str) -> io::Result<()> {
         {
             let created = file.metadata()?;
             if created.uid() != meta.uid() || created.gid() != meta.gid() {
-                return Err(Error::other("rewrite would change file ownership"));
+                return Err(Error::new(io::ErrorKind::Other, "rewrite would change file ownership"));
             }
         }
         file.write_all(content.as_bytes())?;
@@ -485,19 +487,19 @@ fn write_fixed(original: &SourceFile, content: &str) -> io::Result<()> {
         file.sync_all()?;
         let replacement = file.metadata()?;
         if replacement.permissions() != meta.permissions() {
-            return Err(Error::other("rewrite would change file permissions"));
+            return Err(Error::new(io::ErrorKind::Other, "rewrite would change file permissions"));
         }
         let mut buffer = [0_u8; 8192];
         for chunk in original.text.as_bytes().chunks(buffer.len()) {
             let bytes = buffer.get_mut(..chunk.len())
-                .ok_or_else(|| Error::other("source chunk exceeds verification buffer"))?;
+                .ok_or_else(|| Error::new(io::ErrorKind::Other, "source chunk exceeds verification buffer"))?;
             locked.read_exact(bytes)?;
             if &*bytes != chunk {
-                return Err(Error::other("source changed after analysis"));
+                return Err(Error::new(io::ErrorKind::Other, "source changed after analysis"));
             }
         }
         if locked.read(&mut [0_u8; 1])? != 0 {
-            return Err(Error::other("source changed after analysis"));
+            return Err(Error::new(io::ErrorKind::Other, "source changed after analysis"));
         }
         check_snapshot(&replacement, &fs::symlink_metadata(&temp)?)?;
         check_snapshot(meta, &locked.metadata()?)?;
@@ -513,13 +515,13 @@ fn write_fixed(original: &SourceFile, content: &str) -> io::Result<()> {
                 let named = fs::symlink_metadata(&temp)?;
                 let created = file.metadata()?;
                 if named.dev() != created.dev() || named.ino() != created.ino() {
-                    return Err(Error::other("temporary file was replaced"));
+                    return Err(Error::new(io::ErrorKind::Other, "temporary file was replaced"));
                 }
             }
             fs::remove_file(&temp)
         };
         if let Err(cleanup) = cleanup() {
-            return Err(Error::other(format!(
+            return Err(Error::new(io::ErrorKind::Other, format!(
                 "{source}, also failed to remove {}: {cleanup}", temp.display()
             )));
         }
@@ -652,7 +654,7 @@ fn select<'a>(
             Some((key, relation)) => Ok(vec![(key.as_str(), relation)]),
             None => Err(Error::NoRelation {
                 name: name.to_owned(),
-                available: all.keys().cloned().collect::<Vec<_>>().join(", "),
+                available: all.keys().map(String::as_str).collect::<Vec<_>>().join(", "),
             }),
         },
     }
@@ -801,6 +803,18 @@ mod tests {
     use astlog_core::{Finding, Severity};
 
     use super::blocking_count;
+
+    #[test]
+    fn only_optional_paths_default_to_current_directory() -> Result<(), super::ArgError> {
+        let args = || super::Args::new(["rules.astlog".into()]);
+        let (_, paths) = super::rules_and_paths(args()?, false)?;
+        assert_eq!(paths, [PathBuf::from(".")]);
+        assert!(matches!(
+            super::rules_and_paths(args()?, true),
+            Err(super::ArgError::Missing { what: "<PATHS>..." })
+        ));
+        Ok(())
+    }
 
     #[test]
     fn output_budget_counts_json_escapes() {

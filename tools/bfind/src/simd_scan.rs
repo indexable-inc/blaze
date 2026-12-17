@@ -40,7 +40,7 @@ pub fn is_likely_binary(bytes: &[u8]) -> bool {
 }
 
 /// Per-term content hit statistics for one file.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct TermContentHits {
     /// Whole-word matches (`insta` bounded by non-word chars).
     pub exact_word: u32,
@@ -50,6 +50,12 @@ pub struct TermContentHits {
     pub substring: u32,
     /// Byte offset of the first occurrence in the file (`u32::MAX` if none).
     pub first_offset: u32,
+}
+
+impl Default for TermContentHits {
+    fn default() -> Self {
+        Self { exact_word: 0, prefix_word: 0, substring: 0, first_offset: u32::MAX }
+    }
 }
 
 impl TermContentHits {
@@ -130,7 +136,7 @@ pub fn scan_content<'a>(
     // Fast path: check positive terms with zero heap allocation first!
     // Stack array for up to MAX_TERMS (64) avoids ANY allocation on non-matching files!
     let term_count = query.terms.len().min(MAX_TERMS);
-    let mut stack_hits = [TermContentHits { exact_word: 0, prefix_word: 0, substring: 0, first_offset: u32::MAX }; MAX_TERMS];
+    let mut stack_hits = [TermContentHits::default(); MAX_TERMS];
     let mut matched_clause_mask = 0u64;
     let mut any_hit = false;
 
@@ -157,12 +163,7 @@ pub fn scan_content<'a>(
             if bytes_is_ascii && term.is_non_ascii {
                 continue;
             }
-            let mut hits = TermContentHits {
-                exact_word: 0,
-                prefix_word: 0,
-                substring: 0,
-                first_offset: u32::MAX,
-            };
+            let mut hits = TermContentHits::default();
             scan_term_simd(
                 bytes,
                 term,
@@ -529,12 +530,7 @@ fn scan_cross_script_utf8(
         if term.is_non_ascii || !term.is_compound_ident || slot.total() > 0 {
             continue;
         }
-        let mut hits = TermContentHits {
-            exact_word: 0,
-            prefix_word: 0,
-            substring: 0,
-            first_offset: u32::MAX,
-        };
+        let mut hits = TermContentHits::default();
         scan_compound_term_simd(bytes, term, &mut hits, candidates, cand_len);
         if hits.total() > 0 {
             *any_hit = true;
