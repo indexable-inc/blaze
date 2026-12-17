@@ -2,7 +2,7 @@
   "crate": "blaze-lint",
   "status": "clean",
   "wave": 2,
-  "last_pr": 3985,
+  "last_pr": 4054,
   "fixed": [
     {
       "pr": 3885,
@@ -52,6 +52,26 @@
         "crates/blaze-lint/src/rules/unchecked_slice_copy_cast.rs",
         "crates/blaze-lint/src/tests.rs"
       ]
+    },
+    {
+      "pr": 4054,
+      "lane": "H153",
+      "severity": "P0",
+      "summary": "Enforce forbid(unsafe_code) & Stage-0 hygiene across blaze-lint and add unchecked_symbol_underscore_strip and transmute_lifetime_extend rules",
+      "mechanism": "Verified unconditional #![forbid(unsafe_code)] and #![no_std], eliminated remaining Stage-0 let-chains and finite-enum wildcards across blaze-lint, and added deny-by-default streaming rules UncheckedSymbolUnderscoreStrip (125, Template 1125) and TransmuteLifetimeExtend (126, Template 1126) with 126 dense Rule IDs, 32 STREAM_TEMPLATES, 56 Step::EDITION rules, and RuleSet cache v6.",
+      "files": [
+        "crates/blaze-lint/src/allowed.rs",
+        "crates/blaze-lint/src/dup.rs",
+        "crates/blaze-lint/src/engine.rs",
+        "crates/blaze-lint/src/lib.rs",
+        "crates/blaze-lint/src/loop_tokens.rs",
+        "crates/blaze-lint/src/redundant_auto_derive.rs",
+        "crates/blaze-lint/src/rules.rs",
+        "crates/blaze-lint/src/rules/query_option.rs",
+        "crates/blaze-lint/src/rules/transmute_lifetime_extend.rs",
+        "crates/blaze-lint/src/rules/unchecked_symbol_underscore_strip.rs",
+        "crates/blaze-lint/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -63,6 +83,6 @@
   "conclusions": [
     "Wave-2 H22 audit cleared all P0/P1 panic guards, anti-bypass mark verification, rule soundness, finite-enum wildcards, and Theta(N^2) complexity cliffs (#3885).",
     "H101 added 3 permanent deny-by-default Horde P0 prevention rules (124 dense Rule IDs, 30 STREAM_TEMPLATES, 54 Step::EDITION rules, RuleSet cache v5), fixed the engine.rs Stream::new compile mismatch, and tightened complexity/battery P2 edge cases (#3985).",
-    "H153 preserves forbid(unsafe_code), removes Stage-0 let chains and adds unchecked_symbol_underscore_strip (125) and transmute_lifetime_extend (126) to prevent symbol misresolution and use-after-free. RuleSet cache v6 covers 126 dense rule IDs, 32 streaming templates and 56 edition rules."
+    "H153 preserves forbid(unsafe_code), removes Stage-0 let-chains and finite-enum wildcards, and adds unchecked_symbol_underscore_strip (125) and transmute_lifetime_extend (126) to prevent symbol misresolution and use-after-free. RuleSet cache v6 covers 126 dense rule IDs, 32 streaming templates, and 56 edition rules (#4054)."
   ]
 }

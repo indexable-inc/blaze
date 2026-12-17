@@ -2,7 +2,7 @@
   "crate": "blaze-lint-defs",
   "status": "clean",
   "wave": 2,
-  "last_pr": 3985,
+  "last_pr": 4054,
   "fixed": [
     {
       "pr": 3910,
@@ -40,6 +40,18 @@
         "crates/blaze-lint-defs/src/names.rs",
         "crates/blaze-lint-defs/src/tests.rs"
       ]
+    },
+    {
+      "pr": 4054,
+      "lane": "H153",
+      "severity": "P0",
+      "summary": "Register 2 deny-by-default Horde P0 prevention lints (unchecked_symbol_underscore_strip, transmute_lifetime_extend) in blaze::general",
+      "mechanism": "Added blaze::unchecked_symbol_underscore_strip and blaze::transmute_lifetime_extend to lints.rs and names.rs (349 Blaze definitions, 125 blaze::general members, 1462 total definitions within 23 bitset words / 1472 cap and 4096 PHF slots), preserving unconditional #![forbid(unsafe_code)] and all pinned rustc/clippy counts and hashes.",
+      "files": [
+        "crates/blaze-lint-defs/src/lints.rs",
+        "crates/blaze-lint-defs/src/names.rs",
+        "crates/blaze-lint-defs/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -53,6 +65,6 @@
     "All 109 registered blaze-lint item slugs (121 dense item-rule IDs, 344 Blaze definitions across 9 groups, 153 syntax-wave IDs) match blaze-lint-defs with zero orphan or unregistered tool lints (#3932).",
     "H101 registered 3 new deny-by-default Horde P0 prevention lints (112 item tool slugs, 124 dense item-rule IDs, 347 Blaze definitions, 123 blaze::general members, 1460 total lints within 23 bitset words and 4096 PHF slots) (#3985).",
     "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3910, #3932, #3985).",
-    "H153 registers unchecked_symbol_underscore_strip and transmute_lifetime_extend at Deny in blaze::general. Its 125 members count toward 349 Blaze definitions and 1462 total lints in 23 bitset words and 4096 PHF slots."
+    "H153 registers unchecked_symbol_underscore_strip and transmute_lifetime_extend at Deny in blaze::general (125 members, 349 Blaze definitions, 1462 total lints in 23 bitset words and 4096 PHF slots) (#4054)."
   ]
 }
