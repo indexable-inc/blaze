@@ -64,7 +64,7 @@ fn a_million_a() {
 fn integer_root(x: &Big, n: u32) -> u128 {
     let (mut lo, mut hi) = (0u128, 1u128 << 70);
     while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
+        let mid = hi - (hi - lo) / 2;
         let mut power = Big::from(1);
         for _ in 0..n {
             power = power.mul(mid);

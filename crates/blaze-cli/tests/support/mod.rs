@@ -50,7 +50,7 @@ pub fn fresh_home(test: &str, with_shelf: bool) -> PathBuf {
                     let target = std::fs::read_link(&path).expect("a shelf link's target");
                     std::os::unix::fs::symlink(&target, &at).unwrap_or_else(|error| panic!("linking {}: {error}", at.display()));
                 } else if let Err(error) = std::fs::hard_link(&path, &at) {
-                    if error.kind() == std::io::ErrorKind::CrossesDevices || error.raw_os_error() == Some(18) {
+                    if error.raw_os_error() == Some(i32::from(blaze_sys::Errno::XDev.raw())) {
                         std::fs::copy(&path, &at).unwrap_or_else(|copy_err| panic!("copying the shelf's {} to {}: {copy_err}", path.display(), at.display()));
                     } else {
                         panic!("hard-linking the shelf's {} at {}: {error}", path.display(), at.display());

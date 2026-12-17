@@ -311,7 +311,7 @@ fn long_install_names_read_back_by_walking_and_past_the_room_is_refused_by_type(
     let (mut at, mut loads, mut signature) = (32usize, cap::Vec::new(), None);
     for _ in 0..ncmds {
         let (cmd, size) = (u32_at(&file, at), u32_at(&file, at + 4) as usize);
-        assert!(size > 0 && size.is_multiple_of(8), "cmdsize {size} at {at:#x}");
+        assert!(size > 0 && size % 8 == 0, "cmdsize {size} at {at:#x}");
         if cmd == 0xc {
             with alloc = alloc { loads.push(cstr(&file, at + u32_at(&file, at + 8) as usize)) };
         }

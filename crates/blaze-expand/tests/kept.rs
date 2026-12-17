@@ -406,9 +406,9 @@ fn a_set_of_derive_like_expansions_is_a_fraction_of_the_old_form() {
         let arena = blaze_own::testing::arena();
         let record = expansion.write_record(arena, &same_maps()).expect("its tokens make a token record");
         let tokens = expansion.token_record(arena, &same_maps()).expect("its tokens make a token record");
-        end = end.next_multiple_of(16) + 16 + record.len() - tokens.len();
+        end = ((end + 15) & !15) + 16 + record.len() - tokens.len();
     }
-    let old = (16 + made.len() * 40).next_multiple_of(16) + end;
+    let old = ((16 + made.len() * 40 + 15) & !15) + end;
     let ratio = set.len() as f64 / old as f64;
     println!("kept set: {} bytes new, {old} bytes old (ratio {ratio:.2})", set.len());
     assert!(ratio < 0.75, "the one-root set is {ratio:.2} of the per-entry form");

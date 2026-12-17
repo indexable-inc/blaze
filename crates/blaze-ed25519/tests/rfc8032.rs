@@ -12,7 +12,7 @@ const L: [u8; 32] = [
 
 fn hex_bytes(hex: &str) -> Vec<u8> {
     let clean: Vec<u8> = hex.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    assert!(clean.len().is_multiple_of(2), "odd hex length");
+    assert!(clean.len() % 2 == 0, "odd hex length");
     clean
         .chunks_exact(2)
         .map(|pair| {
