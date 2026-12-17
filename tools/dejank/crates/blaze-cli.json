@@ -2,7 +2,7 @@
   "crate": "blaze-cli",
   "status": "dirty",
   "wave": 4,
-  "last_pr": 3986,
+  "last_pr": 4034,
   "fixed": [
     {
       "pr": 3871,
@@ -173,25 +173,38 @@
         "crates/blaze-cli/src/native_module_compile.rs",
         "crates/blaze-cli/src/test_cache.rs"
       ]
+    },
+    {
+      "pr": 4034,
+      "lane": "H152",
+      "severity": "P1",
+      "summary": "Wire #3963 include_reads sidecars across native module compilation/lookup, wire #3966 TestCompletion/PanicPayload decoding in jit_test_runner/test_drive, and sweep non-HC12 #[allow(]",
+      "mechanism": "Captured compile-time file reads (including negative lookups) via thread-safe NativeReads/ReadSet across Checkout Package/Workspace/External scopes and script_files_digest_with_reads pre-scans in native_module_compile.rs with symlink-hardened checkout reads, pre-publish TOCTOU validation, atomic include-reads sidecar publication, and atomic stale-directory exchange on macOS/Linux; wired verify_sidecar stale-vs-corrupt invalidation into probe_script, ensure_proc_macro_dep, macros.rs, engine_scripts.rs, proc_runner.rs, and script_modules.rs while keeping corrupt/symlink/unreadable sidecars fatal; migrated jit_test_runner.rs to structured TestCompletion/PanicPayload (Option<String> + truncated + PrematureExit) and wired test_drive.rs with typed CompletionProtocol (LegacyUnwind/CompletionV1), bounded COMPLETION_FRAME_MAX decoding, Seatbelt bare-path separation, and missing-payload handling (keeping WRAPPED_ENTRIES = false until guest test entries emit __blaze_test_return_v1/__blaze_test_panic_v1 and Linux UnwoundChannel reads full frames); removed the 5 remaining non-HC12 #[allow(] attributes in ci_command.rs, engine_pool.rs, native_image.rs, store/plain_place.rs, and units.rs.",
+      "files": [
+        "crates/blaze-cli/src/ci_command.rs",
+        "crates/blaze-cli/src/engine_pool.rs",
+        "crates/blaze-cli/src/engine_scripts.rs",
+        "crates/blaze-cli/src/jit_test_runner.rs",
+        "crates/blaze-cli/src/macros.rs",
+        "crates/blaze-cli/src/native_image.rs",
+        "crates/blaze-cli/src/native_module_compile.rs",
+        "crates/blaze-cli/src/proc_runner.rs",
+        "crates/blaze-cli/src/script_modules.rs",
+        "crates/blaze-cli/src/store/plain_place.rs",
+        "crates/blaze-cli/src/test_drive.rs",
+        "crates/blaze-cli/src/units.rs"
+      ]
     }
   ],
   "open": [
     {
       "severity": "P1",
-      "summary": "Track compile-time include_str!/include_bytes! dependency set across native_module_compile.rs and blaze-proc-macro",
+      "summary": "Enable CompletionProtocol::CompletionV1 live in test_drive.rs (flip WRAPPED_ENTRIES and read full fd-4 frames on Linux) once guest test entries emit __blaze_test_return_v1/__blaze_test_panic_v1",
       "files": [
-        "crates/blaze-cli/src/native_module_compile.rs"
+        "crates/blaze-cli/src/test_drive.rs",
+        "crates/blaze-cli/src/test_sandbox.rs"
       ],
-      "blocked_by": "blaze-proc-macro"
-    },
-    {
-      "severity": "P1",
-      "summary": "Carry structured exit(0) and should_panic payload across blaze-launcher test execution boundary",
-      "files": [
-        "crates/blaze-cli/src/jit_test_runner.rs",
-        "crates/blaze-cli/src/test_drive.rs"
-      ],
-      "blocked_by": "blaze-launcher"
+      "blocked_by": "blaze-ladder (test_roots.rs) + blaze-build (TEST_REPORT_SHIM_ITEM) + blaze-std (UnwoundChannel frame reader)"
     },
     {
       "severity": "P1",
@@ -205,7 +218,7 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "blaze-lazy-demand has been extracted out of blaze-cli (#3871); Wave-2/3/4 in-crate findings, #3927/#3926/#3929/#3921/#3942 upstream wirings, and the Miri-grade unsafe audit outside HC12 scope are resolved (#3891, #3904, #3931, #3962, #3986), leaving 2 cross-crate P1s blocked on companion crates (blaze-proc-macro, blaze-launcher) plus the engine_answer.rs try_encode_par migration owned by HC12."
+    "notes": "blaze-lazy-demand has been extracted out of blaze-cli (#3871); Wave-2/3/4 in-crate findings, #3927/#3926/#3929/#3921/#3942/#3963 upstream wirings, #3966 TestCompletion/PanicPayload client decoding, non-HC12 #[allow(] sweep, and the Miri-grade unsafe audit outside HC12 scope are resolved (#3891, #3904, #3931, #3962, #3986, #4034), leaving only live CompletionV1 activation (blocked on blaze-ladder/blaze-build guest entry callbacks + blaze-std Linux UnwoundChannel frame reading) and the HC12-owned engine_answer.rs try_encode_par migration."
   },
   "conclusions": [
     "Today::out propagates failures explicitly and blaze live tracks PendingEdit/HotPatchAck (#3871).",
@@ -214,6 +227,7 @@
     "H58 (#3904) fixed all 8 remaining in-crate Wave-2 P1 findings (sysroot section digests, Darwin .tbd image_key digests, atomic signed stdlib envelopes, singleflight CommandLent refresh handoff, structured compile_fail,E#### checks, daemon cancellation and backpressured output, JIT launcher digest+exec checks, and O(1) child lifecycle + ModuleOrigin).",
     "H72 (#3931) closed the ExportRunner cross-crate Result propagation P1, migrated all 60 permitted BrandedAlloc::new sites to BrandedAlloc::scope, and hardened remaining CLI subcommands and build/store helpers.",
     "H98 (#3962) wired #3927 bounded print.rs token lookups, #3926 command-cached Darwin SDK tree digests into outer native/C-task/script/probe keys, #3929 try_encode_par in all non-excluded fixtures (confirming engine_answer.rs is the sole remaining encode_par caller), #3921 Plan::done() completion/error contracts across test_loop/test_drive/test_cache (closing the blaze-run open item), and ELF PT_DYNAMIC/DT_NEEDED bounds in engine_native.rs.",
-    "H129 (#3986) closed the blaze-emit/rdtsc purity open item across all 7 #3942 x86-64 Space::WeakOutside effect markers and cross-host AArch64 instruction inspection, confirmed zero direct ReaderIndex/ReaderEdits callers in blaze-cli (#3958) with clean EngineError::ReaderIndex propagation, and completed a Miri-grade unsafe audit across non-HC12 blaze-cli modules (daemon/protocol.rs, names.rs, engine_names.rs, native_module_compile.rs, main.rs, plus verified proofs in engine_check/global.rs, front_load.rs, store.rs, work.rs)."
+    "H129 (#3986) closed the blaze-emit/rdtsc purity open item across all 7 #3942 x86-64 Space::WeakOutside effect markers and cross-host AArch64 instruction inspection, confirmed zero direct ReaderIndex/ReaderEdits callers in blaze-cli (#3958) with clean EngineError::ReaderIndex propagation, and completed a Miri-grade unsafe audit across non-HC12 blaze-cli modules (daemon/protocol.rs, names.rs, engine_names.rs, native_module_compile.rs, main.rs, plus verified proofs in engine_check/global.rs, front_load.rs, store.rs, work.rs).",
+    "H152 (#4034) closed the #3963 include_reads P1 end-to-end (thread-safe ReadSet capture, atomic include-reads sidecar publication, verify_sidecar stale-vs-corrupt invalidation, and atomic stale-directory exchange across native_module_compile.rs, macros.rs, engine_scripts.rs, proc_runner.rs, and script_modules.rs), wired #3966 TestCompletion/PanicPayload decoding and PrematureExit judging into jit_test_runner.rs and test_drive.rs (ready to flip WRAPPED_ENTRIES once blaze-ladder/blaze-build emit __blaze_test_return_v1/__blaze_test_panic_v1 and blaze-std reads full fd-4 frames on Linux), and swept the remaining 5 non-HC12 #[allow(] attributes."
   ]
 }
