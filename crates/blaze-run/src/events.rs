@@ -14,7 +14,8 @@ use core::fmt;
 use core::mem::offset_of;
 
 use blaze_format::{FormatError, Record, Slice, WriteBuffer, Writer, WriterIn, WriterOpts, open, record};
-use blaze_own::Alloc;
+use blaze_own::{Alloc, AllocFailure};
+use blaze_own::blaze_int::{idx, Cast};
 
 use crate::guarded::GuardedVec;
 use crate::registry::RunEvent;
@@ -146,7 +147,7 @@ fn column<T: Record>(
 pub fn write<'a>(events: &[RunEvent]) -> GuardedVec<'a, u8> using alloc: Alloc<'a> {
     // Per row: one kind, two u64s, a key and at most one checkout. Only
     // the kinds column needs padding (to the next u64).
-    const MAX_ROWS: usize = (i32::MAX as usize - 7) / 81;
+    const MAX_ROWS: usize = (idx(i32::MAX.unsigned_abs()) - 7) / 81;
     if events.len() > MAX_ROWS {
         let began = events.iter().filter(|event| matches!(event, RunEvent::Began { .. })).count();
         let padded = events.len().saturating_add(7) & !7usize;
@@ -176,7 +177,7 @@ fn write_batch<'a>(events: &[RunEvent], alloc: Alloc<'a>) -> GuardedVec<'a, u8> 
         | RunEvent::Memory { .. } | RunEvent::Ended { .. } => None,
     });
     let root = writer.next::<Batch>();
-    let field = |offset: usize| root + offset as u64;
+    let field = |offset: usize| root + Cast::<usize, u64>::widen(offset);
     let batch = Batch {
         kinds: Slice::between(field(offset_of!(Batch, kinds)), kinds.0, kinds.1),
         at: Slice::between(field(offset_of!(Batch, at)), at.0, at.1),
@@ -190,7 +191,7 @@ fn write_batch<'a>(events: &[RunEvent], alloc: Alloc<'a>) -> GuardedVec<'a, u8> 
 
 /// Read one flush, including consecutive batches for oversized flushes.
 pub fn read(buffer: &[u8], out: &mut GuardedVec<'_, RunEvent>) -> Result<(), Bad> {
-    if buffer.len() <= i32::MAX as usize {
+    if buffer.len() <= idx(i32::MAX.unsigned_abs()) {
         return read_batch(buffer, out);
     }
     let mut rest = buffer;
@@ -228,9 +229,12 @@ fn read_batch(buffer: &[u8], out: &mut GuardedVec<'_, RunEvent>) -> Result<(), B
     if checkouts.len() != began {
         return Err(Bad::Checkouts { len: checkouts.len(), began });
     }
-    out.try_reserve(rows).map_err(|_| Bad::Format(FormatError::Invalid {
+    out.try_reserve(rows).map_err(|cause| Bad::Format(FormatError::Invalid {
         at: 0,
-        what: "cannot reserve space for decoded events",
+        what: match cause {
+            AllocFailure::CapacityOverflow { .. } => "decoded event capacity overflow",
+            AllocFailure::Refused { .. } => "allocator refused storage for decoded events",
+        },
     }))?;
     let mut next_checkout = checkouts.iter();
     let columns = kinds.iter().zip(at).zip(values).zip(keys);
@@ -252,7 +256,7 @@ fn read_batch(buffer: &[u8], out: &mut GuardedVec<'_, RunEvent>) -> Result<(), B
             MEMORY => RunEvent::Memory { at: time, bytes: value },
             ENDED => {
                 let bits = u32::try_from(value).map_err(|_| Bad::Format(FormatError::Bound {
-                    at: (core::ptr::from_ref(value_ref).addr() - buffer.as_ptr().addr()) as u64,
+                    at: Cast::<usize, u64>::widen(core::ptr::from_ref(value_ref).addr() - buffer.as_ptr().addr()),
                     what: "event exit status",
                     found: value,
                     bound: u64::from(u32::MAX),

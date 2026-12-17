@@ -114,9 +114,9 @@ fn entered_reads_the_bitmaps_and_what_optimized_bodies_inlined() {
             (0..2).map(|_| (0..slots).map(|_| u8::from(tape.coin("marked"))).collect()).collect();
         let marked: Vec<SlotId> = bitmaps
             .iter()
-            .flat_map(|bitmap| (0..slots).filter(|at| bitmap[*at] != 0).map(|at| SlotId(at as u32)))
+            .flat_map(|bitmap| (0u32..).zip(bitmap).filter_map(|(at, &bit)| (bit != 0).then_some(SlotId(at))))
             .collect();
-        let ids: Vec<CodeId> = (0..slots as u64).map(|n| body(n % 4)).collect();
+        let ids: Vec<CodeId> = (0..blaze_own::blaze_int::Cast::<usize, u64>::widen(slots)).map(|n| body(n % 4)).collect();
         let inlined: Vec<Vec<CodeId>> = (0..slots)
             .map(|_| (0..BODIES).filter(|_| tape.one_in(4, "inlined")).map(body).collect())
             .collect();

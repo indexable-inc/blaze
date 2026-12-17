@@ -286,16 +286,14 @@ pub unsafe fn apply_overlay_manifest(
 
     let page_size = sys::page().map_err(StartupOverlayError::Sys)?;
     let mapped_len = measure.slab_len.max(1).checked_next_multiple_of(page_size)
-        .filter(|&len| len <= isize::MAX as usize)
+        .filter(|&len| len <= isize::MAX.cast_unsigned())
         .ok_or(StartupOverlayError::Plan(OverlayApplyError::AddressOverflow {
             what: "page-aligned overlay slab length",
         }))?;
     let mut slab = MappedOverlaySlab::allocate(mapped_len)?;
 
     // Phase 2: relocate replacement CodeRecords against the real mapped W^X address.
-    let slab_base_u64 = u64::try_from(slab.base.as_ptr().expose_provenance()).map_err(|_| {
-        StartupOverlayError::Plan(OverlayApplyError::AddressOverflow { what: "overlay slab base" })
-    })?;
+    let slab_base_u64 = crate::wide(slab.base.as_ptr().expose_provenance());
     let plan = plan_overlay_application(manifest, slots, image_base_addr, slab_base_u64, alloc)
         .map_err(StartupOverlayError::Plan)?;
 
@@ -370,7 +368,7 @@ pub fn current_image_slide() -> Result<u64, StartupOverlayError> {
         let mut state = State { found: false, base: 0 };
         // SAFETY: `on_phdr` only touches `info` (read-only) and `&mut state` synchronously on
         // this thread during `dl_iterate_phdr`.
-        let _ = unsafe { dl_iterate_phdr(Some(on_phdr), (&mut state as *mut State).cast::<c_void>()) };
+        let _ = unsafe { dl_iterate_phdr(Some(on_phdr), core::ptr::from_mut(&mut state).cast::<c_void>()) };
         if state.found {
             Ok(state.base)
         } else {
@@ -483,6 +481,8 @@ impl MappedOverlaySlab {
 
 impl Drop for MappedOverlaySlab {
     fn drop(&mut self) {
+        // Drop cannot propagate an unmap failure. Leave the unused mapping to process
+        // teardown in that case and preserve the original overlay error.
         // SAFETY: publication consumes the slab, so only unpublished slabs reach Drop.
         let _ = unsafe { munmap(self.base, self.len) };
     }
@@ -505,14 +505,9 @@ impl GotPageRwGuard {
         let mask = !(page_size - 1);
         let mut addrs = std::vec::Vec::with_capacity(swaps.len());
         for swap in swaps {
-            let addr = usize::try_from(swap.got_vm_addr).map_err(|_| {
-                StartupOverlayError::UnalignedGotAddr {
-                    symbol: swap.symbol,
-                    got_vm_addr: swap.got_vm_addr,
-                }
-            })?;
+            let addr = usize::from_ne_bytes(swap.got_vm_addr.to_ne_bytes());
             let page_addr = addr & mask;
-            addrs.push(NonNull::new(page_addr as *mut u8).ok_or(
+            addrs.push(NonNull::new(core::ptr::with_exposed_provenance_mut::<u8>(page_addr)).ok_or(
                 StartupOverlayError::MprotectFailed { addr: page_addr, len: page_size, errno: 14 },
             )?);
         }
@@ -587,12 +582,6 @@ unsafe fn apply_got_swaps(
                 got_vm_addr: swap.got_vm_addr,
             });
         }
-        usize::try_from(swap.got_vm_addr).map_err(|_| {
-            StartupOverlayError::UnalignedGotAddr {
-                symbol: swap.symbol,
-                got_vm_addr: swap.got_vm_addr,
-            }
-        })?;
     }
     // Even an atomic load requires a location valid for writes. Keep the guard
     // through verification and publication, restoring protection on mismatch.
@@ -604,10 +593,10 @@ unsafe fn apply_got_swaps(
     };
     if verify_expected_got {
         for swap in swaps {
-            let addr = swap.got_vm_addr as usize;
+            let addr = usize::from_ne_bytes(swap.got_vm_addr.to_ne_bytes());
             // SAFETY: the checks above establish non-nullness and alignment.
             // The manifest caller supplies a live initialized cell for atomic access.
-            let cell = unsafe { &*(addr as *const AtomicU64) };
+            let cell = unsafe { &*core::ptr::with_exposed_provenance::<AtomicU64>(addr) };
             let found = cell.load(Ordering::Acquire);
             if found != swap.expected_old_addr {
                 if let Some(guard) = rw_guard {
@@ -627,11 +616,11 @@ unsafe fn apply_got_swaps(
     // even a failed protection restore must leave the slab executable.
     let mapping = slab.leak_for_process_lifetime();
     for swap in swaps {
-        let addr = swap.got_vm_addr as usize;
+        let addr = usize::from_ne_bytes(swap.got_vm_addr.to_ne_bytes());
         // SAFETY: `addr` was verified non-null and 8-byte aligned in Pass 1, its page is writable
         // (either unlocked by `GotPageRwGuard` or caller-provided writable memory), and the new
         // executable slab bytes were already written and icache-invalidated.
-        let cell = unsafe { &*(addr as *const AtomicU64) };
+        let cell = unsafe { &*core::ptr::with_exposed_provenance::<AtomicU64>(addr) };
         cell.store(swap.new_exec_addr, Ordering::Release);
     }
     if let Some(guard) = rw_guard {

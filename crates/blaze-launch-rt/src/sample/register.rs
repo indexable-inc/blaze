@@ -106,10 +106,10 @@ impl Refusal {
     }
 
     /// Kind in bits 56..64, a 24-bit number in 32..56, a 32-bit code in 0..32; never 0.
-    const fn word(self) -> u64 {
+    fn word(self) -> u64 {
         match self {
-            Refusal::Kernel { code, thread } => KIND_KERNEL << 56 | ((thread & LOW_24) as u64) << 32 | code.cast_unsigned() as u64,
-            Refusal::Full { capacity } => KIND_FULL << 56 | ((capacity & LOW_24) as u64) << 32,
+            Refusal::Kernel { code, thread } => KIND_KERNEL << 56 | u64::from(thread & LOW_24) << 32 | u64::from(code.cast_unsigned()),
+            Refusal::Full { capacity } => KIND_FULL << 56 | u64::from(capacity & LOW_24) << 32,
             Refusal::NotStarted => KIND_NOT_STARTED << 56,
             Refusal::Other => KIND_OTHER << 56,
         }

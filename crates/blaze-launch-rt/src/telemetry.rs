@@ -166,11 +166,11 @@ impl<'r> Telemetry<'r> {
             return Err(TelemetryError::BadCap { cap });
         }
         let header_off = Self::cells_offset();
-        let Some(cells_bytes) = (cap as usize).checked_mul(core::mem::size_of::<Cell>()) else {
+        let Some(cells_bytes) = blaze_own::blaze_int::idx(cap).checked_mul(core::mem::size_of::<Cell>()) else {
             return Err(TelemetryError::BadCap { cap });
         };
         match header_off.checked_add(cells_bytes) {
-            Some(total) if total <= isize::MAX as usize => Ok(total),
+            Some(total) if total <= isize::MAX.cast_unsigned() => Ok(total),
             Some(_) | None => Err(TelemetryError::BadCap { cap }),
         }
     }
@@ -202,13 +202,13 @@ impl<'r> Telemetry<'r> {
     /// initialization completes. Afterwards use only the ring's atomic protocol.
     // SAFETY: only the caller can guarantee exclusive initialization and region lifetime.
     pub unsafe fn init(base: NonNull<u8>, bytes: usize, cap: u32) -> Result<Telemetry<'r>, TelemetryError> {
-        let _ = Self::check_region(base, bytes, cap)?;
+        Self::check_region(base, bytes, cap)?;
         // SAFETY: the checked region contains at least MIN_CAP aligned cells after the header.
         let cells = unsafe { NonNull::new_unchecked(base.as_ptr().add(Self::cells_offset()).cast::<Cell>()) };
         for i in 0..cap {
             // SAFETY: the checked exclusive region covers all cap slots, even if uninitialized.
             unsafe {
-                cells.as_ptr().add(i as usize).write(Cell {
+                cells.as_ptr().add(blaze_own::blaze_int::idx(i)).write(Cell {
                     seq: AtomicU64::new(0),
                     event: [const { AtomicU64::new(0) }; 8],
                 });
@@ -234,7 +234,7 @@ impl<'r> Telemetry<'r> {
     // SAFETY: the caller provides initialized cells, zero magic and exclusive header
     // initialization except for synchronized publication through magic.
     pub unsafe fn init_zeroed(base: NonNull<u8>, bytes: usize, cap: u32) -> Result<Telemetry<'r>, TelemetryError> {
-        let _ = Self::check_region(base, bytes, cap)?;
+        Self::check_region(base, bytes, cap)?;
         let header = base.cast::<Header>();
         // SAFETY: `base` is aligned to `Cell` (128 >= 64) and `bytes >= need` covers both the
         // header and all `cap` cells in this mapping.
@@ -452,7 +452,7 @@ impl MappedRing {
             | io::OpenFlags::EXCLUSIVE | io::OpenFlags::CLOSE_ON_EXEC;
         let fd = io::open(blaze_sys::Path::new(path), flags, 0o600)
             .map_err(|err| TelemetryError::Os { call: "open(create)", errno: i32::from(err.raw()) })?;
-        io::ftruncate(fd.fd(), bytes as u64)
+        io::ftruncate(fd.fd(), crate::wide(bytes))
             .map_err(|err| TelemetryError::Os { call: "ftruncate", errno: i32::from(err.raw()) })?;
         let base = map_fd(fd.fd(), bytes)?;
         // SAFETY: exclusive creation and extension yield fresh zeroed pages.
@@ -460,6 +460,7 @@ impl MappedRing {
         let ring = match unsafe { Telemetry::init_zeroed(base, bytes, cap) } {
             Ok(ring) => ring,
             Err(err) => {
+                // Preserve the ring error if cleanup also fails. The mapping has no remaining users.
                 // SAFETY: map_fd just mapped this range and no view escaped.
                 let _ = unsafe { io::munmap(base, bytes) };
                 return Err(err);
@@ -492,6 +493,7 @@ impl MappedRing {
         let ring = match unsafe { Telemetry::attach(base, bytes) } {
             Ok(ring) => ring,
             Err(err) => {
+                // Preserve the ring error if cleanup also fails. The mapping has no remaining users.
                 // SAFETY: `base..base + bytes` was mapped by `map_fd` above and is not aliased.
                 let _ = unsafe { io::munmap(base, bytes) };
                 return Err(err);
@@ -518,6 +520,7 @@ impl MappedRing {
 
 impl Drop for MappedRing {
     fn drop(&mut self) {
+        // Drop cannot report a failed unmap. Retrying could unmap a reused address.
         // SAFETY: this owner holds the exact mmap range, all borrowed views have
         // expired, and install_forever leaks the owner so it cannot run Drop.
         let _ = unsafe { blaze_sys::posix::io::munmap(self.base, self.bytes) };
@@ -726,7 +729,7 @@ pub fn current_thread_id() -> u32 {
         return cached;
     }
     #[cfg(target_os = "macos")]
-    let raw = blaze_sys::posix::thread::pthread_self().addr() as u64;
+    let raw = crate::wide(blaze_sys::posix::thread::pthread_self().addr());
     #[cfg(target_os = "linux")]
     let raw = blaze_sys::posix::thread::pthread_self();
     let mixed = ((raw >> 32) ^ raw).wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -795,7 +798,7 @@ pub fn should_sample_alloc(bytes: usize) -> bool {
         return true;
     }
     let budget = &ALLOC_SAMPLE_BUDGET;
-    let acc = budget.get().saturating_add(bytes as u64);
+    let acc = budget.get().saturating_add(crate::wide(bytes));
     if acc >= stride {
         budget.set(acc % stride);
         true
@@ -841,7 +844,7 @@ pub fn capture_caller_frames(skip: usize) -> [u64; 3] {
             }
             // A frame pointer may be a general-purpose register. Let the kernel
             // copy a complete record without claiming provenance over caller data.
-            let Some(record) = crate::sample::read_word::<16>(fp as u64) else { break };
+            let Some(record) = crate::sample::read_word::<16>(crate::wide(fp)) else { break };
             let [next, ret] = record.as_chunks::<8>().0 else { break };
             let next_fp = usize::from_ne_bytes(*next);
             let ret = u64::from_ne_bytes(*ret);

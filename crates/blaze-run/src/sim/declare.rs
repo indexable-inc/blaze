@@ -195,7 +195,7 @@ impl<'id> Sim<'id> {
             self.threads[at].wait = Wait::Done;
             return Ok(());
         };
-        let thread = Thread(at as u64);
+        let thread = Thread(blaze_own::blaze_int::Cast::<usize, u64>::widen(at));
         let slot = match (self.slots.get(&call.n).copied(), call.via) {
             (Some(slot), _) => slot,
             (None, Some(caller)) => {

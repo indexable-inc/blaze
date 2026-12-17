@@ -30,10 +30,14 @@ use blaze_launch::place::{self, Bound};
 use blaze_launch::record::{Place as Named, Record, What};
 use blaze_launch::wire::{self, Arch, RecordId};
 use blaze_launch::{KEPT, Slot};
+use blaze_own::blaze_int::idx;
 
 use crate::drive::{Place, Records};
 use crate::sys::Data;
-use crate::{tls, unwind};
+use crate::{tls, unwind, wide};
+
+#[cfg(target_arch = "aarch64")]
+const TLS_THUNK: unsafe extern "C" fn() = tls::thunk;
 
 /// The address space reserved for a program's data: 4 GiB, committed as it is written.
 pub const DATA: usize = 1 << 32;
@@ -215,7 +219,8 @@ impl Loaded {
                         Some(Static::At(address)) => Bound::At(address),
                         #[cfg(target_arch = "aarch64")]
                         Some(Static::Tls(var)) => {
-                            Bound::Tls { thunk: tls::thunk as *const () as u64, arg: var as u64 }
+                            // SAFETY: TLS_THUNK is a thin C function pointer.
+                            Bound::Tls { thunk: unsafe { crate::fn_address(TLS_THUNK) }, arg: wide(var.expose_provenance()) }
                         }
                         #[cfg(not(target_arch = "aarch64"))]
                         Some(Static::Tls(_)) => {
@@ -272,11 +277,11 @@ impl Loaded {
             place::place_datum(&datum, bounds, &addresses, scratch)
                 .map_err(|why| format!("a datum of `{}`: {why}", record.name))?;
             let address = data
-                .reserve(scratch.len(), datum.align as usize)
+                .reserve(scratch.len(), idx(datum.align))
                 .and_then(|address| data.fill(address, scratch).map(|()| address))
                 .map_err(|why| format!("a datum of `{}`: {why}", record.name))?;
-            placed.insert(datum.id, address as u64);
-            addresses.push(address as u64);
+            placed.insert(datum.id, wide(address));
+            addresses.push(wide(address));
         }
         Ok(addresses)
     }
@@ -304,8 +309,9 @@ fn own(name: &str) -> Option<u64> {
 
 /// Walk one DWARF call-frame program without borrowing operands from the next
 /// record. Expression blocks are opaque here, but must fit in their entirety.
-fn check_cfi(bytes: &[u8]) -> Result<(), &'static str> {
-    let unsigned = |at: &mut usize| blaze_leb128::read_u64(bytes, at).map_err(|_| "invalid CFI ULEB128");
+fn check_cfi(bytes: &[u8]) -> Result<(), String> {
+    let unsigned = |at: &mut usize| blaze_leb128::read_u64(bytes, at)
+        .map_err(|why| format!("invalid CFI ULEB128: {why}"));
     let mut at = 0;
     while let Some(&op) = bytes.get(at) {
         at += 1;
@@ -331,19 +337,20 @@ fn check_cfi(bytes: &[u8]) -> Result<(), &'static str> {
                 if op != 0x13 {
                     unsigned(&mut at)?;
                 }
-                blaze_leb128::read_i64(bytes, &mut at).map_err(|_| "invalid CFI SLEB128")?;
+                blaze_leb128::read_i64(bytes, &mut at)
+                    .map_err(|why| format!("invalid CFI SLEB128: {why}"))?;
                 0
             }
             0x0f | 0x10 | 0x16 => {
                 if op != 0x0f {
                     unsigned(&mut at)?;
                 }
-                usize::try_from(unsigned(&mut at)?).map_err(|_| "CFI expression length overflow")?
+                usize::from_ne_bytes(unsigned(&mut at)?.to_ne_bytes())
             }
-            _ => return Err("unknown CFI opcode"),
+            _ => return Err(format!("unknown CFI opcode {op:#x}")),
         };
         if width > bytes.len() - at {
-            return Err("truncated CFI operand");
+            return Err("truncated CFI operand".to_owned());
         }
         at += width;
     }
@@ -354,7 +361,7 @@ fn check_cfi(bytes: &[u8]) -> Result<(), &'static str> {
 /// the system unwinder, check the extent and links written by frame::write_entry.
 fn image_frame(data: &[u8], entry: usize, fde: usize, start: u64, len: u64) -> Option<&[u8]> {
     let bytes = data.get(entry..)?;
-    let word = |bytes: &[u8]| Some(u32::from_le_bytes(*bytes.first_chunk::<4>()?) as usize);
+    let word = |bytes: &[u8]| Some(idx(u32::from_le_bytes(*bytes.first_chunk::<4>()?)));
     if entry % 8 != 0 || fde % 8 != 0 || fde < 24 || word(bytes)?.checked_add(4)? != fde
         || word(bytes.get(4..)?)? != 0
     {
@@ -432,7 +439,7 @@ impl Records for Loaded {
                 // alloc: an error
                 return Err(format!("static {} (`{}`) is defined twice", def.number, record.name));
             }
-            let (Ok(size), align) = (usize::try_from(record.size), record.align as usize) else {
+            let (Ok(size), align) = (usize::try_from(record.size), idx(record.align)) else {
                 // alloc: an error
                 return Err(format!("`{}` is {} bytes, past the address space", record.name, record.size));
             };
@@ -441,7 +448,7 @@ impl Records for Loaded {
                     let address = data
                         .reserve(size, align)
                         .map_err(|why| format!("the static `{}`: {why}", record.name))?;
-                    Static::At(address as u64)
+                    Static::At(wide(address))
                 }
                 true => {
                     if core::alloc::Layout::from_size_align(size.max(1), align).is_err() {
@@ -483,7 +490,7 @@ impl Records for Loaded {
             {
                 // Zeroes are what the mapping holds already.
                 Static::At(address) if !record.bytes.is_empty() => data
-                    .fill(address as usize, scratch)
+                    .fill(usize::from_ne_bytes(address.to_ne_bytes()), scratch)
                     .map_err(|why| format!("the static `{}`: {why}", record.name))?,
                 Static::At(_) => {}
                 Static::Tls(var) if !record.bytes.is_empty() => {
@@ -556,12 +563,12 @@ impl Records for Loaded {
                     Bound::At(_) | Bound::Tls { .. } => None,
                 };
                 let personality = match entry.personality {
-                    Some(it) => Some(bounds.get(it as usize).and_then(address)
+                    Some(it) => Some(bounds.get(idx(it)).and_then(address)
                         .ok_or_else(|| format!("`{}`: invalid personality function {it}", record.name))?),
                     None => None,
                 };
                 let lsda = match entry.lsda {
-                    Some(it) => Some(*addresses.get(it as usize)
+                    Some(it) => Some(*addresses.get(idx(it))
                         .ok_or_else(|| format!("`{}`: missing LSDA datum {it}", record.name))?),
                     None => None,
                 };
@@ -578,7 +585,7 @@ impl Records for Loaded {
         // Not on macOS: its standard library asks dyld's image list (`symbols`).
         #[cfg(target_os = "linux")]
         crate::symbols::add(
-            at.words as usize, crate::drive::REACH as usize,
+            usize::from_ne_bytes(at.words.to_ne_bytes()), crate::bzex::REACH_BYTES,
             at.at.checked_sub(at.words).ok_or("code precedes the slot table")?, bind.len, record.name,
         );
         let body = Body { len: bind.len, name: record.name.into(), frame, registered: false };
@@ -614,7 +621,7 @@ impl Records for Loaded {
 
     fn static_at(&self, number: u32) -> Option<usize> {
         match self.statics.get(&number).copied() {
-            Some(Static::At(address)) => Some(address as usize),
+            Some(Static::At(address)) => Some(usize::from_ne_bytes(address.to_ne_bytes())),
             Some(Static::Tls(_)) | None => None,
         }
     }
@@ -661,7 +668,7 @@ impl Records for Loaded {
                 return Err("a thread-local of the image is past the address space".to_owned()); // alloc: an error
             };
             if init_len > size || core::alloc::Layout::from_size_align(size.max(1), align).is_err()
-                || var.init.checked_add(var.init_len).is_none_or(|end| end > image.data.len() as u64)
+                || var.init.checked_add(var.init_len).is_none_or(|end| end > wide(image.data.len()))
             {
                 return Err("invalid image thread-local layout or initializer range".to_owned());
             }
@@ -672,19 +679,20 @@ impl Records for Loaded {
             *thread_locals += 1;
             vars.push(var);
         }
-        let args: Vec<u64> = vars.iter().map(|it| *it as u64).collect();
+        let args: Vec<u64> = vars.iter().map(|it| wide(it.expose_provenance())).collect();
         #[cfg(target_arch = "aarch64")]
-        let tls_thunk = tls::thunk as *const () as u64;
+        // SAFETY: TLS_THUNK is a thin C function pointer.
+        let tls_thunk = unsafe { crate::fn_address(TLS_THUNK) };
         #[cfg(not(target_arch = "aarch64"))]
         let tls_thunk = 0;
-        let bases = Bases { code: place.words, data: base as u64, outside: &outside, tls_thunk, tls: &args };
+        let bases = Bases { code: place.words, data: wide(base), outside: &outside, tls_thunk, tls: &args };
         image.rebase(&bases).map_err(|why| why.to_string())?;
         // Copy after relocation, before publication. A public Image may place
         // mutable guest statics over the same bytes as a TLS initializer.
         for (&var, source) in vars.iter().zip(&image.tls) {
             if source.init_len != 0 {
-                let begin = usize::try_from(source.init).map_err(|_| "invalid TLS initializer offset")?;
-                let len = usize::try_from(source.init_len).map_err(|_| "invalid TLS initializer length")?;
+                let begin = usize::from_ne_bytes(source.init.to_ne_bytes());
+                let len = usize::from_ne_bytes(source.init_len.to_ne_bytes());
                 let bytes = image.data.get(begin..).and_then(|rest| rest.get(..len))
                     .ok_or("image TLS initializer outside relocated data")?;
                 let init: &'static [u8] = Box::leak(Box::from(bytes));
@@ -696,46 +704,48 @@ impl Records for Loaded {
         data.fill(base, &image.data).map_err(|why| format!("the image's data: {why}"))?;
         for (number, of) in image.statics.iter().enumerate() {
             if let Some(of) = of {
-                let number = u32::try_from(number).map_err(|_| "image static number exceeds 32 bits")?;
+                let number = u32::try_from(number)
+                    .map_err(|why| format!("image static number {number} exceeds 32 bits: {why}"))?;
                 statics.insert(number, match of {
-                    StaticAt::Data(at) if *at < image.data.len() as u64 => Static::At(base as u64 + at),
+                    StaticAt::Data(at) if *at < wide(image.data.len()) => Static::At(wide(base) + at),
                     StaticAt::Data(at) => return Err(format!("image static {number} outside data at {at:#x}")),
-                    StaticAt::Tls(var) => Static::Tls(*vars.get(*var as usize)
+                    StaticAt::Tls(var) => Static::Tls(*vars.get(idx(*var))
                         .ok_or_else(|| format!("image static {number} names missing TLS descriptor {var}"))?),
                 });
             }
         }
         for (id, at) in &image.datums {
-            if *at >= image.data.len() as u64 {
+            if *at >= wide(image.data.len()) {
                 return Err(format!("image datum {} outside data at {at:#x}", short(id)));
             }
-            placed.insert(*id, base as u64 + at);
+            placed.insert(*id, wide(base) + at);
         }
         for body in &image.bodies {
             let at = area.checked_add(body.at)
                 .ok_or_else(|| format!("`{}`: image body address overflows", body.name))?;
-            if body.len == 0 || body.at.checked_add(body.len).is_none_or(|end| end > image.area.len() as u64)
+            if body.len == 0 || body.at.checked_add(body.len).is_none_or(|end| end > wide(image.area.len()))
                 || at.checked_add(body.len).is_none() || bodies.contains_key(&at)
             {
                 return Err(format!("`{}`: invalid or duplicate image body at {at:#x}", body.name));
             }
             let frame = match body.frame {
                 Some((entry, fde)) => {
-                    let frame = image_frame(&image.data, entry as usize, fde as usize, at, body.len)
+                    let fde = idx(fde);
+                    let frame = image_frame(&image.data, usize::from_ne_bytes(entry.to_ne_bytes()), fde, at, body.len)
                         .ok_or_else(|| format!("`{}`: invalid unwind entry at {entry:#x} in the image", body.name))?;
                     // All addresses in this format are absolute. Keep a private
                     // copy so an overlapping writable static cannot mutate CFI.
                     let address = data.reserve(frame.len(), 8)
                         .and_then(|address| data.fill(address, frame).map(|()| address))
                         .map_err(|why| format!("`{}`: copying image unwind entry: {why}", body.name))?;
-                    Some((address, fde as usize))
+                    Some((address, fde))
                 }
                 None => None,
             };
             // Not on macOS: its standard library asks dyld's image list (`symbols`).
             #[cfg(target_os = "linux")]
             crate::symbols::add(
-                place.words as usize, crate::drive::REACH as usize,
+                usize::from_ne_bytes(place.words.to_ne_bytes()), crate::bzex::REACH_BYTES,
                 at.checked_sub(place.words).ok_or("image body precedes the slot table")?, body.len, &body.name,
             );
             // clone: the body's name, kept for the life of the body

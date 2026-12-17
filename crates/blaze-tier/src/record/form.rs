@@ -76,6 +76,7 @@ use blaze_code::record::{
 };
 use blaze_code::unwind::{Action, Frame, INST, Row, Unwind, UnwindError, from_raw_rows};
 use blaze_ids::Hasher;
+use blaze_own::blaze_int::{Cast, idx};
 use blaze_own::{Alloc, DropWith, LinearGuard, cap, replace_linear};
 
 use super::declared::{self, Declared, DeclaredKind, DeclaredRow};
@@ -506,15 +507,12 @@ fn seal_for_arch<'a>(mut e: Emitted<'a>, is_x64: bool) -> Result<Sealed<'a>, For
     for i in 0..e.targets.len() {
         order.push(u32::try_from(i).map_err(|_| too_many)?);
     }
-    let target = |index: u32| match usize::try_from(index) {
-        Ok(i) => e.targets.get(i),
-        Err(_) => None,
-    };
+    let target = |index: u32| e.targets.get(idx(index));
     order.sort_unstable_by(|&a, &b| target(a).cmp(&target(b)));
     let mut renumber = LinearGuard::new(cap::Vec::from_elem(0u32, e.targets.len()), move |v| v.drop_with(alloc));
     let mut sorted = LinearGuard::new(cap::Vec::with_capacity(e.targets.len()), move |v| v.drop_with(alloc));
     for &old in order.iter() {
-        let old = usize::try_from(old).map_err(|_| too_many)?;
+        let old = idx(old);
         let &t = e.targets.get(old).ok_or(too_many)?;
         if sorted.last() != Some(&t) {
             sorted.push(t);
@@ -528,7 +526,7 @@ fn seal_for_arch<'a>(mut e: Emitted<'a>, is_x64: bool) -> Result<Sealed<'a>, For
             continue;
         }
         let missing = FormError::NoSuchTarget { at: reloc.at, target: reloc.target };
-        let index = usize::try_from(reloc.target).map_err(|_| missing)?;
+        let index = idx(reloc.target);
         reloc.target = *renumber.get(index).ok_or(missing)?;
     }
     for word in e.words.iter_mut() {
@@ -536,7 +534,7 @@ fn seal_for_arch<'a>(mut e: Emitted<'a>, is_x64: bool) -> Result<Sealed<'a>, For
             continue;
         }
         let missing = FormError::NoSuchTarget { at: word.at, target: word.target };
-        let index = usize::try_from(word.target).map_err(|_| missing)?;
+        let index = idx(word.target);
         word.target = *renumber.get(index).ok_or(missing)?;
     }
     drop(renumber);
@@ -1234,8 +1232,8 @@ pub fn read(bytes: &[u8]) -> Result<RecordView<'_>, FormError> {
 }
 
 fn prefix(bytes: &[u8]) -> Result<&[u8], FormError> {
-    let least = u64::try_from(HEAD + DIGEST).map_err(|_| FormError::TooLarge { what: "record" })?;
-    let have = u64::try_from(bytes.len()).map_err(|_| FormError::TooLarge { what: "record" })?;
+    let least = Cast::<usize, u64>::widen(HEAD + DIGEST);
+    let have = Cast::<usize, u64>::widen(bytes.len());
     let head = bytes.get(..MAGIC.len()).ok_or(FormError::Length { need: least, have })?;
     if head != MAGIC.as_slice() {
         return Err(match form_number(head) {
@@ -1253,7 +1251,7 @@ fn prefix(bytes: &[u8]) -> Result<&[u8], FormError> {
 // sum of the 19 padded u32 counts times their fixed strides fits in u64.
 fn layout(bytes: &[u8]) -> Result<RecordView<'_>, FormError> {
     let oversized = FormError::TooLarge { what: "record" };
-    let have = u64::try_from(bytes.len()).map_err(|_| oversized)?;
+    let have = Cast::<usize, u64>::widen(bytes.len());
     let frame = try_get32(bytes, 8)?;
     let unwind_frame = Frame::of_word(try_get32(bytes, 12)?).map_err(FormError::Unwind)?;
     let flags = try_get32(bytes, FLAGS_AT)?;
@@ -1272,17 +1270,17 @@ fn layout(bytes: &[u8]) -> Result<RecordView<'_>, FormError> {
         return Err(FormError::Reserved { word: reserved });
     }
     let mut spans = [(0u64, 0u64); SECTIONS];
-    let mut at = u64::try_from(HEAD).map_err(|_| oversized)?;
+    let mut at = Cast::<usize, u64>::widen(HEAD);
     for (i, ((span, width), what)) in spans.iter_mut().zip(ROW).zip(SECTION_NAME).enumerate() {
         let error = FormError::TooLarge { what };
         let count = u64::from(try_get32(bytes, 16 + 4 * i)?);
-        let stride = u64::try_from(width).map_err(|_| error)?;
+        let stride = Cast::<usize, u64>::widen(width);
         let used = count.checked_mul(stride).ok_or(error)?;
         let end = at.checked_add(used).ok_or(error)?;
         *span = (at, end);
         at = up8(end).ok_or(error)?;
     }
-    let trailer = u64::try_from(DIGEST).map_err(|_| oversized)?;
+    let trailer = Cast::<usize, u64>::widen(DIGEST);
     let need = at.checked_add(trailer).ok_or(oversized)?;
     if need != have {
         return Err(FormError::Length { need, have });
@@ -2244,7 +2242,7 @@ fn check(r: &impl Rows) -> Result<(), FormError> {
         }
     }
     let target_of = |at: u32, index: u32| -> Result<Target, FormError> {
-        let slot = usize::try_from(index).map_err(|_| FormError::NoSuchTarget { at, target: index })?;
+        let slot = idx(index);
         match slot < r.targets() {
             true => Ok(r.target(slot)),
             false => Err(FormError::NoSuchTarget { at, target: index }),
@@ -2599,7 +2597,7 @@ fn check_slots(r: &impl Rows) -> Result<(), FormError> {
             PositionPart::Code => r.code_bytes(),
             PositionPart::Relro => r.relro_bytes(),
         };
-        let start = usize::try_from(at).map_err(|_| FormError::SlotOutside { part, at })?;
+        let start = idx(at);
         match bytes.get(start..).and_then(|tail| tail.get(..4)) {
             None => return Err(FormError::SlotOutside { part, at }),
             Some(slot) if slot != [0; 4] => return Err(FormError::SlotNonzero { part, at }),

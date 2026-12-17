@@ -29,6 +29,7 @@
 
 use std::fmt;
 
+use blaze_own::blaze_int::{Cast, idx};
 use blaze_sim::{Broken, Config, Tape, controls, plants};
 
 use crate::Nanos;
@@ -169,7 +170,7 @@ fn serve_case(tape: &Tape, plant: ServePlant) -> Result<(), Broken<ServeBroken>>
     let mut serve: ServeLoop<'_, Sim, ServePlant> = with alloc = scratch { ServeLoop::planted(workers, plant).map_err(harness)? };
     let mut effects: GuardedVec<'_, Effect<Sim>> = GuardedVec::new_in(scratch);
     let mut kids: std::vec::Vec<Kid> = (0..n).map(|_| Kid::default()).collect();
-    let mut busy: std::vec::Vec<Option<Token>> = vec![None; workers as usize];
+    let mut busy: std::vec::Vec<Option<Token>> = vec![None; idx(workers)];
     let mut next = 0usize;
     let mut no_more = false;
     let mut stopped = false;
@@ -214,7 +215,7 @@ fn serve_case(tape: &Tape, plant: ServePlant) -> Result<(), Broken<ServeBroken>>
                 now += tape.below(3000, "step");
                 match act {
                     Act::Start => {
-                        let child = ChildId(next as u32);
+                        let child = ChildId(u32::try_from(next).map_err(harness)?);
                         kids[next].started = true;
                         let deadline = Nanos(now + scripts[next].deadline_after);
                         next += 1;
@@ -230,19 +231,19 @@ fn serve_case(tape: &Tape, plant: ServePlant) -> Result<(), Broken<ServeBroken>>
                     }
                     Act::Ask(at) => {
                         let kid = &mut kids[at];
-                        let ask = Token { child: at as u32, n: kid.issued };
+                        let ask = Token { child: u32::try_from(at).map_err(harness)?, n: kid.issued };
                         kid.issued += 1;
-                        Event::Asked { child: ChildId(at as u32), ask }
+                        Event::Asked { child: ChildId(ask.child), ask }
                     }
                     Act::Exit(at) => {
                         let kid = &mut kids[at];
                         kid.died = !kid.killed && kid.answered < scripts[at].asks;
                         kid.exited = true;
-                        Event::Exited { child: ChildId(at as u32) }
+                        Event::Exited { child: ChildId(u32::try_from(at).map_err(harness)?) }
                     }
                     Act::Made(worker) => {
                         let answer = busy[worker].take().ok_or_else(|| harness("a made act for an idle worker"))?;
-                        Event::Made { worker: WorkerId(worker as u32), answer }
+                        Event::Made { worker: WorkerId(u32::try_from(worker).map_err(harness)?), answer }
                     }
                 }
             }
@@ -264,11 +265,11 @@ fn serve_case(tape: &Tape, plant: ServePlant) -> Result<(), Broken<ServeBroken>>
         if woke && effects.is_empty() {
             return Err(broke(ServeBroken::IdleWake { at: now }));
         }
-        said += effects.len() as u64;
+        said += Cast::<usize, u64>::widen(effects.len());
         for effect in effects.drain(..) {
             match effect {
                 Effect::Give { worker, child, seq, ask } => {
-                    let slot = busy.get_mut(worker.0 as usize).ok_or_else(|| harness("a give to a worker past the count"))?;
+                    let slot = busy.get_mut(idx(worker.0)).ok_or_else(|| harness("a give to a worker past the count"))?;
                     if slot.is_some() {
                         return Err(broke(ServeBroken::TwoMakes { worker: worker.0 }));
                     }
@@ -278,7 +279,7 @@ fn serve_case(tape: &Tape, plant: ServePlant) -> Result<(), Broken<ServeBroken>>
                     *slot = Some(ask);
                 }
                 Effect::Answer { child, seq, answer } => {
-                    let kid = &mut kids[child.0 as usize];
+                    let kid = &mut kids[idx(child.0)];
                     if kid.killed || kid.exited {
                         return Err(broke(ServeBroken::AnsweredDead { child: child.0, n: answer.n }));
                     }
@@ -295,7 +296,7 @@ fn serve_case(tape: &Tape, plant: ServePlant) -> Result<(), Broken<ServeBroken>>
                 }
                 Effect::Dropped { .. } | Effect::Reap { .. } => {}
                 Effect::Kill { child, why } => {
-                    let at = child.0 as usize;
+                    let at = idx(child.0);
                     let kid = &mut kids[at];
                     if kid.exited {
                         return Err(broke(ServeBroken::NeverEnded { child: Some(child.0), ended }));
@@ -319,7 +320,7 @@ fn serve_case(tape: &Tape, plant: ServePlant) -> Result<(), Broken<ServeBroken>>
     // Quiet: nothing can happen, and nothing is due.
     for (at, kid) in kids.iter().enumerate() {
         if kid.started && !kid.killed && !kid.died && kid.answered != scripts[at].asks {
-            return Err(broke(ServeBroken::Unanswered { child: at as u32, asked: kid.issued, answered: kid.answered }));
+            return Err(broke(ServeBroken::Unanswered { child: u32::try_from(at).map_err(harness)?, asked: kid.issued, answered: kid.answered }));
         }
     }
     if ended != 1 || serve.state() != State::Ended {

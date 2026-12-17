@@ -17,7 +17,7 @@
 
 #![blaze::sans_io]
 
-use blaze_own::Alloc;
+use blaze_own::{Alloc, AllocFailure, blaze_int::idx};
 
 use crate::guarded::GuardedVec;
 #[cfg(test)]
@@ -64,13 +64,13 @@ impl<'a> Heat<'a> {
         if config.bound == 0 {
             return Err(Error::Config { what: "a bound of 0 makes every function hot", value: 0 });
         }
-        let count = usize::try_from(slots).map_err(|_| Error::Config {
-            what: "slot count exceeds address space",
-            value: u64::from(slots),
-        })?;
+        let count = idx(slots);
         let mut hot = GuardedVec::new();
-        hot.try_reserve(count).map_err(|_| Error::Config {
-            what: "cannot allocate heat table",
+        hot.try_reserve(count).map_err(|cause| Error::Config {
+            what: match cause {
+                AllocFailure::CapacityOverflow { .. } => "heat table exceeds address space",
+                AllocFailure::Refused { .. } => "allocator refused heat table",
+            },
             value: u64::from(slots),
         })?;
         hot.resize(count, false);

@@ -30,6 +30,7 @@ use std::sync::{Arc, OnceLock};
 
 use blaze_launch::{Frame, FrameKind, Slot, Thread};
 use blaze_own::SharedAlloc;
+use blaze_own::blaze_int::Cast;
 use blaze_queue::SegQueue;
 
 use blaze_core::wait::{Clock, Deadline, Monotonic, Waited};
@@ -67,6 +68,16 @@ pub enum Event {
     Stop,
 }
 
+#[cfg(unix)]
+struct BundleCold {
+    symbols: blaze_own::cap::Vec<(Slot, [u8; 32])>,
+    alloc: SharedAlloc<'static>,
+}
+
+#[cfg(unix)]
+fn release_bundle_cold(#[blaze::consumes] cold: BundleCold) {
+    with alloc = cold.alloc.local() { cold.symbols.free() };
+}
 
 /// The words, the epoch and the queue of one launcher.
 pub struct Shared {
@@ -91,7 +102,7 @@ pub struct Shared {
     /// Bundle-only cold slots in slot order, written during loading before the resolver
     /// context is installed. Parent-driven stubs instead ask the control thread for code.
     #[cfg(unix)]
-    bundle_cold: Option<blaze_own::Vec<(Slot, [u8; 32]), SharedAlloc<'static>>>,
+    bundle_cold: Option<blaze_own::LinearGuard<BundleCold, fn(BundleCold)>>,
     /// The address of slot 0's entry thunk.
     thunks: usize,
     /// What threads say to the control thread, in the order they said it. A queue, not a
@@ -235,21 +246,28 @@ impl Shared {
 
     #[cfg(unix)]
     pub(crate) fn for_bundle(mut self, alloc: SharedAlloc<'static>) -> Self {
-        self.bundle_cold = Some(blaze_own::Vec::new_in(alloc));
+        self.bundle_cold = Some(blaze_own::LinearGuard::new(
+            BundleCold { symbols: blaze_own::cap::Vec::new(), alloc },
+            release_bundle_cold,
+        ));
         self
     }
 
     #[cfg(unix)]
     pub(crate) fn add_bundle_cold(&mut self, slot: Slot, symbol: [u8; 32]) -> Result<(), RunModeError> {
         let cold = self.bundle_cold.as_mut().ok_or(RunModeError::BootImage { why: "missing bundle resolver context" })?;
-        cold.try_push((slot, symbol)).map_err(|_| RunModeError::BootImage {
-            why: "cannot grow the bundle cold symbol table",
-        })
+        with alloc = cold.alloc.local() { cold.symbols.try_push((slot, symbol)) }
+            .map_err(|failure| RunModeError::BootImage {
+                why: match failure.why {
+                    blaze_own::AllocFailure::CapacityOverflow { .. } => "bundle cold symbol table capacity overflow",
+                    blaze_own::AllocFailure::Refused { .. } => "allocator refused the bundle cold symbol table",
+                },
+            })
     }
 
     #[cfg(unix)]
     pub(crate) fn bundle_cold_symbol(&self, slot: Slot) -> Option<&[u8; 32]> {
-        let cold = self.bundle_cold.as_ref()?;
+        let cold = &self.bundle_cold.as_ref()?.symbols;
         let index = cold.binary_search_by_key(&slot.0, |(slot, _)| slot.0).ok()?;
         cold.get(index).map(|(_, symbol)| symbol)
     }
@@ -287,7 +305,7 @@ impl Shared {
         if state.load(Ordering::Acquire) == INIT_DONE {
             return;
         }
-        let owner = CURRENT.as_ptr().addr() as u64 | INIT_RUNNING;
+        let owner = crate::wide(CURRENT.as_ptr().addr()) | INIT_RUNNING;
         let mut observed = match state.compare_exchange(INIT_PENDING, owner, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => {
                 // Unwinding publishes failure too. Never retry a partially run list.
@@ -341,7 +359,7 @@ impl Shared {
     /// The address of `slot`'s word, which is the slot's for the life of the process: what
     /// a call's instructions name. `None` past the table's end.
     pub fn word(&self, slot: Slot) -> Option<usize> {
-        (slot.0 < self.slots).then(|| self.table + slot.0 as usize * 8)
+        (slot.0 < self.slots).then(|| self.table + Cast::<u32, usize>::widen(slot.0) * 8)
     }
 
     /// What a call of `slot` loads from its word: the address it jumps to. Zero for a slot
@@ -355,12 +373,12 @@ impl Shared {
     /// The address of `slot`'s entry thunk: the function's address, as a `fn` pointer holds
     /// it. Code is there once the slot is declared. `None` past the table's end.
     pub fn thunk(&self, slot: Slot) -> Option<usize> {
-        (slot.0 < self.slots).then(|| self.thunks + slot.0 as usize * arch::THUNK)
+        (slot.0 < self.slots).then(|| self.thunks + Cast::<u32, usize>::widen(slot.0) * arch::THUNK)
     }
 
     /// The address of `slot`'s stub.
     pub(crate) fn stub(&self, slot: Slot) -> usize {
-        self.stubs + arch::STUB_HEAD + slot.0 as usize * arch::STUB
+        self.stubs + arch::STUB_HEAD + Cast::<u32, usize>::widen(slot.0) * arch::STUB
     }
 
     /// Only exact stub entry addresses identify slots. `word` checks the table bound.
@@ -832,10 +850,11 @@ fn read_word<const N: usize>(at: u64) -> Option<[u8; N]> {
 
     let mut bytes = [0u8; N];
     let mut copied = 0;
+    let source = core::ptr::without_provenance::<c_void>(usize::try_from(at).ok()?);
     // SAFETY: the OS validates the source address. Both output buffers
     // are live, exclusive and correctly sized for this synchronous copy.
     let success = unsafe {
-        ReadProcessMemory(get_current_process(), at as *const c_void, bytes.as_mut_ptr().cast(), N, &mut copied)
+        ReadProcessMemory(get_current_process(), source, bytes.as_mut_ptr().cast(), N, &mut copied)
     };
     (success.is_true() && copied == N).then_some(bytes)
 }
@@ -953,7 +972,7 @@ pub(crate) fn walk(area: &Range<usize>, frames: &mut Vec<Frame>) -> bool {
             // A stack reservation may contain guard pages, and an omitted
             // frame pointer can be arbitrary. Only a complete OS copy may
             // supply a record; failure must never look like a zero caller.
-            let Some(pair) = read_word::<16>(record as u64) else {
+            let Some(pair) = read_word::<16>(crate::wide(record)) else {
                 return false;
             };
             let [caller, saved_pc] = pair.as_chunks::<8>().0 else {
@@ -1040,7 +1059,7 @@ pub(crate) unsafe extern "C" fn resolve(stub: usize, context: *const c_void) -> 
         Ok(pair) => pair,
         Err(why) => stub_wait::Line::new()
             .text("blaze: invalid resolver stub address ")
-            .number(stub as u64)
+            .number(crate::wide(stub))
             .text(": ")
             .text(why)
             .text("\n")
@@ -1073,7 +1092,7 @@ pub(crate) unsafe extern "C" fn resolve(stub: usize, context: *const c_void) -> 
             serve a fork yet): the child stops\n";
         // A forked child of a threaded process may hold any lock another thread held at the
         // fork, so it says this with one `write` and ends with `_exit`, as a signal handler
-        // would.
+        // would. A failed diagnostic cannot delay the mandatory child exit.
         let _ = blaze_sys::posix::io::write(blaze_sys::Fd::STDERR, WHY);
         blaze_sys::posix::signal::exit_now(127)
     }
@@ -1130,7 +1149,7 @@ pub(crate) unsafe extern "C" fn resolve(stub: usize, context: *const c_void) -> 
                 let complete = walk(&shared.area, &mut frames);
                 shared.send(Event::Thread(Told::Report { thread, epoch, frames, complete }));
             }
-            word as *const usize
+            core::ptr::with_exposed_provenance(word)
         }
         // The control thread said why (`stub_wait::say_no_code`) before it answered.
         Answer::Refused | Answer::Lost => stub_wait::stop_said(),

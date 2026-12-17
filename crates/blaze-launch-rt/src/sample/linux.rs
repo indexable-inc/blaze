@@ -152,7 +152,8 @@ impl<A: Allocator + Clone + Sync + 'static> Table<A> {
         let me = ptr::from_ref(self).cast_mut().cast::<()>();
         let handler: unsafe extern "C" fn(c_int, *mut signal::siginfo_t, *mut c_void) = on_tick::<A>;
         let action = signal::sigaction {
-            sa_sigaction: (handler as *const ()).expose_provenance(),
+            // SAFETY: handler is a thin C function pointer.
+            sa_sigaction: unsafe { crate::fn_raw_ptr(handler) }.expose_provenance(),
             sa_flags: signal::SA_SIGINFO | signal::SA_RESTART | signal::SA_ONSTACK,
             ..signal::sigaction::DEFAULT
         };
@@ -195,10 +196,10 @@ impl<A: Allocator + Clone + Sync + 'static> Table<A> {
         slot.generation.store(generation, Ordering::Relaxed);
         slot.tid.store(tid, Ordering::Relaxed);
         slot.index.store(index, Ordering::Relaxed);
-        slot.low.store(low as u64, Ordering::Relaxed);
-        slot.high.store(high as u64, Ordering::Relaxed);
+        slot.low.store(crate::wide(low), Ordering::Relaxed);
+        slot.high.store(crate::wide(high), Ordering::Relaxed);
         slot.budget.store(self.plan.ticks(), Ordering::Relaxed);
-        let payload = ((generation as usize) << 32) | at;
+        let payload = usize::from_ne_bytes((u64::from(generation) << 32).to_ne_bytes()) | at;
         match self.arm(payload, slot, tid) {
             Ok(true) => Ok(Ticket { slot: at }),
             result @ (Ok(false) | Err(_)) => {
@@ -355,13 +356,14 @@ unsafe extern "C" fn on_tick<A: Allocator + Clone + Sync + 'static>(
     // SAFETY: a timer's siginfo carries the `sigev_value` given at `timer_create` (`SI_TIMER`
     // checked above).
     let value = unsafe { (*info).si_value() };
-    let payload = value.sival_ptr.addr();
-    let Some(slot) = table.slots.get(payload & u32::MAX as usize) else { return };
+    let payload = crate::wide(value.sival_ptr.addr());
+    let at = usize::from_ne_bytes((payload & u64::from(u32::MAX)).to_ne_bytes());
+    let Some(slot) = table.slots.get(at) else { return };
     capture_if_running(&table.stopped, &slot.capturing, || {
         // End either sees our pin and drains it or we see the changed
         // phase/generation. Never spend a new registration's budget.
         if slot.phase.load(Ordering::SeqCst) != LIVE
-            || u64::from(slot.generation.load(Ordering::Relaxed)) != (payload >> 32) as u64
+            || u64::from(slot.generation.load(Ordering::Relaxed)) != (payload >> 32)
             || slot.tid.load(Ordering::Relaxed) != gettid()
             || slot.budget.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1)).is_err()
         {
@@ -382,9 +384,13 @@ unsafe extern "C" fn on_tick<A: Allocator + Clone + Sync + 'static>(
         // in the live gregs array. RSP is encoding 4. No fpregs pointer is followed.
         let (regs, sp) = unsafe {
             let gregs = &raw const (*context).uc_mcontext.gregs;
-            let pc = (*gregs)[signal::REG_RIP as usize] as u64;
-            let fp = (*gregs)[signal::REG_RBP as usize] as u64;
-            let sp = (*gregs)[signal::GREGS_BY_ENCODING[4] as usize] as u64;
+            let register = |index: c_int| {
+                let Ok(at) = usize::try_from(index) else { return None };
+                (&*gregs).get(at).map(|word| word.cast_unsigned())
+            };
+            let Some(pc) = register(signal::REG_RIP) else { return };
+            let Some(fp) = register(signal::REG_RBP) else { return };
+            let Some(sp) = register(signal::GREGS_BY_ENCODING[4]) else { return };
             (Regs { pc, lr: 0, fp }, sp)
         };
         let bounds = Bounds { low: slot.low.load(Ordering::Relaxed), high: slot.high.load(Ordering::Relaxed) };

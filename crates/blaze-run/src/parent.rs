@@ -49,10 +49,9 @@ pub mod declare;
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_own::cap::Vec;
-use blaze_own::{
-    ABTreeMap, ABTreeSet, ADeque, Alloc, BTreeMap, BTreeSet, BrandedAlloc, DropWith, LinearGuard, VecDeque, soa,
-};
+use blaze_own::blaze_int::{Cast, idx};
+use blaze_own::cap::{BTreeMap, BTreeSet, Vec, VecDeque};
+use blaze_own::{Alloc, AllocFailure, BrandedAlloc, DropWith, LinearGuard, soa};
 
 pub use self::declare::{CompiledNamed, Named, NamedOptimized, Resolve};
 pub use crate::first_call::Symbol;
@@ -315,15 +314,15 @@ pub struct Parent<'id, 'a> {
     config: Config,
     /// A row a slot, by columns ([`Row`]).
     table: Rows<'id>,
-    /// Each instance's code identity, sorted once at the start and never inserted into.
-    ids: ABTreeMap<'a, InstanceKey, CodeId>,
+    /// Each instance's code identity, extended as new slots are declared.
+    ids: BTreeMap<InstanceKey, CodeId>,
     /// Who waits for which slot, in the order they asked.
     waiters: Waiters<'a>,
-    startup: ABTreeSet<'a, SlotId>,
-    deadlines: ABTreeSet<'a, (Nanos, SlotId)>,
-    queues: [ADeque<'a, SlotId>; 3],
+    startup: BTreeSet<SlotId>,
+    deadlines: BTreeSet<(Nanos, SlotId)>,
+    queues: [VecDeque<SlotId>; 3],
     /// Each record being made, and the slots whose compiles lack it: the few in flight.
-    making: ABTreeMap<'a, RecordKey, GuardedVec<'a, SlotId>>,
+    making: BTreeMap<RecordKey, GuardedVec<'a, SlotId>>,
     running: u32,
     running_background: u32,
     /// What this run placed before `main`, in order: the next startup image.
@@ -347,7 +346,7 @@ impl Identities for Parent<'_, '_> {
 }
 
 impl<'id, 'a> Parent<'id, 'a> {
-    fn index_functions(functions: &[Function]) -> Result<ABTreeMap<'a, InstanceKey, CodeId>, Error>
+    fn index_functions(functions: &[Function]) -> Result<BTreeMap<InstanceKey, CodeId>, Error>
     using alloc: Alloc<'a>
     {
         let mut pairs = LinearGuard::new(Vec::with_capacity(functions.len()), |v| v.drop_with(alloc));
@@ -356,10 +355,10 @@ impl<'id, 'a> Parent<'id, 'a> {
         if let Some(at) = pairs.iter().zip(pairs.iter().skip(1)).position(|(a, b)| a.0 >= b.0) {
             return Err(Error::Config {
                 what: "two slots run one instance",
-                value: u64::try_from(at + 1).unwrap_or(u64::MAX),
+                value: Cast::<usize, u64>::widen(at + 1),
             });
         }
-        let mut ids = BTreeMap::new_in(alloc);
+        let mut ids = BTreeMap::new();
         for &(instance, code) in pairs.as_slice() {
             ids.insert(instance, code);
         }
@@ -385,8 +384,14 @@ impl<'id, 'a> Parent<'id, 'a> {
         let n = functions.len();
         let slots = u32::try_from(n).map_err(|_| Error::Full { most: u32::MAX })?;
         let ids = with alloc = raw { Self::index_functions(functions) }?;
-        let mut table = Rows::try_with_capacity_in(alloc, n)
-            .map_err(|_| Error::Config { what: "cannot allocate parent slot table", value: u64::from(slots) })?;
+        let ids = LinearGuard::new(ids, |ids| ids.drop_with(raw));
+        let mut table = Rows::try_with_capacity_in(alloc, n).map_err(|cause| Error::Config {
+            what: match cause {
+                AllocFailure::CapacityOverflow { .. } => "parent slot table exceeds address space",
+                AllocFailure::Refused { .. } => "allocator refused parent slot table",
+            },
+            value: u64::from(slots),
+        })?;
         for function in functions {
             table.push(alloc, Row { function: *function, state: State::Unasked, hooks: Hooks::NONE });
         }
@@ -395,12 +400,12 @@ impl<'id, 'a> Parent<'id, 'a> {
             names,
             config,
             table,
-            ids,
+            ids: LinearGuard::dismiss(ids),
             waiters: Waiters::new(raw),
-            startup: BTreeSet::new_in(raw),
-            deadlines: BTreeSet::new_in(raw),
-            queues: [VecDeque::new_in(raw), VecDeque::new_in(raw), VecDeque::new_in(raw)],
-            making: BTreeMap::new_in(raw),
+            startup: BTreeSet::new(),
+            deadlines: BTreeSet::new(),
+            queues: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
+            making: BTreeMap::new(),
             placed: GuardedVec::new_in(raw),
             image: GuardedVec::new_in(raw),
             warmed: false,
@@ -442,10 +447,10 @@ impl<'id, 'a> Parent<'id, 'a> {
         let new = state.deadline();
         if old != new {
             if let Some(deadline) = old {
-                self.deadlines.remove(&(deadline, slot));
+                with alloc = self.alloc { self.deadlines.remove(&(deadline, slot)); }
             }
             if let Some(deadline) = new {
-                self.deadlines.insert((deadline, slot));
+                with alloc = self.alloc { self.deadlines.insert((deadline, slot)); }
             }
         }
         *current = state;
@@ -529,8 +534,9 @@ impl<'id, 'a> Parent<'id, 'a> {
         }
         // Reserve the entire start before emitting lookups. A capacity refusal
         // must leave no partial start that could later emit Begin.
-        let mut startup = BTreeSet::new_in(self.alloc);
-        let available = self.config.most_waiters as usize - self.waiters.len();
+        let alloc = self.alloc;
+        let mut startup = LinearGuard::new(BTreeSet::new(), |set| set.drop_with(alloc));
+        let available = idx(self.config.most_waiters).saturating_sub(self.waiters.len());
         for slot in needed {
             match self.state(*slot) {
                 State::Ready { .. } => continue,
@@ -538,14 +544,14 @@ impl<'id, 'a> Parent<'id, 'a> {
                 State::Unasked | State::Looking { .. } | State::Queued { .. }
                 | State::Compiling { .. } | State::Blocked { .. } => {}
             }
-            startup.insert(*slot);
+            with alloc = alloc { startup.insert(*slot); }
             if startup.len() > available {
                 return Err(Error::TooManyWaiters { most: self.config.most_waiters, slot: *slot });
             }
         }
         self.now = self.now.max(now);
         self.start = Start::Waiting;
-        self.startup = startup;
+        core::mem::swap(&mut self.startup, &mut *startup);
         for slot in needed {
             if let State::Failed { error, .. } = self.state(*slot) {
                 self.refuse_start(error, out);
@@ -641,14 +647,14 @@ impl<'id, 'a> Parent<'id, 'a> {
     }
 
     fn record_wait(&mut self, slot: SlotId, thread: ThreadId) -> Result<(), Error> {
-        let available = self.config.most_waiters as usize - self.startup.len();
+        let available = idx(self.config.most_waiters).saturating_sub(self.startup.len());
         if !self.waiters.admit(slot, thread, available) {
             return Err(Error::TooManyWaiters { most: self.config.most_waiters, slot });
         }
         Ok(())
     }
 
-    fn queue(&mut self, priority: Priority) -> &mut ADeque<'a, SlotId> {
+    fn queue(&mut self, priority: Priority) -> &mut VecDeque<SlotId> {
         let [asked, callee, history] = &mut self.queues;
         match priority {
             Priority::Asked => asked,
@@ -670,7 +676,7 @@ impl<'id, 'a> Parent<'id, 'a> {
             }
             State::Queued { priority: was, deadline } if priority < was => {
                 self.set(slot, State::Queued { priority, deadline });
-                self.queue(priority).push_back(slot);
+                with alloc = self.alloc { self.queue(priority).push_back(slot); }
             }
             State::Blocked { priority: was, deadline, left } if priority < was => {
                 self.set(slot, State::Blocked { priority, deadline, left });
@@ -715,7 +721,7 @@ impl<'id, 'a> Parent<'id, 'a> {
             }
             None => {
                 self.set(slot, State::Queued { priority, deadline: None });
-                self.queue(priority).push_back(slot);
+                with alloc = self.alloc { self.queue(priority).push_back(slot); }
             }
         }
         self.pump(out);
@@ -769,7 +775,7 @@ impl<'id, 'a> Parent<'id, 'a> {
                         None => {
                             let mut slots = GuardedVec::new_in(self.alloc);
                             slots.push(slot);
-                            self.making.insert(*key, slots);
+                            with alloc = self.alloc { self.making.insert(*key, slots); }
                             out.push(Effect::Make { key: *key, priority });
                         }
                     }
@@ -789,7 +795,8 @@ impl<'id, 'a> Parent<'id, 'a> {
     /// The record `key` was made (or could not be): each compile that lacked it is entered again
     /// once it lacks nothing, or fails with the record's error.
     pub fn made(&mut self, key: RecordKey, result: Result<(), Why>, out: &mut GuardedVec<'_, Effect>) -> Result<(), Error> {
-        let Some(slots) = self.making.remove(&key) else {
+        let slots = with alloc = self.alloc { self.making.remove(&key) };
+        let Some(slots) = slots else {
             return Err(Error::NotNeeded { key });
         };
         for &slot in slots.as_slice() {
@@ -804,7 +811,7 @@ impl<'id, 'a> Parent<'id, 'a> {
                 }
                 Ok(()) => {
                     self.set(slot, State::Queued { priority, deadline: Some(deadline) });
-                    self.queue(priority).push_front(slot);
+                    with alloc = self.alloc { self.queue(priority).push_front(slot); }
                 }
             }
         }
@@ -815,7 +822,7 @@ impl<'id, 'a> Parent<'id, 'a> {
     /// The driver's clock: every compile past its deadline fails its askers.
     pub fn tick(&mut self, now: Nanos, out: &mut GuardedVec<'_, Effect>) {
         self.now = self.now.max(now);
-        for slot in expired(&self.deadlines, self.now) {
+        for slot in expired(&self.deadlines, self.now, self.alloc) {
             // State::deadline indexes only pending work. Only a compile already
             // dispatched to a worker retains that worker after timeout.
             let holds = if let State::Compiling { priority, .. } = self.state(slot) {
@@ -882,7 +889,8 @@ impl<'id, 'a> Parent<'id, 'a> {
     /// Answers `slot`'s waiters in the order they asked, and the start if it waited.
     fn answer(&mut self, slot: SlotId, answer: Answer, out: &mut GuardedVec<'_, Effect>) {
         self.waiters.wake(slot, |thread| out.push(Effect::Answer { thread, slot, answer }));
-        if !self.startup.remove(&slot) {
+        let pending = with alloc = self.alloc { self.startup.remove(&slot) };
+        if !pending {
             return;
         }
         match answer {
@@ -901,7 +909,7 @@ impl<'id, 'a> Parent<'id, 'a> {
     fn refuse_start(&mut self, error: CompileError, out: &mut GuardedVec<'_, Effect>) {
         if self.start == Start::Waiting {
             self.start = Start::Refused;
-            self.startup.clear();
+            with alloc = self.alloc { self.startup.clear(); }
             out.push(Effect::NoStart(error));
         }
     }
@@ -937,6 +945,14 @@ impl<'id, 'a> Parent<'id, 'a> {
     /// Consumes the parent, freeing its slot table in `alloc`.
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        self.ids.drop_with(self.alloc);
+        self.startup.drop_with(self.alloc);
+        self.deadlines.drop_with(self.alloc);
+        let [asked, callee, history] = self.queues;
+        asked.drop_with(self.alloc);
+        callee.drop_with(self.alloc);
+        history.drop_with(self.alloc);
+        self.making.drop_with(self.alloc);
         self.table.free(alloc);
     }
 }

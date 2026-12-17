@@ -66,7 +66,8 @@ pub(crate) fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(
     fn release<T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] (value, alloc): (T, Alloc<'_>)) {
         value.drop_with(alloc);
     }
-    Guarded(LinearGuard::new((value, alloc), release::<T> as for<'b> fn((T, Alloc<'b>))))
+    let cleanup: for<'b> fn((T, Alloc<'b>)) = release::<T>;
+    Guarded(LinearGuard::new((value, alloc), cleanup))
 }
 
 #[cfg(unix)]

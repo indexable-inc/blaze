@@ -358,9 +358,7 @@ impl Drop for Unreaped {
         // Even setpgid may have failed. Target the child directly as well
         // while its unreaped pid is still reserved by the kernel.
         let report = |call: &str, err: Errno| {
-            let mut line = Line { bytes: [0; 256], len: 0 };
-            let _ = writeln!(line, "blaze: cleanup of child {pid}: {call} failed: errno {}", err.raw());
-            line.say();
+            Line::say(format_args!("blaze: cleanup of child {pid}: {call} failed: errno {}\n", err.raw()));
         };
         if let Err(err) = kill_group(pid) {
             report("kill_group", err);
@@ -512,7 +510,9 @@ impl Wake {
         WAKE.compare_exchange(-1, write.fd().raw(), Ordering::SeqCst, Ordering::SeqCst)
             .map_err(|_| sys_err("claim SIGCHLD pipe", Errno::Busy, None))?;
         let mut action = signal::sigaction::DEFAULT;
-        action.sa_sigaction = on_child as extern "C" fn(c_int) as usize;
+        let handler: extern "C" fn(c_int) = on_child;
+        // SAFETY: handler is typed as a thin C function pointer.
+        action.sa_sigaction = usize::from_ne_bytes(unsafe { crate::fn_address(handler) }.to_ne_bytes());
         action.sa_flags = signal::SA_RESTART | signal::SA_NOCLDSTOP;
         // SAFETY: on_child is a permanent one-argument C handler. It uses
         // only lock-free atomics and an errno-preserving nonblocking write.
@@ -545,9 +545,7 @@ impl Drop for Wake {
         WAKE.store(-2, Ordering::SeqCst);
         if let Some(mask) = self.previous_mask {
             if let Err(err) = signal::set_mask(signal::SIG_SETMASK, &mask) {
-                let mut line = Line { bytes: [0; 256], len: 0 };
-                let _ = writeln!(line, "blaze: could not restore signal mask: errno {}", err.raw());
-                line.say();
+                Line::say(format_args!("blaze: could not restore signal mask: errno {}\n", err.raw()));
             }
         }
         // SAFETY: restore the process's own action returned by installation,
@@ -558,9 +556,7 @@ impl Drop for Wake {
         }
         if let Err(err) = restored {
             // The handler may still be installed. Leave its slot disabled.
-            let mut line = Line { bytes: [0; 256], len: 0 };
-            let _ = writeln!(line, "blaze: could not restore SIGCHLD action: errno {}", err.raw());
-            line.say();
+            Line::say(format_args!("blaze: could not restore SIGCHLD action: errno {}\n", err.raw()));
             return;
         }
         WAKE.store(-1, Ordering::SeqCst);
@@ -861,7 +857,7 @@ fn child_callbacks_require_an_exclusive_owner_thread_borrow() {
     assert!(child.running());
     {
         let mut running = Running { child: &mut child, suite: &suite, alloc };
-        RUNNING.store((&mut running as *mut Running<'_, '_, '_>).cast::<()>(), Ordering::Release);
+        RUNNING.store(core::ptr::from_mut(&mut running).cast::<()>(), Ordering::Release);
         let foreign = std::thread::spawn(|| with_running(|_| ())).join().unwrap();
         assert_eq!(foreign, None);
         assert_eq!(with_running(|_| with_running(|_| ())), Some(None));
@@ -877,8 +873,12 @@ struct Line {
 }
 
 impl Line {
-    fn say(&self) {
-        if let Some(bytes) = self.bytes.get(..self.len) {
+    fn say(args: fmt::Arguments<'_>) {
+        let mut line = Self { bytes: [0; 256], len: 0 };
+        if line.write_fmt(args).is_err() {
+            write_all(2, b"blaze: incomplete diagnostic: ");
+        }
+        if let Some(bytes) = line.bytes.get(..line.len) {
             write_all(2, bytes);
         }
     }
@@ -887,11 +887,12 @@ impl Line {
 impl fmt::Write for Line {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         let rest = self.bytes.get_mut(self.len..).ok_or(fmt::Error)?;
+        let truncated = text.len() > rest.len();
         for (dst, byte) in rest.iter_mut().zip(text.bytes()) {
             *dst = byte;
             self.len += 1;
         }
-        Ok(())
+        if truncated { Err(fmt::Error) } else { Ok(()) }
     }
 }
 
@@ -914,9 +915,7 @@ fn write_all(fd: c_int, mut bytes: &[u8]) {
 
 /// A step failed: says which on descriptor 2 and ends with `SETUP + step`.
 fn setup_failed(row: u32, step: &Step<'_>, errno: i32) -> ! {
-    let mut line = Line { bytes: [0; 256], len: 0 };
-    let _ = writeln!(line, "blaze: test row {row}: could not make {}: errno {errno}", step.name());
-    line.say();
+    Line::say(format_args!("blaze: test row {row}: could not make {}: errno {errno}\n", step.name()));
     // Ends this child at once: no atexit handler of the zygote's runs here.
     signal::exit_now(SETUP + step.index())
 }
@@ -962,7 +961,7 @@ fn child_main<'a>(suite: &dyn Suite, row: u32, child: &mut Child<'_, 'a>, report
         }
     }
     let mut running = Running { child, suite, alloc };
-    RUNNING.store((&mut running as *mut Running<'_, '_, '_>).cast::<()>(), Ordering::Release);
+    RUNNING.store(core::ptr::from_mut(&mut running).cast::<()>(), Ordering::Release);
     IN_TEST.store(true, Ordering::Release);
     suite.call(row);
     end(Ending::Returned)
@@ -1009,9 +1008,7 @@ fn write_report(running: &mut Running<'_, '_, '_>, ending: Ending<'_>) -> i32 {
             0
         }
         Err(error) => {
-            let mut line = Line { bytes: [0; 256], len: 0 };
-            let _ = writeln!(line, "blaze: test row {}: no report: {error}", ROW.load(Ordering::Relaxed));
-            line.say();
+            Line::say(format_args!("blaze: test row {}: no report: {error}\n", ROW.load(Ordering::Relaxed)));
             SETUP + 7
         }
     }
@@ -1026,8 +1023,8 @@ fn write_stacks() {
     let (low, high) = (STACK_LOW.load(Ordering::Relaxed), STACK_HIGH.load(Ordering::Relaxed));
     let mut frames = [0u64; FRAMES_CAP];
     let mut count = 0;
-    let bounds = sample::Bounds { low: low as u64, high: high as u64 };
-    let mut fp = sys::frame_pointer() as u64;
+    let bounds = sample::Bounds { low: crate::wide(low), high: crate::wide(high) };
+    let mut fp = crate::wide(sys::frame_pointer());
     for frame in &mut frames {
         if sample::frame_ret_address(fp, bounds).is_none() {
             break;
@@ -1109,7 +1106,9 @@ fn descriptors(report: c_int, output: c_int, alloc: Alloc<'_>) -> Option<i32> {
     // Only now is fd 3 the report pipe. An earlier SIGQUIT must never
     // write a stack packet to an unrelated inherited descriptor.
     let mut action = signal::sigaction::DEFAULT;
-    action.sa_sigaction = on_stacks as extern "C" fn(c_int) as usize;
+    let handler: extern "C" fn(c_int) = on_stacks;
+    // SAFETY: handler is typed as a thin C function pointer.
+    action.sa_sigaction = usize::from_ne_bytes(unsafe { crate::fn_address(handler) }.to_ne_bytes());
     action.sa_flags = signal::SA_RESTART;
     // SAFETY: permanent single-argument C handler with no SA_SIGINFO.
     // It uses atomics, kernel copies, fixed stack storage and write.
@@ -1169,7 +1168,7 @@ fn close_above_three(alloc: Alloc<'_>) -> Option<i32> {
 
 /// A NUL-terminated copy of `text` in `alloc`.
 fn c_text(text: &str) -> Option<cap::Vec<u8>> using alloc: Alloc<'_> {
-    let size = text.len().checked_add(1).filter(|n| *n <= isize::MAX as usize)?;
+    let size = text.len().checked_add(1).filter(|n| *n <= isize::MAX.cast_unsigned())?;
     let mut out = cap::Vec::with_capacity(size);
     out.extend_from_slice(text.as_bytes());
     out.push(0);
@@ -1203,7 +1202,7 @@ fn environment<'a>(
     let mut texts = guard(cap::Vec::with_capacity(slots), alloc);
     for (name, value) in vars.iter().copied().chain([("TMPDIR", temp)]) {
         let size = name.len().checked_add(value.len()).and_then(|n| n.checked_add(2));
-        let Some(size) = size.filter(|n| *n <= isize::MAX as usize) else {
+        let Some(size) = size.filter(|n| *n <= isize::MAX.cast_unsigned()) else {
             return Some(i32::from(Errno::Overflow.raw()));
         };
         let mut line = guard(cap::Vec::with_capacity(size), alloc);
@@ -1251,9 +1250,7 @@ fn sandbox(profile: &str, temp: &[u8], alloc: Alloc<'_>) -> Option<i32> {
         // for its entire remaining lifetime, before starting control.
         if let Err(refused) = unsafe { blaze_sys::seatbelt::apply_to_self(c_profile, &mut why) } {
             // Seatbelt supplies a diagnostic, not a POSIX errno.
-            let mut line = Line { bytes: [0; 256], len: 0 };
-            let _ = write!(line, "blaze: test row {}: Seatbelt refused the sandbox profile", ROW.load(Ordering::Relaxed));
-            line.say();
+            Line::say(format_args!("blaze: test row {}: Seatbelt refused the sandbox profile", ROW.load(Ordering::Relaxed)));
             if !refused.said.is_empty() {
                 write_all(2, b": ");
                 write_all(2, refused.said);

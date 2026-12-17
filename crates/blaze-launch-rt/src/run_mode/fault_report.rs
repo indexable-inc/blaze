@@ -224,7 +224,9 @@ use blaze_launch::wire::fault::{AROUND, Around, Callers, Fault, MOST_CALLERS, NA
 #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")))]
 use blaze_launch::wire::fault::Arm64;
 use blaze_launch::wire::run::{Symbol as WireSymbol, Up};
-use blaze_sys::posix::{io, signal as os, types::sighandler_t};
+use blaze_sys::posix::{io, signal as os};
+#[cfg(test)]
+use blaze_sys::posix::types::sighandler_t;
 use blaze_sys::posix::net::{MsgFlags, send};
 use blaze_sys::{Errno, Fd, Timespec};
 
@@ -351,7 +353,9 @@ fn install_once() -> Result<(), RunModeError> {
         flags.store(before.sa_flags, Ordering::Relaxed);
         previous.store(before.sa_sigaction, Ordering::Release);
         let mut ours = os::sigaction::DEFAULT;
-        ours.sa_sigaction = on_signal as unsafe extern "C" fn(c_int, *mut SignalInfo, *mut c_void) as sighandler_t;
+        let handler: unsafe extern "C" fn(c_int, *mut SignalInfo, *mut c_void) = on_signal;
+        // SAFETY: handler is a thin C function pointer.
+        ours.sa_sigaction = unsafe { crate::fn_raw_ptr(handler) }.expose_provenance();
         // SA_ONSTACK: a thread with an alternate stack (the launcher's std gives its threads
         // one) reports a stack overflow too; a thread without one runs the handler on its own.
         // Let the kernel apply the chained handler's mask and restart policy. Reset
@@ -416,7 +420,7 @@ unsafe extern "C" fn on_signal(sig: c_int, info: *mut SignalInfo, ctx: *mut c_vo
             Regs::Arm64(a) => a.pc,
             Regs::X86_64(x) => x.rip,
         });
-        report_fault(Struck { sig, address: address as u64, pc, write }, state);
+        report_fault(Struck { sig, address: crate::wide(address), pc, write }, state);
     }
     crate::signals::set_errno(saved);
     // SAFETY: both original kernel arguments remain live through the chained call.
@@ -458,12 +462,14 @@ fn write_fallback(struck: Struck, state: Option<Regs>, placed: &[Row], why: &'st
     }
     let mut line = Line::new();
     report_with_regs(&mut line, struck, state, placed, &Regions { edges }, DROPPED.load(Ordering::Relaxed));
+    // Best-effort stderr fallback in the signal handler. Never retry or delay chaining.
     let _ = io::write(Fd::STDERR, line.text());
     write_symbolized_fallback(struck, state.as_ref());
     line.at = 0;
     line.put(b"blaze run: (the parent was not told where: ");
     line.put(why.as_bytes());
     line.put(b")\n");
+    // Best-effort stderr fallback in the signal handler. Never retry or delay chaining.
     let _ = io::write(Fd::STDERR, line.text());
 }
 
@@ -652,7 +658,7 @@ fn take_channel() -> Result<ChannelHeld, (&'static str, Errno)> {
     #[cfg(target_os = "macos")]
     let me = blaze_sys::posix::thread::pthread_self().addr();
     #[cfg(target_os = "linux")]
-    let me = blaze_sys::posix::thread::pthread_self() as usize;
+    let me = usize::from_ne_bytes(blaze_sys::posix::thread::pthread_self().to_ne_bytes());
     if me == 0 {
         return Err(("no thread identity for the parent socket", Errno::Busy));
     }
@@ -662,7 +668,10 @@ fn take_channel() -> Result<ChannelHeld, (&'static str, Errno)> {
             Err(owner) if owner == me => return Err(("this thread already holds the parent socket", Errno::Busy)),
             Err(_) if attempt == HOLD_WAITS => break,
             Err(_) => {
-                let _ = io::poll(&mut [], Some(Timespec { sec: 0, nsec: 1_000_000 }));
+                match io::poll(&mut [], Some(Timespec { sec: 0, nsec: 1_000_000 })) {
+                    Ok(_) | Err(Errno::Intr) => {}
+                    Err(error) => return Err(("poll while waiting for the parent socket", error)),
+                }
             }
         }
     }
@@ -712,7 +721,7 @@ pub fn walk_frames(fp: u64, bounds: Option<(u64, u64)>, read: &mut dyn FnMut(u64
     let mut fp = fp;
     let mut next_min = lo;
     let mask = crate::symbolize::FrameArch::NATIVE.fp_align_mask();
-    const { assert!(MOST_CALLERS <= u8::MAX as usize) };
+    const { assert!(MOST_CALLERS <= blaze_own::blaze_int::Cast::<u8, usize>::widen(u8::MAX)) };
     let mut n = 0u8;
     let end = loop {
         if fp == 0 {
@@ -785,7 +794,7 @@ fn fill_callers_into(out: &mut Option<Callers>, regs: &Regs, rows: &[Row]) {
 fn stack_bounds(sp: u64) -> Option<(u64, u64)> {
     let (bottom, top) = exact_thread_stack_bounds()?;
     let sp = usize::try_from(sp).ok()?;
-    (bottom <= sp && sp < top).then_some((sp as u64, top as u64))
+    (bottom <= sp && sp < top).then_some((crate::wide(sp), crate::wide(top)))
 }
 
 /// Linux: the range a handler may name without reading `/proc/self/maps` (not readable in a
@@ -836,7 +845,7 @@ pub fn code_window(struck: Struck, rows: &[Row]) -> Option<(u64, usize)> {
     if fetch {
         return None;
     }
-    let half = (AROUND / 2) as u64;
+    let half = crate::wide(AROUND / 2);
     let start = pc.saturating_sub(half).max(row.at).max(page);
     // Measure the suffix by subtraction. Neither a page nor a row ending at 2^64
     // has a representable exclusive end.
@@ -855,7 +864,7 @@ fn code_around(struck: Struck, rows: &[Row]) -> Option<Around> {
         bytes = crate::sample::read_word::<AROUND>(start)?;
     } else {
         for (i, byte) in bytes.get_mut(..len)?.iter_mut().enumerate() {
-            let [value] = crate::sample::read_word::<1>(start.checked_add(i as u64)?)?;
+            let [value] = crate::sample::read_word::<1>(start.checked_add(crate::wide(i))?)?;
             *byte = value;
         }
     }
@@ -1040,7 +1049,10 @@ fn tell_parent_in_scratch(
             Ok(n) if n > 0 => bytes = bytes.get(n..).ok_or(TellError::WriteRefused)?,
             Err(Errno::Again) => {
                 let mut poll = [io::PollFd::new(fd, io::PollEvents::OUT)];
-                let _ = io::poll(&mut poll, Some(Timespec { sec: 0, nsec: 10_000_000 }));
+                match io::poll(&mut poll, Some(Timespec { sec: 0, nsec: 10_000_000 })) {
+                    Ok(_) | Err(Errno::Intr) => {}
+                    Err(_) => return Err(TellError::WriteRefused),
+                }
             }
             Err(Errno::Intr) => continue,
             Ok(_) | Err(_) => return Err(TellError::WriteRefused),
@@ -1162,7 +1174,7 @@ pub fn report_with_regs(line: &mut Line, struck: Struck, state: Option<Regs>, ro
     describe(line, address, rows, regions);
     if dropped > 0 {
         line.put(b" (the placement table was full: ");
-        line.dec(dropped as u64);
+        line.dec(crate::wide(dropped));
         line.put(b" placements not kept)");
     }
     line.put(b"\n");
@@ -1244,7 +1256,8 @@ impl Line {
         self.put(b"0x");
         let mut started = false;
         for shift in (0..u64::BITS).step_by(4).rev() {
-            let digit = ((value >> shift) & 0xf) as u8;
+            let [low, ..] = (value >> shift).to_le_bytes();
+            let digit = low & 0xf;
             if digit != 0 || started || shift == 0 {
                 started = true;
                 self.put(&[blaze_hex::digit(digit)]);
@@ -1256,7 +1269,8 @@ impl Line {
         let mut digits = [0u8; 20];
         let mut n = 0;
         for digit in &mut digits {
-            *digit = b'0' + (value % 10) as u8;
+            let [remainder, ..] = (value % 10).to_le_bytes();
+            *digit = b'0' + remainder;
             n += 1;
             value /= 10;
             if value == 0 {

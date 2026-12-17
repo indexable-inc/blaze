@@ -531,8 +531,7 @@ impl ShmRingLayout {
         let pending_word_count = config.slot_count.div_ceil(64);
         let req_cells_offset = align_up_64(size_of::<ShmPromoteRingHeader>())
             .ok_or(ShmRingError::LayoutOverflow)?;
-        let req_cap_usize = usize::try_from(config.req_capacity)
-            .map_err(|_| ShmRingError::LayoutOverflow)?;
+        let req_cap_usize = blaze_own::blaze_int::idx(config.req_capacity);
         let req_bytes = req_cap_usize
             .checked_mul(size_of::<ReqCell>())
             .ok_or(ShmRingError::LayoutOverflow)?;
@@ -540,8 +539,7 @@ impl ShmRingLayout {
             .checked_add(req_bytes)
             .and_then(align_up_64)
             .ok_or(ShmRingError::LayoutOverflow)?;
-        let done_cap_usize = usize::try_from(config.done_capacity)
-            .map_err(|_| ShmRingError::LayoutOverflow)?;
+        let done_cap_usize = blaze_own::blaze_int::idx(config.done_capacity);
         let done_bytes = done_cap_usize
             .checked_mul(size_of::<DoneCell>())
             .ok_or(ShmRingError::LayoutOverflow)?;
@@ -549,8 +547,7 @@ impl ShmRingLayout {
             .checked_add(done_bytes)
             .and_then(align_up_64)
             .ok_or(ShmRingError::LayoutOverflow)?;
-        let pending_words_usize = usize::try_from(pending_word_count)
-            .map_err(|_| ShmRingError::LayoutOverflow)?;
+        let pending_words_usize = blaze_own::blaze_int::idx(pending_word_count);
         let pending_bytes = pending_words_usize
             .checked_mul(size_of::<AtomicU64>())
             .ok_or(ShmRingError::LayoutOverflow)?;
@@ -744,7 +741,7 @@ impl ShmPromoteRing {
     fn pending_words(&self) -> &[AtomicU64] {
         // SAFETY: `self.layout.pending_bits_offset` is 64-byte aligned and strictly within `0..self.mapped_len`.
         let ptr = unsafe { self.base.as_ptr().add(self.layout.pending_bits_offset) }.cast::<AtomicU64>();
-        let len = usize::try_from(self.layout.pending_word_count).unwrap_or(0);
+        let len = blaze_own::blaze_int::idx(self.layout.pending_word_count);
         // SAFETY: `len` initialized `AtomicU64` words live at `ptr` for the entire lifetime of `&self`.
         unsafe { core::slice::from_raw_parts(ptr.cast_const(), len) }
     }
@@ -756,7 +753,7 @@ impl ShmPromoteRing {
         if slot_idx >= self.layout.slot_count {
             return false;
         }
-        let word_idx = usize::try_from(slot_idx >> 6).unwrap_or(usize::MAX);
+        let word_idx = blaze_own::blaze_int::idx(slot_idx >> 6);
         let bit = 1u64 << (slot_idx & 63);
         let Some(word) = self.pending_words().get(word_idx) else {
             return false;
@@ -773,7 +770,7 @@ impl ShmPromoteRing {
         if slot_idx >= self.layout.slot_count {
             return;
         }
-        let word_idx = usize::try_from(slot_idx >> 6).unwrap_or(usize::MAX);
+        let word_idx = blaze_own::blaze_int::idx(slot_idx >> 6);
         let bit = 1u64 << (slot_idx & 63);
         if let Some(word) = self.pending_words().get(word_idx) {
             word.fetch_and(!bit, Ordering::Release);
@@ -815,7 +812,7 @@ impl ShmPromoteRing {
         }
 
         let header = self.header();
-        let word_idx = usize::try_from(req.slot_idx >> 6).unwrap_or(usize::MAX);
+        let word_idx = blaze_own::blaze_int::idx(req.slot_idx >> 6);
         let bit = 1u64 << (req.slot_idx & 63);
         let Some(pending_word) = self.pending_words().get(word_idx) else {
             return EnqueueStatus::SlotOutOfRange {
@@ -1081,10 +1078,10 @@ impl ShmPromoteRing {
             let Some(done) = self.try_pop_done() else {
                 break;
             };
-            let slot = usize::try_from(done.slot_idx).ok().and_then(|idx| slot_table.get(idx));
+            let slot = slot_table.get(blaze_own::blaze_int::idx(done.slot_idx));
             let native_addr = usize::try_from(done.native_offset).ok().and_then(|off| {
                 let addr = native_base.checked_add(off)?;
-                addr.checked_add(usize::try_from(done.code_len).ok()?)?;
+                addr.checked_add(blaze_own::blaze_int::idx(done.code_len))?;
                 Some(addr)
             });
 
@@ -1238,11 +1235,11 @@ fn init_mapped_region(
     layout: ShmRingLayout,
 ) -> ShmPromoteRing {
     // Initialize request cells first (`seq = index`).
-    let req_cap = usize::try_from(layout.req_capacity).unwrap_or(0);
+    let req_cap = blaze_own::blaze_int::idx(layout.req_capacity);
     // SAFETY: `layout.req_cells_offset` is 64-byte aligned and within `0..mapped_len`.
     let req_ptr = unsafe { base.as_ptr().add(layout.req_cells_offset) }.cast::<ReqCell>();
     for idx in 0..req_cap {
-        let seq = u64::try_from(idx).unwrap_or(0);
+        let seq = crate::wide(idx);
         // SAFETY: `idx < req_cap`; `req_ptr.add(idx)` points to uninitialized cell memory within
         // the freshly mapped region.
         let cell_ptr = unsafe { req_ptr.add(idx) };
@@ -1251,11 +1248,11 @@ fn init_mapped_region(
     }
 
     // Initialize completion cells (`seq = index`).
-    let done_cap = usize::try_from(layout.done_capacity).unwrap_or(0);
+    let done_cap = blaze_own::blaze_int::idx(layout.done_capacity);
     // SAFETY: `layout.done_cells_offset` is 64-byte aligned and within `0..mapped_len`.
     let done_ptr = unsafe { base.as_ptr().add(layout.done_cells_offset) }.cast::<DoneCell>();
     for idx in 0..done_cap {
-        let seq = u64::try_from(idx).unwrap_or(0);
+        let seq = crate::wide(idx);
         // SAFETY: `idx < done_cap`; `done_ptr.add(idx)` is within the freshly mapped region.
         let cell_ptr = unsafe { done_ptr.add(idx) };
         // SAFETY: `cell_ptr` is valid, 64-byte aligned, and exclusively owned during init.
@@ -1263,7 +1260,7 @@ fn init_mapped_region(
     }
 
     // Initialize atomic pending bitset words to 0.
-    let pending_words = usize::try_from(layout.pending_word_count).unwrap_or(0);
+    let pending_words = blaze_own::blaze_int::idx(layout.pending_word_count);
     // SAFETY: `layout.pending_bits_offset` is 64-byte aligned and within `0..mapped_len`.
     let bits_ptr = unsafe { base.as_ptr().add(layout.pending_bits_offset) }.cast::<AtomicU64>();
     for idx in 0..pending_words {
@@ -1283,10 +1280,10 @@ fn init_mapped_region(
             slot_count: layout.slot_count,
             pending_word_count: layout.pending_word_count,
             _pad0: 0,
-            total_bytes: u64::try_from(layout.total_bytes).unwrap_or(0),
-            req_cells_offset: u64::try_from(layout.req_cells_offset).unwrap_or(0),
-            done_cells_offset: u64::try_from(layout.done_cells_offset).unwrap_or(0),
-            pending_bits_offset: u64::try_from(layout.pending_bits_offset).unwrap_or(0),
+            total_bytes: crate::wide(layout.total_bytes),
+            req_cells_offset: crate::wide(layout.req_cells_offset),
+            done_cells_offset: crate::wide(layout.done_cells_offset),
+            pending_bits_offset: crate::wide(layout.pending_bits_offset),
         },
         req_producer: ReqProducerLine {
             tail: AtomicU64::new(0),
@@ -1384,9 +1381,7 @@ fn validate_attached_region(
     if meta.pending_word_count != expected.pending_word_count {
         return Err(ShmRingError::CorruptHeader { what: "pending_word_count" });
     }
-    let declared_total = usize::try_from(meta.total_bytes)
-        .map_err(|_| ShmRingError::CorruptHeader { what: "total_bytes" })?;
-    if declared_total != expected.total_bytes {
+    if meta.total_bytes != crate::wide(expected.total_bytes) {
         return Err(ShmRingError::CorruptHeader { what: "total_bytes" });
     }
     if mapped_len < expected.total_bytes {
@@ -1395,13 +1390,13 @@ fn validate_attached_region(
             required_bytes: expected.total_bytes,
         });
     }
-    if usize::try_from(meta.req_cells_offset).ok() != Some(expected.req_cells_offset) {
+    if meta.req_cells_offset != crate::wide(expected.req_cells_offset) {
         return Err(ShmRingError::CorruptHeader { what: "req_cells_offset" });
     }
-    if usize::try_from(meta.done_cells_offset).ok() != Some(expected.done_cells_offset) {
+    if meta.done_cells_offset != crate::wide(expected.done_cells_offset) {
         return Err(ShmRingError::CorruptHeader { what: "done_cells_offset" });
     }
-    if usize::try_from(meta.pending_bits_offset).ok() != Some(expected.pending_bits_offset) {
+    if meta.pending_bits_offset != crate::wide(expected.pending_bits_offset) {
         return Err(ShmRingError::CorruptHeader { what: "pending_bits_offset" });
     }
 
@@ -1454,7 +1449,7 @@ mod tests {
         let config = ShmRingConfig { req_capacity: 2, done_capacity: 2, slot_count: 1 };
         let required_bytes = ShmPromoteRing::required_bytes(config).expect("tiny ring layout");
         for mapped_len in [0, required_bytes - 1] {
-            file.set_len(mapped_len as u64).expect("size short backing");
+            file.set_len(crate::wide(mapped_len)).expect("size short backing");
             let short = ShmRingError::MappingTooSmall { mapped_len, required_bytes };
             // SAFETY: The unlinked file is private and stable during both calls.
             // Any unexpected successful mapping drops before resizing.
@@ -1463,7 +1458,7 @@ mod tests {
                 assert_eq!(ShmPromoteRing::attach_shared_fd(fd, required_bytes).err(), Some(short));
             }
         }
-        file.set_len(required_bytes as u64).expect("size exact backing");
+        file.set_len(crate::wide(required_bytes)).expect("size exact backing");
         // SAFETY: The unlinked file remains open and unchanged except through
         // these ring APIs until both views have been dropped.
         unsafe {

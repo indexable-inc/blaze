@@ -30,10 +30,11 @@
 
 use core::fmt;
 
-use blaze_own::cap::Vec;
-use blaze_own::{ABTreeMap, Alloc, BTreeMap, DropWith, LinearGuard};
+use blaze_own::blaze_int::{Cast, idx};
+use blaze_own::cap::{BTreeMap, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
 
-use crate::guarded::GuardedVec;
+use crate::guarded::{Guard, GuardedVec, guard};
 use crate::heat::{self, Heat};
 #[cfg(test)]
 use crate::Plant;
@@ -123,13 +124,12 @@ struct Ready {
 
 /// One program's promotion. See the module's documentation.
 pub struct Promote<'a> {
-    alloc: Alloc<'a>,
     config: Config,
     heat: Heat<'a>,
     /// Samples a slot, summed over the run.
     samples: GuardedVec<'a, u64>,
     /// Sampled edges summed over the run, keyed (callee, caller): a callee's callers are one range.
-    edges: ABTreeMap<'a, (SlotId, SlotId), u64>,
+    edges: Guard<'a, BTreeMap<(SlotId, SlotId), u64>>,
     ready: GuardedVec<'a, Ready>,
     /// Membership is permanent from admission, including batches refused by `place`.
     admitted: GuardedVec<'a, bool>,
@@ -150,26 +150,31 @@ impl<'a> Promote<'a> {
         if config.max_cluster == 0 {
             return Err(Error::Config { what: "a cluster maximum of no bytes", value: 0 });
         }
-        let count = usize::try_from(slots).map_err(|_| Error::Config {
-            what: "slot count exceeds address space", value: u64::from(slots),
-        })?;
+        let count = idx(slots);
         let heat = Heat::new(slots, heat)?;
         let mut samples = GuardedVec::new_in(alloc);
         let mut admitted = GuardedVec::new_in(alloc);
-        samples.try_reserve(count).map_err(|_| Error::Config {
-            what: "cannot allocate sample table", value: u64::from(slots),
+        samples.try_reserve(count).map_err(|cause| Error::Config {
+            what: match cause {
+                AllocFailure::CapacityOverflow { .. } => "sample table exceeds address space",
+                AllocFailure::Refused { .. } => "allocator refused sample table",
+            },
+            value: u64::from(slots),
         })?;
-        admitted.try_reserve(count).map_err(|_| Error::Config {
-            what: "cannot allocate admission table", value: u64::from(slots),
+        admitted.try_reserve(count).map_err(|cause| Error::Config {
+            what: match cause {
+                AllocFailure::CapacityOverflow { .. } => "admission table exceeds address space",
+                AllocFailure::Refused { .. } => "allocator refused admission table",
+            },
+            value: u64::from(slots),
         })?;
         samples.resize(count, 0);
         admitted.resize(count, false);
         Ok(Promote {
-            alloc,
             config,
             heat,
             samples,
-            edges: BTreeMap::new_in(alloc),
+            edges: guard(BTreeMap::new(), alloc),
             ready: GuardedVec::new(),
             admitted,
             next: 0,
@@ -218,8 +223,13 @@ impl<'a> Promote<'a> {
             }
         }
         for edge in edges {
-            let sum = self.edges.entry((edge.callee, edge.caller)).or_insert(0);
-            *sum = sum.saturating_add(u64::from(edge.samples));
+            let key = (edge.callee, edge.caller);
+            let samples = u64::from(edge.samples);
+            if let Some(sum) = self.edges.0.get_mut(&key) {
+                *sum = sum.saturating_add(samples);
+            } else {
+                with alloc = self.edges.1 { self.edges.0.insert(key, samples); }
+            }
         }
         Ok(())
     }
@@ -245,11 +255,14 @@ impl<'a> Promote<'a> {
     /// [`Placement`] to `out`, in the order to publish them. All or nothing: a batch that does not
     /// fit is refused whole and stays ready.
     pub fn place(&mut self, out: &mut GuardedVec<'_, Placement>) -> Result<(), Error> {
-        let invalid = Error::Config { what: "invalid promotion cluster for batch size", value: self.ready.len() as u64 };
-        let order = with alloc = self.alloc { self.order().ok_or(invalid)? };
+        let invalid = Error::Config {
+            what: "invalid promotion cluster for batch size",
+            value: Cast::<usize, u64>::widen(self.ready.len()),
+        };
+        let order = with alloc = self.edges.1 { self.order().ok_or(invalid)? };
         // Offsets first, committed only once the whole batch fits.
         let mut next = self.next;
-        let mut laid = GuardedVec::with_capacity_in(order.len(), self.alloc);
+        let mut laid = GuardedVec::with_capacity_in(order.len(), self.edges.1);
         for &at in order.iter() {
             let &Ready { slot, code, len } = self.ready.get(at).ok_or(invalid)?;
             let end = next.checked_next_multiple_of(self.config.align)
@@ -308,7 +321,7 @@ impl<'a> Promote<'a> {
             let callee = node.slot;
             // The heaviest caller in the batch; ties to the lower slot (the range is by caller).
             let mut best: Option<(u64, usize)> = None;
-            for (&(_, caller), &samples) in self.edges.range((callee, SlotId(0))..=(callee, SlotId(u32::MAX))) {
+            for (&(_, caller), &samples) in self.edges.0.range((callee, SlotId(0))..=(callee, SlotId(u32::MAX))) {
                 if caller == callee {
                     continue;
                 }
@@ -403,7 +416,7 @@ fn saturated_profile_weights_cannot_wrap_the_density_comparison() {
     let callee = SlotId(1);
     promote.samples[0] = u64::MAX;
     promote.samples[1] = u64::MAX;
-    promote.edges.insert((callee, caller), u64::MAX);
+    with alloc = heap { promote.edges.0.insert((callee, caller), u64::MAX); }
     promote.ready(caller, CodeRef([1; 32]), u64::MAX - 1).expect("caller");
     promote.ready(callee, CodeRef([2; 32]), 1).expect("callee");
     let mut out = GuardedVec::new_in(heap);

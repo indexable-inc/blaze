@@ -8,10 +8,10 @@
 
 use std::collections::BTreeMap;
 
-use blaze_own::{BrandedAlloc, LinearGuard};
+use blaze_own::{BrandedAlloc, LinearGuard, blaze_int::idx};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
-use super::key;
+use super::{harness, key};
 use super::oracle;
 use super::parent::functions;
 use crate::guarded::GuardedVec;
@@ -33,7 +33,7 @@ fn refused(error: crate::parent::Error) -> Broke {
 
 fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     BrandedAlloc::scope(blaze_own::testing::heap().alloc(), |alloc| {
-        let functions: Vec<_> = functions().into_iter().take(FUNCTIONS as usize).collect();
+        let functions: Vec<_> = functions().into_iter().take(idx(FUNCTIONS)).collect();
         let config = ParentConfig { workers: 2, compile_bound: Nanos(u64::MAX / 4), most_waiters: 64 };
         let mut parent = LinearGuard::new(
             Parent::new(&functions, config, alloc).map_err(refused)?,
@@ -42,9 +42,9 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         parent.plant = plant;
         let mut out = GuardedVec::new_in(blaze_own::testing::heap().alloc());
         parent.start(&[], &[], Nanos(0), &mut out).map_err(refused)?;
-        let mut wanted = [Hooks::NONE; FUNCTIONS as usize];
-        let mut told = [Hooks::NONE; FUNCTIONS as usize];
-        let mut words: [Option<CodeRef>; FUNCTIONS as usize] = [None; FUNCTIONS as usize];
+        let mut wanted = [Hooks::NONE; idx(FUNCTIONS)];
+        let mut told = [Hooks::NONE; idx(FUNCTIONS)];
+        let mut words: [Option<CodeRef>; idx(FUNCTIONS)] = [None; idx(FUNCTIONS)];
         let mut lookups: Vec<SlotId> = Vec::new();
         let mut compiles: Vec<SlotId> = Vec::new();
         let mut waiting: BTreeMap<ThreadId, SlotId> = BTreeMap::new();
@@ -79,7 +79,7 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                     }
                 }
             }
-            for at in 0..FUNCTIONS as usize {
+            for at in 0..idx(FUNCTIONS) {
                 let (want, got) = (wanted[at], told[at]);
                 if want.is_none() {
                     oracle(got.is_none(), || format!("off did not return slot {at} to no hooks: {:#x}", got.0))?;
@@ -99,7 +99,7 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                     if waiting.contains_key(&thread) {
                         continue;
                     }
-                    let slot = SlotId(tape.below(u64::from(FUNCTIONS), "called") as u32);
+                    let slot = SlotId(u32::try_from(tape.below(u64::from(FUNCTIONS), "called")).map_err(harness)?);
                     // A call reaches the parent only through a stub.
                     if words[slot.index()].is_some() {
                         continue;
@@ -149,7 +149,7 @@ fn a_toggle_changes_only_the_hooks_and_compiles_nothing() {
 #[test]
 fn a_toggle_request_reads_back_and_only_its_shortest_form_does() {
     check(Config::cases(300), |tape| {
-        let hooks = Hooks(tape.next_u32("hooks") as u16 & Hooks::ALL.0);
+        let hooks = Hooks(u16::try_from(tape.next_u32("hooks") & u32::from(Hooks::ALL.0)).map_err(harness)?);
         let on = tape.coin("on");
         let slots: Vec<SlotId> = (0..tape.below(6, "slots")).map(|_| SlotId(tape.next_u32("slot"))).collect();
         let mut bytes = GuardedVec::new_in(blaze_own::testing::heap().alloc());

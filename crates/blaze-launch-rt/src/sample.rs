@@ -66,7 +66,8 @@ impl<T, A: Allocator> Slots<T, A> {
     ) -> Result<Self, SampleError> {
         let allocator = Erased::new(allocator);
         let values = with alloc = allocator.handle() {
-            Vec::try_with_capacity(count as usize)
+            let capacity = usize::from_ne_bytes(u64::from(count).to_ne_bytes());
+            Vec::try_with_capacity(capacity)
                 .map_err(|_| SampleError::Alloc { what, count: u64::from(count) })?
         };
         let mut slots = Self { values: wrap_slots(values), allocator };
@@ -82,7 +83,7 @@ impl<T, A: Allocator> Slots<T, A> {
         // Only try_new builds Slots, from a u32 count.
         match u32::try_from(self.len()) {
             Ok(capacity) => SampleError::Full { capacity },
-            Err(_) => SampleError::Alloc { what: "the sampler's thread table", count: self.len() as u64 },
+            Err(_) => SampleError::Alloc { what: "the sampler's thread table", count: crate::wide(self.len()) },
         }
     }
 }
@@ -185,7 +186,7 @@ pub(crate) fn read_word<const N: usize>(at: u64) -> Option<[u8; N]> {
     use blaze_sys::linux::{IoSliceMut, getpid, task::{RemoteSlice, process_vm_readv}};
 
     let mut word = [0; N];
-    let remote = RemoteSlice { base: at as usize, len: N };
+    let remote = RemoteSlice { base: usize::from_ne_bytes(at.to_ne_bytes()), len: N };
     let n = process_vm_readv(getpid(), &mut [IoSliceMut::new(&mut word)], &[remote]);
     (n == Ok(N)).then_some(word)
 }
@@ -205,7 +206,7 @@ fn read_word<const N: usize>(at: u64) -> Option<[u8; N]> {
     let success = unsafe {
         ReadProcessMemory(
             get_current_process(),
-            at as *const core::ffi::c_void,
+            core::ptr::without_provenance(usize::from_ne_bytes(at.to_ne_bytes())),
             word.as_mut_ptr().cast(),
             N,
             &mut copied,

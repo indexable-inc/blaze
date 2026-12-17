@@ -154,7 +154,7 @@ pub fn eh_bytes(record: &Emitted<'_>, at: Placed, out: &mut cap::Vec<u8>) -> Res
     let of_rows = if record.is_x86_64 { unwind::of_rows_x86_64 } else { unwind::of_rows };
     let rows = of_rows(record.unwind_frame, record.unwind.as_slice(), code_len).map_err(RegError::Rows)?;
     let entry = eh::entry(&rows, at, &mut (&mut *out, alloc)).map_err(RegError::Eh)?;
-    let eh_len = entry.lsda.unwrap_or(out.len()) as u64;
+    let eh_len = crate::wide(entry.lsda.unwrap_or(out.len()));
     Ok(Made { entry, eh_len })
 }
 
@@ -527,7 +527,7 @@ impl<'r> Writer<'r> {
 unsafe fn os_add(span: Span) {
     // SAFETY: the caller's contract: an ended run of entries at `eh_at` that outlives its
     // registration (crate::unwind::register's own contract; on Linux its `fde` is unused).
-    unsafe { crate::unwind::register(span.eh_at as usize, 0) }
+    unsafe { crate::unwind::register(usize::from_ne_bytes(span.eh_at.to_ne_bytes()), 0) }
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -544,7 +544,7 @@ unsafe fn os_add(_span: Span) {}
 // SAFETY: The caller owns a live registration with no outstanding walks.
 unsafe fn os_remove(span: Span) {
     // SAFETY: the caller's contract (crate::unwind::deregister's own).
-    unsafe { crate::unwind::deregister(span.eh_at as usize, 0) }
+    unsafe { crate::unwind::deregister(usize::from_ne_bytes(span.eh_at.to_ne_bytes()), 0) }
 }
 
 #[cfg(target_os = "macos")]
@@ -553,7 +553,7 @@ unsafe fn os_remove(span: Span) {
     // SAFETY: `__deregister_frame(p)` only drops libunwind's cached FDE rows whose image base
     // is `p` (LLVM libunwind: `__unw_remove_dynamic_fde`, "remove all with that mh"); it reads
     // nothing at `p`. `p` is the `dso_base` the finder gave for this span.
-    unsafe { macos::__deregister_frame(core::ptr::with_exposed_provenance(span.code_lo as usize)) }
+    unsafe { macos::__deregister_frame(core::ptr::with_exposed_provenance(usize::from_ne_bytes(span.code_lo.to_ne_bytes()))) }
 }
 
 #[cfg(target_os = "windows")]
@@ -715,11 +715,12 @@ mod macos {
             return 0;
         }
         let reader = active::Reader::pin();
-        let Some(span) = reader.lookup(addr as u64) else {
+        let Some(span) = reader.lookup(crate::wide(addr)) else {
             return 0;
         };
         // DSO base, DWARF section and length, empty compact-unwind section.
-        let sections: DynamicSections = [span.code_lo as usize, span.eh_at as usize, span.eh_len as usize, 0, 0];
+        let sections: DynamicSections = [span.code_lo, span.eh_at, span.eh_len, 0, 0]
+            .map(|word| usize::from_ne_bytes(word.to_ne_bytes()));
         // SAFETY: libunwind passes its own `unw_dynamic_unwind_sections` to fill (non-null:
         // checked above), writable and aligned as the C struct `DynamicSections` mirrors.
         unsafe { info.write(sections) };

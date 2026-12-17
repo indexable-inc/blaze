@@ -31,6 +31,7 @@ unsafe impl Sync for Executable {}
 
 impl Drop for Executable {
     fn drop(&mut self) {
+        // Drop cannot return an OS release error. Retrying risks unmapping a reused address.
         // SAFETY: `at..at + len` is this `Executable`'s own private mapping; every slice borrowed
         // `self` or ended when `written`'s closure returned.
         #[cfg(unix)]
@@ -72,7 +73,7 @@ impl Executable {
         let code_pages = code_len.max(1).checked_next_multiple_of(pg).ok_or(invalid)?;
         let len = data_len.checked_next_multiple_of(pg)
             .and_then(|data_pages| code_pages.checked_add(data_pages))
-            .filter(|&total| total <= isize::MAX as usize)
+            .filter(|&total| total <= isize::MAX.cast_unsigned())
             .ok_or(invalid)?;
         #[cfg(unix)]
         let at = {
@@ -149,12 +150,12 @@ impl Executable {
     /// Virtual address of the first byte of executable code.
     pub fn code_address(&self) -> u64 {
         // Relocations and callers reconstruct executable pointers from this integer.
-        self.at.as_ptr().expose_provenance() as u64
+        crate::wide(self.at.as_ptr().expose_provenance())
     }
 
     /// Virtual address of the first byte of adjacent writable data.
     pub fn data_address(&self) -> u64 {
-        self.code_address() + self.code_pages as u64
+        self.code_address() + crate::wide(self.code_pages)
     }
 
     /// Reinterprets the sealed executable entry point at `code_address()` as a typed function
@@ -208,7 +209,7 @@ pub enum InProcessExecOutcome {
     WorkLimitExceeded,
 }
 
-const HOSTCALL_TABLE_LEN: u16 = 64;
+const HOSTCALL_TABLE_LEN: usize = 64;
 
 /// Run a verified stackless, hostcall-free unit entry on AArch64. General SFI entries require
 /// additional confinement for stack-relative memory, hostcalls and synchronous CPU exceptions.
@@ -221,7 +222,7 @@ pub fn execute_verified_sfi_unit(
             let Ok(index) = u16::try_from((word >> 10) & 0x0fff) else {
                 return InProcessExecOutcome::UnsupportedHostEntry;
             };
-            if index >= HOSTCALL_TABLE_LEN {
+            if usize::from(index) >= HOSTCALL_TABLE_LEN {
                 return InProcessExecOutcome::HostcallOutOfBounds { index };
             }
         }
@@ -247,9 +248,9 @@ mod host_unit {
     };
 
     const SLICE_LEN: usize = 1 << 16;
-    const TABLE_LEN: usize = HOSTCALL_TABLE_LEN as usize;
     const MAX_UNIT_INSTRUCTIONS: u64 = 1 << 20;
-    const FUEL_SUBS: u32 = AARCH64_SUBS_IMM_BITS | ((FUEL_REG as u32) << 5) | FUEL_REG as u32;
+    const FUEL: u32 = u32::from_le_bytes([FUEL_REG, 0, 0, 0]);
+    const FUEL_SUBS: u32 = AARCH64_SUBS_IMM_BITS | (FUEL << 5) | FUEL;
     const FUEL_SUBS_MASK: u32 = !(0xfff << 10);
     const LE_TO_EXIT: u32 = AARCH64_BCOND_BITS | (2 << 5) | 13;
     const BACK_TWO_WORDS: u32 = 0x17ff_fffe;
@@ -338,7 +339,7 @@ mod host_unit {
         extern "C-unwind" fn refused_hostcall() {
             crate::observe::abort_process()
         }
-        let hostcalls = [refused_hostcall as extern "C-unwind" fn(); TABLE_LEN];
+        let hostcalls: [extern "C-unwind" fn(); HOSTCALL_TABLE_LEN] = [refused_hostcall; HOSTCALL_TABLE_LEN];
 
         // SAFETY: HostStackUnit admits only NOP/RET or the exact verified fuel loop.
         // The loop only writes x27 and NZCV and reaches RET after a bounded number

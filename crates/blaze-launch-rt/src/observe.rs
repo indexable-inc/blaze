@@ -486,7 +486,7 @@ mod a64 {
     /// `add x<rd>, x<rn>, #<imm12>` (`shift12`: `imm12` shifted left 12). Sets no flags.
     #[cfg(unix)]
     pub(super) const fn add_imm(rd: u32, rn: u32, imm12: u32, shift12: bool) -> u32 {
-        0x9100_0000 | ((shift12 as u32) << 22) | (imm12 << 10) | (rn << 5) | rd
+        0x9100_0000 | (if shift12 { 1 << 22 } else { 0 }) | (imm12 << 10) | (rn << 5) | rd
     }
     /// `sub w<rd>, w<rn>, #<imm12>`. Sets no flags (not `subs`).
     pub(super) const fn sub_imm_w(rd: u32, rn: u32, imm12: u32) -> u32 {
@@ -541,7 +541,7 @@ use crate::arch::emit;
 pub fn count(at: u64, counter: u64, body: u64) -> Result<[u8; COUNT_STUB], OutOfReach> {
     use a64::*;
     // LDAR requires the body word at +56 to be naturally aligned.
-    if at % 8 != 0 || at.checked_add(COUNT_STUB as u64).is_none() {
+    if at % 8 != 0 || at.checked_add(crate::wide(COUNT_STUB)).is_none() {
         return Err(OutOfReach { what: "an aligned count stub extent", from: at, to: body });
     }
     if counter % 16 != 0 {
@@ -594,7 +594,7 @@ pub fn mark(at: u64, tp_off: u32, slot: u32, body: u64) -> Result<[u8; MARK_STUB
     use a64::*;
 
     // LDAR requires the body word at +40 to be naturally aligned.
-    if at % 8 != 0 || at.checked_add(MARK_STUB as u64).is_none() {
+    if at % 8 != 0 || at.checked_add(crate::wide(MARK_STUB)).is_none() {
         return Err(OutOfReach { what: "an aligned mark stub extent", from: at, to: body });
     }
     #[cfg(target_os = "macos")]
@@ -650,12 +650,10 @@ pub fn hook_stub(at: u64, entry: u64, body: u64) -> Result<[u8; HOOK_STUB], OutO
 pub fn hook_stub_slot(at: u64, entry: u64, slot: u32, body: u64) -> Result<[u8; HOOK_STUB], OutOfReach> {
     use a64::*;
 
-    if at % 8 != 0 || at.checked_add(HOOK_STUB as u64).is_none() {
+    if at % 8 != 0 || at.checked_add(crate::wide(HOOK_STUB)).is_none() {
         return Err(OutOfReach { what: "an aligned hook stub extent", from: at, to: entry });
     }
-    let branch = blaze_code::a64::b(at + 4, entry).map_err(|_| OutOfReach {
-        what: "a hook stub's branch to the hook entry", from: at + 4, to: entry,
-    })?;
+    let branch = blaze_code::a64::b(at + 4, entry)?;
     let code: [u32; 2] = [adr_here(16), branch];
     let mut bytes = [0u8; HOOK_STUB];
     emit(&code, &mut bytes);
@@ -681,7 +679,14 @@ pub fn alloc_stub(
     kind: blaze_launch::telemetry::AllocHookKind,
     body: u64,
 ) -> Result<[u8; ALLOC_STUB], OutOfReach> {
-    hook_stub_slot(at, entry, kind as u32, body)
+    use blaze_launch::telemetry::AllocHookKind;
+    let tag = match kind {
+        AllocHookKind::Alloc => 1,
+        AllocHookKind::Dealloc => 2,
+        AllocHookKind::Realloc => 3,
+        AllocHookKind::AllocZeroed => 4,
+    };
+    hook_stub_slot(at, entry, tag, body)
 }
 
 /// Naked AArch64 entry for [`alloc_stub`]: preserves the allocator's 2..4 scalar arguments in
@@ -712,17 +717,18 @@ pub unsafe extern "C" fn alloc_entry() {
 // SAFETY: only alloc_entry supplies this live aligned stub, its matching body and
 // the arguments required by its tag. Shorter calls leave trailing registers undefined.
 unsafe extern "C" fn alloc_dispatch(
-    a0: usize,
+    // The first register carries either a size or a live allocation pointer.
+    a0: *mut u8,
     a1: usize,
     a2: core::mem::MaybeUninit<usize>,
     a3: core::mem::MaybeUninit<usize>,
-    stub: usize,
+    stub: *const u8,
 ) -> *mut u8 {
     use blaze_launch::telemetry::{AllocHookKind, AllocOp, Event};
     // SAFETY: the live allocator stub contains an immutable, aligned kind word.
-    let kind_raw = unsafe { *((stub + TAGGED_TAG) as *const u64) };
+    let kind_raw = unsafe { stub.add(TAGGED_TAG).cast::<u64>().read() };
     // SAFETY: the stub's aligned body word is updated atomically by the control thread.
-    let body = unsafe { crate::table::load_run_word(stub + TAGGED_BODY) };
+    let body = unsafe { crate::table::load_run_word(stub.expose_provenance() + TAGGED_BODY) };
     let Some(kind) = u8::try_from(kind_raw).ok().and_then(AllocHookKind::from_raw) else {
         abort_process();
     };
@@ -739,15 +745,15 @@ unsafe extern "C" fn alloc_dispatch(
             // SAFETY: `__rust_alloc(size, align) -> *mut u8` / `__rust_alloc_zeroed(size, align)`.
             let f: unsafe extern "C" fn(usize, usize) -> *mut u8 = unsafe { core::mem::transmute(body) };
             // SAFETY: the trampoline forwarded the caller's original size and alignment.
-            let ptr = unsafe { f(a0, a1) };
-            if guard.is_some() && crate::telemetry::should_sample_alloc(a0) {
+            let ptr = unsafe { f(a0.addr(), a1) };
+            if guard.is_some() && crate::telemetry::should_sample_alloc(a0.addr()) {
                 let frames = crate::telemetry::capture_caller_frames(2);
                 crate::telemetry::emit_lossy(Event::alloc(
                     crate::telemetry::current_thread_id(),
                     kind.alloc_op(),
                     crate::telemetry::now_ns(),
-                    ptr.addr() as u64,
-                    a0 as u64,
+                    crate::wide(ptr.addr()),
+                    crate::wide(a0.addr()),
                     frames,
                 ));
             }
@@ -757,15 +763,15 @@ unsafe extern "C" fn alloc_dispatch(
             // SAFETY: `__rust_dealloc(ptr, size, align)`.
             let f: unsafe extern "C" fn(*mut u8, usize, usize) = unsafe { core::mem::transmute(body) };
             // SAFETY: the trampoline forwarded the original allocation and its layout.
-            unsafe { f(a0 as *mut u8, a1, a2.assume_init()) };
-            if guard.is_some() && crate::telemetry::alloc_sample_bytes() == 0 && a0 != 0 {
+            unsafe { f(a0, a1, a2.assume_init()) };
+            if guard.is_some() && crate::telemetry::alloc_sample_bytes() == 0 && !a0.is_null() {
                 let frames = crate::telemetry::capture_caller_frames(2);
                 crate::telemetry::emit_lossy(Event::alloc(
                     crate::telemetry::current_thread_id(),
                     AllocOp::RustDealloc,
                     crate::telemetry::now_ns(),
-                    a0 as u64,
-                    a1 as u64,
+                    crate::wide(a0.addr()),
+                    crate::wide(a1),
                     frames,
                 ));
             }
@@ -778,15 +784,15 @@ unsafe extern "C" fn alloc_dispatch(
             // SAFETY: the trampoline forwarded the original allocation, layout and new size.
             let (align, new_size) = unsafe { (a2.assume_init(), a3.assume_init()) };
             // SAFETY: the realloc tag selects this ABI and all four arguments are live.
-            let ptr = unsafe { f(a0 as *mut u8, a1, align, new_size) };
+            let ptr = unsafe { f(a0, a1, align, new_size) };
             if guard.is_some() && crate::telemetry::should_sample_alloc(new_size) {
                 let frames = crate::telemetry::capture_caller_frames(2);
                 crate::telemetry::emit_lossy(Event::alloc(
                     crate::telemetry::current_thread_id(),
                     AllocOp::RustRealloc,
                     crate::telemetry::now_ns(),
-                    ptr.addr() as u64,
-                    new_size as u64,
+                    crate::wide(ptr.addr()),
+                    crate::wide(new_size),
                     frames,
                 ));
             }
@@ -877,16 +883,16 @@ static HOOKED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::ne
 /// into the active shared-memory telemetry ring. Stores no slot word.
 #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
 // SAFETY: only the entry assembly passes a live 8-aligned stub with an immutable tag.
-unsafe extern "C" fn hook_resolve(stub: usize, retaddr: usize) {
+unsafe extern "C" fn hook_resolve(stub: *const u8, retaddr: usize) {
     // SAFETY: the live hook stub contains an immutable, aligned slot id at TAGGED_TAG.
-    let slot = u32::from_le(unsafe { ((stub + TAGGED_TAG) as *const u32).read() });
+    let slot = u32::from_le(unsafe { stub.add(TAGGED_TAG).cast::<u32>().read() });
     let tid = crate::telemetry::current_thread_id();
     let ts = crate::telemetry::now_ns();
     crate::telemetry::emit_lossy(crate::telemetry::Event::hook_hit(
         tid,
         blaze_launch::Slot(slot),
         ts,
-        retaddr as u64,
+        crate::wide(retaddr),
     ));
     #[cfg(test)]
     HOOKED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -995,6 +1001,9 @@ pub unsafe extern "C" fn span_exit() {
     )
 }
 
+#[cfg(unix)]
+const SPAN_EXIT: unsafe extern "C" fn() = span_exit;
+
 /// The thread's shadow stack of spans: the language's thread-local (no destructor: a
 /// `ShadowStack` is plain words, so it is reachable to the thread's last instruction, as the
 /// `std::thread_local!` with a const initializer it replaces was).
@@ -1005,9 +1014,9 @@ static SHADOW: core::cell::RefCell<blaze_launch::telemetry::ShadowStack> =
 
 #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
 // SAFETY: only the entry assembly passes a live 8-aligned stub with an immutable tag.
-unsafe extern "C" fn span_enter(stub: usize, real_lr: usize, caller_sp: usize) -> usize {
+unsafe extern "C" fn span_enter(stub: *const u8, real_lr: usize, caller_sp: usize) -> usize {
     // SAFETY: the live span stub contains an immutable, aligned slot id at TAGGED_TAG.
-    let slot = blaze_launch::Slot(u32::from_le(unsafe { ((stub + TAGGED_TAG) as *const u32).read() }));
+    let slot = blaze_launch::Slot(u32::from_le(unsafe { stub.add(TAGGED_TAG).cast::<u32>().read() }));
     let tid = crate::telemetry::current_thread_id();
     let ts = crate::telemetry::now_ns();
     let outcome = {
@@ -1015,7 +1024,7 @@ unsafe extern "C" fn span_enter(stub: usize, real_lr: usize, caller_sp: usize) -
         let Ok(mut stack) = SHADOW.try_borrow_mut() else {
             return 0;
         };
-        stack.enter(slot, real_lr as u64, caller_sp as u64, ts, |unwound| {
+        stack.enter(slot, crate::wide(real_lr), crate::wide(caller_sp), ts, |unwound| {
             crate::telemetry::record_unwound_span();
             crate::telemetry::emit_lossy(crate::telemetry::Event::span_unwound(
                 tid,
@@ -1033,11 +1042,12 @@ unsafe extern "C" fn span_enter(stub: usize, real_lr: usize, caller_sp: usize) -
                 tid,
                 slot,
                 ts,
-                real_lr as u64,
+                crate::wide(real_lr),
                 span,
                 parent,
             ));
-            (span_exit as *const ()).addr()
+            // SAFETY: SPAN_EXIT is a thin C function pointer.
+            usize::from_ne_bytes(unsafe { crate::fn_address(SPAN_EXIT) }.to_ne_bytes())
         }
         blaze_launch::telemetry::EnterOutcome::Overflow => {
             crate::telemetry::record_shadow_overflow();
@@ -1052,7 +1062,7 @@ extern "C" fn span_leave(current_sp: usize) -> usize {
     let ts = crate::telemetry::now_ns();
     let left = {
         let Ok(mut stack) = SHADOW.try_borrow_mut() else { abort_process() };
-        stack.leave(current_sp as u64, ts, |unwound| {
+        stack.leave(crate::wide(current_sp), ts, |unwound| {
             crate::telemetry::record_unwound_span();
             crate::telemetry::emit_lossy(crate::telemetry::Event::span_unwound(
                 tid,
@@ -1074,7 +1084,7 @@ extern "C" fn span_leave(current_sp: usize) -> usize {
                 span.span,
                 span.parent,
             ));
-            span.real_lr as usize
+            usize::from_ne_bytes(span.real_lr.to_ne_bytes())
         }
         // Should never happen: `span_exit` is only installed when `span_enter` pushed.
         Err(blaze_launch::telemetry::ShadowError::Empty { .. }) => abort_process(),
@@ -1115,7 +1125,8 @@ pub unsafe fn restore_unwind_frames() -> usize {
     let Ok((low, high)) = crate::sys::stack() else {
         abort_process();
     };
-    let exit_addr = (span_exit as *const ()).addr() as u64;
+    // SAFETY: SPAN_EXIT is a thin C function pointer.
+    let exit_addr = unsafe { crate::fn_address(SPAN_EXIT) };
     let tid = crate::telemetry::current_thread_id();
     let ts = crate::telemetry::now_ns();
     let mut restored = 0usize;
@@ -1145,7 +1156,7 @@ pub unsafe fn restore_unwind_frames() -> usize {
         if at % 8 != 0 || at < low || sp > high || u.real_lr == 0 {
             abort_process();
         }
-        let slot_ptr = at as *mut u64;
+        let slot_ptr = core::ptr::with_exposed_provenance_mut::<u64>(at);
         // SAFETY: `at` is an 8-aligned word inside this thread's own live stack: the return
         // slot `span_entry` wrote, below a frame still live as unwinding has not begun.
         if unsafe { slot_ptr.read() } != exit_addr {
@@ -1180,7 +1191,8 @@ pub unsafe fn restore_unwind_frames() -> usize {
         return 0;
     }
     let Ok((low, high)) = crate::sys::stack() else { abort_process() };
-    let exit_addr = (span_exit as *const ()).addr() as u64;
+    // SAFETY: SPAN_EXIT is a thin C function pointer.
+    let exit_addr = unsafe { crate::fn_address(SPAN_EXIT) };
     let tid = crate::telemetry::current_thread_id();
     let ts = crate::telemetry::now_ns();
     let mut fp: usize;
@@ -1221,8 +1233,8 @@ pub unsafe fn restore_unwind_frames() -> usize {
             }
             // SAFETY: the caller guarantees a live frame chain. Both aligned words
             // of this record lie in the current stack below the saved caller sp.
-            let prev_fp = unsafe { (fp as *const usize).read() };
-            let saved_lr_ptr = (fp + 8) as *mut u64;
+            let prev_fp = unsafe { core::ptr::with_exposed_provenance::<usize>(fp).read() };
+            let saved_lr_ptr = core::ptr::with_exposed_provenance_mut::<u64>(fp + 8);
             // SAFETY: the second initialized frame word is the saved LR.
             let saved_lr = unsafe { saved_lr_ptr.read() };
             if prev_fp != 0 && prev_fp < end {
@@ -1310,7 +1322,7 @@ pub mod test_reads {
         fn release<T: for<'a> DropWith<Alloc<'a>>>(#[blaze::consumes] value: T) {
             value.drop_with(RECORDER_ALLOC.handle());
         }
-        LinearGuard::new(value, release::<T> as fn(T))
+        LinearGuard::new(value, release::<T>)
     }
 
     /// One checkout-relative or logical outside read recorded during a test run.
@@ -1490,9 +1502,9 @@ pub mod test_reads {
         }
         #[cfg(target_os = "macos")]
         {
-            let mut path_buf = [0u8; proc::PATH_MAX as usize];
-            let len = io::fcntl_getpath(blaze_sys::Fd::new(dirfd), &mut path_buf).ok()?;
-            buf.get_mut(..len)?.copy_from_slice(path_buf.get(..len)?);
+            let limit = usize::try_from(proc::PATH_MAX).ok()?;
+            let path_buf = buf.get_mut(..limit)?.try_into().ok()?;
+            let len = io::fcntl_getpath(blaze_sys::Fd::new(dirfd), path_buf).ok()?;
             core::str::from_utf8(buf.get(..len)?).ok()
         }
         #[cfg(target_os = "linux")]
@@ -1890,20 +1902,32 @@ pub mod test_reads {
 
     /// Resolves a C symbol name to its sandboxed test-read wrapper address for `run_mode::Bind`.
     pub fn test_intercept(name: &str) -> Option<u64> {
-        let addr = |p: *const ()| u64::try_from(p.addr()).ok();
-        match name {
-            "open" => addr(observe_open as *const ()),
-            "openat" => addr(observe_openat as *const ()),
-            "stat" => addr(observe_stat as *const ()),
-            "lstat" => addr(observe_lstat as *const ()),
-            "fstatat" => addr(observe_fstatat as *const ()),
-            "opendir" => addr(observe_opendir as *const ()),
-            "readdir" => addr(observe_readdir as *const ()),
-            "closedir" => addr(observe_closedir as *const ()),
-            "getenv" => addr(observe_getenv as *const ()),
-            "clock_gettime" => addr(observe_clock_gettime as *const ()),
-            _ => None,
-        }
+        use crate::fn_address;
+        use libc_interpose::{DIR, dirent};
+        let open: unsafe extern "C" fn(*const c_char, c_int, ...) -> c_int = observe_open;
+        let openat: unsafe extern "C" fn(c_int, *const c_char, c_int, ...) -> c_int = observe_openat;
+        let stat: unsafe extern "C" fn(*const c_char, *mut proc::stat) -> c_int = observe_stat;
+        let lstat: unsafe extern "C" fn(*const c_char, *mut proc::stat) -> c_int = observe_lstat;
+        let fstatat: unsafe extern "C" fn(c_int, *const c_char, *mut proc::stat, c_int) -> c_int = observe_fstatat;
+        let opendir: unsafe extern "C" fn(*const c_char) -> *mut DIR = observe_opendir;
+        let readdir: unsafe extern "C" fn(*mut DIR) -> *mut dirent = observe_readdir;
+        let closedir: unsafe extern "C" fn(*mut DIR) -> c_int = observe_closedir;
+        let getenv: unsafe extern "C" fn(*const c_char) -> *mut c_char = observe_getenv;
+        let clock_gettime: unsafe extern "C" fn(clockid_t, *mut Timespec) -> c_int = observe_clock_gettime;
+        // SAFETY: each wrapper above is typed as a thin C function pointer.
+        Some(match name {
+            "open" => unsafe { fn_address(open) },
+            "openat" => unsafe { fn_address(openat) },
+            "stat" => unsafe { fn_address(stat) },
+            "lstat" => unsafe { fn_address(lstat) },
+            "fstatat" => unsafe { fn_address(fstatat) },
+            "opendir" => unsafe { fn_address(opendir) },
+            "readdir" => unsafe { fn_address(readdir) },
+            "closedir" => unsafe { fn_address(closedir) },
+            "getenv" => unsafe { fn_address(getenv) },
+            "clock_gettime" => unsafe { fn_address(clock_gettime) },
+            _ => return None,
+        })
     }
 }
 

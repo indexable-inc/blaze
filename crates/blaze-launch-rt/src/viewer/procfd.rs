@@ -160,7 +160,9 @@ fn gather_os<'a>(raw: i32, facts: &mut Resources<'a>, alloc: Alloc<'a>) -> Resul
         let pid = facts.pid;
         // A decimal i32 and the longest table name fit in this path.
         let mut path = FixedString::<64>::new();
-        let _ = write!(path, "/proc/{raw}/fd");
+        if write!(path, "/proc/{raw}/fd").is_err() {
+            return Err(refused("format proc fd path", pid, Errno::Inval));
+        }
         let listing = "opendir(/proc/<pid>/fd)";
         let entries = fs::read_dir(path.as_str()).map_err(|error| io_refused(listing, pid, &error))?;
         let mut links = guard(Vec::new(), alloc);
@@ -195,7 +197,9 @@ fn gather_os<'a>(raw: i32, facts: &mut Resources<'a>, alloc: Alloc<'a>) -> Resul
             ];
             for (table, call, proto, v6) in tables {
                 path.clear();
-                let _ = write!(path, "/proc/{raw}/net/{table}");
+                if write!(path, "/proc/{raw}/net/{table}").is_err() {
+                    return Err(refused("format proc net path", pid, Errno::Inval));
+                }
                 let bytes = match super::read_bounded(path.as_str(), MOST_TABLE_BYTES, alloc) {
                     Ok(bytes) => bytes,
                     // A kernel without IPv6 has no `6` tables: no socket is in them.

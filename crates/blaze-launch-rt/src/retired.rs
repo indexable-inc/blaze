@@ -284,7 +284,7 @@ impl Cursor<'_> {
         let mut digits = [0u8; 20];
         let mut count = 0;
         for digit in digits.iter_mut().rev() {
-            *digit = b'0' + (n % 10) as u8;
+            *digit = b'0' + blaze_own::blaze_int::Cast::<u64, u8>::truncate(n % 10);
             count += 1;
             n /= 10;
             if n == 0 {
@@ -302,7 +302,7 @@ impl Cursor<'_> {
         let mut text = [0u8; NIBBLES];
         for (i, to) in text.iter_mut().enumerate() {
             let nibble = (n >> (4 * (NIBBLES - 1 - i))) & 0xf;
-            *to = blaze_hex::digit(nibble as u8);
+            *to = blaze_hex::digit(blaze_own::blaze_int::Cast::<usize, u8>::truncate(nibble));
         }
         self.bytes(&text);
     }

@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use blaze_own::{BrandedAlloc, LinearGuard};
+use blaze_own::{BrandedAlloc, LinearGuard, blaze_int::idx};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use super::{harness, key, oracle};
@@ -116,7 +116,7 @@ impl World {
 
     /// No thread waits on a function nothing is doing while a worker is free.
     fn never_starved(&self) -> Result<(), Broke> {
-        if self.compiles.len() >= WORKERS as usize {
+        if self.compiles.len() >= idx(WORKERS) {
             return Ok(());
         }
         for (thread, slot) in &self.waiting {
@@ -138,7 +138,11 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             |p| p.free(alloc),
         );
         parent.plant = plant;
-        let failing = tape.coin("a failure").then(|| SlotId(tape.below(u64::from(FUNCTIONS), "failing") as u32));
+        let failing = if tape.coin("a failure") {
+            Some(SlotId(u32::try_from(tape.below(u64::from(FUNCTIONS), "failing")).map_err(harness)?))
+        } else {
+            None
+        };
         let mut store: BTreeSet<SlotId> = (0..FUNCTIONS).filter(|_| tape.coin("in the store")).map(SlotId).collect();
         if let Some(failing) = failing {
             store.remove(&failing);
@@ -166,7 +170,7 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                     if world.waiting.contains_key(&thread) {
                         continue;
                     }
-                    let slot = SlotId(tape.below(u64::from(FUNCTIONS), "needed") as u32);
+                    let slot = SlotId(u32::try_from(tape.below(u64::from(FUNCTIONS), "needed")).map_err(harness)?);
                     world.waiting.insert(thread, slot);
                     parent.need(thread, slot, now, &mut out).map_err(harness)?;
                 }

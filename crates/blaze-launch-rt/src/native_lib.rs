@@ -117,7 +117,7 @@ impl Said {
             len -= 1;
         }
         let mut bytes = [0u8; SAID_MOST];
-        const { assert!(SAID_MOST <= u16::MAX as usize) };
+        const { assert!(SAID_MOST <= blaze_own::blaze_int::Cast::<u16, usize>::widen(u16::MAX)) };
         let mut copied = 0u16;
         for (dst, &src) in bytes.iter_mut().zip(text.as_bytes()).take(len) {
             *dst = src;
@@ -306,8 +306,8 @@ impl NativeLoad {
                 return refuse(NativeError::NoDescriptor { record });
             }
         }
-        let declared = u32::try_from(slots.len()).unwrap_or(u32::MAX);
-        if d.words != declared || slots.len() > u32::MAX as usize {
+        if blaze_own::blaze_int::idx(d.words) != slots.len() {
+            let declared = u32::try_from(slots.len()).unwrap_or(u32::MAX);
             return refuse(NativeError::Words { record, image: d.words, declared });
         }
         let words_len = 8 * u64::from(d.words);
@@ -333,7 +333,7 @@ impl NativeLoad {
             if r.pad != 0 {
                 return Err(RunModeError::Native(NativeError::Reserved { record, row }));
             }
-            let Some(word) = slots.get(r.word as usize) else {
+            let Some(word) = slots.get(blaze_own::blaze_int::idx(r.word)) else {
                 return Err(RunModeError::Native(NativeError::PointerWord { record, row, word: r.word, words: d.words }));
             };
             let cell = native_range(record, "pointer cell", base, r.at, 8, 1)?;
@@ -356,7 +356,7 @@ impl NativeLoad {
             relocation(row, natives.pointer_row(rows + POINTER_ROW_LEN * u64::from(row)))?;
         }
         for (index, &word) in slots.iter().enumerate() {
-            natives.write_word(words + 8 * index as u64, memory.thunk(word.slot));
+            natives.write_word(words + 8 * crate::wide(index), memory.thunk(word.slot));
         }
         for row in 0..d.pointers {
             let r = natives.pointer_row(rows + POINTER_ROW_LEN * u64::from(row));
@@ -661,6 +661,8 @@ impl DlNatives {
             }
         }
         let mut buf = Buf { dst: &mut self.said, len: 0 };
+        // There is no second diagnostic channel. Preserve the operation and any part of
+        // the OS error written before a formatter failure, even in this fixed buffer.
         let _ = fmt::Write::write_fmt(&mut buf, format_args!("LoadLibraryW failed: {err}"));
         self.said_len = buf.len;
     }
@@ -752,7 +754,7 @@ impl DlNatives {
                 return Err(NativeError::NoDescriptor { record });
             }
             self.descriptor_at = descriptor.cast();
-            let base = info.dli_fbase.expose_provenance() as u64;
+            let base = crate::wide(info.dli_fbase.expose_provenance());
             self.base = Some(base);
             Ok(base)
         }
@@ -766,9 +768,10 @@ impl DlNatives {
             let Some(export) = descriptor else {
                 return Err(NativeError::NoDescriptor { record });
             };
-            self.descriptor_at = (export as *const ()).cast();
+            // SAFETY: a present FARPROC is a thin system function pointer.
+            self.descriptor_at = unsafe { crate::fn_raw_ptr(export) }.cast();
             // On Windows, HMODULE is the mapped PE image base address.
-            let base = u64::try_from(handle.expose_provenance()).map_err(|_| NativeError::NoDescriptor { record })?;
+            let base = crate::wide(handle.expose_provenance());
             self.base = Some(base);
             Ok(base)
         }
@@ -845,7 +848,7 @@ impl Natives for DlNatives {
         // SAFETY: the trusted image maps its complete BNL2 row array for its
         // lifetime. The checks above select one complete row, even for direct
         // callers of the public trait. PointerRow has only integer fields.
-        let row = unsafe { core::ptr::with_exposed_provenance::<PointerRow>(address as usize).read_unaligned() };
+        let row = unsafe { core::ptr::with_exposed_provenance::<PointerRow>(usize::from_ne_bytes(address.to_ne_bytes())).read_unaligned() };
         self.pointer_cell = if row.pad == 0 && row.word < d.words { base.checked_add(row.at) } else { None };
         row
     }
@@ -898,7 +901,8 @@ impl Natives for DlNatives {
                 if let Some(proc_fn) = unsafe {
                     blaze_sys::windows::system::GetProcAddress(self.handle, cname.as_ptr())
                 } {
-                    return Some((proc_fn as *const ()).expose_provenance() as u64);
+                    // SAFETY: Some(FARPROC's payload) supplies a thin system function pointer.
+                    return Some(unsafe { crate::fn_address(proc_fn) });
                 }
             }
             for &aux in self.extra_handles.iter().take(self.extra_len) {
@@ -906,7 +910,8 @@ impl Natives for DlNatives {
                 if let Some(proc_fn) = unsafe {
                     blaze_sys::windows::system::GetProcAddress(aux, cname.as_ptr())
                 } {
-                    return Some((proc_fn as *const ()).expose_provenance() as u64);
+                    // SAFETY: Some(FARPROC's payload) supplies a thin system function pointer.
+                    return Some(unsafe { crate::fn_address(proc_fn) });
                 }
             }
         }
@@ -918,7 +923,7 @@ impl Natives for DlNatives {
 /// The exposed address must name eight exclusively writable bytes, possibly packed.
 pub(crate) unsafe fn write_native_cell(address: u64, value: u64) {
     // SAFETY: the caller supplies the entire writable cell. Byte arrays have alignment one.
-    unsafe { core::ptr::with_exposed_provenance_mut::<[u8; 8]>(address as usize).write_volatile(value.to_ne_bytes()) }
+    unsafe { core::ptr::with_exposed_provenance_mut::<[u8; 8]>(usize::from_ne_bytes(address.to_ne_bytes())).write_volatile(value.to_ne_bytes()) }
 }
 
 /// The placed JIT program's synthetic `__dso_handle` when running directly inside the launcher
@@ -934,7 +939,7 @@ pub(crate) fn dlsym_addr(ptr: *mut c_void) -> Option<u64> {
     if ptr.is_null() {
         return None;
     }
-    u64::try_from(ptr.expose_provenance()).ok()
+    Some(crate::wide(ptr.expose_provenance()))
 }
 
 /// Fallback for glibc `libc_nonshared.a` symbols on pure-JIT runs without a guest native `.so`
@@ -988,11 +993,11 @@ pub(crate) fn jit_glibc_nonshared(name: &str) -> Option<u64> {
     unsafe extern "C" fn jit_atexit(func: Option<unsafe extern "C" fn()>) -> core::ffi::c_int {
         let Some(callback) = func else { return -1 };
         // SAFETY: the adapter and DSO identity are static. The context is the
-        // guest callback pointer, passed through unchanged and never dereferenced as data.
+        // thin C function pointer, passed through unchanged and never dereferenced as data.
         unsafe {
             crate::libc_interpose::__cxa_atexit(
                 Some(run_atexit),
-                (callback as *const ()).cast_mut().cast(),
+                crate::fn_raw_ptr(callback).cast_mut().cast(),
                 (&raw const GUEST_DSO_HANDLE).cast_mut().cast(),
             )
         }
@@ -1012,13 +1017,13 @@ pub(crate) fn jit_glibc_nonshared(name: &str) -> Option<u64> {
         return dlsym_addr(backing);
     }
 
-    let stub: *const () = match name {
-        "pthread_atfork" | "__pthread_atfork" => jit_pthread_atfork as *const (),
-        "atexit" => jit_atexit as *const (),
-        "at_quick_exit" => jit_at_quick_exit as *const (),
-        _ => return None,
-    };
-    u64::try_from(stub.expose_provenance()).ok()
+    // SAFETY: each explicit signature coerces its wrapper to a thin C function pointer.
+    match name {
+        "pthread_atfork" | "__pthread_atfork" => Some(unsafe { crate::fn_address::<unsafe extern "C" fn(_, _, _) -> _>(jit_pthread_atfork) }),
+        "atexit" => Some(unsafe { crate::fn_address::<unsafe extern "C" fn(_) -> _>(jit_atexit) }),
+        "at_quick_exit" => Some(unsafe { crate::fn_address::<unsafe extern "C" fn(_) -> _>(jit_at_quick_exit) }),
+        _ => None,
+    }
 }
 
 /// Runs the library's initializers in order on the calling thread with the pre-captured process
@@ -1050,7 +1055,7 @@ pub fn run_inits_with(loaded: Loaded, argc: core::ffi::c_int, argv: *const *cons
         // 8-aligned and readable for the image's life; dyld (rebase fixup) or ld.so
         // (`R_AARCH64_RELATIVE`, native_so.rs) rebased it at `dlopen`, so it holds an absolute
         // address in the image's text.
-        let address = unsafe { core::ptr::with_exposed_provenance::<*const ()>(cell as usize).read_volatile() };
+        let address = unsafe { core::ptr::with_exposed_provenance::<*const ()>(usize::from_ne_bytes(cell.to_ne_bytes())).read_volatile() };
         if address.is_null() {
             return Err(RunModeError::Native(NativeError::NullInit { record: loaded.record, index }));
         }

@@ -129,12 +129,12 @@ impl Drawn {
             entered: tape.below(1 << CODE, "the functions its last run entered"),
             reads: tape.below(1 << READS, "the files its last run read"),
             ignored: tape.below(4, "ignored at the base (0: yes)") == 0,
-            panics: tape.below(3, "its should_panic at the base") as usize,
+            panics: tape.index(3, "its should_panic at the base"),
             budget: tape.bool("it has a run spec"),
             deleted: tape.below(4, "deleted (0: yes)") == 0,
             ignore_flips: tape.bool("its ignore flips"),
             panic_changes: tape.below(3, "its should_panic changes (0: yes)") == 0,
-            budget_move: moves[tape.below(moves.len() as u64, "what happens to its budget") as usize],
+            budget_move: moves[tape.index(moves.len(), "what happens to its budget")],
             own_moved: tape.bool("its own body moved"),
         }
     }
@@ -222,13 +222,13 @@ fn run(tape: &Tape, pairing: Pairing) -> Result<(), Broke> {
         tree.push(row(TestItem(key(2 * n + 1)), TestId(key(250)), None, ShouldPanic::No, FnName(key(59)), None));
     }
 
-    let asks: Vec<(u64, Vec<Ask>)> = drawn.iter().filter(|one| one.has_head).map(|one| (one.i, one.asks())).collect();
+    let asks: Vec<(&Drawn, Vec<Ask>)> = drawn.iter().filter(|one| one.has_head).map(|one| (one, one.asks())).collect();
     let rows: Vec<HeadRow<'_>> = asks
         .iter()
-        .map(|(i, asks)| {
-            let failed = drawn[*i as usize].failed;
-            let last = if failed { Last::Failed } else { Last::Passed { address: Address(key(200 + i)) } };
-            HeadRow { test: base_id(*i), last, micros: 1, asks }
+        .map(|(one, asks)| {
+            let i = one.i;
+            let last = if one.failed { Last::Failed } else { Last::Passed { address: Address(key(200 + i)) } };
+            HeadRow { test: base_id(i), last, micros: 1, asks }
         })
         .collect();
     let asked_reads = drawn.iter().filter(|one| one.has_head).fold(0, |all, one| all | one.reads);
@@ -311,8 +311,7 @@ fn each_kind_says_its_words_and_round_trips() {
     let base: Vec<JudgeRow<'static>> =
         (0..8).map(|i| row(item(i), base_id(i), None, ShouldPanic::No, own(i), Some(BUDGET))).collect();
     let mut tree = Vec::new();
-    for (i, base_row) in base.iter().enumerate() {
-        let i = i as u64;
+    for (i, base_row) in (0u64..).zip(&base) {
         let mut now = *base_row;
         match i {
             // Deleted.
@@ -340,12 +339,10 @@ fn each_kind_says_its_words_and_round_trips() {
             asks
         })
         .collect();
-    let rows: Vec<HeadRow<'_>> = asks
-        .iter()
-        .enumerate()
+    let rows: Vec<HeadRow<'_>> = (0u64..).zip(&asks)
         .map(|(i, asks)| {
-            let last = if i == 0 { Last::Failed } else { Last::Passed { address: Address(key(200 + i as u64)) } };
-            HeadRow { test: base_id(i as u64), last, micros: 1, asks }
+            let last = if i == 0 { Last::Failed } else { Last::Passed { address: Address(key(200 + i)) } };
+            HeadRow { test: base_id(i), last, micros: 1, asks }
         })
         .collect();
     let reads = [(read(0), ReadDigest(key(80))), (read(1), ReadDigest(key(81)))];

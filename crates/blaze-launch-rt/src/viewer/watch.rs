@@ -113,7 +113,7 @@ mod macos {
 
         /// Process `pid`'s exit watched: an `EVFILT_PROC` `NOTE_EXIT`, one shot.
         pub fn watch_exit(&mut self, pid: u32) -> Result<Exit, Errno> {
-            let ident = usize::try_from(pid).map_err(|_| Errno::Inval)?;
+            let ident = blaze_own::blaze_int::idx(pid);
             let change = Kevent {
                 ident,
                 filter: Filter::PROC,

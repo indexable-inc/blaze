@@ -47,7 +47,7 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let mut starts = 0u64;
     let steps = tape.range(1..80, "steps");
     for _ in 0..steps {
-        let pid = Pid(tape.below(u64::from(PIDS), "pid") as u32);
+        let pid = Pid(u32::try_from(tape.below(u64::from(PIDS), "pid")).map_err(harness)?);
         match tape.below(4, "action") {
             // A process starts on a free pid, and registers as a run.
             0 if !table.0.contains_key(&pid) => {
@@ -119,7 +119,7 @@ fn the_oracle_catches_a_pid_taken_for_its_run() {
 #[test]
 fn a_batch_of_events_reads_back_as_written() {
     check(Config::cases(200), |tape| {
-        let rows = tape.below(12, "rows") as usize;
+        let rows = tape.index(12, "rows");
         let events: Vec<RunEvent> = (0..rows)
             .map(|_| {
                 let at = Nanos(tape.next_u64("at"));
@@ -133,7 +133,7 @@ fn a_batch_of_events_reads_back_as_written() {
                     5 => RunEvent::TestPassed { test: TestId(one.0) },
                     6 => RunEvent::TestFailed { test: TestId(one.0) },
                     7 => RunEvent::Memory { at, bytes: tape.next_u64("bytes") },
-                    _ => RunEvent::Ended { at, status: tape.next_u32("status") as i32 },
+                    _ => RunEvent::Ended { at, status: i32::from_le_bytes(tape.next_u32("status").to_le_bytes()) },
                 }
             })
             .collect();

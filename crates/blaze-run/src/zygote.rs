@@ -62,9 +62,9 @@
 use core::fmt;
 
 use blaze_hash::{FixedState, Set, SetOpts};
-use blaze_own::{Alloc, VecDeque};
+use blaze_own::{Alloc, blaze_int::{Cast, idx}, cap::VecDeque};
 
-use crate::guarded::{GuardedString, GuardedVec};
+use crate::guarded::{Guard, GuardedString, GuardedVec, guard};
 use crate::plan::{Exit, Failure, NotKept, Ran};
 use crate::postings::{FnName, ReadName};
 use crate::result::{Captured, Ended, OUTPUT_CAP, Place, Refusal, Why};
@@ -397,7 +397,7 @@ impl<'a> Capture<'a> {
 
     fn take(&mut self, bytes: &[u8]) {
         self.hasher.update(bytes);
-        self.total = self.total.saturating_add(bytes.len() as u64);
+        self.total = self.total.saturating_add(Cast::<usize, u64>::widen(bytes.len()));
         if let Some(tail) = bytes.last_chunk::<OUTPUT_CAP>() {
             self.tail.clear();
             self.tail.extend_from_slice(tail);
@@ -465,9 +465,9 @@ pub struct Pool<'a> {
     /// Queued and live undecided rows. Reaping an already decided child cannot remove
     /// a later request for its row.
     pending: Set<u32, FixedState, Alloc<'a>>,
-    queue: VecDeque<Queued, Alloc<'a>>,
+    queue: Guard<'a, VecDeque<Queued>>,
     live: GuardedVec<'a, Live<'a>>,
-    done: VecDeque<Finished<'a>, Alloc<'a>>,
+    done: Guard<'a, VecDeque<Finished<'a>>>,
     alloc: Alloc<'a>,
     #[cfg(test)]
     pub(crate) plant: Plant,
@@ -481,9 +481,9 @@ impl<'a> Pool<'a> {
         Ok(Pool {
             width,
             pending: Set::new(SetOpts { hasher: FixedState, alloc, capacity: None }),
-            queue: VecDeque::new_in(alloc),
+            queue: guard(VecDeque::new(), alloc),
             live: GuardedVec::new_in(alloc),
-            done: VecDeque::new_in(alloc),
+            done: guard(VecDeque::new(), alloc),
             alloc,
             #[cfg(test)]
             plant: Plant::None,
@@ -495,19 +495,19 @@ impl<'a> Pool<'a> {
         if !self.pending.insert(row) {
             return Err(PoolError::TwoAsked { row });
         }
-        self.queue.push_back(Queued { row, test, budget });
+        with alloc = self.alloc { self.queue.0.push_back(Queued { row, test, budget }); }
         Ok(())
     }
 
     /// Children running or being forked: what the width bounds.
     pub fn running(&self) -> usize {
-        self.pending.len() - self.queue.len()
+        self.pending.len() - self.queue.0.len()
     }
 
     /// Starts what fits.
     pub fn pump(&mut self, out: &mut impl Extend<Effect>) {
-        while self.running() < self.width as usize {
-            let Some(next) = self.queue.pop_front() else { return };
+        while self.running() < idx(self.width) {
+            let Some(next) = self.queue.0.pop_front() else { return };
             self.live.push(Live {
                 row: next.row,
                 test: next.test,
@@ -568,8 +568,8 @@ impl<'a> Pool<'a> {
             }
             Stream::Report => {}
         }
-        live.report_total = live.report_total.saturating_add(bytes.len() as u64);
-        if live.report_total > STREAM_CAP as u64 {
+        live.report_total = live.report_total.saturating_add(Cast::<usize, u64>::widen(bytes.len()));
+        if live.report_total > Cast::<usize, u64>::widen(STREAM_CAP) {
             live.report.clear();
             return Ok(());
         }
@@ -685,12 +685,12 @@ impl<'a> Pool<'a> {
 
     /// The next result, in the order the runs ended.
     pub fn next_finished(&mut self) -> Option<Finished<'a>> {
-        self.done.pop_front()
+        self.done.0.pop_front()
     }
 
     /// Nothing queued, running or left to reap.
     pub fn idle(&self) -> bool {
-        self.queue.is_empty() && self.live.is_empty() && self.done.is_empty()
+        self.queue.0.is_empty() && self.live.is_empty() && self.done.0.is_empty()
     }
 
     fn settle_if_whole(&mut self, at: usize, now: Nanos) {
@@ -721,7 +721,7 @@ impl<'a> Pool<'a> {
             State::Forking | State::Running => None,
         };
         let stacks_asked = matches!(live.state, State::Dumping { .. } | State::Killed { .. });
-        let read = match live.report_total > STREAM_CAP as u64 {
+        let read = match live.report_total > Cast::<usize, u64>::widen(STREAM_CAP) {
             true => Read::Bad,
             false => read_stream(report.as_slice(), live.row, check_digest, stacks_asked),
         };
@@ -763,7 +763,7 @@ impl<'a> Pool<'a> {
         finished.total = live.capture.total;
         finished.digest = live.capture.hasher.finalize();
         finished.tail.extend_from_slice(live.capture.tail.as_slice());
-        self.done.push_back(finished);
+        with alloc = alloc { self.done.0.push_back(finished); }
     }
 }
 

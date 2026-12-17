@@ -37,6 +37,8 @@ use core::mem::ManuallyDrop;
 use core::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use blaze_own::blaze_int::idx;
+use crate::wide;
 use blaze_launch::image::Image;
 use blaze_launch::wire;
 use blaze_launch::{
@@ -128,7 +130,7 @@ impl Place {
         if slot.0 >= self.slots {
             return None;
         }
-        self.thunks.checked_add(u64::from(slot.0) * THUNK as u64)
+        self.thunks.checked_add(u64::from(slot.0) * wide(THUNK))
     }
 }
 
@@ -318,13 +320,13 @@ impl Driver {
     /// threads and lives for the process, as the queue does (the stubs keep a count of it).
     pub fn new_in(config: Config, alloc: blaze_own::SharedAlloc<'static>) -> Result<Driver, Error> {
         let page = sys::page()?;
-        let slots = config.slots as usize;
+        let slots = idx(config.slots);
         let stubs = (slots * 8).next_multiple_of(16);
         let thunks = stubs + STUB_HEAD + slots * STUB;
         let end = thunks + slots * THUNK;
         let area = end.div_ceil(page).checked_mul(page).ok_or(Error::Reach(OutOfReach {
             what: "the launcher's slot table cannot be page aligned",
-            from: end as u64,
+            from: wide(end),
             to: REACH,
         }))?;
         Driver::new_with_layout(
@@ -351,18 +353,18 @@ impl Driver {
             blaze_launch::Config {
                 slots: layout.slots,
                 area: layout.area_len,
-                page: page as u64,
+                page: wide(page),
                 gate_head: GATE_HEAD,
                 gate_entry: GATE_ENTRY,
                 gate_align: GATE_ALIGN,
             },
             KEPT,
         )?;
-        let whole = (layout.area as u64).checked_add(layout.area_len).ok_or(
+        let whole = wide(layout.area).checked_add(layout.area_len).ok_or(
             Error::Reach(OutOfReach {
                 what: "the launcher's area is longer than the remaining mapping",
                 from: layout.area_len,
-                to: REACH.saturating_sub(layout.area as u64),
+                to: REACH.saturating_sub(wide(layout.area)),
             }),
         )?;
         if whole > REACH {
@@ -375,7 +377,7 @@ impl Driver {
         // Shared::target can read even undeclared slots. No instruction write
         // or retired page may ever overlap any word in the advertised table.
         let words_end = u64::from(layout.slots) * 8;
-        let first_code = layout.stubs.min(layout.thunks).min(layout.area) as u64;
+        let first_code = wide(layout.stubs.min(layout.thunks).min(layout.area));
         if words_end > first_code {
             return Err(Error::Reach(OutOfReach {
                 what: "the launcher's slot words overlap code",
@@ -385,7 +387,8 @@ impl Driver {
         }
         // Waiters unmap on drop. Code requires explicit release on every later error.
         let waiters = Waiters::reserve(stub_wait::MOST_WAITERS)?;
-        let mut mapping = DeferredCode::unpublished(whole as usize, 0)?;
+        let whole = usize::from_ne_bytes(whole.to_ne_bytes());
+        let mut mapping = DeferredCode::unpublished(whole, 0)?;
         let code = mapping.code();
         let base = code.base();
         let shared = Arc::new(Shared::new(
@@ -393,14 +396,16 @@ impl Driver {
             base,
             base + layout.stubs,
             base + layout.thunks,
-            base + layout.area..base + whole as usize,
+            base + layout.area..base + whole,
             waiters,
             alloc,
         ));
         // The stubs hand this pointer to `table::resolve` for as long as the mapping is live:
         // one count of the `Arc` is held until explicit shutdown after guest execution ends.
-        let context = Arc::as_ptr(&shared).expose_provenance() as u64;
-        let entry = (arch::resolver as *const ()).expose_provenance() as u64;
+        let context = wide(Arc::as_ptr(&shared).expose_provenance());
+        let resolver: unsafe extern "C" fn() = arch::resolver;
+        // SAFETY: resolver is typed as a thin C function pointer above.
+        let entry = unsafe { crate::fn_address(resolver) };
         code.write(layout.stubs, &arch::stub_head(context, entry))?;
         let stub_context = ManuallyDrop::new(Arc::clone(&shared));
         Ok(Driver {
@@ -438,7 +443,7 @@ impl Driver {
     /// Records an initial pre-placed body address (e.g. from `BZEX01`) for `slot` so a first
     /// atomic gate edit transitions cleanly from `body_addr` to the newly compiled body.
     pub(crate) fn set_initial_target(&mut self, slot: Slot, body_addr: usize) {
-        let idx = slot.0 as usize;
+        let idx = idx(slot.0);
         if let Some(entry) = self.initial_targets.get_mut(idx) {
             *entry = Some(body_addr);
         } else {
@@ -503,13 +508,14 @@ impl Driver {
         match to {
             Target::Stub => self
                 .initial_targets
-                .get(slot.0 as usize)
+                .get(idx(slot.0))
                 .copied()
                 .flatten()
                 .unwrap_or_else(|| self.shared.stub(slot)),
-            Target::Body(body) => self.base() + body.at as usize,
+            Target::Body(body) => self.base() + usize::from_ne_bytes(body.at.to_ne_bytes()),
             Target::Gate { gate, entry } => {
-                self.base() + (gate.at + GATE_HEAD + u64::from(entry) * GATE_ENTRY) as usize
+                let offset = gate.at + GATE_HEAD + u64::from(entry) * GATE_ENTRY;
+                self.base() + usize::from_ne_bytes(offset.to_ne_bytes())
             }
         }
     }
@@ -524,18 +530,18 @@ impl Driver {
         for slot in first.0..first.0 + count {
             self.scratch.extend_from_slice(&arch::stub(slot).map_err(Error::Reach)?);
         }
-        let at = self.stubs + STUB_HEAD + first.0 as usize * STUB;
+        let at = self.stubs + STUB_HEAD + idx(first.0) * STUB;
         self.code.write(at, &self.scratch)?;
         // Their entry thunks, which no code names until a record that takes the function's
         // address is placed; that is after this.
         self.scratch.clear();
         let base = self.code.base();
         for slot in first.0..first.0 + count {
-            let at = (base + self.thunks + slot as usize * THUNK) as u64;
-            let word = (base + slot as usize * 8) as u64;
+            let at = wide(base + self.thunks + idx(slot) * THUNK);
+            let word = wide(base + idx(slot) * 8);
             self.scratch.extend_from_slice(&arch::thunk(at, word).map_err(Error::Reach)?);
         }
-        let at = self.thunks + first.0 as usize * THUNK;
+        let at = self.thunks + idx(first.0) * THUNK;
         self.code.write(at, &self.scratch)?;
         self.switch("declare", &mut Nothing)?;
         Ok(first)
@@ -621,14 +627,14 @@ impl Driver {
         let os = wire::Os::Macos;
         #[cfg(target_os = "linux")]
         let os = wire::Os::Linux;
-        if (image.arch, image.os, image.page) != (arch, os, page as u64) {
+        if (image.arch, image.os, image.page) != (arch, os, wide(page)) {
             return Err(refuse(format!(
                 "made for {:?} on {:?} in pages of {}, and this launcher is {arch:?} on {os:?} in pages of {page}",
                 image.arch, image.os, image.page
             )));
         }
         let geometry = image.geometry;
-        if (geometry.thunks, geometry.thunk, geometry.area) != (self.thunks as u64, THUNK as u64, self.area as u64) {
+        if (geometry.thunks, geometry.thunk, geometry.area) != (wide(self.thunks), wide(THUNK), wide(self.area)) {
             return Err(refuse(format!(
                 "made for a mapping whose thunks are at {} ({} bytes each) and whose area is at \
                  {}, and this launcher's are at {} ({THUNK} bytes each) and {}",
@@ -636,7 +642,7 @@ impl Driver {
             )));
         }
         self.declare(image.slots)?;
-        let base = self.base() as u64;
+        let base = wide(self.base());
         records.image(&mut image, self.place(), base).map_err(refuse)?;
         if !image.bodies.is_empty() {
             // The image's own transaction: the daemon numbers its edits from 1.
@@ -655,7 +661,7 @@ impl Driver {
                 let Write::Place { bind, range } = *write else {
                     return Err(Error::Write { during: "stage of an image", write: *write });
                 };
-                let body = image.bodies.get(bind as usize)
+                let body = image.bodies.get(idx(bind))
                     .ok_or(Error::Write { during: "stage of an image", write: *write })?;
                 if (range.at, range.len) != (body.at, body.len) {
                     return Err(refuse(format!(
@@ -697,14 +703,14 @@ impl Driver {
         binds: &[wire::Bind<'_>],
         records: &mut dyn Records,
     ) -> Result<(), Error> {
-        let base = self.base() as u64;
-        let words = self.code.base() as u64;
-        let thunks = (self.code.base() + self.thunks) as u64;
+        let base = wide(self.base());
+        let words = wide(self.code.base());
+        let thunks = wide(self.code.base() + self.thunks);
         let slots = self.core.declared();
         for &write in self.out.iter() {
             match write {
                 Write::Place { bind, range } => {
-                    let bind = binds.get(bind as usize)
+                    let bind = binds.get(idx(bind))
                         .ok_or(Error::Write { during: "stage", write })?;
                     let slot = bind.slot;
                     let place = Place { at: base + range.at, words, thunks, slots };
@@ -712,11 +718,11 @@ impl Driver {
                     records
                         .code(bind, place, &mut self.scratch)
                         .map_err(|why| Error::Record { txn, slot, why })?;
-                    let got = self.scratch.len() as u64;
+                    let got = wide(self.scratch.len());
                     if got != range.len {
                         return Err(Error::Length { txn, slot, said: range.len, got });
                     }
-                    self.code.copy(self.area + range.at as usize, &self.scratch)?;
+                    self.code.copy(self.area + usize::from_ne_bytes(range.at.to_ne_bytes()), &self.scratch)?;
                     records
                         .placed(base + range.at, range.len)
                         .map_err(|why| Error::Record { txn, slot, why })?;
@@ -725,16 +731,16 @@ impl Driver {
                 // the zeroes the mapping began with; they are written all the same, so the
                 // gate does not rest on that.
                 Write::Gate { range, .. } => {
-                    self.code.copy(self.area + range.at as usize, &[0; 8])?;
+                    self.code.copy(self.area + usize::from_ne_bytes(range.at.to_ne_bytes()), &[0; 8])?;
                 }
                 Write::GateEntry { gate, entry, old, new } => {
                     let offset = gate.at + GATE_HEAD + u64::from(entry) * GATE_ENTRY;
-                    let slot = binds.get(entry as usize)
+                    let slot = binds.get(idx(entry))
                         .ok_or(Error::Write { during: "stage", write })?.slot;
-                    let old = self.address(slot, old) as u64;
+                    let old = wide(self.address(slot, old));
                     let code = arch::gate_entry(base + offset, base + gate.at, old, base + new.at)
                         .map_err(Error::Reach)?;
-                    self.code.copy(self.area + offset as usize, &code)?;
+                    self.code.copy(self.area + usize::from_ne_bytes(offset.to_ne_bytes()), &code)?;
                 }
                 write @ (Write::Slot { .. }
                 | Write::Commit { .. }
@@ -761,21 +767,24 @@ impl Driver {
                     if self.shared.word(slot).is_none() {
                         return Err(Error::Write { during, write });
                     }
-                    let address = self.address(slot, to) as u64;
-                    self.code.store(slot.0 as usize * 8, address)?;
+                    let address = wide(self.address(slot, to));
+                    self.code.store(idx(slot.0) * 8, address)?;
                     if matches!(to, Target::Body(_)) {
-                        if let Some(entry) = self.initial_targets.get_mut(slot.0 as usize) {
+                        if let Some(entry) = self.initial_targets.get_mut(idx(slot.0)) {
                             *entry = None;
                         }
                     }
                 }
-                Write::Commit { gate } => self.code.store(self.area + gate.at as usize, 1)?,
+                Write::Commit { gate } => self.code.store(self.area + usize::from_ne_bytes(gate.at.to_ne_bytes()), 1)?,
                 Write::Epoch { epoch } => self.shared.epoch.store(epoch, Ordering::SeqCst),
                 // Its unwind entry and its name go: no thread is in it, so no unwinder or
                 // backtrace can ask for them any more.
-                Write::Forget { range } => records.forget(self.base() as u64 + range.at),
+                Write::Forget { range } => records.forget(wide(self.base()) + range.at),
                 Write::Decommit { range } => {
-                    self.code.decommit(self.area + range.at as usize, range.len as usize)?;
+                    self.code.decommit(
+                        self.area + usize::from_ne_bytes(range.at.to_ne_bytes()),
+                        usize::from_ne_bytes(range.len.to_ne_bytes()),
+                    )?;
                     self.decommitted += range.len;
                 }
                 write @ (Write::Place { .. } | Write::Gate { .. } | Write::GateEntry { .. }) => {
@@ -784,7 +793,7 @@ impl Driver {
             }
         }
         self.out.clear();
-        self.shared.waiting.store(self.core.waiting() as u64, Ordering::SeqCst);
+        self.shared.waiting.store(wide(self.core.waiting()), Ordering::SeqCst);
         Ok(())
     }
 
@@ -826,7 +835,7 @@ impl Driver {
     pub fn place(&self) -> Place {
         let base = self.code.base();
         let slots = self.core.declared();
-        Place { at: 0, words: base as u64, thunks: (base + self.thunks) as u64, slots }
+        Place { at: 0, words: wide(base), thunks: wide(base + self.thunks), slots }
     }
 
     /// The address of `slot`'s entry thunk: the function's address.

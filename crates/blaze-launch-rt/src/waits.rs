@@ -242,9 +242,9 @@ impl<'r> Waits<'r> {
     /// The bytes a region needs for `rows` rows.
     pub const fn bytes_for(rows: u32) -> usize {
         const {
-            assert!(u32::MAX as usize <= (isize::MAX as usize - size_of::<Header>()) / size_of::<RawRow>());
+            assert!(blaze_own::blaze_int::idx(u32::MAX) <= (isize::MAX.cast_unsigned() - size_of::<Header>()) / size_of::<RawRow>());
         }
-        size_of::<Header>() + rows as usize * size_of::<RawRow>()
+        size_of::<Header>() + blaze_own::blaze_int::idx(rows) * size_of::<RawRow>()
     }
 
     /// Makes a fresh table of every row the region has room for: the program's call, once, at
@@ -258,7 +258,7 @@ impl<'r> Waits<'r> {
     // SAFETY: the caller supplies exclusive storage and preserves the resulting table.
     pub unsafe fn init(base: NonNull<u8>, bytes: usize) -> Result<Self, RegionError> {
         let count = Self::rows_in(base, bytes)?;
-        let rows = count as usize;
+        let rows = blaze_own::blaze_int::idx(count);
         let header = base.cast::<Header>();
         // SAFETY: rows_in found room for the header and at least one row in this allocation.
         let first = unsafe { base.add(size_of::<Header>()).cast::<RawRow>() };
@@ -313,7 +313,7 @@ impl<'r> Waits<'r> {
         // SAFETY: `rows` rows fit after the header (just checked), aligned, readable for `'r`,
         // atomics valid at any bits.
         let rows = unsafe {
-            core::slice::from_raw_parts(base.add(size_of::<Header>()).cast::<RawRow>().as_ptr(), count as usize)
+            core::slice::from_raw_parts(base.add(size_of::<Header>()).cast::<RawRow>().as_ptr(), blaze_own::blaze_int::idx(count))
         };
         Ok(Self { rows, count })
     }
@@ -427,7 +427,7 @@ impl<'r> WaitSlot<'r> {
     /// Says this thread now waits for `what` (and `arg`), since `now`: the call just before a
     /// blocking wait. The row says so until the guard drops.
     pub fn enter(&mut self, what: What, arg: u64, now: u64) -> Waiting<'_, 'r> {
-        self.row.write(self.thread, what as u32, arg, now);
+        self.row.write(self.thread, core::intrinsics::discriminant_value(&what), arg, now);
         Waiting { slot: self }
     }
 }

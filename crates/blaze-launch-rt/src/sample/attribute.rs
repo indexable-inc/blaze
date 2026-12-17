@@ -222,7 +222,7 @@ pub(crate) fn attribute_with<'a>(
 
 /// A row's count as the record's `u32`, refused by name past it.
 fn count(len: usize, symbol: Symbol, caller: Option<Symbol>) -> Result<u32, AttributeError> {
-    u32::try_from(len).map_err(|_| AttributeError::TooMany { symbol, caller, samples: len as u64 })
+    u32::try_from(len).map_err(|_| AttributeError::TooMany { symbol, caller, samples: crate::wide(len) })
 }
 
 /// The startup record as the parent's first-call machine sees calls come: each symbol's first

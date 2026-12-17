@@ -30,7 +30,9 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::{ABTreeMap, ADeque, Alloc, BTreeMap, BrandedAlloc, DropWith, VecDeque, soa};
+use blaze_own::blaze_int::idx;
+use blaze_own::cap::{BTreeMap, VecDeque};
+use blaze_own::{Alloc, AllocFailure, BrandedAlloc, DropWith, soa};
 
 use crate::guarded::GuardedVec;
 #[cfg(test)]
@@ -212,17 +214,17 @@ enum State {
 pub struct Tier<'id, 'a> {
     alloc: Alloc<'a>,
     slots: Rows<'id>,
-    queue: ADeque<'a, SlotId>,
+    queue: VecDeque<SlotId>,
     workers: u32,
     running: u32,
     snapshot: Snapshot,
     /// Sorted by slot: one insert a hot function, the few the tier ever optimizes.
-    records: ABTreeMap<'a, SlotId, Optimized<'a>>,
+    records: BTreeMap<SlotId, Optimized<'a>>,
     /// Hashed, not sorted: every record adds a key for each body it absorbed, in no order, so a
     /// sorted vector would shift its tail on almost every insert.
     inlined_into: Map<CodeId, GuardedVec<'a, SlotId>, FixedState, Alloc<'a>>,
     /// Each record being made, and the jobs that lack it: the few in flight.
-    making: ABTreeMap<'a, RecordKey, GuardedVec<'a, SlotId>>,
+    making: BTreeMap<RecordKey, GuardedVec<'a, SlotId>>,
 }
 
 impl<'id, 'a> Tier<'id, 'a> {
@@ -237,21 +239,26 @@ impl<'id, 'a> Tier<'id, 'a> {
             return Err(Error::Config { what: "no worker" });
         }
         let raw = *alloc.alloc();
-        let count = usize::try_from(slots).map_err(|_| Error::Config { what: "slot count exceeds address space" })?;
+        let count = idx(slots);
         let rows = Rows::try_from_elem_in(
             alloc,
             Row { state: State::Fast, instance: None },
             count,
-        ).map_err(|_| Error::Config { what: "cannot allocate tier table" })?;
+        ).map_err(|cause| Error::Config {
+            what: match cause {
+                AllocFailure::CapacityOverflow { .. } => "tier table exceeds address space",
+                AllocFailure::Refused { .. } => "allocator refused tier table",
+            },
+        })?;
         Ok(Tier {
             slots: rows,
-            queue: VecDeque::new_in(raw),
+            queue: VecDeque::new(),
             workers,
             running: 0,
             snapshot,
-            records: BTreeMap::new_in(raw),
+            records: BTreeMap::new(),
             inlined_into: Map::new(MapOpts { hasher: FixedState, alloc: raw, capacity: None }),
-            making: BTreeMap::new_in(raw),
+            making: BTreeMap::new(),
             alloc: raw,
         })
     }
@@ -285,7 +292,7 @@ impl<'id, 'a> Tier<'id, 'a> {
         }
         *state = State::Queued { snapshot };
         *current = Some(instance);
-        self.queue.push_back(slot);
+        with alloc = self.alloc { self.queue.push_back(slot) };
         self.pump(out)
     }
 
@@ -334,7 +341,7 @@ impl<'id, 'a> Tier<'id, 'a> {
                     }
                 }
                 let code = optimized.code;
-                self.records.insert(slot, optimized);
+                with alloc = self.alloc { self.records.insert(slot, optimized); }
                 *self.state(slot)? = State::Optimized;
                 out.push(Effect::File { slot });
                 out.push(Effect::Publish { slot, code });
@@ -355,7 +362,7 @@ impl<'id, 'a> Tier<'id, 'a> {
                         None => {
                             let mut jobs = GuardedVec::new_in(self.alloc);
                             jobs.push(slot);
-                            self.making.insert(*key, jobs);
+                            with alloc = self.alloc { self.making.insert(*key, jobs); }
                             out.push(Effect::Make { key: *key });
                         }
                     }
@@ -375,7 +382,8 @@ impl<'id, 'a> Tier<'id, 'a> {
     /// The record `key` was made (or could not be): each job that lacked it is entered again
     /// once it lacks nothing, or fails.
     pub fn made(&mut self, key: RecordKey, result: Result<(), Why>, out: &mut GuardedVec<'_, Effect>) -> Result<(), Error> {
-        let Some(jobs) = self.making.remove(&key) else {
+        let jobs = with alloc = self.alloc { self.making.remove(&key) };
+        let Some(jobs) = jobs else {
             return Err(Error::NotNeeded { key });
         };
         for &slot in &jobs {
@@ -391,7 +399,7 @@ impl<'id, 'a> Tier<'id, 'a> {
                 }
                 Ok(()) => {
                     *self.state(slot)? = State::Queued { snapshot };
-                    self.queue.push_front(slot);
+                    with alloc = self.alloc { self.queue.push_front(slot) };
                 }
             }
         }
@@ -407,7 +415,7 @@ impl<'id, 'a> Tier<'id, 'a> {
         self.snapshot = snapshot;
         let slots = u32::try_from(self.slots.len()).unwrap_or(u32::MAX);
         let states = self.slots.states_mut();
-        for slot in self.queue.drain(..) {
+        while let Some(slot) = self.queue.pop_front() {
             let state = states.get_mut(slot.index()).ok_or(Error::NoSlot { slot, slots })?;
             if let State::Queued { .. } = *state {
                 *state = State::Dropped;
@@ -430,9 +438,12 @@ impl<'id, 'a> Tier<'id, 'a> {
         self.running
     }
 
-    /// Consumes the tier, freeing its slot table in `alloc`.
+    /// Free the slot table in `alloc` and the queue and maps in their original grant.
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        self.queue.drop_with(self.alloc);
+        self.records.drop_with(self.alloc);
+        self.making.drop_with(self.alloc);
         self.slots.free(alloc);
     }
 }
