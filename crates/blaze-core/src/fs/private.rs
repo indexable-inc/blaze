@@ -164,6 +164,13 @@ mod os {
 }
 
 #[cfg(windows)]
+/// Check the open handle before reading or writing secret bytes. Unlike a directory
+/// integrity check, no permission (including read access) is allowed to other users.
+pub fn check_secret_file(file: &std::fs::File) -> io::Result<()> {
+    os::require_private_handle(file)
+}
+
+#[cfg(windows)]
 #[expect(unsafe_code, reason = "GetSecurityInfo, the token's user and the access list's entries")]
 mod os {
     use std::{

@@ -617,24 +617,28 @@ mod tests {
         const X64: &[(&str, Option<&str>)] = &windows_cfg("x86_64");
         const ARM64: &[(&str, Option<&str>)] = &windows_cfg("aarch64");
         let heap = blaze_own::testing::heap();
-        let (id, files) = crate::fixture::shelf("x86_64-pc-windows-msvc", crate::fixture::STD, WIN_CFG, heap.alloc());
-        let mut shelf = MemShelf(&files);
-        let bump = blaze_own::testing::bump();
-        let tc = match super::Toolchain::open(
-            &mut shelf,
-            id,
-            "x86_64-pc-windows-msvc",
-            super::Needs { std: true, bstd: false, proc_macro: false, test: false },
-            bump,
-        ) {
-            Ok(tc) => tc,
-            Err(err) => panic!("{}: {err:?}", "open x86_64-pc-windows-msvc toolchain"),
-        };
-        let Some(std_idx) = tc.std() else { panic!("std crate present") };
-        let std_crate = &tc.crates()[std_idx];
-        assert!(std_crate.cfg.contains(&("backtrace_in_libstd", None)));
-        assert!(std_crate.cfg.contains(&("target_os", Some("windows"))));
-        assert!(std_crate.cfg.contains(&("target_env", Some("msvc"))));
+        for (triple, cfg, raw) in [("x86_64-pc-windows-msvc", X64, false), ("aarch64-pc-windows-msvc", ARM64, true)] {
+            let (id, files) = crate::fixture::shelf(triple, crate::fixture::STD, cfg, heap.alloc());
+            let mut shelf = MemShelf(&files);
+            let bump = blaze_own::testing::bump();
+            let tc = match super::Toolchain::open(
+                &mut shelf,
+                id,
+                triple,
+                super::Needs { std: true, bstd: false, proc_macro: false, test: false },
+                bump,
+            ) {
+                Ok(tc) => tc,
+                Err(err) => panic!("open {triple} toolchain: {err:?}"),
+            };
+            let Some(std_idx) = tc.std() else { panic!("std crate present") };
+            let std_crate = &tc.crates()[std_idx];
+            assert!(std_crate.cfg.contains(&("backtrace_in_libstd", None)));
+            assert!(std_crate.cfg.contains(&("target_os", Some("windows"))));
+            assert!(std_crate.cfg.contains(&("target_env", Some("msvc"))));
+            assert_eq!(std_crate.features.contains(&"windows_raw_dylib"), raw);
+            assert_eq!(std_crate.cfg.contains(&("feature", Some("windows_raw_dylib"))), raw);
+        }
     }
 
     struct MemShelf<'a, S, B>(&'a [(S, B)]);

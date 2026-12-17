@@ -645,7 +645,9 @@ pub(crate) fn launch_env<'e>(
 /// How the child ended, as `blaze run`'s status.
 pub(crate) fn status_of(exit: Exit) -> u8 {
     match exit {
-        // A process's exit status is its low 8 bits (`_exit`): what the kernel reports.
+        // Windows reports all 32 bits. Preserve the low-byte convention, but
+        // never turn a failed child or an exception into CLI success.
+        Exit::Exited(status) if cfg!(windows) && status != 0 && status & 0xff == 0 => 1,
         Exit::Exited(status) => bstd::int::Cast::<i32, u8>::truncate(status),
         // The shell's form for an end by signal: 128 + its number.
         Exit::Signaled(signal) => 128u8.saturating_add(bstd::int::Cast::<i32, u8>::truncate(signal) & 0x7f),

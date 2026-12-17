@@ -572,14 +572,6 @@ static inline ptrdiff_t mb_wrapping_neg_isize(ptrdiff_t a) {
     }                                                                        \
     static inline T mb_wrapping_add_signed_##N(T a, S b) {                   \
         return mb_wrapping_add_##N(a, (T)b);                                \
-    }                                                                        \
-    static inline bool mb_checked_add_signed_##N(T a, S b, T *out) {         \
-        *out = mb_wrapping_add_signed_##N(a, b);                             \
-        return (*out < a) == (b < 0);                                        \
-    }                                                                        \
-    static inline T mb_saturating_add_signed_##N(T a, S b) {                 \
-        T sum;                                                               \
-        return mb_checked_add_signed_##N(a, b, &sum) ? sum : (b < 0 ? (T)0 : (T)-1); \
     }
 
 MB_DEF_UNSIGNED_WRAPPING_EXTRA(u8, uint8_t, int8_t)

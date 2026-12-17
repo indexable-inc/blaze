@@ -41,7 +41,7 @@ use crate::par::{
     OffsetSink, OutputImage, SequentialExportRunner, SliceOutputSink, VecImageSink, usize_to_u64,
 };
 use crate::plant::{NoPlant, Plant, Planted};
-use crate::start::{main_of, start_with_mode, tls_init_only};
+use crate::start::{WindowsExit, main_of, start_with_exit, tls_init_only};
 use crate::{elf, macho, pe};
 
 /// What a panic does in the exported file, said in its report. Unwind tables are written under
@@ -552,7 +552,7 @@ pub fn export_records_par_into_sink_with_slots_and_link_mode<'a, R: ExportRunner
 where S::Error: Send {
     with alloc = alloc {
         match export_records_par_inner(
-            program, sections, None, platform, link_mode, incremental, &mut ContiguousSink(sink), true, runner, NoPlant,
+            program, sections, None, platform, link_mode, incremental, &mut ContiguousSink(sink), true, &[], runner, NoPlant,
         ) {
             Ok(export) => Ok(Ok(export)),
             Err(EmitError::Export(error)) => Ok(Err(error)),
@@ -589,7 +589,7 @@ pub fn export_records_par_into_slices_with_slots_and_link_mode<'a, R: ExportRunn
 ) -> Result<Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError>, S::Error> {
     with alloc = alloc {
         match export_records_par_inner(
-            program, sections, None, platform, link_mode, incremental, &mut OffsetSink(sink), true, runner, NoPlant,
+            program, sections, None, platform, link_mode, incremental, &mut OffsetSink(sink), true, &[], runner, NoPlant,
         ) {
             Ok(export) => Ok(Ok(export)),
             Err(EmitError::Export(error)) => Ok(Err(error)),
@@ -614,7 +614,7 @@ pub fn export_records_par_vec<'a, R: ExportRunner>(
     pinned: &[Symbol],
     runner: &R,
 ) -> Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError> using alloc: Alloc<'a> {
-    export_vec_with_plant(program, sections, debug_lines, platform, link_mode, out, slots, runner, NoPlant)
+    export_vec_with_plant(program, sections, debug_lines, platform, link_mode, out, slots, pinned, runner, NoPlant)
 }
 
 #[cfg(test)]
@@ -626,7 +626,7 @@ pub(crate) fn export_with_plant(
 ) -> Result<Exported, ExportError> using alloc: Alloc<'_> {
     with_export_output(out, |out| {
         export_vec_with_plant(
-            program, &[], None, platform, ElfLinkMode::DynamicGlibc, out, None, &SequentialExportRunner, plant,
+            program, &[], None, platform, ElfLinkMode::DynamicGlibc, out, None, &[], &SequentialExportRunner, plant,
         ).map(|(exported, _, _)| exported)
     })
 }
@@ -639,13 +639,14 @@ fn export_vec_with_plant<'a, R: ExportRunner>(
     link_mode: ElfLinkMode,
     out: &mut Vec<u8>,
     slots: Option<IncrementalLayoutConfig>,
+    pinned: &[Symbol],
     runner: &R,
     plant: impl Planted<Plant>,
 ) -> Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError> using alloc: Alloc<'a> {
     let mut sink = ContiguousSink(VecImageSink::new(out, alloc));
     match export_records_par_inner(
         program, sections, debug_lines, platform, link_mode,
-        slots.unwrap_or(IncrementalLayoutConfig::COMPACT), &mut sink, slots.is_some(), runner, plant,
+        slots.unwrap_or(IncrementalLayoutConfig::COMPACT), &mut sink, slots.is_some(), pinned, runner, plant,
     ) {
         Ok(export) => Ok(export),
         Err(EmitError::Export(error)) => Err(error),
@@ -1484,7 +1485,10 @@ fn sorted_pinned_symbols(
     exported_symbols: &[(&str, Symbol)],
     pinned: &[Symbol],
 ) -> Result<Vec<Symbol>, ExportError> using alloc: Alloc<'_> {
-    let mut symbols = combined_vec::<Symbol>(exports.len(), exported_symbols.len(), "export symbols")?;
+    let count = exports.len().checked_add(exported_symbols.len())
+        .ok_or(ExportError::TooLarge { what: "export symbols", len: u64::MAX })?;
+    let mut symbols = combined_vec::<Symbol>(count, pinned.len(), "pinned symbols")?;
+    symbols.extend_from_slice(pinned);
     for export in exports {
         symbols.push(export.symbol);
     }

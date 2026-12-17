@@ -124,10 +124,15 @@ pub(crate) fn output_path_in<'f>(
     if flags.multi_target_count() > 1 {
         let dir = out_dir.unwrap_or("target/blaze");
         let triple = target.as_str();
-        return Some(blaze_own::text::format(frame, core::format_args!("{dir}/{triple}/{bin}")).into_bump_str());
+        return Some(blaze_own::text::format(frame, core::format_args!("{dir}/{triple}/{bin}{suffix}")).into_bump_str());
     }
-    let dir = flags.out_dir?.trim_end_matches('/');
-    Some(blaze_own::text::format(frame, core::format_args!("{dir}/{bin}")).into_bump_str())
+    if let Some(dir) = out_dir {
+        return Some(blaze_own::text::format(frame, core::format_args!("{dir}/{bin}{suffix}")).into_bump_str());
+    }
+    if suffix.is_empty() {
+        return None;
+    }
+    Some(blaze_own::text::format(frame, core::format_args!("{bin}{suffix}")).into_bump_str())
 }
 
 /// Validates CLI flags specific to `blaze export`.

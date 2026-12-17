@@ -4281,7 +4281,7 @@ fn bind_blaze_prelude<'a>(
         if !exported && tree.modules.iter().any(|m| m.parent == Some(0) && m.name == Some(source)) {
             pos = pos.checked_add(1).ok_or(TreeRecordError::TooLong { what: "Blaze prelude import position" })?;
             let path = crate::task::to_path(false, &["crate", source, name], krate, alloc);
-            let leaf = UseForm::Named { rename: Rename::Same, types_only: false };
+            let leaf: UseForm<&str> = UseForm::Named { rename: Rename::Same, types_only: false };
             with alloc = alloc {
                 decls.uses.push(UseDecl { path, leaf, vis: WrittenVis::Pub, pos });
             }

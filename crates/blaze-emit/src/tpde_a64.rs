@@ -1409,13 +1409,7 @@ impl<'a> DirectEncodeSink<'a> {
                 let delta = i64::from(u32_of(out.code.len()).ok_or(TierError::TooLarge { tier: TierName::Fast, what: "TPDE code bytes" })?) - i64::from(self.frame_patch_at);
                 let jump = Field::Imm26.patch(enc::b(0), delta).ok_or(error)?;
                 write_word(out.code.as_mut_slice(), self.frame_patch_at, jump)?;
-                for word in [
-                    enc::movz(VAL_TMP, hi, 0),
-                    enc::sub_imm(SP, SP, 1, true),
-                    enc::str(Size::X, ZR, SP, 0),
-                    enc::sub_imm(VAL_TMP, VAL_TMP, 1, false),
-                    enc::cbnz(VAL_TMP, -3),
-                ] {
+                for word in crate::pass::probe::whole_pages(frame_size) {
                     with alloc = out.allocator() { out.code.extend_from_slice(&word.to_le_bytes()); }
                 }
                 if lo != 0 {
@@ -3687,32 +3681,35 @@ mod tests {
     #[test]
     fn direct_encode_probe_tail_preserves_frame_and_body_offsets() {
         let alloc = Alloc::global();
-        let mut sink = must_ok(DirectEncodeSink::new(DirectEncodeOpts {
-            machine: arm64_machine(),
-            plan: TpdeLivenessPlan::empty(alloc),
-            stack_bytes: 0,
-            emit_frame: false,
-            alloc,
-        }));
-        let block = sink.new_block(false);
-        must_ok(sink.begin_block(block, false));
-        must_ok(sink.emit_inst(MOp::Ret, MInstFlags::TERMINATOR, &[]));
-        let out = must_ok(sink.finish());
-        let record = out.sealed.record();
-        assert_eq!(record.frame, 8192 + 16);
-        assert_eq!(record.unwind_frame, Some(blaze_code::unwind::Frame::PLAIN));
-        let word = |i: usize| u32::from_le_bytes(must_ok(record.code[i * 4..i * 4 + 4].try_into()));
-        // Two frame words, branch to tail, residual touch, three epilogue words.
-        assert_eq!(word(2), crate::enc::b(5));
-        assert_eq!(word(3), 0xf900_03ff);
-        assert_eq!(word(6), crate::enc::ret());
-        assert_eq!(word(7), crate::enc::movz(17, 2, 0));
-        assert_eq!(word(8), crate::enc::sub_imm(31, 31, 1, true));
-        assert_eq!(word(9), 0xf900_03ff);
-        assert_eq!(word(10), crate::enc::sub_imm(17, 17, 1, false));
-        assert_eq!(word(11), crate::enc::cbnz(17, -3));
-        assert_eq!(word(12), crate::enc::sub_imm(31, 31, 16, false));
-        assert_eq!(word(13), crate::enc::b(-10));
+        let windows = Machine { arch: Arch::Arm64, os: Os::Windows, features: 0 };
+        for (machine, pages) in [(arm64_machine(), 2), (windows, 32)] {
+            let mut sink = must_ok(DirectEncodeSink::new(DirectEncodeOpts {
+                machine,
+                plan: TpdeLivenessPlan::empty(alloc),
+                stack_bytes: pages * 4096 + 16,
+                emit_frame: true,
+                alloc,
+            }));
+            let block = sink.new_block(false);
+            must_ok(sink.begin_block(block, false));
+            must_ok(sink.emit_inst(MOp::Ret, MInstFlags::TERMINATOR, &[]));
+            let out = must_ok(sink.finish());
+            let record = out.sealed.record();
+            assert_eq!(record.frame, pages * 4096 + 16);
+            assert_eq!(record.unwind_frame, Some(blaze_code::unwind::Frame::PLAIN));
+            let word = |i: usize| u32::from_le_bytes(must_ok(record.code[i * 4..i * 4 + 4].try_into()));
+            // Two frame words, branch to tail, residual touch, three epilogue words.
+            assert_eq!(word(2), crate::enc::b(5));
+            assert_eq!(word(3), 0xf900_03ff);
+            assert_eq!(word(6), crate::enc::ret());
+            assert_eq!(word(7), crate::enc::movz(17, pages, 0));
+            assert_eq!(word(8), crate::enc::sub_imm(31, 31, 1, true));
+            assert_eq!(word(9), 0xf900_03ff);
+            assert_eq!(word(10), crate::enc::sub_imm(17, 17, 1, false));
+            assert_eq!(word(11), crate::enc::cbnz(17, -3));
+            assert_eq!(word(12), crate::enc::sub_imm(31, 31, 16, false));
+            assert_eq!(word(13), crate::enc::b(-10));
+        }
     }
 
     #[test]

@@ -162,7 +162,9 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     fn arithmetic_refinement(&mut self, ty: Ty, kind: IntKind) -> Result<Option<IntInterval>, CheckError> {
         if !matches!(self.view(ty), TyView::Pat(..)) { return Ok(None) }
         let mut buf = [IntInterval::unsigned(0, 0); MAX_INTERVALS];
-        Ok(self.arithmetic_ranges(ty, kind, &mut buf)?.iter().copied().reduce(hull))
+        let ranges = self.arithmetic_ranges(ty, kind, &mut buf)?;
+        let Some((&first, rest)) = ranges.split_first() else { return Ok(None) };
+        Ok(Some(rest.iter().copied().fold(first, hull)))
     }
 
     fn check_integer_op(

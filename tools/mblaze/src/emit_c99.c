@@ -11321,7 +11321,7 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
                     em_indent(em);
                     mb_strbuf_push_str(em->out, tmp);
                     mb_strbuf_push_cstr(em->out, ".ptr = (");
-                    push_c_decl(em->out, em->prog->structs[e->resolved_struct_idx]->fields[0].ty, mb_str_empty());
+                    push_c_decl(em->out, ptr_ty, mb_str_empty());
                     mb_strbuf_push_cstr(em->out, ")(uintptr_t)(");
                     mb_strbuf_push_str(em->out, recv);
                     mb_strbuf_push_cstr(em->out, ");\n");
@@ -11351,7 +11351,7 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
                 em_indent(em);
                 mb_strbuf_push_str(em->out, tmp);
                 mb_strbuf_push_cstr(em->out, ".ptr = (");
-                push_c_decl(em->out, em->prog->structs[e->resolved_struct_idx]->fields[0].ty, mb_str_empty());
+                push_c_decl(em->out, ptr_ty, mb_str_empty());
                 mb_strbuf_push_cstr(em->out, is_str_slice(e->lhs->resolved_ty) ? ")(" : ")(uintptr_t)(");
                 mb_strbuf_push_str(em->out, sl);
                 mb_strbuf_push_cstr(em->out, ".ptr);\n");
@@ -14942,9 +14942,7 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
                 return out;
             }
             if (e->rt_method == MB_RT_INT_DIV_CEIL || e->rt_method == MB_RT_INT_IS_MULTIPLE_OF ||
-                e->rt_method == MB_RT_INT_CHECKED_ADD_SIGNED ||
                 e->rt_method == MB_RT_INT_NEXT_MULTIPLE_OF || e->rt_method == MB_RT_INT_CHECKED_NEXT_MULTIPLE_OF) {
-                bool signed_add = e->rt_method == MB_RT_INT_CHECKED_ADD_SIGNED;
                 const MbType *ty;
                 MbStr value = pat_deref_all_refs(em, recv, e->lhs->resolved_ty, &ty);
                 MbStr lhs = em_fresh_tmp(em, "_mb_lhs");
@@ -14953,14 +14951,13 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
                                  e->rt_method == MB_RT_INT_IS_MULTIPLE_OF ? "is_multiple_of" : "next_multiple_of";
                 iter_decl(em, ty, lhs, mb_arena_strdup(em->arena, value));
                 rhs = emit_expr(em, e->args[0]);
-                if (!signed_add) { rhs = emit_coerce(em, rhs, e->args[0]->resolved_ty, ty); }
-                if (signed_add || e->rt_method == MB_RT_INT_CHECKED_NEXT_MULTIPLE_OF) {
+                rhs = emit_coerce(em, rhs, e->args[0]->resolved_ty, ty);
+                if (e->rt_method == MB_RT_INT_CHECKED_NEXT_MULTIPLE_OF) {
                     MbStr name = em->prog->enums[e->resolved_enum_idx]->name;
-                    MbStr out = em_fresh_tmp(em, "_mb_checked");
+                    MbStr out = em_fresh_tmp(em, "_mb_multiple");
                     iter_line(em, iter_format(em, "%s %s;", prim_c_name(ty->prim), out.ptr));
-                    return iter_format(em, "(mb_%s_%s(%s, (%.*s), &%s) ? "
+                    return iter_format(em, "(mb_next_multiple_checked_%s(%s, (%.*s), &%s) ? "
                                        "%.*s__make_Some(%s) : %.*s__make_None())",
-                                       signed_add ? "checked_add_signed" : "next_multiple_checked",
                                        prim_slice_suffix(ty->prim), lhs.ptr, (int)rhs.len, rhs.ptr, out.ptr,
                                        (int)name.len, name.ptr, out.ptr, (int)name.len, name.ptr);
                 }
@@ -15003,7 +15000,7 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
                 e->rt_method == MB_RT_INT_ABS_DIFF ||
                 e->rt_method == MB_RT_INT_WRAPPING_DIV ||
                 e->rt_method == MB_RT_INT_WRAPPING_REM ||
-                e->rt_method == MB_RT_INT_WRAPPING_ADD_SIGNED || e->rt_method == MB_RT_INT_SATURATING_ADD_SIGNED) {
+                e->rt_method == MB_RT_INT_WRAPPING_ADD_SIGNED) {
                 const MbType *rt = e->lhs->resolved_ty;
                 bool is_ref = rt->kind == MB_TY_REF;
                 MbPrimKind pk = is_ref ? rt->inner->prim : rt->prim;
@@ -15014,7 +15011,6 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
                                      e->rt_method == MB_RT_INT_ABS_DIFF ? "mb_abs_diff_" :
                                      e->rt_method == MB_RT_INT_WRAPPING_DIV ? "mb_wrapping_div_" :
                                      e->rt_method == MB_RT_INT_WRAPPING_REM ? "mb_wrapping_rem_" :
-                                     e->rt_method == MB_RT_INT_SATURATING_ADD_SIGNED ? "mb_saturating_add_signed_" :
                                      "mb_wrapping_add_signed_";
                 MbStr rv = is_ref ? pat_deref_if_ref(em, recv, rt) : recv;
                 MbStr args[2];
@@ -17929,16 +17925,25 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
                     mb_strbuf_push_cstr(em->out, ".tag == ");
                     mb_strbuf_push_str(em->out, src_en->name);
                     mb_strbuf_push_cstr(em->out, src_en->is_result_enum ? "__TAG_Ok) { " : "__TAG_Some) { ");
-                    mb_strbuf_push_str(em->out, out);
-                    mb_strbuf_push_cstr(em->out, " = ");
-                    mb_strbuf_push_str(em->out, t);
+                    const char *variant = src_en->is_result_enum ? "Ok" : "Some";
+                    if (e->resolved_ty->kind == MB_TY_ARRAY) {
+                        mb_strbuf_push_str(em->out, iter_format(em, "memcpy(%s, %s.data.%s._0, sizeof(%s))",
+                                                               out.ptr, t.ptr, variant, out.ptr));
+                    } else {
+                        mb_strbuf_push_str(em->out, iter_format(em, "%s = %s.data.%s._0", out.ptr, t.ptr, variant));
+                    }
                     if (src_en->is_result_enum) {
-                        mb_strbuf_push_cstr(em->out, ".data.Ok._0; } else {\n");
+                        mb_strbuf_push_cstr(em->out, "; } else {\n");
                         MbStr fallback = emit_expr_as(em, e->rhs, e->resolved_ty);
-                        iter_line(em, iter_format(em, "%s = %.*s; }", out.ptr, (int)fallback.len, fallback.ptr));
+                        if (e->resolved_ty->kind == MB_TY_ARRAY) {
+                            iter_line(em, iter_format(em, "memcpy(%s, %.*s, sizeof(%s)); }",
+                                                      out.ptr, (int)fallback.len, fallback.ptr, out.ptr));
+                        } else {
+                            iter_line(em, iter_format(em, "%s = %.*s; }", out.ptr, (int)fallback.len, fallback.ptr));
+                        }
                         return out;
                     }
-                    mb_strbuf_push_cstr(em->out, ".data.Some._0; } else { memset(&");
+                    mb_strbuf_push_cstr(em->out, "; } else { memset(&");
                     mb_strbuf_push_str(em->out, out);
                     mb_strbuf_push_cstr(em->out, ", 0, sizeof(");
                     mb_strbuf_push_str(em->out, out);

@@ -507,7 +507,7 @@ impl<'s, 'a> Reader<'s, 'a> {
             return Err(self.expected(item, key, "an array of strings"));
         }
         let mut out = Vec::new_in(self.alloc);
-        let mut seen: BTreeMap<&str, (), Alloc<'a>> = BTreeMap::new_in(self.alloc);
+        let mut seen = BTreeMap::new_in(self.alloc);
         for entry in item.children() {
             let text = entry.as_str().ok_or_else(|| self.expected(entry, key, "a string"))?;
             if key == "authors" || seen.insert(text, ()).is_none() {
@@ -1106,7 +1106,7 @@ impl<'s, 'a> Reader<'s, 'a> {
             ));
         }
         let mut kinds: Vec<ArtifactKind<'a>, Alloc<'a>> = Vec::new_in(self.alloc);
-        let mut seen: BTreeMap<&str, (), Alloc<'a>> = BTreeMap::new_in(self.alloc);
+        let mut seen = BTreeMap::new_in(self.alloc);
         let mut has_all_bins = false;
         let mut has_named_bin = false;
         for entry in item.children() {

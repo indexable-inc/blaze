@@ -392,14 +392,6 @@ static inline MbI128 mb_i128_neg(MbI128 a) {
     return mb_i128_from_u128(mb_u128_sub(z, mb_u128_from_i128(a)));
 }
 static inline MbU128 mb_u128_max(void) { MbU128 r = { UINT64_MAX, UINT64_MAX }; return r; }
-static inline bool mb_checked_add_signed_u128(MbU128 a, MbI128 b, MbU128 *out) {
-    *out = mb_wrapping_add_signed_u128(a, b);
-    return (mb_u128_cmp(*out, a) < 0) == (b.hi < 0);
-}
-static inline MbU128 mb_saturating_add_signed_u128(MbU128 a, MbI128 b) {
-    MbU128 sum;
-    return mb_checked_add_signed_u128(a, b, &sum) ? sum : (b.hi < 0 ? mb_u128_from_u64(0) : mb_u128_max());
-}
 static inline MbI128 mb_i128_max(void) { MbI128 r = { UINT64_MAX, INT64_MAX }; return r; }
 
 static inline bool mb_u128_checked_add(MbU128 a, MbU128 b, MbU128 *out) {

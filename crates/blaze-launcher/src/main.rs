@@ -10,6 +10,9 @@
 mod bootstrap;
 pub(crate) mod bootstrap_stream;
 
+#[cfg(all(windows, target_arch = "aarch64"))]
+mod windows;
+
 #[forbid(unsafe_code)]
 fn write_stderr_line(prefix: &str, body: &dyn core::fmt::Display) {
     use std::io::Write as _;
@@ -54,6 +57,9 @@ fn main() {
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "bootstrap") {
         bootstrap::run_from_cli(blaze_own::SharedAlloc::global());
     }
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    write_stderr_line("error: ", &"Windows ARM64 guest execution requires a private channel from the Blaze parent");
+    #[cfg(not(all(windows, target_arch = "aarch64")))]
     write_stderr_line(
         "error: ",
         &"blaze-launcher slot-based JIT execution is not yet supported on this target \

@@ -706,7 +706,7 @@ fn midopt_prunes_only_dead_sources_in_repeated_inline_copies() {
         assert_eq!(row.site, original[id].site);
     }
     let linux_x64 = Machine { arch: Arch::X86_64, os: Os::Linux, features: Machine::X64_LEVEL };
-    for machine in [MAC_ARM64, linux_x64] {
+    for machine in [MAC_ARM64, WINDOWS_ARM64, linux_x64] {
         let (record, _, _) = must_ok(super::emit_opt_record_with_profile(
             must_ok(verify(f.view())), &NoNames, &RoutinePlaces::NONE, machine,
             super::EmitProfile::MidOpt, sources.as_slice(), alloc,

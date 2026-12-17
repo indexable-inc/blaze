@@ -1026,8 +1026,8 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
             for (source_key, patch) in root_raw.patches.iter() {
                 if let Some(path) = &patch.path {
                     if let Some(joined) = join(&root_dir, path, alloc) {
-                        let sources = LinearGuard::new(BrandedVec::<(&Text<'a>, &RawDep<'a>)>::new(), |v| v.free(&scratch));
-                        let entry = patch_sources.entry(joined.clone_in(alloc)).or_insert(sources);
+                        let entry = patch_sources.entry(joined.clone_in(alloc))
+                            .or_insert_with(|| LinearGuard::new(BrandedVec::new(), |v| v.free(&scratch)));
                         entry.push(&scratch, (source_key, patch));
                         visit.push(&scratch, (joined, true));
                     } else {
@@ -1213,7 +1213,7 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
         }
         // Component by component: a literal one is joined, a pattern one matched against the
         // listing of the directories so far.
-        let frontier = || LinearGuard::new(BrandedVec::<Text<'a>>::new(), |v| v.free(&scratch));
+        let frontier = || LinearGuard::new(BrandedVec::new(), |v| v.free(&scratch));
         let mut dirs = frontier();
         dirs.push(&scratch, String::from_str_in(root, alloc));
         let mut complete = true;
@@ -1223,7 +1223,7 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
                 // Siblings collapse to one parent. Re-expanding it once per child
                 // multiplies the frontier at every repeated `*/..`.
                 {
-                    let mut parents: BTreeMap<&str, (), Alloc<'a>> = BTreeMap::new_in(alloc);
+                    let mut parents = BTreeMap::new_in(alloc);
                     for dir in dirs.iter() {
                         let Some(up) = parent(dir) else { return Err(LayoutError::OutsideAnchor { at: span }) };
                         if parents.insert(up, ()).is_none() {
@@ -1859,7 +1859,7 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
         };
         let mut features = from.features.clone_in(alloc);
         if dep.workspace && !dep.features.is_empty() {
-            let mut seen: BTreeMap<&str, (), Alloc<'a>> = BTreeMap::new_in(alloc);
+            let mut seen = BTreeMap::new_in(alloc);
             for feature in from.features.iter() {
                 seen.insert(feature.as_str(), ());
             }

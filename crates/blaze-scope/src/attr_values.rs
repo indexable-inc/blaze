@@ -49,7 +49,7 @@ use crate::asked::Question;
 use crate::crate_scope::Dep;
 use crate::names::{PathError, RootRead, ScopeRead, TraitEntry, VariantHit, Why, World, Written, variant_in};
 use crate::nested_input::{CallTokens, NestedInputError};
-use crate::resolve::{Built, CrateNames, definition_of, eager_limit};
+use crate::resolve::{At, Built, CrateNames, definition_of, eager_limit};
 use crate::task::{Loc, to_fn_macro_path_head};
 
 /// One attribute value written as a macro call, as the lowering found it.
@@ -1064,6 +1064,10 @@ mod tests {
 
     /// Solve the source fragments in order as crate `ring` of package version `version`.
     fn solved(parts: &[&str], version: &'static str) -> &'static CrateNames<'static> {
+        solved_cfg(parts, version, &[])
+    }
+
+    fn solved_cfg(parts: &[&str], version: &'static str, cfg: &'static [(&'static str, Option<&'static str>)]) -> &'static CrateNames<'static> {
         let bump = crate::tests::SyncFrame::leaked();
         let arena = blaze_own::Arena::of(bump);
         let source = arena.put_str(&parts.concat());
@@ -1285,8 +1289,10 @@ mod tests {
         u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
     }
 
+    #[cfg(feature = "records")]
     const WINDOWS: &[(&str, Option<&str>)] = &[("windows", None)];
 
+    #[cfg(feature = "records")]
     #[test]
     fn raw_dylib_survives_cfg_macro_parents_and_the_items_record() {
         let text = r#"#![no_core]
@@ -1302,7 +1308,7 @@ mod tests {
             extern "C" { fn driver(); }
             #[link(name = "ordinary")] extern "C" { fn plain(); }
         "#;
-        let c = solved_cfg(text, "1.0.0", WINDOWS);
+        let c = solved_cfg(&[text], "1.0.0", WINDOWS);
         let (_, record) = items_record_of(c);
         for (name, dll) in [("renamed", "first.dll"), ("VALUE", "first.dll"), ("nested", "first.dll"), ("driver", "other.drv")] {
             let key = key_named(c, name);
@@ -1310,16 +1316,17 @@ mod tests {
             assert_eq!(record.attr_value(key, "raw_dylib").ok(), Some(Some(Ok(dll))), "{name}");
         }
         assert_eq!(record.attr_value(key_named(c, "plain"), "raw_dylib").ok(), Some(None));
-        assert!(solved(text, "1.0.0").values.iter().all(|r| r.attr != "raw_dylib"));
+        assert!(solved(&[text], "1.0.0").values.iter().all(|r| r.attr != "raw_dylib"));
     }
 
+    #[cfg(feature = "records")]
     #[test]
     fn raw_dylib_rejects_malformed_names_in_the_solve_and_record() {
-        let c = solved_cfg(r#"#![no_core]
+        let c = solved_cfg(&[r#"#![no_core]
             #[link(kind = "raw-dylib", name = "bad/path")] extern "C" { fn bad(); }
             #[link(kind = "raw-dylib", name = "first", name = "second")] extern "C" { fn duplicate(); }
             #[link(kind = "raw-dylib", name = "OTHER.DLL")] extern "C" { fn good(); }
-        "#, "1.0.0", WINDOWS);
+        "#], "1.0.0", WINDOWS);
         let (_, record) = items_record_of(c);
         for name in ["bad", "duplicate"] {
             let key = key_named(c, name);
@@ -1391,8 +1398,8 @@ mod tests {
         assert!(plain.is_some(), "`plain` has an `Item` cell");
         assert_eq!(plain, item_cell(one, p), "an item with no row keeps its cell");
 
-        let first = solved_cfg(r#"#![no_core] #[link(kind = "raw-dylib", name = "first")] extern "C" { fn load(); }"#, "1.0.0", WINDOWS);
-        let other = solved_cfg(r#"#![no_core] #[link(kind = "raw-dylib", name = "other")] extern "C" { fn load(); }"#, "1.0.0", WINDOWS);
+        let first = solved_cfg(&[r#"#![no_core] #[link(kind = "raw-dylib", name = "first")] extern "C" { fn load(); }"#], "1.0.0", WINDOWS);
+        let other = solved_cfg(&[r#"#![no_core] #[link(kind = "raw-dylib", name = "other")] extern "C" { fn load(); }"#], "1.0.0", WINDOWS);
         let load = key_named(first, "load");
         assert_eq!(load, key_named(other, "load"));
         let (was, now) = (item_cell(first, load), item_cell(other, load));

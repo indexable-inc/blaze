@@ -840,7 +840,7 @@ using alloc: Alloc<'a> {
                 return Ok(None);
             }
             record.check().map_err(|error| malformed(error.reason()))?;
-            let mut word = [0; 16];
+            let mut word = [0u8; 16];
             word.get_mut(..root.bytes.len())
                 .ok_or(malformed("an array index constant wider than u128"))?
                 .copy_from_slice(root.bytes);
@@ -2205,7 +2205,7 @@ using alloc: Alloc<'a> {
         } else {
             self.unwind(self.work.0.live.len(), span)?
         };
-        if unwind != Unwind::Unreachable && self.place_row(target)?.parent.is_some() {
+        if matches!(unwind, Unwind::Continue | Unwind::Cleanup(_)) && self.place_row(target)?.parent.is_some() {
             // A projected place may be observed by its owner during cleanup.
             // Install the replacement before giving control back to that owner.
             let current = self.current.take();

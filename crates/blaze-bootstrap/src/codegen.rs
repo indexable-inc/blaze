@@ -374,7 +374,7 @@ fn distinct_private_definitions_share_exact_lir_without_source_text() {
     // Only 1 and 2 may share. Caller 3 takes the address of 0 and calls 2.
     // Other identities escape via static/vtable (4, 5), export (6), entry (7, 9)
     // or a relocation in the caller's own constant (8).
-    for i in 0..9u32 {
+    for i in 0..10u32 {
         let symbol = Symbol([u8::try_from(i).unwrap(); 32]);
         let mut b = Builder::<_, Full>::new_in(64, alloc);
         let params = [Param::of(Ty::PTR)];
@@ -410,7 +410,7 @@ fn distinct_private_definitions_share_exact_lir_without_source_text() {
     }
     let mut statics = Buffer::new_in(alloc);
     for (space, index) in [(Space::Static, 4usize), (Space::Vtable, 5usize)] {
-        let symbol = Symbol([u8::try_from(index).unwrap() + 5; 32]);
+        let symbol = Symbol([u8::try_from(index).unwrap() + 6; 32]);
         let item = ItemKey(u128::try_from(index).unwrap());
         let target = Target { space: Space::Func, symbol: functions[index].symbol };
         let word = DataWord { at: 0, target: Some(target), addend: 0 };

@@ -1153,7 +1153,7 @@ mod check_ctx {
 
     fn acquire(flag: &AtomicBool) -> Release<'_> {
         while flag.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            core::hint::spin_loop();
+            spin_loop();
         }
         Release(flag)
     }

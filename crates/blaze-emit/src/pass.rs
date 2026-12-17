@@ -505,6 +505,9 @@ pub(crate) fn run<A: Allocator>(
     if view.head.ptr_bits != 64 {
         return Err(EmitError::Signature { why: "a target whose pointers are not 64 bits" });
     }
+    if isa.os == crate::Os::Windows && isa.arch != crate::Arch::Arm64 {
+        return Err(EmitError::Signature { why: "Windows on a non-ARM64 target" });
+    }
     let Some(&sig_rec) = view.sigs.get(idx(view.head.sig)) else {
         return Err(EmitError::Signature { why: "no signature row" });
     };
@@ -781,13 +784,10 @@ fn check_sig(view: View<'_>, isa: Isa, rec: SigRec, params: &[ParamRec], rets: &
     }
     let variadic = rec.bits & SigRec::VARIADIC != 0;
     if isa.os == crate::Os::Windows && variadic && params.iter().any(|p| {
-        p.kind == ParamKind::Byval as u8 || matches!(Ty(p.ty), Ty::F16 | Ty::F128)
+        ParamKind::from_byte(p.kind) == Some(ParamKind::Byval) || matches!(Ty(p.ty), Ty::F16 | Ty::F128)
     }) {
         return Err("a Windows ARM64 variadic signature with byval, f16 or f128 parameters");
     }
-    // A variadic signature's `params` are its declared ones, checked below as any; a call's
-    // values past them are placed by pass/variadic.rs; a variadic definition is refused in
-    // `emit` (`variadic::VARIADIC_DEFINITION`).
     let srets = params.iter().filter(|it| ParamKind::from_byte(it.kind) == Some(ParamKind::Sret)).count();
     if srets > 1 {
         return Err("more than one `sret` parameter");
@@ -2352,7 +2352,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
         // because every caller parameter was copied to its own cell in the prologue (`sp < fp`)
         // and `x9`/`FAR` are free here.
         for sarg in stacked_args.as_slice().iter() {
-            let from_u32 = 16u32
+            let from_u32 = self.entry_sp
                 .checked_add(sarg.slot.at)
                 .ok_or(EmitError::TooLarge { what: "a stacked tail-call argument's offset" })?;
             let Ok(from) = i32::try_from(from_u32) else {

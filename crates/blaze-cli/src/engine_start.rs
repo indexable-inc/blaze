@@ -2651,7 +2651,7 @@ impl StartupPrefetchError {
 /// (`Max`, never `Sum`, Rule 100): single-pass `[profile.dev]` manifest parse, optional external
 /// `--pgo-profile` read, and optional home `.blzpgo` digest decode.
 struct RunStartupPrefetch {
-    profile_settings: Result<(blaze_manifest::layout::panic::ProfilePanic, blaze_ladder::run::OverflowChecks), StartupPrefetchError>,
+    profile_settings: Result<ProfileSettings, StartupPrefetchError>,
     ext_pgo: Result<Option<(std::vec::Vec<u8, blaze_own::SharedAlloc<'static>>, [u8; 32])>, StartupPrefetchError>,
     home_blzpgo_digest: Result<Option<[u8; 32]>, crate::pgo_store::PgoStoreError>,
 }
@@ -3950,6 +3950,9 @@ pub(crate) fn run_tests_status(
                             needed_bins.insert((pkg, bin_name));
                         }
                     }
+                }
+                if windows_tests && !needed_bins.is_empty() {
+                    return Err(CliError::Usage("Windows ARM64 tests cannot launch CARGO_BIN_EXE helpers"));
                 }
                 let mut bin_suites = GuardedVec::new_in(frame.arena().alloc());
                 let mut bin_native_errors = blaze_own::BTreeMap::new_in(frame);

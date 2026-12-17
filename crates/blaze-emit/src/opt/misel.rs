@@ -7302,7 +7302,7 @@ pub(super) fn emit_tls_addr_raw(
         Os::Linux => enc_tls::mrs_tpidr_el0(enc::X16),
         Os::Device => return Err(refuse(Some(inst), "indexed TLS requires a host thread pointer")),
         Os::Windows => {
-            if targets.targets.get(to_idx(desc_t)).is_some_and(|t| t.symbol == blaze_code::tls::windows_hosted_descriptor()) {
+            if targets.targets.as_slice().get(to_idx(desc_t)).is_some_and(|t| t.symbol == blaze_code::tls::windows_hosted_descriptor()) {
                 emit_hosted_windows_tls_addr(mfunc, desc_v, idx_t, res_v);
                 return Ok(true);
             }
@@ -13885,8 +13885,7 @@ fn unwind_pairs(pairs: &[(u8, u8)], saved: u32) -> (u8, u32) {
     (selected, regs)
 }
 
-fn emit_unwind_pairs(func: &mut MFunc<'_>, layout: FrameLayout, restore: bool) {
-    let Some(frame) = layout.unwind_frame else { return };
+fn emit_unwind_pairs(func: &mut MFunc<'_>, frame: &blaze_code::unwind::Frame, saved_below_fp: u16, restore: bool) {
     let fp = MReg::p(PReg::FP);
     let lr = MReg::p(PReg::LR);
     // Windows save_regp_x and save_fregp_x require ascending pairs. Set FP
@@ -13894,7 +13893,7 @@ fn emit_unwind_pairs(func: &mut MFunc<'_>, layout: FrameLayout, restore: bool) {
     // allocation. Incoming stack arguments stay at FP + 16 on every OS.
     let windows = func.os == Os::Windows;
     let set_fp = MOp::AddImm {
-        dst: fp, rn: MReg::SP, imm12: if windows { layout.saved_below_fp() } else { 0 },
+        dst: fp, rn: MReg::SP, imm12: if windows { saved_below_fp } else { 0 },
         shift12: false, wide: true, sets_flags: false,
     };
     if !restore {
@@ -14111,7 +14110,7 @@ pub(super) fn insert_prologue_epilogue<'a>(
             // A caller may leave up to 4080 bytes untouched below its last probe.
             // A leaf without the FP/LR push must touch its first 16 bytes too.
             let remaining = if let Some(frame) = &layout.unwind_frame() {
-                emit_unwind_pairs(&mut framed, frame, false);
+                emit_unwind_pairs(&mut framed, frame, saved_below_fp, false);
                 local_bytes
             } else if local_bytes > 16 {
                 push_frame_pair(&mut framed, MReg::XZR, MReg::XZR, MemSize::X64, None, false);
@@ -14214,7 +14213,7 @@ pub(super) fn insert_prologue_epilogue<'a>(
                     push_sp_adjust(&mut framed, false, local_bytes);
                 }
                 if let Some(frame) = &layout.unwind_frame() {
-                    emit_unwind_pairs(&mut framed, frame, true);
+                    emit_unwind_pairs(&mut framed, frame, saved_below_fp, true);
                 }
             }
 
@@ -15233,9 +15232,9 @@ mod tests {
         let frame = super::insert_prologue_epilogue(
             &mut f, &ra, 0, 16, false, false, false, false, 0, 0, &[], alloc,
         ).expect("Windows leaf frame");
-        assert_eq!(frame.layout.unwind_frame, Some(blaze_code::unwind::Frame { x_pairs: 0x11, d_pairs: 8 }));
-        assert_eq!(frame.layout.below_fp.bytes(), 80);
-        assert_eq!(frame.layout.stack_drop.bytes(), 96);
+        assert_eq!(frame.layout.unwind_frame(), Some(blaze_code::unwind::Frame { x_pairs: 0x11, d_pairs: 8 }));
+        assert_eq!(frame.layout.below_fp().bytes(), 80);
+        assert_eq!(frame.layout.stack_drop().bytes(), 96);
         // The PE unwinder decodes the final instructions. Exercise the
         // post-RA pairing and scheduling passes that run after frame layout.
         let machine = Machine { arch: Arch::Arm64, os: Os::Windows, features: 0 };

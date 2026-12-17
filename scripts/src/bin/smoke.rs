@@ -67,8 +67,6 @@ The quote:
 use std::{
     ffi::{OsStr, OsString},
     fmt,
-    fs::File,
-    os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
     time::Duration,
 };

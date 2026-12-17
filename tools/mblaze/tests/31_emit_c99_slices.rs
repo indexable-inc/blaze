@@ -110,6 +110,23 @@ fn read_chunks(input: &[u8]) -> Result<(u16, u32), ()> {
     Ok((head, u32::from_be_bytes(*last)))
 }
 
+fn word(closed: &mut Cow<'_, [u64]>, index: usize) -> u64 {
+    match closed {
+        Cow::Borrowed(bits) => bits[index],
+        Cow::Owned(bits) => bits[index],
+    }
+}
+
+fn cow_slices() {
+    let source = [0u64, 42];
+    let mut borrowed: Cow<'_, [u64]> = Cow::Borrowed(&source[..]);
+    assert_eq!(word(&mut borrowed, 1), 42);
+    let mut values: Vec<u64> = Vec::new();
+    values.push(31);
+    let mut owned: Cow<'_, [u64]> = Cow::Owned(values);
+    assert_eq!(word(&mut owned, 0), 31);
+}
+
 struct Cursor {
     at: usize,
 }
@@ -195,6 +212,26 @@ fn main() {
     });
     assert_eq!(kept.len(), 1usize);
     assert_eq!(kept.pop().unwrap(), 3u8);
+    let stdout = [41u8, 42, 43];
+    let first = &stdout[..2];
+    let same = &stdout[..2];
+    assert!(core::ptr::eq(first, same));
+    assert!(!core::ptr::eq(first, &stdout[..1]));
+    assert!(!core::ptr::eq(first, &stdout[1..]));
+    let present = Some(stdout).unwrap_or_default();
+    let missing: Option<[u8; 3]> = None;
+    assert_eq!(present[2], 43u8);
+    assert_eq!(missing.unwrap_or_default()[2], 0u8);
+    let mut batches = [[PREFIX; 2]; 3];
+    for batch in &mut batches {
+        batch[1] = SUFFIX;
+    }
+    assert_eq!(batches[2][1][0], b'y');
+    nested_arrays();
+    replace_array();
+    let mut words = [10u32, 20];
+    check_index_once(&mut words);
+    cow_slices();
     let mut calls = 0usize;
     assert_eq!(lane_total(Some(12), &mut calls), 24usize);
     assert_eq!(calls, 1usize);

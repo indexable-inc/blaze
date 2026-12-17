@@ -370,6 +370,24 @@ static const Stage0Case CASES[] = {
         0
     },
     {
+        "81_using_cap_containers",
+        "tests/81_using_cap_containers.rs",
+        "",
+        0
+    },
+    {
+        "82_using_dispatch",
+        "tests/82_using_dispatch.rs",
+        "",
+        0
+    },
+    {
+        "83_using_provide_drop",
+        "tests/83_using_provide_drop.rs",
+        "",
+        0
+    },
+    {
         "85_core_views",
         "tests/85_core_views.rs",
         "",
@@ -414,6 +432,18 @@ static const Stage0Case CASES[] = {
     {
         "92_match_guards",
         "tests/92_match_guards.rs",
+        "",
+        0
+    },
+    {
+        "84_range_bounds",
+        "tests/84_range_bounds.rs",
+        "",
+        0
+    },
+    {
+        "85_move_capture_drop",
+        "tests/85_move_capture_drop.rs",
         "",
         0
     }

@@ -303,11 +303,8 @@ pub fn monotonic_nanos() -> Result<u64, WinError> {
         return Err(invalid);
     }
     let nanos = u128::from(u64::from_ne_bytes(ticks.to_ne_bytes())).saturating_mul(1_000_000_000u128)
-        / u128::from(u64::from_ne_bytes(freq.to_ne_bytes()));
-    let Ok(nanos) = u64::try_from(nanos) else {
-        return Err(WinError(super::foundation::ERROR_INVALID_FUNCTION));
-    };
-    Ok(nanos)
+        .checked_div(u128::from(u64::from_ne_bytes(freq.to_ne_bytes()))).ok_or(invalid)?;
+    u64::try_from(nanos).map_err(|_| invalid)
 }
 
 /// `GetSystemTimePreciseAsFileTime`: high-precision UTC wall clock in 100 ns intervals since

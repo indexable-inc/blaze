@@ -1590,13 +1590,13 @@ impl<'t> SplitTop<'t> {
             if byte == b';' || (byte == b'{' && !after_bang) {
                 return true;
             }
-            let Some((prefix, rest)) = text.split_at_checked(at) else { return false };
+            let Some((prefix, rest)) = signature_split(text, at) else { return false };
             if rest.starts_with(char::is_whitespace) || rest.starts_with(['\u{200e}', '\u{200f}']) {
                 return false;
             }
             after_bang = byte == b'!';
             let len = rest.find(|c| !blaze_unicode::is_xid_continue(c)).unwrap_or(rest.len());
-            let Some((word, suffix)) = rest.split_at_checked(len) else { return false };
+            let Some((word, suffix)) = signature_split(rest, len) else { return false };
             word_end = at + len;
             let clause = can_end_type && (word == "where"
                 || (scanning_type && (word == "using" || Self::after_effect_row(rest).is_some()))
@@ -1648,6 +1648,10 @@ impl<'t> SplitTop<'t> {
     }
 }
 
+fn signature_split(text: &str, at: usize) -> Option<(&str, &str)> {
+    Some((text.get(..at)?, text.get(at..)?))
+}
+
 fn signature_ident(text: &str) -> Option<(&str, &str)> {
     let text = unraw(text);
     let first = text.chars().next()?;
@@ -1655,7 +1659,7 @@ fn signature_ident(text: &str) -> Option<(&str, &str)> {
         return None;
     }
     let end = text.find(|c| !blaze_unicode::is_xid_continue(c)).unwrap_or(text.len());
-    text.split_at_checked(end)
+    signature_split(text, end)
 }
 
 /// A capability name, optionally mutable or raw, followed by a type or the

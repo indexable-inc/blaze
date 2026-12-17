@@ -394,6 +394,14 @@ impl<B: Bind> Bind for LauncherOwn<B> {
         // SAFETY: each fn_address type argument coerces its entry to a thin function pointer.
         if let Some(addr) = match name {
             "__dso_handle" => Some(wide((&raw const crate::native_lib::GUEST_DSO_HANDLE).expose_provenance())),
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            "atexit" => Some(wide((super::thread_locals::windows::atexit as *const ()).expose_provenance())),
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            _ if !self.standalone && self.inner.arm64_runtime() && (name == "CreateThread"
+                || name.strip_suffix("!CreateThread").is_some_and(|dll| dll.eq_ignore_ascii_case("kernel32.dll"))) =>
+            {
+                Some(wide((super::thread_locals::windows::create_thread as *const ()).expose_provenance()))
+            }
             #[cfg(unix)]
             "pthread_create" if !self.standalone => Some(unsafe { fn_address::<unsafe extern "C" fn(_, _, _, _) -> _>(crate::threads::create) }),
             #[cfg(unix)]

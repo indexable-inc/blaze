@@ -45,6 +45,11 @@ pub fn exercise_key_writer() -> bool {
     a.finish() != b.finish()
 }
 
+/// The live harness checks Stage 0's host selection against the native C compiler.
+pub fn host_is_windows_arm64() -> bool {
+    cfg!(all(windows, target_arch = "aarch64"))
+}
+
 #[derive(Clone, Copy)]
 pub struct SipU64(pub SipKey);
 

@@ -2140,7 +2140,7 @@ fn local_types_of_a_body_are_found_over_names_records() {
         }));
         let g = g.must("g");
         let text = records.text_of(g).must("text").text;
-        let nested = blaze_zir::nested::scan(text, alloc());
+        let nested = with alloc = alloc() { blaze_zir::nested::scan(text) };
         let modules = blaze_scope::blocks::block_modules(f.keys[0], g, &nested, alloc());
         let ms: Vec<_> = modules.iter().copied().flatten().collect();
         assert_eq!(ms.len(), 1, "g's body is one block module");

@@ -584,10 +584,12 @@ mod tests {
     use bstd::procs::{Act, Arrived, OnTerminate, ProcId, Scripted, SimChild, TermChild};
 
     use super::{
-        Alloc, Allocator, Bounds, Deadline, Duration, Exit, GRACE, LoopError, Message, Needs,
-        ParentError, Plant, Ran, Resolve, RunChild, RunError, RunFault, RunStep, TICK, WRITE_BOUND,
-        Waited, Write, drive, drive_with,
+        Alloc, Bounds, Deadline, Duration, Exit, GRACE, LoopError, Needs, ParentError, Plant, Ran,
+        Resolve, RunChild, TICK, WRITE_BOUND, drive_with, relay_pipes,
     };
+    #[cfg(unix)]
+    use super::{Allocator, Message, RunError, RunFault, RunStep, Waited, Write, drive};
+    #[cfg(unix)]
     use crate::guarded::Scratch;
     use crate::run_parent::Resolved;
 
