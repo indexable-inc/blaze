@@ -1,0 +1,17 @@
+{
+  "crate": "blaze-dwarf",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": null,
+  "fixed": [],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "The DWARF 4 line table codec uses function ranges without depending on executable layout."
+  },
+  "conclusions": [
+    "H426 moved the codec and its unit tests from blaze-export. The blaze_export::dwarf adapter translates placed functions, and export integration tests stay with that adapter.",
+    "Production dependencies include only blaze-code, blaze-leb128 and blaze-own. Static review only."
+  ]
+}

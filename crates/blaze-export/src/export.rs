@@ -1597,19 +1597,23 @@ pub fn read_macho_uuid(bytes: &[u8]) -> Option<[u8; 16]> {
     if commands.rest.is_empty() { uuid } else { None }
 }
 
+#[cfg(test)]
 #[test]
 fn uuid_requires_one_complete_command_table() {
+    use crate::bytes::set32;
+
     let mut image = [0u8; 80];
-    image[..4].copy_from_slice(&macho::MH_MAGIC_64.to_le_bytes());
-    image[16..20].copy_from_slice(&1u32.to_le_bytes());
-    image[20..24].copy_from_slice(&24u32.to_le_bytes());
-    image[32..36].copy_from_slice(&macho::LC_UUID.to_le_bytes());
-    image[36..40].copy_from_slice(&24u32.to_le_bytes());
+    set32(&mut image, 0, macho::MH_MAGIC_64);
+    set32(&mut image, 16, 1);
+    set32(&mut image, 20, 24);
+    set32(&mut image, 32, macho::LC_UUID);
+    set32(&mut image, 36, 24);
     assert_eq!(read_macho_uuid(&image), Some([0; 16]));
-    image[16..20].copy_from_slice(&2u32.to_le_bytes());
+    set32(&mut image, 16, 2);
     assert_eq!(read_macho_uuid(&image), None);
-    image[20..24].copy_from_slice(&48u32.to_le_bytes());
-    image.copy_within(32..56, 56);
+    set32(&mut image, 20, 48);
+    set32(&mut image, 56, macho::LC_UUID);
+    set32(&mut image, 60, 24);
     assert_eq!(read_macho_uuid(&image), None);
 }
 

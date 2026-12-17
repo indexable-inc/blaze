@@ -204,12 +204,8 @@
   "open": [],
   "placement": {
     "optimal": true,
-    "split_candidates": [
-      "ar.rs with the shared string-table index",
-      "object.rs, elf.rs and macho.rs together"
-    ],
-    "notes": "blaze-coff owns COFF objects and Windows import libraries. blaze-unwind owns unwind indexing and blaze-tbd reads macOS SDK text stubs. The archive reader and its string index depend only on blaze-own and the blaze-coff header. ELF and Mach-O share object.rs, which dispatches back to both readers. The resolver and layout stay in blaze-native.",
-    "individual_reader_split": "For standalone readers, move object::read to a blaze-native facade so the shared IR has no dependency on either format. Expose the listed object helpers from blaze-native-object, have each reader import them from there and expose its magic to the dispatcher. Re-export the IR and dispatcher together as blaze_native::object."
+    "split_candidates": [],
+    "notes": "blaze-native resolves symbols, lays out images and links libraries. blaze-ar reads archives and blaze-native-object reads ELF and Mach-O objects. blaze-coff, blaze-unwind and blaze-tbd own COFF, unwind indexes and SDK stubs."
   },
   "conclusions": [
     "Branch/unwind bounds and quadratic COMDAT scans were fixed in H10 (#3873).",
@@ -227,123 +223,9 @@
     "H324 audited production code in all 12 source files and included inline tests in the Stage-0 scan. Allocation sizes are bounded by validated tables, input lengths or the initialized-image budget. Map iteration does not determine symbol indices. Remaining wildcard arms handle numeric fields or byte strings. Static review only, without compilation or tests.",
     "H354 removed the remaining integer casts from descriptor tests. Production vectors already use cap::Vec with explicit allocator teardown. Public APIs and the archive, ELF and Mach-O reader boundaries are unchanged. No compilation or tests ran.",
     "H379 audited 130 wildcard map_err sites and corrected 82 lossy mappings, including 65 allocation paths. One let _ binding held a u32 symbol index and was removed. There were no ignored Results, macro definitions, macro exports or allow/expect attributes. Workspace source searches found no external uses of the four formerly unit Alloc variants or exhaustive matches requiring changes. No builds or tests ran.",
-    "H403 preserved integer conversion causes and field context. DescriptorError retains its existing variants and fields because blaze-launch-rt matches it exhaustively and blaze-export tests construct exact truncation errors."
+    "H403 preserved integer conversion causes and field context. DescriptorError retains its existing variants and fields because blaze-launch-rt matches it exhaustively and blaze-export tests construct exact truncation errors.",
+    "H426 preserved the ar, object, elf, macho and Platform paths through re-exports. Native layout uses the relocation width from blaze-native-object. Static review only."
   ],
-  "extraction_readiness": {
-    "ar": {
-      "module": "crates/blaze-native/src/ar.rs",
-      "no_std": true,
-      "forbid_unsafe_code": true,
-      "attributes": "no_std inherited from lib.rs, forbid(unsafe_code) enforced in the module and crate root",
-      "external_dependencies": [
-        "blaze-own",
-        "blaze-coff (AR_GLOBAL_HEADER)"
-      ],
-      "upward_dependencies": [],
-      "dev_dependencies": [
-        "blaze-own (std, testing)"
-      ],
-      "adapter": "object.rs converts ar::NameError to ReadError. resolve.rs consumes ar::read.",
-      "reexport": "blaze_native::ar",
-      "ready": true,
-      "extraction_unit": "blaze-ar",
-      "recipe": "Move ar.rs to the no_std blaze-ar crate root with Blaze tool registration, expose Names, Names::new, Names::at and NameError with its fields for the object reader, and replace pub mod ar with pub use blaze_ar as ar."
-    },
-    "elf": {
-      "module": "crates/blaze-native/src/elf.rs",
-      "no_std": true,
-      "forbid_unsafe_code": true,
-      "attributes": "no_std inherited from lib.rs, forbid(unsafe_code) enforced in the module and crate root",
-      "external_dependencies": [
-        "blaze-own",
-        "blaze-ar (via object.rs, after archive extraction)"
-      ],
-      "upward_dependencies": [
-        "super::object"
-      ],
-      "object_imports": [
-        "Bind",
-        "Def",
-        "Group",
-        "Names",
-        "Object",
-        "Platform",
-        "ReadError",
-        "Reloc",
-        "RelocKind",
-        "RelocTo",
-        "Section",
-        "SectionKind",
-        "Symbol",
-        "at32",
-        "finish_relocs",
-        "fits",
-        "index",
-        "offset",
-        "place_fits",
-        "push",
-        "slice",
-        "u8_at",
-        "u16_at",
-        "u32_at",
-        "u64_at"
-      ],
-      "ready_individually": false,
-      "adapter": "object.rs dispatches by magic to elf::read_for and translates archive string table failures.",
-      "reexport": "blaze_native::elf",
-      "ready": true,
-      "extraction_unit": "blaze-native-object (object, elf, macho together)",
-      "recipe": "Move object.rs, elf.rs and macho.rs together into blaze-native-object with the same no_std, forbid(unsafe_code) and Blaze tool attributes. Declare all three modules public, alias blaze_ar as ar at the new root, expose object::width for layout, and re-export blaze_native_object::{object, elf, macho} from blaze-native, retaining pub use object::Platform."
-    },
-    "macho": {
-      "module": "crates/blaze-native/src/macho.rs",
-      "no_std": true,
-      "forbid_unsafe_code": true,
-      "attributes": "no_std inherited from lib.rs, forbid(unsafe_code) enforced in the module and crate root",
-      "external_dependencies": [
-        "blaze-own",
-        "blaze-ar (via object.rs, after archive extraction)"
-      ],
-      "upward_dependencies": [
-        "super::object"
-      ],
-      "object_imports": [
-        "Bind",
-        "Def",
-        "Object",
-        "Platform",
-        "Point",
-        "ReadError",
-        "Reloc",
-        "RelocKind",
-        "RelocTo",
-        "Section",
-        "SectionKind",
-        "Symbol",
-        "UnwindRow",
-        "at32",
-        "finish_relocs",
-        "fits",
-        "index",
-        "Names",
-        "offset",
-        "place_fits",
-        "push",
-        "slice",
-        "u8_at",
-        "u16_at",
-        "u32_at",
-        "u64_at",
-        "width"
-      ],
-      "ready_individually": false,
-      "adapter": "object.rs dispatches by magic to macho::read and translates archive string table failures.",
-      "reexport": "blaze_native::macho",
-      "ready": true,
-      "extraction_unit": "blaze-native-object (object, elf, macho together)",
-      "recipe": "Move object.rs, elf.rs and macho.rs together into blaze-native-object with the same no_std, forbid(unsafe_code) and Blaze tool attributes. Declare all three modules public, alias blaze_ar as ar at the new root, expose object::width for layout, and re-export blaze_native_object::{object, elf, macho} from blaze-native, retaining pub use object::Platform."
-    }
-  },
   "h403_audit": {
     "wildcard_map_err": 58,
     "wildcard_map_err_after": 0,

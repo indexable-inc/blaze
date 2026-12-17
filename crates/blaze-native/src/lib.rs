@@ -1,7 +1,8 @@
 //! The native libraries a program links, read from their own bytes (NATIVE.md section 3; piece
 //! W1): the C, C++ and assembly that build scripts compile (aws-lc, blst, c-kzg, rocksdb, mdbx,
 //! ring, secp256k1, zstd, zlib, jemalloc) arrive as archives of relocatable objects, and blaze
-//! links them itself into one shared-library record per program. This crate is the readers.
+//! links them itself into one shared-library record per program. This crate resolves symbols,
+//! lays out the image and re-exports the format readers.
 //!
 //! | module | what |
 //! |---|---|
@@ -29,15 +30,13 @@
 #[cfg(test)]
 extern crate std;
 
-pub mod ar;
+pub use blaze_ar as ar;
 pub use blaze_coff as coff;
+pub use blaze_native_object::{elf, macho, object};
 pub mod descriptor;
-pub mod elf;
 pub mod image;
 pub mod layout;
 pub mod libraries;
-pub mod macho;
-pub mod object;
 pub mod resolve;
 pub mod synthetic;
 pub use blaze_tbd as tbd;
