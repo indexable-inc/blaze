@@ -2,7 +2,7 @@
   "crate": "blaze-exttsp",
   "status": "clean",
   "wave": 3,
-  "last_pr": 3960,
+  "last_pr": 4060,
   "fixed": [
     {
       "pr": 3960,
@@ -12,6 +12,16 @@
       "mechanism": "Move weighted call-graph canonicalization, ExtTSP locality scoring, and C3 function ordering into a no_std sans-IO crate depending only on blaze-own, hardening saturating arithmetic and degenerate-input bounds.",
       "files": [
         "crates/blaze-exttsp/Cargo.toml",
+        "crates/blaze-exttsp/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 4060,
+      "lane": "H178",
+      "severity": "P1",
+      "summary": "Production panic-free degenerate-CFG sweep in blaze-exttsp (H178)",
+      "mechanism": "Replaced unchecked indexing, guarded arithmetic and integer conversions, bounded output traversal, and handled allocation failures (integer-only weights exclude NaN/Inf) while keeping #![no_std] and #![forbid(unsafe_code)].",
+      "files": [
         "crates/blaze-exttsp/src/lib.rs"
       ]
     }
@@ -24,6 +34,7 @@
   },
   "conclusions": [
     "Callers can score layouts and order functions without linking the exporter.",
-    "Scoring and ordering share a canonical call graph that discards invalid edges and saturates duplicate weights at u64::MAX."
+    "Scoring and ordering share a canonical call graph that discards invalid edges and saturates duplicate weights at u64::MAX.",
+    "Wave-3 H178 (#4060) eliminated unchecked indexing, overflow, and unbounded traversal risks on degenerate ExtTSP CFGs in blaze-exttsp."
   ]
 }

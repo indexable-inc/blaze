@@ -2,8 +2,20 @@
   "crate": "rustc_lexer",
   "status": "clean",
   "wave": 3,
-  "last_pr": 3952,
-  "fixed": [],
+  "last_pr": 4060,
+  "fixed": [
+    {
+      "pr": 4060,
+      "lane": "H178",
+      "severity": "P1",
+      "summary": "Production panic-free untrusted-source sweep in rustc_lexer (H178)",
+      "mechanism": "Removed production debug assertions, guarded UTF-8 slicing and offset arithmetic, handled oversized tokens and raw-string delimiters completely without panicking, and made all finite-enum matches exhaustive.",
+      "files": [
+        "crates/rustc_lexer/src/lib.rs",
+        "crates/rustc_lexer/src/tests.rs"
+      ]
+    }
+  ],
   "open": [],
   "placement": {
     "optimal": true,
@@ -13,6 +25,7 @@
   "conclusions": [
     "Audited in Wave-2 (#3927 H32) and Wave-3 cross-crate tuple (#3952 H93): zero concrete P0/P1 defects or cross-crate tokenization divergences found against blaze-lex and parser within representable u32 token lengths.",
     "Token kinds, literal kinds, raw delimiter counting, guarded strings, c-strings, raw lifetimes, nested block comments, doc comments, frontmatter fences, and Unicode XID/whitespace rules align 100% across rustc_lexer, blaze-lex, and parser (#3952).",
-    "Downstream follow-ups noted during tuple audit (outside H93 scope): crates/blaze-cli/src/print.rs (FileTokens::item_range + edition slot table), crates/blaze-zir/src/{split,chunk_split}.rs (edition-aware skip_body_with), and crates/blaze-zir/src/body/fmt.rs (nested f-string/raw-regex interpolation scanning)."
+    "Downstream follow-ups noted during tuple audit (outside H93 scope): crates/blaze-cli/src/print.rs (FileTokens::item_range + edition slot table), crates/blaze-zir/src/{split,chunk_split}.rs (edition-aware skip_body_with), and crates/blaze-zir/src/body/fmt.rs (nested f-string/raw-regex interpolation scanning).",
+    "Wave-3 H178 (#4060) hardened rustc_lexer against hostile/oversized UTF-8 and raw-string inputs with zero production panics, #![forbid(unsafe_code)], zero Stage-0 traps, and exhaustive enum matches."
   ]
 }
