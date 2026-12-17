@@ -5,6 +5,7 @@
 //! it word for word.
 
 use blaze_blake3::lanes;
+use blaze_int::Int;
 use blaze_sim::{Config, Tape};
 
 /// Lengths: every one to 4,097 bytes; under Miri, those at each block and chunk boundary.
@@ -26,7 +27,7 @@ fn alignments() -> Vec<usize> {
 struct Aligned([u8; 4097 + 16]);
 
 fn pattern(at: usize) -> u8 {
-    ((at as u32).wrapping_mul(2_654_435_761) >> 24) as u8
+    at.narrow_or_stop::<u32>().wrapping_mul(2_654_435_761).to_be_bytes()[0]
 }
 
 #[test]
@@ -70,15 +71,15 @@ fn every_path_at_every_length_and_alignment() {
 /// A tape of inputs of mixed lengths, longer than a chunk too, in every mode: `*_many` equal to
 /// one at a time, in the inputs' order.
 fn many_agrees(tape: &Tape) {
-    let count = tape.range(0..if cfg!(miri) { 12 } else { 80 }, "inputs") as usize;
+    let count = tape.index(if cfg!(miri) { 12 } else { 80 }, "inputs");
     let most = if cfg!(miri) { 300 } else { 3000 };
     let datas: Vec<Vec<u8>> = (0..count)
         .map(|_| {
             let len = match tape.below(3, "length kind") {
-                0 => tape.range(0..65, "short"),
-                1 => tape.range(0..1025, "a chunk at most"),
-                _ => tape.range(0..most + 1, "any"),
-            } as usize;
+                0 => tape.index(65, "short"),
+                1 => tape.index(1025, "a chunk at most"),
+                _ => tape.index(most + 1, "any"),
+            };
             let mut data = vec![0; len];
             tape.fill(&mut data, "input");
             data
@@ -117,13 +118,13 @@ fn twin_at<const N: usize>(tape: &Tape) {
     let mut block_columns = [[0; N]; 16];
     for lane in 0..N {
         for word in 0..8 {
-            cvs[lane][word] = tape.range(0..1 << 32, "cv") as u32;
+            cvs[lane][word] = tape.range(0..1 << 32, "cv").narrow_or_stop::<u32>();
             cv_columns[word][lane] = cvs[lane][word];
         }
     }
     for lane in 0..N {
         for word in 0..16 {
-            blocks[lane][word] = tape.range(0..1 << 32, "block") as u32;
+            blocks[lane][word] = tape.range(0..1 << 32, "block").narrow_or_stop::<u32>();
             block_columns[word][lane] = blocks[lane][word];
         }
     }
@@ -134,14 +135,14 @@ fn twin_at<const N: usize>(tape: &Tape) {
     let mut high = [0; N];
     for (lane, counter) in counters.iter_mut().enumerate() {
         *counter = tape.range(0..u64::MAX, "counter");
-        low[lane] = *counter as u32;
-        high[lane] = (*counter >> 32) as u32;
+        low[lane] = (*counter).truncate_to::<u32>();
+        high[lane] = (*counter >> 32).narrow_or_stop::<u32>();
     }
     for len in &mut lens {
-        *len = tape.range(0..65, "block length") as u32;
+        *len = tape.range(0..65, "block length").narrow_or_stop::<u32>();
     }
     for flag in &mut flags {
-        *flag = tape.range(0..128, "flags") as u32;
+        *flag = tape.range(0..128, "flags").narrow_or_stop::<u32>();
     }
     let got = lanes::compress_each(
         &cv_columns,

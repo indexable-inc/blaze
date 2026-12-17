@@ -1609,10 +1609,10 @@ mod tests {
         let bigger = arena.add(term, term);
         assert_eq!(eval_expr_poison(&arena, term, 64, &[(0, 3)]), Some(3u64 << 40));
         with alloc = alloc {
-            let dag = validate_expr_dag(&arena, &[bigger, term]).unwrap();
+            let dag = validate_expr_dag(&arena, &[bigger, term]).expect("validate fixture DAG");
             assert_eq!(dag.order.len(), 42);
             let mut vars = guard(Vec::new(), alloc);
-            collect_vars(&arena, &dag, bigger, vars.get_mut()).unwrap();
+            collect_vars(&arena, &dag, bigger, vars.get_mut()).expect("collect fixture variables");
             assert_eq!(vars.as_slice(), &[0]);
             let mut counts = [0u64];
             assert_eq!(count_var_occurrences(&arena, &dag, term, &mut counts), Some(1u64 << 40));
@@ -1674,11 +1674,11 @@ mod tests {
         // 3^40 fits in u64 but the operators already overflow the total weight.
         let bigger = arena.select(term, term, term);
         with alloc = alloc {
-            let dag = validate_expr_dag(&arena, &[term]).unwrap();
+            let dag = validate_expr_dag(&arena, &[term]).expect("validate fixture DAG");
             assert_eq!(kbo_weight_inner(&arena, &dag, term, &mut [0u64; 42]), None);
             assert_eq!(count_var_occurrences(&arena, &dag, term, &mut [0]), Some(3u64.pow(40)));
             assert!(!kbo_strictly_greater(&arena, term, x));
-            let dag = validate_expr_dag(&arena, &[bigger]).unwrap();
+            let dag = validate_expr_dag(&arena, &[bigger]).expect("validate fixture DAG");
             assert_eq!(count_var_occurrences(&arena, &dag, bigger, &mut [0]), None);
             assert!(!kbo_strictly_greater(&arena, bigger, x));
         }

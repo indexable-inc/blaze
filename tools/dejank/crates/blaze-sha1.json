@@ -62,6 +62,15 @@
         "crates/blaze-sha1/src/lib.rs",
         "crates/blaze-sha1/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H470",
+      "severity": "P1",
+      "summary": "Exercise HMAC-SHA-1 key normalization at the block boundary",
+      "mechanism": "No integration tests directory. No listed Stage-0 blockers in either source file. Added 63/64/65-byte key checks using the independent digest reference and a 56-byte message. Horde static mode. No local build or tests ran.",
+      "files": [
+        "crates/blaze-sha1/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -83,6 +92,7 @@
     "H350 static review found no production as casts. No stored-allocator vectors. Sha1::update converts slice lengths with core TryFrom and retains wrapping length accumulation. All supported pointer widths fit u64. HMAC cleanup is unchanged. No compilation or tests ran.",
     "H357 static review of 2 source files found no allow attributes, ignored results, production as casts or legacy containers. Replaced 2 macros with inline schedule and round functions. No compilation or tests ran.",
     "H384 static review found no map_err calls or macro definitions. No blaze-std dependency for Secret<N>. No builds or tests ran.",
-    "H430 static review: Remove the length cast and test std dependency. No local compilation or tests ran in Horde mode."
+    "H430 static review: Remove the length cast and test std dependency. No local compilation or tests ran in Horde mode.",
+    "H470 static review found no production digest or tag comparisons. Callers verify the returned arrays. HMAC state has no Debug or Display and retains black_box and compiler_fence wipes on drop. Added key boundary coverage. No local build or tests ran."
   ]
 }

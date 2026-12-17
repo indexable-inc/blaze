@@ -58,12 +58,21 @@ impl<'a> DropWith<Alloc<'a>> for UnsafeBlockRecord {
 
 /// Cryptographically signed audit approval pinning one `unsafe` block `def_hash` to an auditor.
 #[blaze::linear]
-#[derive(PartialEq, Eq)]
+#[derive(Eq)]
 pub struct SignedUnsafeApproval {
     pub def_hash: [u8; 32],
     pub auditor_id: String,
     pub auditor_pubkey: [u8; 32],
     pub signature: [u8; 64],
+}
+
+impl PartialEq for SignedUnsafeApproval {
+    fn eq(&self, other: &Self) -> bool {
+        bstd::secret::ct_eq_bytes(self.auditor_id.as_bytes(), other.auditor_id.as_bytes())
+            & ct_eq_32(&self.def_hash, &other.def_hash)
+            & ct_eq_32(&self.auditor_pubkey, &other.auditor_pubkey)
+            & bstd::secret::ct_eq_bytes(&self.signature, &other.signature)
+    }
 }
 
 impl fmt::Debug for SignedUnsafeApproval {
@@ -87,10 +96,17 @@ impl<'a> DropWith<Alloc<'a>> for SignedUnsafeApproval {
 
 /// Trusted auditor identity binding an `auditor_id` to their Ed25519 public key.
 #[blaze::linear]
-#[derive(PartialEq, Eq)]
+#[derive(Eq)]
 pub struct TrustedAuditor {
     pub auditor_id: String,
     pub pubkey: [u8; 32],
+}
+
+impl PartialEq for TrustedAuditor {
+    fn eq(&self, other: &Self) -> bool {
+        bstd::secret::ct_eq_bytes(self.auditor_id.as_bytes(), other.auditor_id.as_bytes())
+            & ct_eq_32(&self.pubkey, &other.pubkey)
+    }
 }
 
 impl fmt::Debug for TrustedAuditor {
@@ -159,11 +175,18 @@ impl<'a> DropWith<Alloc<'a>> for UnsafeAuditFailure {
 
 /// Sealed proof token minted exclusively by [`verify_unsafe_audit_trail`] when every `unsafe`
 /// block has a valid, trusted, content-hash-pinned Ed25519 approval.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Eq, Debug)]
 pub struct UnsafeAuditProof {
     proof_digest: [u8; 32],
     verified_blocks: u32,
     _sealed: (),
+}
+
+impl PartialEq for UnsafeAuditProof {
+    fn eq(&self, other: &Self) -> bool {
+        (self.verified_blocks == other.verified_blocks)
+            & ct_eq_32(&self.proof_digest, &other.proof_digest)
+    }
 }
 
 impl UnsafeAuditProof {
@@ -279,7 +302,7 @@ using alloc: Alloc<'_>
                 }
                 continue;
             };
-            if trusted.auditor_id.as_str() != approval.auditor_id.as_str() {
+            if !bstd::secret::ct_eq_bytes(trusted.auditor_id.as_bytes(), approval.auditor_id.as_bytes()) {
                 best_failure = Some(UnsafeAuditFailureKind::AuditorIdMismatch {
                     auditor_pubkey: approval.auditor_pubkey,
                 });

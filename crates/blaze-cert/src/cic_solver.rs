@@ -2298,7 +2298,7 @@ mod tests {
         let a = alloc();
         let opts = ProveOpts::default_fast();
         let mut env = KernelEnv::new_in(a);
-        let prelude = Prelude::install(&mut env).unwrap();
+        let prelude = Prelude::install(&mut env).expect("install CIC prelude");
         let mut f = CicFn::new_in("bounded", CicTy::Bool, a);
         f.add_param("x", CicTy::Uint(8));
         f.add_param("y", CicTy::Uint(8));
@@ -2327,7 +2327,7 @@ mod tests {
     fn ordinary_lowering_refuses_unmodeled_machine_operations() {
         let a = alloc();
         let mut env = KernelEnv::new_in(a);
-        let prelude = Prelude::install(&mut env).unwrap();
+        let prelude = Prelude::install(&mut env).expect("install CIC prelude");
         let mut f = CicFn::new_in("signed", CicTy::Int(64), a);
         let one = f.push_expr(CicExpr::IntLit(1));
         for expr in [
@@ -2369,7 +2369,7 @@ mod tests {
     fn only_top_level_effects_have_outcome_lowerings() {
         let a = alloc();
         let mut env = KernelEnv::new_in(a);
-        let prelude = Prelude::install(&mut env).unwrap();
+        let prelude = Prelude::install(&mut env).expect("install CIC prelude");
         let mut f = CicFn::new_in("effects", CicTy::Uint(64), a);
         let cond = f.push_expr(CicExpr::BoolLit(false));
         let zero = f.push_expr(CicExpr::UintLit(0));

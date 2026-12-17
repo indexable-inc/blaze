@@ -84,6 +84,21 @@
         "crates/blaze-security/src/signing.rs",
         "crates/blaze-security/src/tlog.rs"
       ]
+    },
+    {
+      "lane": "H470",
+      "severity": "P1",
+      "summary": "Harden signature and proof equality and redact signing key diagnostics",
+      "mechanism": "No tests/ directory. All nine src files including tests.rs were already clear of the listed Stage-0 blockers. Verification already compared fixed-width hashes and keys including capability approvals. Replaced derived equality for signed records, hop bodies, auditor and threshold keys, Merkle paths and sealed proof tokens with full comparisons using bstd::secret::ct_eq_bytes. Preserved fenced Secret cleanup. Added exact Debug redaction, signature and key mutation, changed signed root and hop inclusion proof equality tests. Horde static mode, no local build or tests ran.",
+      "files": [
+        "crates/blaze-security/src/hop_chain.rs",
+        "crates/blaze-security/src/pkg_caps.rs",
+        "crates/blaze-security/src/sbom.rs",
+        "crates/blaze-security/src/signing.rs",
+        "crates/blaze-security/src/tests.rs",
+        "crates/blaze-security/src/tlog.rs",
+        "crates/blaze-security/src/unsafe_audit.rs"
+      ]
     }
   ],
   "open": [],
@@ -105,6 +120,7 @@
     "H350 static review found no production as casts. All vectors already use bstd::cap::Vec, re-exported from blaze-own. Digest comparisons, signing cleanup and forbid(unsafe_code) are unchanged. No compilation or tests ran.",
     "H357 static review of 9 source files found no allow attributes, ignored results, production as casts or legacy containers. Consolidated 3 decoding cursors around WireSlice. Kept 9 conversions to existing domain errors. No compilation or tests ran.",
     "H384 static review found all nine lossy map_err sites resolved. The public signing methods, no_std and forbid(unsafe_code) remain intact. No builds or tests ran, including RFC 8032 vectors.",
-    "H430 static review: Remove unchecked production indexing in signing and transparency logs. No local compilation or tests ran in Horde mode."
+    "H430 static review: Remove unchecked production indexing in signing and transparency logs. No local compilation or tests ran in Horde mode.",
+    "H470 Horde static review found no integration tests or listed edition blockers. Strengthened signature and proof equality, fully redacted signing key Debug and added tamper regressions. No local builds or tests ran."
   ]
 }

@@ -4950,7 +4950,7 @@ mod tests {
             ty: prop,
             ctors: &[true_intro_n],
         })
-        .unwrap();
+        .expect("check fixture declaration");
         env.check_decl(Decl::Ctor {
             name: true_intro_n,
             ind_name: true_n,
@@ -4960,7 +4960,7 @@ mod tests {
             level_params: &[],
             ty: true_c,
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         // False : Prop, False.rec.{u} : ∀ (C : Sort u), False → C
         let false_n = env.intern_name("False");
@@ -4973,9 +4973,9 @@ mod tests {
             ty: prop,
             ctors: &[],
         })
-        .unwrap();
+        .expect("check fixture declaration");
         // ∀ (motive : False → Sort u) (t : False), motive t
-        let false_motive_ty = env.mk_arrow(false_c, sort_u).unwrap();
+        let false_motive_ty = env.mk_arrow(false_c, sort_u).expect("construct arrow type");
         let b0 = env.mk_bvar(0);
         let b1 = env.mk_bvar(1);
         let m_t = env.mk_app(b1, b0);
@@ -4992,7 +4992,7 @@ mod tests {
             ty: false_rec_ty,
             rules: &[],
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         // Eq.{u} : ∀ (α : Sort u), α → α → Prop
         let eq_n = env.intern_name("Eq");
@@ -5011,7 +5011,7 @@ mod tests {
             ty: eq_ty,
             ctors: &[eq_refl_n],
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         // Eq.refl.{u} : ∀ (α : Sort u) (a : α), Eq.{u} α a a
         let eq_u = env.mk_const(eq_n, &[u_lvl]);
@@ -5027,7 +5027,7 @@ mod tests {
             level_params: &[u_name],
             ty: eq_refl_ty,
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         // Eq.rec.{v, u} :
         //   ∀ (α : Sort u) (a : α)
@@ -5080,7 +5080,7 @@ mod tests {
             ty: eq_rec_ty,
             rules: &[RecRule { ctor_name: eq_refl_n, nfields: 0, rhs }],
         })
-        .unwrap();
+        .expect("check fixture declaration");
     }
 
     fn nat_succ_rhs(
@@ -5127,7 +5127,7 @@ mod tests {
             ty: type0,
             ctors: &[zero_n, succ_n],
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         env.check_decl(Decl::Ctor {
             name: zero_n,
@@ -5138,9 +5138,9 @@ mod tests {
             level_params: &[],
             ty: nat_c,
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
-        let succ_ty = env.mk_arrow(nat_c, nat_c).unwrap();
+        let succ_ty = env.mk_arrow(nat_c, nat_c).expect("construct arrow type");
         env.check_decl(Decl::Ctor {
             name: succ_n,
             ind_name: nat_n,
@@ -5150,7 +5150,7 @@ mod tests {
             level_params: &[],
             ty: succ_ty,
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         // Nat.rec.{u} :
         //   ∀ (motive : Nat → Sort u)
@@ -5162,7 +5162,7 @@ mod tests {
         let b2 = env.mk_bvar(2);
         let b3 = env.mk_bvar(3);
 
-        let motive_ty = env.mk_arrow(nat_c, sort_u).unwrap();
+        let motive_ty = env.mk_arrow(nat_c, sort_u).expect("construct arrow type");
         let zero_case_ty = env.mk_app(b0, zero_c); // under (motive=b0)
 
         // Under (motive=b1, zero=b0): ∀ (n : Nat), motive [b2] n [b0] → motive [b3] (succ n [b1])
@@ -5203,14 +5203,14 @@ mod tests {
                 RecRule { ctor_name: succ_n, nfields: 1, rhs: s_rhs },
             ],
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         // Nat.add : Nat → Nat → Nat :=
         //   λ m n => Nat.rec.{1} (λ _ : Nat => Nat) m (λ _ ih => Nat.succ ih) n
         let one_lvl = env.mk_level_nat(1);
         let rec_1 = env.mk_const(rec_n, &[one_lvl]);
-        let add_ty_inner = env.mk_arrow(nat_c, nat_c).unwrap();
-        let add_ty = env.mk_arrow(nat_c, add_ty_inner).unwrap();
+        let add_ty_inner = env.mk_arrow(nat_c, nat_c).expect("construct arrow type");
+        let add_ty = env.mk_arrow(nat_c, add_ty_inner).expect("construct arrow type");
 
         let const_nat_motive = env.mk_lam(nat_c, nat_c);
         // step := λ (_ : Nat) (ih : Nat) => Nat.succ ih
@@ -5230,12 +5230,12 @@ mod tests {
             value: add_val,
             is_theorem: false,
         })
-        .unwrap();
+        .expect("check fixture declaration");
     }
 
     fn mk_nat_church(env: &mut KernelEnv<'static>, n: u32) -> ExprId {
-        let zero_n = env.lookup_name("Nat.zero").unwrap();
-        let succ_n = env.lookup_name("Nat.succ").unwrap();
+        let zero_n = env.lookup_name("Nat.zero").expect("fixture declares Nat.zero");
+        let succ_n = env.lookup_name("Nat.succ").expect("fixture declares Nat.succ");
         let mut cur = env.mk_const(zero_n, &[]);
         let succ_c = env.mk_const(succ_n, &[]);
         for _ in 0..n {
@@ -5287,8 +5287,8 @@ mod tests {
         // Sort 0 : Sort 1
         let prop = env.mk_prop();
         let type0 = env.mk_type0();
-        let prop_ty = env.infer_type(prop).unwrap();
-        assert!(env.is_def_eq(prop_ty, type0).unwrap());
+        let prop_ty = env.infer_type(prop).expect("infer fixture type");
+        assert!(env.is_def_eq(prop_ty, type0).expect("check definitional equality"));
 
         // Reject Girard's paradox: `def bad : Type 0 := Type 0`
         let bad_n = env.intern_name("girard_bad");
@@ -5329,13 +5329,13 @@ mod tests {
             value: id_val,
             is_theorem: false,
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         // Check `id.{0} Prop P ≡ P` for a free `P : Prop`.
         let (_, p_var) = env.mk_fresh_fvar(prop);
         let id_0 = env.mk_const(id_n, &[env.level_zero()]);
         let id_prop_p = env.mk_apps(id_0, &[prop, p_var]);
-        assert!(env.is_def_eq(id_prop_p, p_var).unwrap());
+        assert!(env.is_def_eq(id_prop_p, p_var).expect("check definitional equality"));
 
         // Theorem `modus_ponens : ∀ (P Q : Prop), P → (P → Q) → Q`
         let mp_n = env.intern_name("modus_ponens");
@@ -5359,8 +5359,8 @@ mod tests {
             value: mp_val,
             is_theorem: true,
         })
-        .unwrap();
-        let report = env.verify_theorem(mp_n, &DEFAULT_ALLOWED_AXIOMS).unwrap();
+        .expect("check fixture declaration");
+        let report = env.verify_theorem(mp_n, &DEFAULT_ALLOWED_AXIOMS).expect("verify fixture theorem");
         assert!(report.used_axioms.is_empty());
 
         // Theorem `imp_trans : ∀ (P Q R : Prop), (P → Q) → (Q → R) → (P → R)`
@@ -5401,17 +5401,17 @@ mod tests {
             value: trans_val,
             is_theorem: true,
         })
-        .unwrap();
-        let report_t = env.verify_theorem(trans_n, &DEFAULT_ALLOWED_AXIOMS).unwrap();
+        .expect("check fixture declaration");
+        let report_t = env.verify_theorem(trans_n, &DEFAULT_ALLOWED_AXIOMS).expect("verify fixture theorem");
         assert!(report_t.used_axioms.is_empty());
 
         // Eta-equivalence: `(λ x : P => f x) ≡ f` for opaque `f : P → P`.
-        let p_to_p = env.mk_arrow(p_var, p_var).unwrap();
+        let p_to_p = env.mk_arrow(p_var, p_var).expect("construct arrow type");
         let (_, f_var) = env.mk_fresh_fvar(p_to_p);
         let f_b0 = env.mk_app(f_var, b0);
         let eta_lam = env.mk_lam(p_var, f_b0);
-        assert!(env.is_def_eq(eta_lam, f_var).unwrap());
-        assert!(env.is_def_eq(f_var, eta_lam).unwrap());
+        assert!(env.is_def_eq(eta_lam, f_var).expect("check definitional equality"));
+        assert!(env.is_def_eq(f_var, eta_lam).expect("check definitional equality"));
     }
 
     #[test]
@@ -5425,24 +5425,24 @@ mod tests {
         let (_, big_q) = env.mk_fresh_fvar(prop);
         let (_, proof1) = env.mk_fresh_fvar(big_p);
         let (_, proof2) = env.mk_fresh_fvar(big_p);
-        assert!(env.is_def_eq(proof1, proof2).unwrap());
+        assert!(env.is_def_eq(proof1, proof2).expect("check definitional equality"));
 
         // Two distinct propositions `P, Q : Prop` are NOT equal (they live in `Type 0`, not `Prop`).
-        assert!(!env.is_def_eq(big_p, big_q).unwrap());
+        assert!(!env.is_def_eq(big_p, big_q).expect("check definitional equality"));
 
         // Two distinct values `a, b : A` where `A : Type 0` are NOT equal.
         let (_, big_a) = env.mk_fresh_fvar(type0);
         let (_, a1) = env.mk_fresh_fvar(big_a);
         let (_, a2) = env.mk_fresh_fvar(big_a);
-        assert!(!env.is_def_eq(a1, a2).unwrap());
+        assert!(!env.is_def_eq(a1, a2).expect("check definitional equality"));
     }
 
     #[test]
     fn recursor_checks_metadata_motive_and_each_iota_equation_before_registration() {
         let mut env = KernelEnv::new_in(alloc());
         add_nat(&mut env);
-        let nat = env.lookup_name("Nat").unwrap();
-        let rec = env.lookup_name("Nat.rec").unwrap();
+        let nat = env.lookup_name("Nat").expect("fixture declares Nat");
+        let rec = env.lookup_name("Nat.rec").expect("fixture declares Nat.rec");
         let Some(&StoredDecl::Recursor { ty, rules, level_params, .. }) = env.decls.get(&rec)
         else {
             panic!("missing Nat.rec")
@@ -5502,7 +5502,7 @@ mod tests {
             name, ind_name: nat, num_params: 0, num_indices: 0, num_motives: 1,
             num_minors: 2, level_params: &levels, ty, rules: &valid,
         };
-        let stored = *env.decls.get(&succ.ctor_name).unwrap();
+        let stored = *env.decls.get(&succ.ctor_name).expect("constructor is registered");
         let mut corrupted = stored;
         let StoredDecl::Ctor { ctor_idx, .. } = &mut corrupted else {
             panic!("missing Nat.succ")
@@ -5511,7 +5511,7 @@ mod tests {
         env.decls.insert(succ.ctor_name, corrupted);
         assert_eq!(env.check_decl(declaration()), Err(KernelError::InvalidInductive(nat)));
         env.decls.insert(succ.ctor_name, stored);
-        env.check_decl(declaration()).unwrap();
+        env.check_decl(declaration()).expect("check fixture declaration");
     }
 
     #[test]
@@ -5542,12 +5542,12 @@ mod tests {
         let two = env.mk_const(ind, &[level]);
         env.check_decl(Decl::Inductive {
             name: ind, level_params: &[u], num_params: 0, ty: sort, ctors: &[left, right],
-        }).unwrap();
+        }).expect("check fixture declaration");
         for (ctor_idx, ctor) in [(0, left), (1, right)] {
             env.check_decl(Decl::Ctor {
                 name: ctor, ind_name: ind, ctor_idx, num_params: 0, num_fields: 0,
                 level_params: &[u], ty: two,
-            }).unwrap();
+            }).expect("check fixture declaration");
         }
         // ∀ (P : Two → Sort v), P left → P right → ∀ t, P t
         let b0 = env.mk_bvar(0);
@@ -5576,7 +5576,7 @@ mod tests {
                 num_minors: 2, level_params: &[u], ty, rules: &rules,
             });
             if target == prop {
-                result.unwrap();
+                result.expect("Prop inductive must be valid");
             } else {
                 assert_eq!(result, Err(KernelError::InvalidInductive(ind)));
             }
@@ -5595,12 +5595,12 @@ mod tests {
         let two = env.mk_const(ind, &[]);
         env.check_decl(Decl::Inductive {
             name: ind, level_params: &[], num_params: 0, ty: prop, ctors: &[left, right],
-        }).unwrap();
+        }).expect("check fixture declaration");
         for (ctor_idx, ctor) in [(0, left), (1, right)] {
             env.check_decl(Decl::Ctor {
                 name: ctor, ind_name: ind, ctor_idx, num_params: 0, num_fields: 0,
                 level_params: &[], ty: two,
-            }).unwrap();
+            }).expect("check fixture declaration");
         }
         // ∀ P, P → P → TwoProofs → P
         let b0 = env.mk_bvar(0);
@@ -5622,7 +5622,7 @@ mod tests {
                 num_minors: 2, level_params: &[], ty, rules: &rules,
             });
             if sort == prop {
-                result.unwrap();
+                result.expect("Prop inductive must be valid");
             } else {
                 assert_eq!(result, Err(KernelError::InvalidInductive(ind)));
             }
@@ -5640,7 +5640,7 @@ mod tests {
         let family = env.mk_forall(type0, prop);
         env.check_decl(Decl::Inductive {
             name: ind, level_params: &[], num_params: 0, ty: family, ctors: &[ctor],
-        }).unwrap();
+        }).expect("check fixture declaration");
         let b0 = env.mk_bvar(0);
         let b1 = env.mk_bvar(1);
         let b3 = env.mk_bvar(3);
@@ -5650,7 +5650,7 @@ mod tests {
         env.check_decl(Decl::Ctor {
             name: ctor, ind_name: ind, ctor_idx: 0, num_params: 0, num_fields: 1,
             level_params: &[], ty: ctor_ty,
-        }).unwrap();
+        }).expect("check fixture declaration");
         // ∀ (M : Type → Type), (∀ x, M x) → ∀ x, Indexed x → M x
         let motive = env.mk_forall(type0, type0);
         let mx = env.mk_app(b1, b0);
@@ -5667,7 +5667,7 @@ mod tests {
             name, ind_name: ind, num_params: 0, num_indices: 1, num_motives: 1,
             num_minors: 1, level_params: &[], ty,
             rules: &[RecRule { ctor_name: ctor, nfields: 1, rhs }],
-        }).unwrap();
+        }).expect("check fixture declaration");
     }
 
     #[test]
@@ -5681,12 +5681,12 @@ mod tests {
         let hidden = env.mk_const(ind, &[]);
         env.check_decl(Decl::Inductive {
             name: ind, level_params: &[], num_params: 0, ty: prop, ctors: &[ctor],
-        }).unwrap();
-        let ctor_ty = env.mk_arrow(type0, hidden).unwrap();
+        }).expect("check fixture declaration");
+        let ctor_ty = env.mk_arrow(type0, hidden).expect("construct arrow type");
         env.check_decl(Decl::Ctor {
             name: ctor, ind_name: ind, ctor_idx: 0, num_params: 0, num_fields: 1,
             level_params: &[], ty: ctor_ty,
-        }).unwrap();
+        }).expect("check fixture declaration");
         // ∀ (P : Sort u), (Type → P) → Hidden → P
         let b0 = env.mk_bvar(0);
         let b1 = env.mk_bvar(1);
@@ -5706,7 +5706,7 @@ mod tests {
                 rules: &[RecRule { ctor_name: ctor, nfields: 1, rhs }],
             });
             if sort == prop {
-                result.unwrap();
+                result.expect("Prop inductive must be valid");
             } else {
                 assert_eq!(result, Err(KernelError::InvalidInductive(ind)));
             }
@@ -5727,9 +5727,9 @@ mod tests {
 2 #EP #BD 0 1 1
 #IND 1 0 0 2 2 3
 #CTOR 2 1 0 0 0 1
-#CTOR 3 1 1 0 1 2").unwrap();
+#CTOR 3 1 1 0 1 2").expect("load kernel export");
         let lit = env.mk_lit_nat(1);
-        let nat = env.mk_const(env.lookup_name("Nat").unwrap(), &[]);
+        let nat = env.mk_const(env.lookup_name("Nat").expect("fixture declares Nat"), &[]);
         assert_eq!(env.infer_type(lit), Ok(nat));
     }
 
@@ -5740,16 +5740,16 @@ mod tests {
         add_nat(&mut env);
 
         let one_lvl = env.mk_level_nat(1);
-        let nat_c = env.mk_const(env.lookup_name("Nat").unwrap(), &[]);
-        let add_c = env.mk_const(env.lookup_name("Nat.add").unwrap(), &[]);
-        let eq_c = env.mk_const(env.lookup_name("Eq").unwrap(), &[one_lvl]);
-        let eq_refl_c = env.mk_const(env.lookup_name("Eq.refl").unwrap(), &[one_lvl]);
+        let nat_c = env.mk_const(env.lookup_name("Nat").expect("fixture declares Nat"), &[]);
+        let add_c = env.mk_const(env.lookup_name("Nat.add").expect("fixture declares Nat.add"), &[]);
+        let eq_c = env.mk_const(env.lookup_name("Eq").expect("fixture declares Eq"), &[one_lvl]);
+        let eq_refl_c = env.mk_const(env.lookup_name("Eq.refl").expect("fixture declares Eq.refl"), &[one_lvl]);
 
         // Prove `Nat.add 2 2 = 4` using unary constructors.
         let two = mk_nat_church(&mut env, 2);
         let four = mk_nat_church(&mut env, 4);
         let add_2_2 = env.mk_apps(add_c, &[two, two]);
-        assert!(env.is_def_eq(add_2_2, four).unwrap());
+        assert!(env.is_def_eq(add_2_2, four).expect("check definitional equality"));
 
         let thm_n = env.intern_name("add_two_two");
         let thm_ty = env.mk_apps(eq_c, &[nat_c, add_2_2, four]);
@@ -5761,8 +5761,8 @@ mod tests {
             value: thm_pf,
             is_theorem: true,
         })
-        .unwrap();
-        let verified = env.verify_theorem(thm_n, &DEFAULT_ALLOWED_AXIOMS).unwrap();
+        .expect("check fixture declaration");
+        let verified = env.verify_theorem(thm_n, &DEFAULT_ALLOWED_AXIOMS).expect("verify fixture theorem");
         assert!(verified.used_axioms.is_empty());
 
         // Also verify with Lean 4 `Literal::Nat` numerals: `Nat.add 2 2 = 4`.
@@ -5779,8 +5779,8 @@ mod tests {
             value: lit_thm_pf,
             is_theorem: true,
         })
-        .unwrap();
-        let verified_lit = env.verify_theorem(lit_thm_n, &DEFAULT_ALLOWED_AXIOMS).unwrap();
+        .expect("check fixture declaration");
+        let verified_lit = env.verify_theorem(lit_thm_n, &DEFAULT_ALLOWED_AXIOMS).expect("verify fixture theorem");
         assert!(verified_lit.used_axioms.is_empty());
     }
 
@@ -5801,10 +5801,10 @@ mod tests {
         let b2 = env.mk_bvar(2);
         let b3 = env.mk_bvar(3);
 
-        let true_c = env.mk_const(env.lookup_name("True").unwrap(), &[]);
-        let true_intro_c = env.mk_const(env.lookup_name("True.intro").unwrap(), &[]);
-        let false_c = env.mk_const(env.lookup_name("False").unwrap(), &[]);
-        let false_rec_0 = env.mk_const(env.lookup_name("False.rec").unwrap(), &[env.level_zero()]);
+        let true_c = env.mk_const(env.lookup_name("True").expect("fixture declares True"), &[]);
+        let true_intro_c = env.mk_const(env.lookup_name("True.intro").expect("fixture declares True.intro"), &[]);
+        let false_c = env.mk_const(env.lookup_name("False").expect("fixture declares False"), &[]);
+        let false_rec_0 = env.mk_const(env.lookup_name("False.rec").expect("fixture declares False.rec"), &[env.level_zero()]);
 
         // -----------------------------------------------------------------
         // 1. Blaze `Dir` capability narrowing monotonicity (`Flat ⊆ Subtree`)
@@ -5824,7 +5824,7 @@ mod tests {
             ty: type0,
             ctors: &[flat_n, subtree_n],
         })
-        .unwrap();
+        .expect("check fixture declaration");
         env.check_decl(Decl::Ctor {
             name: flat_n,
             ind_name: dir_n,
@@ -5834,7 +5834,7 @@ mod tests {
             level_params: &[],
             ty: dir_c,
         })
-        .unwrap();
+        .expect("check fixture declaration");
         env.check_decl(Decl::Ctor {
             name: subtree_n,
             ind_name: dir_n,
@@ -5844,10 +5844,10 @@ mod tests {
             level_params: &[],
             ty: dir_c,
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         // Dir.rec.{u} : ∀ (m : Dir → Sort u), m Flat → m Subtree → ∀ (d : Dir), m d
-        let dir_motive_ty = env.mk_arrow(dir_c, sort_u).unwrap();
+        let dir_motive_ty = env.mk_arrow(dir_c, sort_u).expect("construct arrow type");
         let m_flat = env.mk_app(b0, flat_c);
         let m_sub = env.mk_app(b1, subtree_c);
         let m_d = env.mk_app(b3, b0);
@@ -5878,7 +5878,7 @@ mod tests {
                 RecRule { ctor_name: subtree_n, nfields: 0, rhs: sub_rhs },
             ],
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         // Dir.sub : Dir → Dir → Prop
         //   Flat    ⊆ _       := True
@@ -5886,8 +5886,8 @@ mod tests {
         //   Subtree ⊆ Subtree := True
         let dir_sub_n = env.intern_name("Dir.sub");
         let dir_rec_1 = env.mk_const(dir_rec_n, &[one_lvl]);
-        let dir_to_prop = env.mk_arrow(dir_c, prop).unwrap();
-        let dir_sub_ty = env.mk_arrow(dir_c, dir_to_prop).unwrap();
+        let dir_to_prop = env.mk_arrow(dir_c, prop).expect("construct arrow type");
+        let dir_sub_ty = env.mk_arrow(dir_c, dir_to_prop).expect("construct arrow type");
 
         let const_prop_motive = env.mk_lam(dir_c, prop);
         let sub_when_subtree = env.mk_apps(dir_rec_1, &[const_prop_motive, false_c, true_c, b0]);
@@ -5903,7 +5903,7 @@ mod tests {
             value: dir_sub_val,
             is_theorem: false,
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         let dir_sub_c = env.mk_const(dir_sub_n, &[]);
 
@@ -5917,8 +5917,8 @@ mod tests {
             value: true_intro_c,
             is_theorem: true,
         })
-        .unwrap();
-        assert!(env.verify_theorem(flat_sub_n, &DEFAULT_ALLOWED_AXIOMS).unwrap().used_axioms.is_empty());
+        .expect("check fixture declaration");
+        assert!(env.verify_theorem(flat_sub_n, &DEFAULT_ALLOWED_AXIOMS).expect("verify fixture theorem").used_axioms.is_empty());
 
         // Theorem 1b: `Dir.sub_refl : ∀ (d : Dir), Dir.sub d d`
         let dir_rec_0 = env.mk_const(dir_rec_n, &[env.level_zero()]);
@@ -5935,8 +5935,8 @@ mod tests {
             value: dir_refl_val,
             is_theorem: true,
         })
-        .unwrap();
-        assert!(env.verify_theorem(dir_refl_n, &DEFAULT_ALLOWED_AXIOMS).unwrap().used_axioms.is_empty());
+        .expect("check fixture declaration");
+        assert!(env.verify_theorem(dir_refl_n, &DEFAULT_ALLOWED_AXIOMS).expect("verify fixture theorem").used_axioms.is_empty());
 
         // Theorem 1c: `Dir.sub_trans : ∀ (a b c : Dir), Dir.sub a b → Dir.sub b c → Dir.sub a c`
         let dir_trans_n = env.intern_name("Dir.sub_trans");
@@ -5999,8 +5999,8 @@ mod tests {
             value: trans_val,
             is_theorem: true,
         })
-        .unwrap();
-        assert!(env.verify_theorem(dir_trans_n, &DEFAULT_ALLOWED_AXIOMS).unwrap().used_axioms.is_empty());
+        .expect("check fixture declaration");
+        assert!(env.verify_theorem(dir_trans_n, &DEFAULT_ALLOWED_AXIOMS).expect("verify fixture theorem").used_axioms.is_empty());
 
         // -----------------------------------------------------------------
         // 2. Blaze `TypeSet` union commutativity (pointwise, 0 axioms)
@@ -6020,7 +6020,7 @@ mod tests {
             ty: type0,
             ctors: &[bfalse_n, btrue_n],
         })
-        .unwrap();
+        .expect("check fixture declaration");
         env.check_decl(Decl::Ctor {
             name: bfalse_n,
             ind_name: bool_n,
@@ -6030,7 +6030,7 @@ mod tests {
             level_params: &[],
             ty: bool_c,
         })
-        .unwrap();
+        .expect("check fixture declaration");
         env.check_decl(Decl::Ctor {
             name: btrue_n,
             ind_name: bool_n,
@@ -6040,9 +6040,9 @@ mod tests {
             level_params: &[],
             ty: bool_c,
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
-        let bool_motive_ty = env.mk_arrow(bool_c, sort_u).unwrap();
+        let bool_motive_ty = env.mk_arrow(bool_c, sort_u).expect("construct arrow type");
         let m_bf = env.mk_app(b0, bfalse_c);
         let m_bt = env.mk_app(b1, btrue_c);
         let m_bv = env.mk_app(b3, b0);
@@ -6073,14 +6073,14 @@ mod tests {
                 RecRule { ctor_name: btrue_n, nfields: 0, rhs: bt_rhs },
             ],
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         // Bool.or : Bool → Bool → Bool := λ a b => Bool.rec.{1} (λ _ => Bool) b Bool.true a
         let bor_n = env.intern_name("Bool.or");
         let bool_rec_1 = env.mk_const(bool_rec_n, &[one_lvl]);
         let bool_rec_0 = env.mk_const(bool_rec_n, &[env.level_zero()]);
-        let bool_to_bool = env.mk_arrow(bool_c, bool_c).unwrap();
-        let bor_ty = env.mk_arrow(bool_c, bool_to_bool).unwrap();
+        let bool_to_bool = env.mk_arrow(bool_c, bool_c).expect("construct arrow type");
+        let bor_ty = env.mk_arrow(bool_c, bool_to_bool).expect("construct arrow type");
         let const_bool_m = env.mk_lam(bool_c, bool_c);
         let bor_body = env.mk_apps(bool_rec_1, &[const_bool_m, b0, btrue_c, b1]);
         let bor_l1 = env.mk_lam(bool_c, bor_body);
@@ -6092,12 +6092,12 @@ mod tests {
             value: bor_val,
             is_theorem: false,
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         // Bool.or_comm : ∀ (a b : Bool), Eq Bool (Bool.or a b) (Bool.or b a)
         let bor_c = env.mk_const(bor_n, &[]);
-        let eq_1 = env.mk_const(env.lookup_name("Eq").unwrap(), &[one_lvl]);
-        let eq_refl_1 = env.mk_const(env.lookup_name("Eq.refl").unwrap(), &[one_lvl]);
+        let eq_1 = env.mk_const(env.lookup_name("Eq").expect("fixture declares Eq"), &[one_lvl]);
+        let eq_refl_1 = env.mk_const(env.lookup_name("Eq.refl").expect("fixture declares Eq.refl"), &[one_lvl]);
 
         let bor_comm_n = env.intern_name("Bool.or_comm");
         let or_ab = env.mk_apps(bor_c, &[b1, b0]);
@@ -6131,14 +6131,14 @@ mod tests {
             value: bor_comm_val,
             is_theorem: true,
         })
-        .unwrap();
-        assert!(env.verify_theorem(bor_comm_n, &DEFAULT_ALLOWED_AXIOMS).unwrap().used_axioms.is_empty());
+        .expect("check fixture declaration");
+        assert!(env.verify_theorem(bor_comm_n, &DEFAULT_ALLOWED_AXIOMS).expect("verify fixture theorem").used_axioms.is_empty());
 
         // TypeSet := Nat → Bool
         // TypeSet.union (s1 s2 : TypeSet) (t : Nat) : Bool := Bool.or (s1 t) (s2 t)
-        let nat_c = env.mk_const(env.lookup_name("Nat").unwrap(), &[]);
+        let nat_c = env.mk_const(env.lookup_name("Nat").expect("fixture declares Nat"), &[]);
         let ts_n = env.intern_name("TypeSet");
-        let ts_val = env.mk_arrow(nat_c, bool_c).unwrap();
+        let ts_val = env.mk_arrow(nat_c, bool_c).expect("construct arrow type");
         env.check_decl(Decl::Def {
             name: ts_n,
             level_params: &[],
@@ -6146,12 +6146,12 @@ mod tests {
             value: ts_val,
             is_theorem: false,
         })
-        .unwrap();
+        .expect("check fixture declaration");
         let ts_c = env.mk_const(ts_n, &[]);
 
         let union_n = env.intern_name("TypeSet.union");
-        let ts_to_ts = env.mk_arrow(ts_c, ts_c).unwrap();
-        let union_ty = env.mk_arrow(ts_c, ts_to_ts).unwrap();
+        let ts_to_ts = env.mk_arrow(ts_c, ts_c).expect("construct arrow type");
+        let union_ty = env.mk_arrow(ts_c, ts_to_ts).expect("construct arrow type");
         // λ (s1 : TypeSet) (s2 : TypeSet) (t : Nat) => Bool.or (s1 t) (s2 t)
         let s1_t = env.mk_app(b2, b0);
         let s2_t = env.mk_app(b1, b0);
@@ -6166,7 +6166,7 @@ mod tests {
             value: union_val,
             is_theorem: false,
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         // Theorem `TypeSet.union_comm : ∀ (s1 s2 : TypeSet) (t : Nat),
         //   Eq Bool (TypeSet.union s1 s2 t) (TypeSet.union s2 s1 t)`
@@ -6193,8 +6193,8 @@ mod tests {
             value: ts_comm_val,
             is_theorem: true,
         })
-        .unwrap();
-        let report = env.verify_theorem(ts_comm_n, &DEFAULT_ALLOWED_AXIOMS).unwrap();
+        .expect("check fixture declaration");
+        let report = env.verify_theorem(ts_comm_n, &DEFAULT_ALLOWED_AXIOMS).expect("verify fixture theorem");
         assert!(report.used_axioms.is_empty());
     }
 
@@ -6229,7 +6229,7 @@ mod tests {
         let prop = env.mk_prop();
         env.check_decl(Decl::Inductive {
             name, level_params: &[], num_params: 0, ty: prop, ctors: &[ctor],
-        }).unwrap();
+        }).expect("check fixture declaration");
         // SomeProp.mk : ∀ p : Prop, p → SomeProp.
         let some = env.mk_const(name, &[]);
         let p = env.mk_bvar(0);
@@ -6238,7 +6238,7 @@ mod tests {
         env.check_decl(Decl::Ctor {
             name: ctor, ind_name: name, ctor_idx: 0, num_params: 0,
             num_fields: 2, level_params: &[], ty,
-        }).unwrap();
+        }).expect("check fixture declaration");
         let (_, h) = env.mk_fresh_fvar(some);
         for field_idx in 0..2 {
             let proj = env.mk_proj(name, field_idx, h);
@@ -6341,7 +6341,7 @@ mod tests {
         }
         let one = env.mk_level_nat(1);
         let root = env.mk_level_imax(one, b);
-        let normalized = env.normalize_level_rec_checked(root, 0).unwrap();
+        let normalized = env.normalize_level_rec_checked(root, 0).expect("normalize universe level");
         assert!(matches!(env.level(normalized), Level::Max(..)));
     }
 
@@ -6393,8 +6393,8 @@ mod tests {
         let ind_name = env.intern_name("Bad");
         let rec = env.intern_name("Bad.rec");
         let ty = env.mk_prop();
-        let level_params = env.push_name_range(&[]).unwrap();
-        let rules = env.push_rule_range(&[]).unwrap();
+        let level_params = env.push_name_range(&[]).expect("store empty name range");
+        let rules = env.push_rule_range(&[]).expect("store empty rule range");
         let head = env.mk_const(rec, &[]);
         for (num_minors, num_indices) in [(1, 0), (0, 1)] {
             env.decls.insert(rec, StoredDecl::Recursor {
@@ -6412,7 +6412,7 @@ mod tests {
         add_nat(&mut env);
 
         let type0 = env.mk_type0();
-        let nat_c = env.mk_const(env.lookup_name("Nat").unwrap(), &[]);
+        let nat_c = env.mk_const(env.lookup_name("Nat").expect("fixture declares Nat"), &[]);
         let b0 = env.mk_bvar(0);
         let b1 = env.mk_bvar(1);
         let b2 = env.mk_bvar(2);
@@ -6422,8 +6422,8 @@ mod tests {
         let pair_n = env.intern_name("Pair");
         let pair_mk_n = env.intern_name("Pair.mk");
         let pair_c = env.mk_const(pair_n, &[]);
-        let t0_to_t0 = env.mk_arrow(type0, type0).unwrap();
-        let pair_ty = env.mk_arrow(type0, t0_to_t0).unwrap();
+        let t0_to_t0 = env.mk_arrow(type0, type0).expect("construct arrow type");
+        let pair_ty = env.mk_arrow(type0, t0_to_t0).expect("construct arrow type");
 
         env.check_decl(Decl::Inductive {
             name: pair_n,
@@ -6432,7 +6432,7 @@ mod tests {
             ty: pair_ty,
             ctors: &[pair_mk_n],
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         // Pair.mk : ∀ (α : Type 0) (β : Type 0) (a : α) (b : β), Pair α β
         let pair_a_b = env.mk_apps(pair_c, &[b3, b2]);
@@ -6449,7 +6449,7 @@ mod tests {
             level_params: &[],
             ty: mk_ty,
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         let pair_mk_c = env.mk_const(pair_mk_n, &[]);
         let one = mk_nat_church(&mut env, 1);
@@ -6458,16 +6458,16 @@ mod tests {
 
         let fst = env.mk_proj(pair_n, 0, p);
         let snd = env.mk_proj(pair_n, 1, p);
-        assert!(env.is_def_eq(fst, one).unwrap());
-        assert!(env.is_def_eq(snd, two).unwrap());
-        let fst_ty = env.infer_type(fst).unwrap();
-        assert!(env.is_def_eq(fst_ty, nat_c).unwrap());
+        assert!(env.is_def_eq(fst, one).expect("check definitional equality"));
+        assert!(env.is_def_eq(snd, two).expect("check definitional equality"));
+        let fst_ty = env.infer_type(fst).expect("infer fixture type");
+        assert!(env.is_def_eq(fst_ty, nat_c).expect("check definitional equality"));
 
         // LetE zeta-reduction: `let x : Nat := 1; Pair.mk Nat Nat x 2` projected at 0 == 1.
         let pair_let_body = env.mk_apps(pair_mk_c, &[nat_c, nat_c, b0, two]);
         let let_expr = env.mk_let(nat_c, one, pair_let_body);
         let let_fst = env.mk_proj(pair_n, 0, let_expr);
-        assert!(env.is_def_eq(let_fst, one).unwrap());
+        assert!(env.is_def_eq(let_fst, one).expect("check definitional equality"));
     }
 
     #[test]
@@ -6481,7 +6481,7 @@ mod tests {
         let box_c = env.mk_const(box_n, &[]);
         let b0 = env.mk_bvar(0);
         let b1 = env.mk_bvar(1);
-        let box_ty = env.mk_arrow(type0, type0).unwrap();
+        let box_ty = env.mk_arrow(type0, type0).expect("construct arrow type");
         env.check_decl(Decl::Inductive {
             name: box_n,
             level_params: &[],
@@ -6489,7 +6489,7 @@ mod tests {
             ty: box_ty,
             ctors: &[box_mk_n],
         })
-        .unwrap();
+        .expect("check fixture declaration");
         // Box.mk : ∀ (α : Type 0), α → Box α
         let box_a = env.mk_app(box_c, b1);
         let mk_inner = env.mk_forall(b0, box_a);
@@ -6503,7 +6503,7 @@ mod tests {
             level_params: &[],
             ty: box_mk_ty,
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         // Valid Lean 4 `.export` certificate exercising:
         // #NS, #NI, #US, #UM, #UIM, #UP, #EV, #ES, #EC, #EA, #EL, #EP, #EZ, #EJ, #AX, #DEF, #THM.
@@ -6567,14 +6567,14 @@ mod tests {
 #AX 14 3
 ";
 
-        let summary = env.load_export(cert).unwrap();
+        let summary = env.load_export(cert).expect("load kernel export");
         assert_eq!(summary.decls, 5);
         assert_eq!(summary.names, 14);
         assert_eq!(summary.levels, 6);
         assert_eq!(summary.exprs, 31);
 
-        let mp_id = env.lookup_name("Exported.mp").unwrap();
-        let report = env.verify_theorem(mp_id, &DEFAULT_ALLOWED_AXIOMS).unwrap();
+        let mp_id = env.lookup_name("Exported.mp").expect("fixture declares Exported.mp");
+        let report = env.verify_theorem(mp_id, &DEFAULT_ALLOWED_AXIOMS).expect("verify fixture theorem");
         assert!(report.used_axioms.is_empty());
 
         // Negative control: ill-typed `#THM` in an `.export` file must be rejected.
@@ -6623,7 +6623,7 @@ mod tests {
 
         // 2. Non-Prop theorem rejected with `KernelError::NotAProp`.
         let non_prop_n = env.intern_name("not_a_prop_thm");
-        let id_type0_ty = env.mk_arrow(type0, type0).unwrap();
+        let id_type0_ty = env.mk_arrow(type0, type0).expect("construct arrow type");
         let id_type0_val = env.mk_lam(type0, b0);
         let err = env
             .check_decl(Decl::Def {
@@ -6644,7 +6644,7 @@ mod tests {
         // sorryAx.{u} : ∀ (α : Sort u), α
         let sorry_ty = env.mk_forall(sort_u, b0);
         env.check_decl(Decl::Axiom { name: sorry_n, level_params: &[u_name], ty: sorry_ty })
-            .unwrap();
+            .expect("check fixture declaration");
 
         let helper_n = env.intern_name("helper_with_sorry");
         let false_prop_ty = env.mk_forall(prop, b0); // ∀ (P : Prop), P
@@ -6658,7 +6658,7 @@ mod tests {
             value: helper_val,
             is_theorem: true,
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         // Direct use of `sorryAx` rejected.
         let err = env.verify_theorem(helper_n, &DEFAULT_ALLOWED_AXIOMS).unwrap_err();
@@ -6674,7 +6674,7 @@ mod tests {
             value: helper_c,
             is_theorem: true,
         })
-        .unwrap();
+        .expect("check fixture declaration");
         let err = env.verify_theorem(outer_n, &DEFAULT_ALLOWED_AXIOMS).unwrap_err();
         assert_eq!(err, KernelError::DisallowedAxiom { theorem: outer_n, axiom: sorry_n });
 
@@ -6687,28 +6687,28 @@ mod tests {
         let iff_ty = env.mk_forall(prop, iff_tail);
         env.check_decl(Decl::Inductive {
             name: iff_n, level_params: &[], num_params: 2, ty: iff_ty, ctors: &[intro],
-        }).unwrap();
+        }).expect("check fixture declaration");
         let iff = env.mk_const(iff_n, &[]);
         let ab = env.mk_apps(iff, &[b1, b0]);
-        let mp = env.mk_arrow(b1, b0).unwrap();
-        let mpr = env.mk_arrow(b0, b1).unwrap();
-        let tail = env.mk_arrow(mpr, ab).unwrap();
-        let fields = env.mk_arrow(mp, tail).unwrap();
+        let mp = env.mk_arrow(b1, b0).expect("construct arrow type");
+        let mpr = env.mk_arrow(b0, b1).expect("construct arrow type");
+        let tail = env.mk_arrow(mpr, ab).expect("construct arrow type");
+        let fields = env.mk_arrow(mp, tail).expect("construct arrow type");
         let all_b = env.mk_forall(prop, fields);
         let intro_ty = env.mk_forall(prop, all_b);
         env.check_decl(Decl::Ctor {
             name: intro, ind_name: iff_n, ctor_idx: 0, num_params: 2, num_fields: 2,
             level_params: &[], ty: intro_ty,
-        }).unwrap();
+        }).expect("check fixture declaration");
         let one = env.mk_level_nat(1);
-        let eq = env.mk_const(env.lookup_name("Eq").unwrap(), &[one]);
+        let eq = env.mk_const(env.lookup_name("Eq").expect("fixture declares Eq"), &[one]);
         let b2 = env.mk_bvar(2);
         let equal = env.mk_apps(eq, &[prop, b2, b1]);
         let implication = env.mk_forall(ab, equal);
         let all_b = env.mk_forall(prop, implication);
         let propext_ty = env.mk_forall(prop, all_b);
         env.check_decl(Decl::Axiom { name: propext_n, level_params: &[], ty: propext_ty })
-            .unwrap();
+            .expect("check fixture declaration");
         let uses_propext_n = env.intern_name("uses_propext");
         let propext_c = env.mk_const(propext_n, &[]);
         env.check_decl(Decl::Def {
@@ -6718,8 +6718,8 @@ mod tests {
             value: propext_c,
             is_theorem: true,
         })
-        .unwrap();
-        let report = env.verify_theorem(uses_propext_n, &DEFAULT_ALLOWED_AXIOMS).unwrap();
+        .expect("check fixture declaration");
+        let report = env.verify_theorem(uses_propext_n, &DEFAULT_ALLOWED_AXIOMS).expect("verify fixture theorem");
         assert_eq!(report.used_axioms.as_slice(), &[propext_n]);
         let err_strict = env.verify_theorem(uses_propext_n, &[]).unwrap_err();
         assert_eq!(
@@ -6739,11 +6739,11 @@ mod tests {
                 let prop = env.mk_prop();
                 let p = env.mk_bvar(0);
                 let ty = env.mk_forall(prop, p);
-                env.check_decl(Decl::Axiom { name: axiom, level_params: &[u][..arity], ty }).unwrap();
+                env.check_decl(Decl::Axiom { name: axiom, level_params: &[u][..arity], ty }).expect("check fixture declaration");
                 let value = env.mk_const(axiom, &[env.level_zero()][..arity]);
                 env.check_decl(Decl::Def {
                     name: theorem, level_params: &[], ty, value, is_theorem: true,
-                }).unwrap();
+                }).expect("check fixture declaration");
                 assert_eq!(
                     env.verify_theorem(theorem, &DEFAULT_ALLOWED_AXIOMS).unwrap_err(),
                     KernelError::DisallowedAxiom { theorem, axiom }
@@ -6765,32 +6765,32 @@ mod tests {
             let ty = env.mk_forall(sort, prop);
             env.check_decl(Decl::Inductive {
                 name: ne, level_params: &[u], num_params: 1, ty, ctors: &[intro],
-            }).unwrap();
+            }).expect("check fixture declaration");
             // Same constructor name and field count, but a proof of P → P
             // for every proposition P cannot witness an arbitrary α.
             let b0 = env.mk_bvar(0);
             let ne_u = env.mk_const(ne, &[level]);
             let result = env.mk_app(ne_u, b0);
-            let identity = env.mk_arrow(b0, b0).unwrap();
+            let identity = env.mk_arrow(b0, b0).expect("construct arrow type");
             let tautology = env.mk_forall(prop, identity);
-            let tail = env.mk_arrow(if canonical { b0 } else { tautology }, result).unwrap();
+            let tail = env.mk_arrow(if canonical { b0 } else { tautology }, result).expect("construct arrow type");
             let ty = env.mk_forall(sort, tail);
             env.check_decl(Decl::Ctor {
                 name: intro, ind_name: ne, ctor_idx: 0, num_params: 1, num_fields: 1,
                 level_params: &[u], ty,
-            }).unwrap();
+            }).expect("check fixture declaration");
             let axiom = env.intern_name("Classical.choice");
-            let ty = env.canonical_signature(axiom, &[u]).unwrap();
-            env.check_decl(Decl::Axiom { name: axiom, level_params: &[u], ty }).unwrap();
+            let ty = env.canonical_signature(axiom, &[u]).expect("construct canonical axiom signature");
+            env.check_decl(Decl::Axiom { name: axiom, level_params: &[u], ty }).expect("check fixture declaration");
             let theorem = env.intern_name("choice_prop");
             let value = env.mk_const(axiom, &[env.level_zero()]);
-            let ty = env.infer_type(value).unwrap();
+            let ty = env.infer_type(value).expect("infer fixture type");
             env.check_decl(Decl::Def {
                 name: theorem, level_params: &[], ty, value, is_theorem: true,
-            }).unwrap();
+            }).expect("check fixture declaration");
             let verdict = env.verify_theorem(theorem, &DEFAULT_ALLOWED_AXIOMS);
             if canonical {
-                verdict.unwrap();
+                verdict.expect("canonical axiom must verify");
             } else {
                 assert_eq!(verdict.unwrap_err(), KernelError::DisallowedAxiom { theorem, axiom });
             }
@@ -6803,9 +6803,9 @@ mod tests {
         let u = env.intern_name("u");
         let quot = env.intern_name("Quot");
         let mk = env.intern_name("Quot.mk");
-        let ty = env.canonical_signature(quot, &[u]).unwrap();
-        env.check_decl(Decl::Axiom { name: quot, level_params: &[u], ty }).unwrap();
-        let ty = env.canonical_signature(mk, &[u]).unwrap();
+        let ty = env.canonical_signature(quot, &[u]).expect("construct canonical axiom signature");
+        env.check_decl(Decl::Axiom { name: quot, level_params: &[u], ty }).expect("check fixture declaration");
+        let ty = env.canonical_signature(mk, &[u]).expect("construct canonical axiom signature");
         assert_eq!(
             env.check_decl(Decl::Quot { name: mk, level_params: &[u], ty }),
             Err(KernelError::InvalidInductive(mk))
@@ -6815,17 +6815,17 @@ mod tests {
         let u = env.intern_name("u");
         let v = env.intern_name("v");
         let eq = env.intern_name("Eq");
-        let ty = env.canonical_signature(eq, &[u]).unwrap();
+        let ty = env.canonical_signature(eq, &[u]).expect("construct canonical axiom signature");
         env.check_decl(Decl::Inductive {
             name: eq, level_params: &[u], num_params: 2, ty, ctors: &[],
-        }).unwrap();
+        }).expect("check fixture declaration");
         for text in ["Quot", "Quot.mk"] {
             let name = env.intern_name(text);
-            let ty = env.canonical_signature(name, &[u]).unwrap();
-            env.check_decl(Decl::Quot { name, level_params: &[u], ty }).unwrap();
+            let ty = env.canonical_signature(name, &[u]).expect("construct canonical axiom signature");
+            env.check_decl(Decl::Quot { name, level_params: &[u], ty }).expect("check fixture declaration");
         }
         let name = env.intern_name("Quot.lift");
-        let ty = env.canonical_signature(name, &[u, v]).unwrap();
+        let ty = env.canonical_signature(name, &[u, v]).expect("construct canonical axiom signature");
         assert_eq!(
             env.check_decl(Decl::Quot { name, level_params: &[u, v], ty }),
             Err(KernelError::InvalidInductive(name))
@@ -6845,14 +6845,14 @@ mod tests {
             let name = env.intern_name(text);
             let params = [u, v];
             let level_params = &params[..if text == "Quot.lift" { 2 } else { 1 }];
-            let ty = env.canonical_signature(name, level_params).unwrap();
+            let ty = env.canonical_signature(name, level_params).expect("construct canonical axiom signature");
             assert!(env.check_decl(Decl::Quot { name, level_params: &[], ty }).is_err());
             assert!(env.check_decl(Decl::Quot { name, level_params, ty: prop }).is_err());
-            env.check_decl(Decl::Quot { name, level_params, ty }).unwrap();
+            env.check_decl(Decl::Quot { name, level_params, ty }).expect("check fixture declaration");
         }
         let sound = env.intern_name("Quot.sound");
-        let ty = env.canonical_signature(sound, &[u]).unwrap();
-        env.check_decl(Decl::Axiom { name: sound, level_params: &[u], ty }).unwrap();
+        let ty = env.canonical_signature(sound, &[u]).expect("construct canonical axiom signature");
+        env.check_decl(Decl::Axiom { name: sound, level_params: &[u], ty }).expect("check fixture declaration");
     }
 
     #[test]
@@ -6865,28 +6865,28 @@ mod tests {
             let quot = env.intern_name("Quot");
             let mk = env.intern_name("Quot.mk");
             let lift = env.intern_name("Quot.lift");
-            let ty = env.canonical_signature(quot, &[u]).unwrap();
-            env.check_decl(Decl::Quot { name: quot, level_params: &[u], ty }).unwrap();
-            let ty = env.canonical_signature(mk, &[u]).unwrap();
+            let ty = env.canonical_signature(quot, &[u]).expect("construct canonical axiom signature");
+            env.check_decl(Decl::Quot { name: quot, level_params: &[u], ty }).expect("check fixture declaration");
+            let ty = env.canonical_signature(mk, &[u]).expect("construct canonical axiom signature");
             let decl = if primitive {
                 Decl::Quot { name: mk, level_params: core::slice::from_ref(&u), ty }
             } else {
                 Decl::Axiom { name: mk, level_params: core::slice::from_ref(&u), ty }
             };
-            env.check_decl(decl).unwrap();
-            let ty = env.canonical_signature(lift, &[u, v]).unwrap();
+            env.check_decl(decl).expect("check fixture declaration");
+            let ty = env.canonical_signature(lift, &[u, v]).expect("construct canonical axiom signature");
             let checked = env.check_decl(Decl::Quot { name: lift, level_params: &[u, v], ty });
             if !primitive {
                 assert_eq!(checked, Err(KernelError::InvalidInductive(lift)));
                 let ind = env.intern_name("Quot.ind");
-                let ty = env.canonical_signature(ind, &[u]).unwrap();
+                let ty = env.canonical_signature(ind, &[u]).expect("construct canonical axiom signature");
                 assert_eq!(
                     env.check_decl(Decl::Quot { name: ind, level_params: &[u], ty }),
                     Err(KernelError::InvalidInductive(ind))
                 );
                 continue;
             }
-            checked.unwrap();
+            checked.expect("primitive quotient lift must check");
 
             // Probe WHNF directly with opaque arguments.
             let zero = env.level_zero();
@@ -6896,7 +6896,7 @@ mod tests {
             let major = env.mk_apps(mk_c, &[arg, arg, arg]);
             let term = env.mk_apps(lift_c, &[arg, arg, arg, arg, arg, major]);
             let reduced = env.mk_app(arg, arg);
-            assert_eq!(env.whnf(term).unwrap(), reduced);
+            assert_eq!(env.whnf(term).expect("normalize fixture term"), reduced);
         }
     }
 
@@ -6907,11 +6907,11 @@ mod tests {
         add_nat(&mut env);
 
         let one_lvl = env.mk_level_nat(1);
-        let nat_c = env.mk_const(env.lookup_name("Nat").unwrap(), &[]);
-        let eq_1 = env.mk_const(env.lookup_name("Eq").unwrap(), &[one_lvl]);
-        let eq_refl_1 = env.mk_const(env.lookup_name("Eq.refl").unwrap(), &[one_lvl]);
+        let nat_c = env.mk_const(env.lookup_name("Nat").expect("fixture declares Nat"), &[]);
+        let eq_1 = env.mk_const(env.lookup_name("Eq").expect("fixture declares Eq"), &[one_lvl]);
+        let eq_refl_1 = env.mk_const(env.lookup_name("Eq.refl").expect("fixture declares Eq.refl"), &[one_lvl]);
         let eq_rec_01 =
-            env.mk_const(env.lookup_name("Eq.rec").unwrap(), &[env.level_zero(), one_lvl]);
+            env.mk_const(env.lookup_name("Eq.rec").expect("fixture declares Eq.rec"), &[env.level_zero(), one_lvl]);
         let zero = mk_nat_church(&mut env, 0);
         let b0 = env.mk_bvar(0);
         let b1 = env.mk_bvar(1);
@@ -6946,8 +6946,8 @@ mod tests {
             value: symm_val,
             is_theorem: true,
         })
-        .unwrap();
-        assert!(env.verify_theorem(symm_n, &DEFAULT_ALLOWED_AXIOMS).unwrap().used_axioms.is_empty());
+        .expect("check fixture declaration");
+        assert!(env.verify_theorem(symm_n, &DEFAULT_ALLOWED_AXIOMS).expect("verify fixture theorem").used_axioms.is_empty());
 
         // Check `Eq.rec` iota-reduction directly on `Eq.refl Nat 0`.
         let refl_0 = env.mk_apps(eq_refl_1, &[nat_c, zero]);
@@ -6956,15 +6956,15 @@ mod tests {
         let m0_inner = env.mk_lam(eq_0_x, eq_x_0);
         let m0 = env.mk_lam(nat_c, m0_inner);
         let rec_app = env.mk_apps(eq_rec_01, &[nat_c, zero, m0, refl_0, zero, refl_0]);
-        assert_eq!(env.whnf(rec_app).unwrap(), refl_0);
+        assert_eq!(env.whnf(rec_app).expect("normalize fixture term"), refl_0);
 
         // Opaque theorem stays folded under `whnf`.
         let symm_c = env.mk_const(symm_n, &[]);
-        assert_eq!(env.whnf(symm_c).unwrap(), symm_c);
+        assert_eq!(env.whnf(symm_c).expect("normalize fixture term"), symm_c);
 
         // Depth and fuel guards fail cleanly with typed errors instead of panicking.
         let mut deep = zero;
-        let succ_c = env.mk_const(env.lookup_name("Nat.succ").unwrap(), &[]);
+        let succ_c = env.mk_const(env.lookup_name("Nat.succ").expect("fixture declares Nat.succ"), &[]);
         for _ in 0..40 {
             deep = env.mk_app(succ_c, deep);
         }
@@ -6983,12 +6983,12 @@ mod tests {
         add_nat(&mut env);
 
         let one_lvl = env.mk_level_nat(1);
-        let nat_c = env.mk_const(env.lookup_name("Nat").unwrap(), &[]);
-        let add_c = env.mk_const(env.lookup_name("Nat.add").unwrap(), &[]);
-        let eq_1 = env.mk_const(env.lookup_name("Eq").unwrap(), &[one_lvl]);
-        let eq_refl_1 = env.mk_const(env.lookup_name("Eq.refl").unwrap(), &[one_lvl]);
+        let nat_c = env.mk_const(env.lookup_name("Nat").expect("fixture declares Nat"), &[]);
+        let add_c = env.mk_const(env.lookup_name("Nat.add").expect("fixture declares Nat.add"), &[]);
+        let eq_1 = env.mk_const(env.lookup_name("Eq").expect("fixture declares Eq"), &[one_lvl]);
+        let eq_refl_1 = env.mk_const(env.lookup_name("Eq.refl").expect("fixture declares Eq.refl"), &[one_lvl]);
         let eq_rec_01 =
-            env.mk_const(env.lookup_name("Eq.rec").unwrap(), &[env.level_zero(), one_lvl]);
+            env.mk_const(env.lookup_name("Eq.rec").expect("fixture declares Eq.rec"), &[env.level_zero(), one_lvl]);
 
         // 1. Nat numeral addition theorem: `Nat.add 2 2 = 4`.
         let lit2 = env.mk_lit_nat(2);
@@ -7004,7 +7004,7 @@ mod tests {
             value: add_thm_pf,
             is_theorem: true,
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         // 2. `Eq.symm_nat` theorem exercising `Eq.rec`.
         let b0 = env.mk_bvar(0);
@@ -7035,16 +7035,16 @@ mod tests {
             value: symm_val,
             is_theorem: true,
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         // 3. Unrelated rogue axiom — should NOT leak into `export_theorem_cert` for pure theorems.
         let prop = env.mk_prop();
         let rogue_n = env.intern_name("rogueAx");
-        env.check_decl(Decl::Axiom { name: rogue_n, level_params: &[], ty: prop }).unwrap();
+        env.check_decl(Decl::Axiom { name: rogue_n, level_params: &[], ty: prop }).expect("check fixture declaration");
 
         // Full environment export is deterministic and round-trips through a fresh kernel.
-        let full_export = env.export_env().unwrap();
-        let full_export_2 = env.export_env().unwrap();
+        let full_export = env.export_env().expect("export kernel environment");
+        let full_export_2 = env.export_env().expect("export kernel environment");
         assert_eq!(full_export.as_str(), full_export_2.as_str());
         assert!(full_export.as_str().starts_with("3.0.0\n"));
         assert!(full_export.as_str().contains("#IND "));
@@ -7052,31 +7052,31 @@ mod tests {
         assert!(full_export.as_str().contains("#REC "));
 
         let mut fresh_full = KernelEnv::new_in(alloc());
-        let summary = fresh_full.load_export(full_export.as_str()).unwrap();
-        assert_eq!(summary.decls, len32(env.decl_order.len()).unwrap());
-        let fresh_add_id = fresh_full.lookup_name("Nat.add_two_two").unwrap();
-        let fresh_symm_id = fresh_full.lookup_name("Eq.symm_nat").unwrap();
-        assert!(fresh_full.verify_theorem(fresh_add_id, &[]).unwrap().used_axioms.is_empty());
-        assert!(fresh_full.verify_theorem(fresh_symm_id, &[]).unwrap().used_axioms.is_empty());
+        let summary = fresh_full.load_export(full_export.as_str()).expect("load kernel export");
+        assert_eq!(summary.decls, len32(env.decl_order.len()).expect("declaration count fits u32"));
+        let fresh_add_id = fresh_full.lookup_name("Nat.add_two_two").expect("fixture declares Nat.add_two_two");
+        let fresh_symm_id = fresh_full.lookup_name("Eq.symm_nat").expect("fixture declares Eq.symm_nat");
+        assert!(fresh_full.verify_theorem(fresh_add_id, &[]).expect("verify fixture theorem").used_axioms.is_empty());
+        assert!(fresh_full.verify_theorem(fresh_symm_id, &[]).expect("verify fixture theorem").used_axioms.is_empty());
 
         // Self-contained theorem cert for `Nat.add_two_two` excludes `rogueAx` and `Eq.symm_nat`.
-        let add_cert = env.export_theorem_cert(add_thm_n).unwrap();
+        let add_cert = env.export_theorem_cert(add_thm_n).expect("export theorem certificate");
         assert!(!add_cert.as_str().contains("rogueAx"));
         assert!(!add_cert.as_str().contains("symm_nat"));
 
         let mut fresh_add = KernelEnv::new_in(alloc());
-        fresh_add.load_export(add_cert.as_str()).unwrap();
-        let id = fresh_add.lookup_name("Nat.add_two_two").unwrap();
-        let verified = fresh_add.verify_theorem(id, &DEFAULT_ALLOWED_AXIOMS).unwrap();
+        fresh_add.load_export(add_cert.as_str()).expect("load kernel export");
+        let id = fresh_add.lookup_name("Nat.add_two_two").expect("fixture declares Nat.add_two_two");
+        let verified = fresh_add.verify_theorem(id, &DEFAULT_ALLOWED_AXIOMS).expect("verify fixture theorem");
         assert!(verified.used_axioms.is_empty());
 
         // Self-contained theorem cert for `Eq.symm_nat` round-trips and re-verifies with 0 axioms.
-        let symm_cert = env.export_theorem_cert(symm_n).unwrap();
+        let symm_cert = env.export_theorem_cert(symm_n).expect("export theorem certificate");
         assert!(!symm_cert.as_str().contains("rogueAx"));
         let mut fresh_symm = KernelEnv::new_in(alloc());
-        fresh_symm.load_export(symm_cert.as_str()).unwrap();
-        let symm_id = fresh_symm.lookup_name("Eq.symm_nat").unwrap();
-        assert!(fresh_symm.verify_theorem(symm_id, &[]).unwrap().used_axioms.is_empty());
+        fresh_symm.load_export(symm_cert.as_str()).expect("load kernel export");
+        let symm_id = fresh_symm.lookup_name("Eq.symm_nat").expect("fixture declares Eq.symm_nat");
+        assert!(fresh_symm.verify_theorem(symm_id, &[]).expect("verify fixture theorem").used_axioms.is_empty());
 
         // Unknown constant returns `KernelError::UnknownConst`.
         let missing = env.intern_name("Does.Not.Exist");
@@ -7091,7 +7091,7 @@ mod tests {
         let false_name = env.intern_name("False");
         env.check_decl(Decl::Inductive {
             name: false_name, level_params: &[], num_params: 0, ty: prop, ctors: &[],
-        }).unwrap();
+        }).expect("check fixture declaration");
         let false_ty = env.mk_const(false_name, &[]);
         let i = env.intern_name("I");
         let j = env.intern_name("J");
@@ -7100,13 +7100,13 @@ mod tests {
         for (name, ctor) in [(i, mk_i), (j, mk_j)] {
             env.check_decl(Decl::Inductive {
                 name, level_params: &[], num_params: 0, ty: type0, ctors: &[ctor],
-            }).unwrap();
+            }).expect("check fixture declaration");
         }
         let i_ty = env.mk_const(i, &[]);
         let j_ty = env.mk_const(j, &[]);
-        let neg_i = env.mk_arrow(i_ty, false_ty).unwrap();
-        let j_ctor = env.mk_arrow(neg_i, j_ty).unwrap();
-        let i_ctor = env.mk_arrow(j_ty, i_ty).unwrap();
+        let neg_i = env.mk_arrow(i_ty, false_ty).expect("construct arrow type");
+        let j_ctor = env.mk_arrow(neg_i, j_ty).expect("construct arrow type");
+        let i_ctor = env.mk_arrow(j_ty, i_ty).expect("construct arrow type");
         // Reject the first edge in either registration order.
         for (name, ind_name, ty) in [(mk_j, j, j_ctor), (mk_i, i, i_ctor)] {
             assert_eq!(
@@ -7123,15 +7123,15 @@ mod tests {
         let mk_k = env.intern_name("K.mk");
         env.check_decl(Decl::Inductive {
             name: k, level_params: &[], num_params: 0, ty: type0, ctors: &[mk_k],
-        }).unwrap();
+        }).expect("check fixture declaration");
         let k_ty = env.mk_const(k, &[]);
         let field = env.mk_let(type0, i_ty, false_ty);
-        let k_ctor = env.mk_arrow(field, k_ty).unwrap();
+        let k_ctor = env.mk_arrow(field, k_ty).expect("construct arrow type");
         env.check_decl(Decl::Ctor {
             name: mk_k, ind_name: k, ctor_idx: 0, num_params: 0, num_fields: 1,
             level_params: &[], ty: k_ctor,
-        }).unwrap();
-        let through_k = env.mk_arrow(k_ty, i_ty).unwrap();
+        }).expect("check fixture declaration");
+        let through_k = env.mk_arrow(k_ty, i_ty).expect("construct arrow type");
         assert_eq!(
             env.check_decl(Decl::Ctor {
                 name: mk_i, ind_name: i, ctor_idx: 0, num_params: 0, num_fields: 1,
@@ -7143,11 +7143,11 @@ mod tests {
         env.check_decl(Decl::Ctor {
             name: mk_j, ind_name: j, ctor_idx: 0, num_params: 0, num_fields: 0,
             level_params: &[], ty: j_ty,
-        }).unwrap();
+        }).expect("check fixture declaration");
         env.check_decl(Decl::Ctor {
             name: mk_i, ind_name: i, ctor_idx: 0, num_params: 0, num_fields: 1,
             level_params: &[], ty: i_ctor,
-        }).unwrap();
+        }).expect("check fixture declaration");
     }
 
     #[test]
@@ -7170,18 +7170,18 @@ mod tests {
         }
         env.check_decl(Decl::Inductive {
             name: ind, level_params: &[], num_params: 0, ty: type0, ctors: &[ctor],
-        }).unwrap();
+        }).expect("check fixture declaration");
         let tree = env.mk_const(ind, &[]);
-        let arrow = env.mk_arrow(tree, tree).unwrap();
-        let negative = env.mk_arrow(arrow, tree).unwrap();
-        let too_large = env.mk_arrow(type0, tree).unwrap();
+        let arrow = env.mk_arrow(tree, tree).expect("construct arrow type");
+        let negative = env.mk_arrow(arrow, tree).expect("construct arrow type");
+        let too_large = env.mk_arrow(type0, tree).expect("construct arrow type");
         let alias = env.intern_name("Alias");
         env.check_decl(Decl::Def {
             name: alias, level_params: &[], ty: type0, value: tree, is_theorem: false,
-        }).unwrap();
+        }).expect("check fixture declaration");
         let hidden = env.mk_const(alias, &[]);
-        let hidden_arrow = env.mk_arrow(hidden, tree).unwrap();
-        let hidden_negative = env.mk_arrow(hidden_arrow, tree).unwrap();
+        let hidden_arrow = env.mk_arrow(hidden, tree).expect("construct arrow type");
+        let hidden_negative = env.mk_arrow(hidden_arrow, tree).expect("construct arrow type");
         let u = env.intern_name("u");
         let extra_levels = [u];
         let empty: &[NameId] = &[];
@@ -7207,7 +7207,7 @@ mod tests {
         env.check_decl(Decl::Ctor {
             name: ctor, ind_name: ind, ctor_idx: 0, num_params: 0, num_fields: 1,
             level_params: &[], ty: arrow,
-        }).unwrap();
+        }).expect("check fixture declaration");
     }
 
     #[test]
@@ -7220,10 +7220,10 @@ mod tests {
         let zero = env.level_zero();
         let type0 = env.mk_type0();
         let prop = env.mk_prop();
-        let ty = env.mk_arrow(type0, type0).unwrap();
+        let ty = env.mk_arrow(type0, type0).expect("construct arrow type");
         env.check_decl(Decl::Inductive {
             name: ind, level_params: &[u], num_params: 1, ty, ctors: &[ctor],
-        }).unwrap();
+        }).expect("check fixture declaration");
         let tagged = env.mk_const(ind, &[level]);
         let other = env.mk_const(ind, &[zero]);
         let b0 = env.mk_bvar(0);

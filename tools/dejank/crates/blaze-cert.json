@@ -210,6 +210,21 @@
         "crates/blaze-cert/src/report.rs",
         "crates/blaze-cert/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H470",
+      "severity": "P1",
+      "summary": "Compare both CertProofToken digests in full and clarify test fixture failures",
+      "mechanism": "No tests/ directory. Replaced 378 unwrap calls in six src test modules with contextual expectations. PCC, k-induction and type-borrow verification already use the black-boxed XOR/OR comparison. Reused it for both proof token digests, retaining all four count comparisons. Added first/last-byte, paired mutation and count regressions. Only public certificate data is held here, with no secret keys to redact or erase. Horde static mode. No local build or test ran.",
+      "files": [
+        "crates/blaze-cert/src/cic_ir.rs",
+        "crates/blaze-cert/src/cic_prelude.rs",
+        "crates/blaze-cert/src/cic_solver.rs",
+        "crates/blaze-cert/src/lean_auto.rs",
+        "crates/blaze-cert/src/lean_kernel.rs",
+        "crates/blaze-cert/src/opt_gate.rs",
+        "crates/blaze-cert/src/type_borrow_cert.rs"
+      ]
     }
   ],
   "open": [],
@@ -238,6 +253,7 @@
     "H350 static review found no production as casts. Certificate columns use blaze_own::cap::Vec. Builder and Checker now share RowEncoder logic. Each encoder reuses its own blaze_own::Vec because blaze_solve::canon::Canon::pred and term require that concrete output type. Structural unification only needs an empty local solver vector. Solver environment and read export APIs also require concrete vectors in fixtures. Higher-ranked teardown callbacks use typed coercions. The casts in format_rust are generated text. No compilation or tests ran.",
     "H357 static review of 25 source files found no allow attributes, ignored results, production as casts or legacy containers. Improved LRAT and PCC diagnostics and proof limit handling. Kept 8 conversions to existing domain errors. Removed 2 macros and kept proof_kind! to generate trait implementations. No compilation or tests ran.",
     "H384 static review found zero remaining cause-discarding map_err closures across the eight sites. No builds or tests ran.",
-    "H430 static review: Remove proof_kind!, buffer deref implementations and test std imports. No local compilation or tests ran in Horde mode."
+    "H430 static review: Remove proof_kind!, buffer deref implementations and test std imports. No local compilation or tests ran in Horde mode.",
+    "H470 reviewed all 25 src files including embedded tests. Proof token equality checks both digest bindings in full. No separate integration tests. Horde static mode, no local build or test ran."
   ]
 }

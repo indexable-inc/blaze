@@ -250,7 +250,7 @@ pub(crate) fn same_point(computed: &Point, r: &Point, plant: impl Planted<Plant>
     if plant.has(Plant::CompareUnnormalised) {
         return computed.unnormalised() == r.unnormalised();
     }
-    !computed.z_is_zero() && computed.equals_planted(r, plant)
+    !computed.z_is_zero() & computed.equals_planted(r, plant)
 }
 
 /// A bug a control plants, to show the tests catch it (D165, rule 78): taken through the

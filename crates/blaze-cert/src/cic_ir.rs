@@ -2361,19 +2361,19 @@ mod tests {
     fn nat_literal_outcome_with_bool_parameter() {
         let a = alloc();
         let mut env = KernelEnv::new_in(a);
-        let prelude = Prelude::install(&mut env).unwrap();
+        let prelude = Prelude::install(&mut env).expect("install CIC prelude");
         let mut f = CicFn::new_in("one", CicTy::Nat, a);
         f.add_param("flag", CicTy::Bool);
         let one = f.push_expr(CicExpr::UintLit(1));
         f.set_body(one);
 
         let params = lower_params(&mut env, &prelude, &f).expect("valid parameter binders");
-        let outcome = lower_fn_to_outcome_cic(&mut env, &prelude, &f, params.exprs()).unwrap();
-        env.infer_type(outcome).unwrap();
+        let outcome = lower_fn_to_outcome_cic(&mut env, &prelude, &f, params.exprs()).expect("lower fixture to CIC outcome");
+        env.infer_type(outcome).expect("infer fixture type");
         let nat = env.mk_const(prelude.ty_nat, &[]);
         let value = cic_nat(&mut env, &prelude, 1);
-        let expected = cic_outcome_ok(&mut env, &prelude, nat, value).unwrap();
-        assert!(env.is_def_eq(outcome, expected).unwrap());
+        let expected = cic_outcome_ok(&mut env, &prelude, nat, value).expect("construct successful CIC outcome");
+        assert!(env.is_def_eq(outcome, expected).expect("check definitional equality"));
     }
 
     #[test]

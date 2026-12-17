@@ -32,8 +32,15 @@ mod rng {
     }
 
     /// One SplitMix64 stream: its state is the seed plus `GAMMA` once per draw.
-    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[derive(Clone, PartialEq, Eq)]
     pub struct SplitMix64(u64);
+
+    // Replay state is available explicitly via state(), never incidentally in logs.
+    impl core::fmt::Debug for SplitMix64 {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("SplitMix64(<redacted>)")
+        }
+    }
 
 impl SplitMix64 {
     pub const fn new(seed: u64) -> SplitMix64 {

@@ -17,7 +17,7 @@
 //! - `MIXED_KEYS`: `PRIME_KEY` + `TORSION[i]` for i = 1..8 (orders 8L, 4L, 8L, 2L, 8L, 4L, 8L),
 //!   from the same script.
 
-#![cfg_attr(not(test), allow(dead_code, reason = "examples/cost.rs uses only the second RFC vector without its name"))]
+#![cfg_attr(not(test), expect(dead_code, reason = "examples/cost.rs uses only the second RFC vector without its name"))]
 
 use super::{Encoding, Refused};
 

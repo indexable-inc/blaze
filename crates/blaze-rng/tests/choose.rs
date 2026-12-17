@@ -1,6 +1,34 @@
 use blaze_rng::SplitMix64;
 
 #[test]
+fn debug_hides_seed_and_advanced_state() -> Result<(), &'static str> {
+    let mut rng = SplitMix64::new(u64::MAX);
+    if format!("{rng:?}") != "SplitMix64(<redacted>)" {
+        return Err("debug exposed the seed");
+    }
+    rng.next_u64();
+    if format!("{rng:#?}") != "SplitMix64(<redacted>)" {
+        return Err("pretty debug exposed the stream state");
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_choices_each_consume_one_draw() -> Result<(), &'static str> {
+    let mut rng = SplitMix64::new(u64::MAX);
+    let mut expected = rng.clone();
+    expected.next_u64();
+    if rng.choose_open(&[]).is_some() || rng != expected {
+        return Err("empty positions must return None after one draw");
+    }
+    expected.next_u64();
+    if rng.choose_from::<u8>(&[]).is_some() || rng != expected {
+        return Err("empty values must return None after one draw");
+    }
+    Ok(())
+}
+
+#[test]
 fn choose_takes_open_arms_evenly() -> Result<(), &'static str> {
     let mut rng = SplitMix64::new(11);
     let mut values = rng.clone();

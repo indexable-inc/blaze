@@ -51,6 +51,16 @@
         "crates/blaze-rng/src/lib.rs",
         "crates/blaze-rng/tests/choose.rs"
       ]
+    },
+    {
+      "lane": "H470",
+      "severity": "P2",
+      "summary": "Redact SplitMix64 replay state and pin empty choice draw counts",
+      "mechanism": "No edition blockers remained in src/lib.rs or tests/choose.rs. Replaced derived Debug with fixed text and added integration checks for seed and advanced-state redaction and one draw per empty choose_open or choose_from. SplitMix64 holds public simulation state, with no cryptographic key, authentication comparison or secret Drop path. Horde static mode. No local build or tests ran.",
+      "files": [
+        "crates/blaze-rng/src/lib.rs",
+        "crates/blaze-rng/tests/choose.rs"
+      ]
     }
   ],
   "open": [],
@@ -72,6 +82,7 @@
     "H350 static review found no production as casts. No stored-allocator vectors. SplitMix64::unit_f64 combines 32 and 21 bits from one draw with exact power-of-two scaling. A test compares the resulting bits with the prior formula. The #4183 choose.rs follow-up is closed. Mixed calls return T and guarded-only calls cover both Some and None. No compilation or tests ran.",
     "H357 static review of 1 source file found no allow attributes, ignored results, production as casts or legacy containers. Kept the exported choose! macro for guarded syntax used by external callers. No compilation or tests ran.",
     "H384 static review found no map_err calls. The exported choose! macro parses guarded arms. No blaze-std dependency for Secret<N>. No builds or tests ran.",
-    "H430 static review: Replace choose! and remove test casts and std imports. No local compilation or tests ran in Horde mode."
+    "H430 static review: Replace choose! and remove test casts and std imports. No local compilation or tests ran in Horde mode.",
+    "H470 verified the source and integration test syntax by inspection, redacted Debug and added empty-choice and redaction regressions. Non-cryptographic replay semantics are unchanged. Horde static mode, no local build or tests."
   ]
 }

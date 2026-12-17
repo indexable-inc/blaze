@@ -20,11 +20,7 @@ use bstd::Secret;
 use bstd::secret::{self, Zeroize};
 
 pub(crate) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    for (&left, &right) in a.iter().zip(b) {
-        diff |= core::hint::black_box(left ^ right);
-    }
-    core::hint::black_box(diff) == 0
+    secret::ct_eq_bytes(a, b)
 }
 
 pub(crate) fn ct_is_zero_32(a: &[u8; 32]) -> bool {
@@ -409,7 +405,7 @@ fn mul_add_mod_l(r: &[u64; 4], k: &[u64; 4], a: &[u64; 4]) -> [u8; 32] {
 /// Deterministic RFC 8032 Ed25519 signing keypair derived from a 32-byte secret seed.
 ///
 /// [`Drop`] overwrites the two secret fields. This cannot guarantee erasure of copies
-/// created by moves or compiler temporaries. [`fmt::Debug`] prints only public data.
+/// created by moves or compiler temporaries. [`fmt::Debug`] redacts the entire keypair.
 pub struct Ed25519SigningKey {
     public_key: [u8; 32],
     clamped_scalar: Secret<32>,
@@ -418,12 +414,7 @@ pub struct Ed25519SigningKey {
 
 impl fmt::Debug for Ed25519SigningKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let [b0, b1, b2, b3, ..] = self.public_key;
-        write!(
-            f,
-            "Ed25519SigningKey(pub={:02x}{:02x}{:02x}{:02x}..)",
-            b0, b1, b2, b3
-        )
+        f.write_str("Ed25519SigningKey(<redacted>)")
     }
 }
 
