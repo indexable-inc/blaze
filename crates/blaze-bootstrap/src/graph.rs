@@ -616,9 +616,13 @@ pub fn join_script<'a>(
     Ok(bump.alloc_slice_copy(vars.as_slice()))
 }
 
-// The CLI's dependency-free build script and the offline bootstrap have
-// disjoint dependency graphs. producers.rs checks this table against
-// build_id_graph.rs. Keep the domain tags, roots and driver order identical.
+type StageMap<'a, K, V> = blaze_own::BTreeMap<K, V, Bump<'a>>;
+type StageTokens<'a> = Buffer<'a, &'a str>;
+type StagePath<'a> = blaze_own::String<Bump<'a>>;
+
+// The CLI build script can only load package-local modules. Gate checks
+// both sections byte for byte against the other host before accepting edits.
+// BEGIN SHARED STAGE_SPECS
 pub struct StageSpec {
     pub name: &'static str,
     pub env_var: &'static str,
@@ -877,18 +881,18 @@ pub const SPECS: &[StageSpec] = &[
         cli_driver_files: SCRIPT_FILES,
     },
 ];
+// END SHARED STAGE_SPECS
 
-#[derive(Clone, Copy)]
-struct Digest([u8; 32]);
-type StageMap<'a, K, V> = blaze_own::BTreeMap<K, V, Bump<'a>>;
+// BEGIN SHARED STAGE_INPUTS
+fn multiline_string(token: &str) -> bool {
+    token.starts_with("\"\"\"") || token.starts_with("'''")
+}
 
 /// Tokenize a logical assignment or header. Preserve quoted keys (especially
 /// target predicates) as single tokens and join multiline tables and arrays.
 /// Return the value offset for assignments, or zero for a header or end of input.
-fn statement<'a>(input: &mut &'a str, tokens: &mut cap::Vec<&'a str>)
-    -> Option<usize> using alloc: Alloc<'_>
-{
-    tokens.clear();
+fn statement<'a>(input: &mut &'a str, mut push: impl FnMut(&'a str)) -> Option<usize> {
+    let mut count: usize = 0;
     let mut value_start: usize = 0;
     let mut depth = 0usize;
     while !input.is_empty() {
@@ -896,19 +900,40 @@ fn statement<'a>(input: &mut &'a str, tokens: &mut cap::Vec<&'a str>)
         let first = *source.as_bytes().first()?;
         let len = match first {
             b'#' => source.find('\n').unwrap_or(source.len()),
-            b'\n' if depth == 0 && !tokens.is_empty() => break,
+            b'\n' if depth == 0 && count != 0 => break,
             b' ' | b'\r' | b'\t' | b'\n' => 1,
             b'\'' | b'"' => {
-                let mut end: usize = 1;
-                loop {
+                let multiline = multiline_string(source);
+                let mut end: usize = if multiline { 3 } else { 1 };
+                let len = loop {
                     let byte = *source.as_bytes().get(end)?;
-                    if byte == first { break; }
+                    if byte == first {
+                        if !multiline { break end + 1; }
+                        // One or two quotes are content, including immediately
+                        // before the closing delimiter of a multiline string.
+                        let start = end;
+                        while source.as_bytes().get(end) == Some(&first) {
+                            end += 1;
+                        }
+                        if end - start > 5 { return None; }
+                        if end - start >= 3 { break end; }
+                        continue;
+                    }
                     if first == b'"' && byte == b'\\' {
                         end += 1;
                     }
                     end += 1;
+                };
+                // Header and assignment keys precede the first '='. Inside
+                // inline tables a key component precedes '.' or '='. Never
+                // mistake an undecoded escape for a different key.
+                if multiline || (first == b'"' && source.get(..len)?.contains('\\')) {
+                    let rest = source.get(len..)?.trim_start();
+                    if value_start == 0 || rest.starts_with('.') || rest.starts_with('=') {
+                        return None;
+                    }
                 }
-                end + 1
+                len
             }
             b'[' | b'{' => {
                 depth += 1;
@@ -932,9 +957,10 @@ fn statement<'a>(input: &mut &'a str, tokens: &mut cap::Vec<&'a str>)
             }
         };
         if first != b'#' && !first.is_ascii_whitespace() {
-            tokens.push(source.get(..len)?);
+            push(source.get(..len)?);
+            count += 1;
             if first == b'=' && value_start == 0 {
-                value_start = tokens.len();
+                value_start = count;
             }
         }
         *input = source.get(len..)?;
@@ -943,383 +969,235 @@ fn statement<'a>(input: &mut &'a str, tokens: &mut cap::Vec<&'a str>)
 }
 
 fn bare(token: &str) -> &str {
-    let mut text = token;
-    while let Some(rest) = text.strip_prefix('"').or_else(|| text.strip_prefix('\'')) {
-        text = rest;
-    }
-    while let Some(rest) = text.strip_suffix('"').or_else(|| text.strip_suffix('\'')) {
-        text = rest;
-    }
-    text
+    token.strip_prefix('"').and_then(|text| text.strip_suffix('"'))
+        .or_else(|| token.strip_prefix('\'').and_then(|text| text.strip_suffix('\'')))
+        .unwrap_or(token)
 }
+
+// Graph identities borrow literal text. Multiline strings require newline
+// handling and escaped basic strings need decoding.
+fn manifest_string(token: &str) -> Option<&str> {
+    if multiline_string(token) || (token.starts_with('"') && token.contains('\\')) {
+        return None;
+    }
+    Some(bare(token))
+}
+
+/// A registry package can have the same name as an indexed local crate.
+/// Only an explicit path or workspace inheritance introduces a local edge.
+#[derive(Clone, Copy)]
+enum Location<'a> {
+    External,
+    Relative(&'a str),
+    Workspace(&'a str),
+}
+
+// Inheritance can resolve to an external package with the same name.
+// Remember how the source was specified independently of its resolution.
+#[derive(Clone, Copy)]
+enum DependencySource {
+    Unspecified,
+    Explicit,
+    Inherited,
+}
+
+#[derive(Clone, Copy)]
+struct Dependency<'a> {
+    name: &'a str,
+    location: Location<'a>,
+    source: DependencySource,
+}
+
+impl<'a> Dependency<'a> {
+    fn new(name: &'a str) -> Self {
+        Self { name, location: Location::External, source: DependencySource::Unspecified }
+    }
+
+    // Dotted fields can arrive in separate statements in either order.
+    fn update(
+        &mut self,
+        key: &str,
+        value: &'a str,
+        inherited: Option<&Self>,
+    ) -> Option<()> {
+        if key == "workspace" && value == "true" {
+            if matches!(self.source, DependencySource::Explicit) {
+                return None;
+            }
+            let dep = inherited?;
+            self.source = DependencySource::Inherited;
+            self.name = dep.name;
+            self.location = match dep.location {
+                Location::Relative(dir) => Location::Workspace(dir),
+                Location::External => Location::External,
+                Location::Workspace(_) => return None,
+            };
+        } else if key == "package" || key == "path" {
+            if matches!(self.source, DependencySource::Inherited) {
+                return None;
+            }
+            self.source = DependencySource::Explicit;
+            let text = manifest_string(value)?;
+            if key == "package" {
+                self.name = text;
+            } else {
+                self.location = Location::Relative(text);
+            }
+        }
+        Some(())
+    }
+}
+
+// Distinguish normal and build dependencies and separate each target's
+// aliases even when every assignment is dotted and shares the same header.
+type DependencyKey<'a> = ((Option<&'a str>, &'a str), &'a str);
 
 struct Manifest<'a> {
     name: Option<&'a str>,
-    // Target-specific declarations may reuse an alias for different packages.
-    packages: StageMap<'a, (usize, &'a str), &'a str>,
-    paths: StageMap<'a, (usize, &'a str), &'a str>,
+    packages: StageMap<'a, DependencyKey<'a>, Dependency<'a>>,
 }
 
-fn manifest<'a>(
+/// Stage identities include optional and build inputs on every target.
+/// The Stage-1 compiler closure in gate has a narrower policy.
+fn parse_manifest<'a>(
     mut input: &'a str,
-    inherited: &StageMap<'a, &'a str, &'a str>,
-    bump: Bump<'a>,
+    inherited: &StageMap<'a, &'a str, Dependency<'a>>,
+    mut packages: StageMap<'a, DependencyKey<'a>, Dependency<'a>>,
+    mut line: StageTokens<'a>,
+    mut keys: StageTokens<'a>,
 ) -> Option<Manifest<'a>> {
-    let mut result = Manifest {
-        name: None,
-        packages: StageMap::new_in(bump),
-        paths: StageMap::new_in(bump),
-    };
-    let alloc = bump.alloc();
-    let mut section = LinearGuard::new(cap::Vec::<&'a str>::new(), |v| v.drop_in_bump());
-    let mut line = LinearGuard::new(cap::Vec::<&'a str>::new(), |v| v.drop_in_bump());
-    let mut table: usize = 0;
+    let mut name = None;
+    let mut header_len = 0;
     while !input.is_empty() {
-        let value_start = with alloc = alloc { statement(&mut input, &mut line) }?;
+        line.clear();
+        let value_start = statement(&mut input, |token| line.push(token))?;
         if line.is_empty() {
             break;
         }
-        if let ["[", keys @ .., "]"] = line.as_slice() {
-            table += 1;
-            section.clear();
-            with alloc = alloc {
-                for &key in keys {
-                    section.push(bare(key));
-                }
+        // Header and dotted key form one logical path. A quoted target
+        // predicate remains a single component even if it contains dots.
+        let header = value_start == 0;
+        let components = if header {
+            let ["[", parts @ .., "]"] = line.as_slice() else { return None };
+            keys.clear();
+            parts
+        } else {
+            keys.truncate(header_len);
+            line.get(..value_start.checked_sub(1)?)?
+        };
+        for &token in components {
+            if token != "." {
+                keys.push(bare(token));
             }
-            continue;
         }
-        if value_start == 0 {
+        // Registry overrides can add local sources to otherwise external
+        // edges. Refuse even empty tables until we can resolve overrides.
+        if matches!(keys.as_slice(), ["patch" | "replace", ..]) {
             return None;
         }
-        let key = bare(*line.first()?);
-        let value = line.get(value_start..)?;
-        let (alias, fields) = match section.as_slice() {
-            ["package"] if key == "name" => {
-                result.name = Some(bare(*value.first()?));
+        if header {
+            header_len = keys.len();
+            continue;
+        }
+        let values = line.get(value_start..)?;
+        // Inline tables are supported at an alias, never at a container
+        // above it. Skipping a container would silently drop all its edges.
+        if values.first() == Some(&"{") && matches!(
+            keys.as_slice(),
+            ["workspace" | "target" | "dependencies" | "build-dependencies" | "build_dependencies"]
+            | ["workspace", "dependencies" | "build-dependencies" | "build_dependencies"]
+            | ["target", _]
+            | ["target", _, "dependencies" | "build-dependencies" | "build_dependencies"]
+        ) {
+            return None;
+        }
+        let (target, kind, alias, fields) = match keys.as_slice() {
+            ["package", "name"] => {
+                name = Some(manifest_string(*values.first()?)?);
                 continue;
             }
-            ["dependencies" | "build-dependencies"]
-            | ["target", ".", _, ".", "dependencies" | "build-dependencies"]
-            | ["workspace", ".", "dependencies"] => (key, line.get(1..)?),
-            ["dependencies" | "build-dependencies", ".", name]
-            | ["target", ".", _, ".", "dependencies" | "build-dependencies", ".", name]
-            | ["workspace", ".", "dependencies", ".", name] => (*name, line.as_slice()),
+            ["workspace", "dependencies", alias, fields @ ..] => (None, "workspace.dependencies", *alias, fields),
+            ["workspace", ..] => continue,
+            ["target", cfg, kind, alias, fields @ ..] => (Some(*cfg), *kind, *alias, fields),
+            [kind, alias, fields @ ..] => (None, *kind, *alias, fields),
             [..] => continue,
         };
-        let mut explicit_package = None;
-        let mut from_workspace = false;
-        for field in fields.windows(3) {
-            if let [name, "=", value] = field {
-                let name = bare(*name);
-                if name == "package" {
-                    explicit_package = Some(bare(*value));
-                } else if name == "path" {
-                    result.paths.insert((table, alias), bare(*value));
-                } else if name == "workspace" && *value == "true" {
-                    from_workspace = true;
+        if !matches!(kind, "dependencies" | "build-dependencies" | "build_dependencies" | "workspace.dependencies") {
+            continue;
+        }
+        let dep = packages.entry(((target, kind), alias)).or_insert(Dependency::new(alias));
+        let parent = inherited.get(alias);
+        if let [key] = fields {
+            dep.update(key, *values.first()?, parent)?;
+        } else if fields.is_empty() {
+            for part in values.windows(3) {
+                if let [key, "=", value] = part {
+                    dep.update(bare(key), *value, parent)?;
                 }
             }
         }
-        let package = result.packages.entry((table, alias)).or_insert(alias);
-        if let Some(real) = explicit_package {
-            *package = real;
-        } else if from_workspace {
-            *package = *inherited.get(alias)?;
-        }
     }
-    Some(result)
+    Some(Manifest { name, packages })
 }
 
-fn invalid_manifest<'a>(path: &str, bump: Bump<'a>) -> BootstrapError<'a> {
-    BootstrapError::Layout(fmt_msg(format_args!("invalid CLI stage manifest {path}"), bump.alloc()))
-}
-
-fn read_manifest<'a>(
-    bytes: &[u8],
-    path: &str,
-    inherited: &StageMap<'a, &'a str, &'a str>,
-    bump: Bump<'a>,
-) -> Result<Manifest<'a>, BootstrapError<'a>> {
-    let text = core::str::from_utf8(bytes).map_err(|err| BootstrapError::Layout(fmt_msg(
-        format_args!("invalid CLI stage manifest {path}: {err:?}"), bump.alloc(),
-    )))?;
-    manifest(bump.alloc_str(text), inherited, bump).ok_or_else(|| invalid_manifest(path, bump))
-}
-
-fn joined<'a>(dir: &str, name: &str, bump: Bump<'a>) -> &'a str {
-    let mut text = blaze_own::String::new_in(bump);
-    text.push_str(dir);
-    if !dir.is_empty() && !dir.ends_with('/') {
-        text.push('/');
-    }
-    text.push_str(name);
-    text.into_bump_str()
-}
-
-// Compare like Path::components, but keep the original spelling for hashing.
-fn stage_components(path: &str) -> impl Iterator<Item = &str> {
-    path.split('/').enumerate().filter_map(|(index, part)| {
-        (!part.is_empty() && (index == 0 || part != ".")).then_some(part)
-    })
-}
-
-fn stage_components_cmp(a: &str, b: &str) -> core::cmp::Ordering {
-    use core::cmp::Ordering;
-    let mut a = stage_components(a);
-    let mut b = stage_components(b);
-    loop {
-        match (a.next(), b.next()) {
-            (Some(x), Some(y)) => {
-                if x < y {
-                    return Ordering::Less;
-                }
-                if x > y {
-                    return Ordering::Greater;
-                }
-            }
-            (Some(_), None) => return Ordering::Greater,
-            (None, Some(_)) => return Ordering::Less,
-            (None, None) => return Ordering::Equal,
-        }
-    }
-}
-
-fn stage_components_eq(a: &str, b: &str) -> bool {
-    stage_components_cmp(a, b) == core::cmp::Ordering::Equal
-}
-
-fn trim_dir(mut path: &str) -> &str {
-    loop {
-        path = path.trim_end_matches('/');
-        match path.strip_suffix("/.") {
-            Some(prefix) => path = prefix,
-            None => return path,
-        }
-    }
-}
-
-/// Resolve a member-relative path lexically. No path can escape the workspace.
-fn member_dir<'a>(base: &'a str, local: &'a str, bump: Bump<'a>) -> Option<&'a str> {
-    if local.starts_with('/') {
+/// Extend a canonical workspace-relative directory. Reject absolute paths,
+/// platform prefixes and parent components that would leave the workspace.
+fn normalize_path<'a>(mut dir: StagePath<'a>, local: &str) -> Option<StagePath<'a>> {
+    if local.starts_with('/') || local.starts_with('\\') || local.contains(':') {
         return None;
     }
-    let mut dir = blaze_own::String::from_str_in(base, bump);
-    for part in local.split('/') {
-        if part.is_empty() || part == "." {
+    for part in local.split(|ch| ch == '/' || ch == '\\') {
+        if part == "." || part.is_empty() {
             continue;
         }
         if part == ".." {
-            let path = trim_dir(dir.as_str());
-            if path.is_empty() {
+            if dir.is_empty() {
                 return None;
             }
-            let end = trim_dir(path.get(..path.rfind('/').unwrap_or(0))?).len();
+            let end = dir.as_str().rfind('/').unwrap_or(0);
             dir.truncate(end);
         } else {
-            if !dir.is_empty() && !dir.ends_with('/') {
+            if !dir.is_empty() {
                 dir.push('/');
             }
             dir.push_str(part);
         }
     }
-    Some(dir.into_bump_str())
+    Some(dir)
 }
 
-fn crate_digest<'a>(
-    fs: &impl WorkspaceFs<'a>,
-    name: &str,
-    dir: &str,
-    manifest_bytes: &[u8],
-    bump: Bump<'a>,
-) -> Result<Digest, BootstrapError<'a>> {
-    let mut hash = StageHasher::new();
-    hash.part(b"blaze-cli crate sources").part(name.as_bytes()).part(manifest_bytes);
-    let alloc = bump.alloc();
-    let mut files = LinearGuard::new(cap::Vec::<&'a str>::new(), |v| v.drop_in_bump());
-    let mut pending = LinearGuard::new(cap::Vec::<&'a str>::new(), |v| v.drop_in_bump());
-    let build = joined(dir, "build.rs", bump);
-    if fs.file_exists(build)? {
-        with alloc = alloc { files.push(build); }
+fn embedded_member_file(name: &str) -> Option<&'static str> {
+    match name {
+        "blaze-fetch" => Some("corrections.json"),
+        "blaze-toolchain" => Some("PINNED"),
+        _other => None,
     }
-    with alloc = alloc { pending.push(joined(dir, "src", bump)); }
-    if name == "blaze-fetch" {
-        with alloc = alloc { files.push(joined(dir, "corrections.json", bump)); }
-    } else if name == "blaze-toolchain" {
-        with alloc = alloc { files.push(joined(dir, "PINNED", bump)); }
-    } else if name == "blaze-pins" {
-        with alloc = alloc {
-            files.extend_from_slice(&[
-                "pins/toolchain", "pins/rust.txt", "pins/llvm.json", "pins/clang.json",
-                "pins/answers/clang.json", "pins/base-tools.json", "pins/answers/rustc.json",
-            ]);
-        }
-    } else if name == "blaze-proc-macro" {
-        with alloc = alloc { pending.push("library/proc_macro/src/bridge"); }
-    }
-    while let Some(folder) = pending.pop() {
-        for &(entry, directory) in fs.list_dir(folder)? {
-            let path = joined(folder, entry, bump);
-            if directory {
-                with alloc = alloc { pending.push(path); }
-            } else {
-                with alloc = alloc { files.push(path); }
-            }
-        }
-    }
-    // PathBuf compares components: foo/bar sorts before foo.rs.
-    files.sort_unstable_by(|a, b| stage_components_cmp(a, b));
-    files.dedup();
-    for &file in files.iter() {
-        if file.contains('\\') {
-            let mut text = LinearGuard::new(cap::String::new(), |s| s.drop_in_bump());
-            with alloc = alloc {
-                for ch in file.chars() {
-                    text.push(if ch == '\\' { '/' } else { ch });
-                }
-            }
-            hash.part(text.as_bytes());
-        } else {
-            hash.part(file.as_bytes());
-        }
-        let source = fs.read_file(file)?;
-        hash.part(&source);
-    }
-    Ok(hash.finalize())
 }
 
-struct StageCrate<'a> {
-    dir: &'a str,
-    digest: Digest,
-    edges: &'a [(&'a str, &'a str)],
+fn embedded_directory(name: &str) -> Option<&'static str> {
+    (name == "blaze-proc-macro").then_some("library/proc_macro/src/bridge")
 }
 
-/// Resolve only the union of the stage closures. Parse and hash every crate
-/// once, including optional, build and target-specific local dependencies.
-fn stage_crates<'a>(
-    fs: &impl WorkspaceFs<'a>,
-    workspace: Manifest<'a>,
-    bump: Bump<'a>,
-) -> Result<StageMap<'a, &'a str, StageCrate<'a>>, BootstrapError<'a>> {
-    let mut indexed: StageMap<'a, &'a str, &'a str> = StageMap::new_in(bump);
-    let mut inherited: StageMap<'a, &'a str, &'a str> = StageMap::new_in(bump);
-    for (key, &local) in workspace.paths.iter() {
-        let name = *workspace.packages.get(key).ok_or_else(|| invalid_manifest("Cargo.toml", bump))?;
-        // Path::join preserves the workspace path verbatim, including a leading "./".
-        if local.starts_with('/') || local.split('/').any(|part| part == "..") {
-            return Err(invalid_manifest("Cargo.toml", bump));
-        }
-        if indexed.insert(name, local)
-            .map_or(false, |other| !stage_components_eq(other, local))
-        {
-            return Err(invalid_manifest("Cargo.toml", bump));
-        }
+/// Paths outside a crate's src tree that contribute to its compiled code.
+fn embedded_files(name: &str) -> &'static [&'static str] {
+    if name == "blaze-pins" {
+        &[
+            "pins/toolchain", "pins/rust.txt", "pins/llvm.json", "pins/clang.json",
+            "pins/answers/clang.json", "pins/base-tools.json", "pins/answers/rustc.json",
+        ]
+    } else if name == "blaze-build-script" {
+        &["pins/answers/rustc.json", "pins/answers/own_targets.json"]
+    } else if name == "blaze-tool-rt" {
+        &["crates/blaze-cli/RELEASE"]
+    } else {
+        &[]
     }
-    for (&(_, key), &value) in workspace.packages.iter() {
-        inherited.insert(key, value);
-    }
-    let alloc = bump.alloc();
-    let mut pending = LinearGuard::new(cap::Vec::<(&'a str, &'a str)>::new(), |v| v.drop_in_bump());
-    let mut edges = LinearGuard::new(cap::Vec::<(&'a str, &'a str)>::new(), |v| v.drop_in_bump());
-    for spec in SPECS {
-        for &name in spec.root_crates {
-            let &dir = indexed.get(name).ok_or_else(|| BootstrapError::Layout(fmt_msg(
-                format_args!("missing CLI stage crate {name} in Cargo.toml"), bump.alloc(),
-            )))?;
-            with alloc = alloc { pending.push((name, dir)); }
-        }
-    }
-    let mut crates: StageMap<'a, &'a str, StageCrate<'a>> = StageMap::new_in(bump);
-    while let Some((name, dir)) = pending.pop() {
-        if let Some(previous) = crates.get(name) {
-            if !stage_components_eq(previous.dir, dir) {
-                return Err(invalid_manifest(joined(dir, "Cargo.toml", bump), bump));
-            }
-            continue;
-        }
-        let path = joined(dir, "Cargo.toml", bump);
-        let bytes = fs.read_file(path)?;
-        let member = read_manifest(&bytes, path, &inherited, bump)?;
-        if member.name != Some(name) {
-            return Err(invalid_manifest(path, bump));
-        }
-        edges.clear();
-        for (key, &dependency) in member.packages.iter() {
-            let next = if let Some(&local) = member.paths.get(key) {
-                member_dir(dir, local, bump).ok_or_else(|| invalid_manifest(path, bump))?
-            } else if let Some(&local) = indexed.get(dependency) {
-                local
-            } else {
-                continue;
-            };
-            with alloc = alloc { edges.push((dependency, next)); }
-        }
-        let stored = bump.alloc_slice_copy(edges.as_slice());
-        with alloc = alloc { pending.extend_from_slice(stored); }
-        let digest = crate_digest(fs, name, dir, &bytes, bump)?;
-        crates.insert(name, StageCrate { dir, digest, edges: stored });
-    }
-    Ok(crates)
 }
 
-/// Compute the compile-time environment in build-script order. Each section
-/// of the hash is length framed, including nested binary digests.
-pub fn compute_cli_stage_envs<'a>(
-    fs: &impl WorkspaceFs<'a>,
-    bump: Bump<'a>,
-) -> Result<StageEnvTable<'a>, BootstrapError<'a>> {
-    let root = fs.read_file("Cargo.toml")?;
-    let inherited: StageMap<'a, &'a str, &'a str> = StageMap::new_in(bump);
-    let workspace = read_manifest(&root, "Cargo.toml", &inherited, bump)?;
-    let mut manifests = StageHasher::new();
-    let cli = fs.read_file("crates/blaze-cli/Cargo.toml")?;
-    manifests.part(&root).part(&cli);
-    let manifest_digest = manifests.finalize();
-    let crates = stage_crates(fs, workspace, bump)?;
-    let mut drivers: StageMap<'a, &'a str, Digest> = StageMap::new_in(bump);
-    let alloc = bump.alloc();
-    let mut vars = LinearGuard::new(cap::Vec::<(&'a str, &'a str)>::new(), |v| v.drop_in_bump());
-    let mut pending = LinearGuard::new(cap::Vec::<&'a str>::new(), |v| v.drop_in_bump());
-    with alloc = alloc { vars.push(("BLAZE_STAGE_SCHEMA", "1")); }
-    for spec in SPECS {
-        let mut hash = StageHasher::new();
-        hash.part(spec.domain_tag.as_bytes()).part(spec.name.as_bytes()).part(&manifest_digest.0);
-        let mut closure: StageMap<'a, &'a str, Digest> = StageMap::new_in(bump);
-        with alloc = alloc { pending.extend_from_slice(spec.root_crates); }
-        while let Some(name) = pending.pop() {
-            let krate = crates.get(name).ok_or_else(|| BootstrapError::Layout(fmt_msg(
-                format_args!("missing CLI stage dependency {name}"), bump.alloc(),
-            )))?;
-            if closure.insert(name, krate.digest).is_none() {
-                for &(edge, _) in krate.edges {
-                    with alloc = alloc { pending.push(edge); }
-                }
-            }
-        }
-        for (&name, digest) in closure.iter() {
-            hash.part(b"crate").part(name.as_bytes()).part(&digest.0);
-        }
-        for &file in spec.cli_driver_files {
-            let digest = if let Some(&stored) = drivers.get(file) {
-                stored
-            } else {
-                let mut driver = StageHasher::new();
-                let source = fs.read_file(file)?;
-                driver.part(b"blaze-cli driver source").part(&source);
-                let digest = driver.finalize();
-                drivers.insert(file, digest);
-                digest
-            };
-            hash.part(b"driver").part(file.as_bytes()).part(&digest.0);
-        }
-        let mut hex = [0u8; 64];
-        let value = blaze_hex::encode_array_str(&hash.finalize().0, &mut hex);
-        with alloc = alloc { vars.push((spec.env_var, bump.alloc_str(value))); }
-    }
-    Ok(StageEnvTable { vars: bump.alloc_slice_copy(vars.as_slice()) })
-}
+#[derive(Clone, Copy)]
+struct StageDigest([u8; 32]);
 
-// FIPS 180-4 SHA-256, identical to the dependency-free build script.
+// FIPS 180-4 SHA-256 with length-framed inputs.
 const H0: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
@@ -1361,6 +1239,32 @@ impl StageHasher {
         self.push_bytes(&len_prefix);
         self.push_bytes(bytes);
         self
+    }
+
+    fn stage(domain: &str, name: &str, manifests: &[u8; 32]) -> Self {
+        let mut hash = Self::new();
+        hash.part(domain.as_bytes()).part(name.as_bytes()).part(manifests);
+        hash
+    }
+
+    fn crate_sources(name: &str, manifest: &[u8]) -> Self {
+        let mut hash = Self::new();
+        hash.part(b"blaze-cli crate sources").part(name.as_bytes()).part(manifest);
+        hash
+    }
+
+    fn crate_part(&mut self, name: &str, digest: &[u8; 32]) {
+        self.part(b"crate").part(name.as_bytes()).part(digest);
+    }
+
+    fn driver_part(&mut self, file: &str, digest: &[u8; 32]) {
+        self.part(b"driver").part(file.as_bytes()).part(digest);
+    }
+
+    fn driver(source: &[u8]) -> StageDigest {
+        let mut hash = Self::new();
+        hash.part(b"blaze-cli driver source").part(source);
+        hash.finalize()
     }
 
     fn push_bytes(&mut self, mut slice: &[u8]) {
@@ -1417,7 +1321,7 @@ impl StageHasher {
         }
     }
 
-    fn finalize(mut self) -> Digest {
+    fn finalize(mut self) -> StageDigest {
         let bit_len = self.total_bytes.wrapping_mul(8).to_be_bytes();
         let zero_pad = [0u8; 64];
         self.push_bytes(&[0x80]);
@@ -1428,8 +1332,257 @@ impl StageHasher {
         for (chunk, &word) in digest.chunks_exact_mut(4).zip(self.iv.iter()) {
             chunk.copy_from_slice(&word.to_be_bytes());
         }
-        Digest(digest)
+        StageDigest(digest)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn sha256_two_block_padding() {
+    // FIPS 180-4's 448-bit test message, split across updates.
+    let mut hash = StageHasher::new();
+    hash.push_bytes(b"abcdbcdecdefdefgefghfghighij");
+    hash.push_bytes(b"hijkijkljklmklmnlmnomnopnopq");
+    assert_eq!(hash.finalize().0, [
+        0x24, 0x8d, 0x6a, 0x61, 0xd2, 0x06, 0x38, 0xb8,
+        0xe5, 0xc0, 0x26, 0x93, 0x0c, 0x3e, 0x60, 0x39,
+        0xa3, 0x3c, 0xe4, 0x59, 0x64, 0xff, 0x21, 0x67,
+        0xf6, 0xec, 0xed, 0xd4, 0x19, 0xdb, 0x06, 0xc1,
+    ]);
+}
+// END SHARED STAGE_INPUTS
+
+fn invalid_manifest<'a>(path: &str, bump: Bump<'a>) -> BootstrapError<'a> {
+    BootstrapError::Layout(fmt_msg(format_args!("invalid CLI stage manifest {path}"), bump.alloc()))
+}
+
+fn read_manifest<'a>(
+    bytes: &[u8],
+    path: &str,
+    inherited: &StageMap<'a, &'a str, Dependency<'a>>,
+    bump: Bump<'a>,
+) -> Result<Manifest<'a>, BootstrapError<'a>> {
+    let text = core::str::from_utf8(bytes).map_err(|err| BootstrapError::Layout(fmt_msg(
+        format_args!("invalid CLI stage manifest {path}: {err:?}"), bump.alloc(),
+    )))?;
+    parse_manifest(
+        bump.alloc_str(text),
+        inherited,
+        StageMap::new_in(bump),
+        Buffer::new_in(bump.alloc()),
+        Buffer::new_in(bump.alloc()),
+    ).ok_or_else(|| invalid_manifest(path, bump))
+}
+
+fn joined<'a>(dir: &str, name: &str, bump: Bump<'a>) -> &'a str {
+    let mut text = blaze_own::String::new_in(bump);
+    text.push_str(dir);
+    if !dir.is_empty() && !dir.ends_with('/') {
+        text.push('/');
+    }
+    text.push_str(name);
+    text.into_bump_str()
+}
+
+// Sort canonical paths in the same component order as the CLI's PathBuf.
+fn stage_components_cmp(a: &str, b: &str) -> core::cmp::Ordering {
+    use core::cmp::Ordering;
+    let mut a = a.split('/');
+    let mut b = b.split('/');
+    loop {
+        match (a.next(), b.next()) {
+            (Some(x), Some(y)) => {
+                if x != y {
+                    return x.cmp(y);
+                }
+            }
+            (Some(_), None) => return Ordering::Greater,
+            (None, Some(_)) => return Ordering::Less,
+            (None, None) => return Ordering::Equal,
+        }
+    }
+}
+
+fn member_dir<'a>(base: &str, local: &str, bump: Bump<'a>) -> Option<&'a str> {
+    let dir = normalize_path(blaze_own::String::from_str_in(base, bump), local)?;
+    Some(dir.into_bump_str())
+}
+
+fn crate_digest<'a>(
+    fs: &impl WorkspaceFs<'a>,
+    name: &str,
+    dir: &str,
+    manifest_bytes: &[u8],
+    bump: Bump<'a>,
+) -> Result<StageDigest, BootstrapError<'a>> {
+    let mut hash = StageHasher::crate_sources(name, manifest_bytes);
+    let alloc = bump.alloc();
+    let mut files = LinearGuard::new(cap::Vec::<&'a str>::new(), |v| v.drop_in_bump());
+    let mut pending = LinearGuard::new(cap::Vec::<&'a str>::new(), |v| v.drop_in_bump());
+    let build = joined(dir, "build.rs", bump);
+    if fs.file_exists(build)? {
+        with alloc = alloc { files.push(build); }
+    }
+    with alloc = alloc { pending.push(joined(dir, "src", bump)); }
+    if let Some(file) = embedded_member_file(name) {
+        with alloc = alloc { files.push(joined(dir, file, bump)); }
+    }
+    if let Some(folder) = embedded_directory(name) {
+        with alloc = alloc { pending.push(folder); }
+    }
+    with alloc = alloc { files.extend_from_slice(embedded_files(name)); }
+    while let Some(folder) = pending.pop() {
+        for &(entry, directory) in fs.list_dir(folder)? {
+            let path = joined(folder, entry, bump);
+            if directory {
+                with alloc = alloc { pending.push(path); }
+            } else {
+                with alloc = alloc { files.push(path); }
+            }
+        }
+    }
+    // PathBuf compares components: foo/bar sorts before foo.rs.
+    files.sort_unstable_by(|a, b| stage_components_cmp(a, b));
+    files.dedup();
+    for &file in files.iter() {
+        if file.contains('\\') {
+            let mut text = LinearGuard::new(cap::String::new(), |s| s.drop_in_bump());
+            with alloc = alloc {
+                for ch in file.chars() {
+                    text.push(if ch == '\\' { '/' } else { ch });
+                }
+            }
+            hash.part(text.as_bytes());
+        } else {
+            hash.part(file.as_bytes());
+        }
+        let source = fs.read_file(file)?;
+        hash.part(&source);
+    }
+    Ok(hash.finalize())
+}
+
+struct StageCrate<'a> {
+    dir: &'a str,
+    digest: StageDigest,
+    edges: &'a [(&'a str, &'a str)],
+}
+
+/// Resolve only the union of the stage closures. Parse and hash every crate
+/// once, including optional, build and target-specific local dependencies.
+fn stage_crates<'a>(
+    fs: &impl WorkspaceFs<'a>,
+    workspace: Manifest<'a>,
+    bump: Bump<'a>,
+) -> Result<StageMap<'a, &'a str, StageCrate<'a>>, BootstrapError<'a>> {
+    let mut indexed: StageMap<'a, &'a str, &'a str> = StageMap::new_in(bump);
+    let mut inherited: StageMap<'a, &'a str, Dependency<'a>> = StageMap::new_in(bump);
+    for (&((_, kind), key), &dep) in workspace.packages.iter() {
+        if kind != "workspace.dependencies" {
+            continue;
+        }
+        inherited.insert(key, dep);
+        let Location::Relative(local) = dep.location else { continue };
+        let name = dep.name;
+        let dir = member_dir("", local, bump).ok_or_else(|| invalid_manifest("Cargo.toml", bump))?;
+        if indexed.insert(name, dir).map_or(false, |other| other != dir) {
+            return Err(invalid_manifest("Cargo.toml", bump));
+        }
+    }
+    let alloc = bump.alloc();
+    let mut pending = LinearGuard::new(cap::Vec::<(&'a str, &'a str)>::new(), |v| v.drop_in_bump());
+    let mut edges = LinearGuard::new(cap::Vec::<(&'a str, &'a str)>::new(), |v| v.drop_in_bump());
+    for spec in SPECS {
+        for &name in spec.root_crates {
+            let &dir = indexed.get(name).ok_or_else(|| BootstrapError::Layout(fmt_msg(
+                format_args!("missing CLI stage crate {name} in Cargo.toml"), bump.alloc(),
+            )))?;
+            with alloc = alloc { pending.push((name, dir)); }
+        }
+    }
+    let mut crates: StageMap<'a, &'a str, StageCrate<'a>> = StageMap::new_in(bump);
+    while let Some((name, dir)) = pending.pop() {
+        if let Some(previous) = crates.get(name) {
+            if previous.dir != dir {
+                return Err(invalid_manifest(joined(dir, "Cargo.toml", bump), bump));
+            }
+            continue;
+        }
+        let path = joined(dir, "Cargo.toml", bump);
+        let bytes = fs.read_file(path)?;
+        let member = read_manifest(&bytes, path, &inherited, bump)?;
+        if member.name != Some(name) {
+            return Err(invalid_manifest(path, bump));
+        }
+        edges.clear();
+        for (_, dep) in member.packages.iter() {
+            let next = match dep.location {
+                Location::Relative(local) => member_dir(dir, local, bump).ok_or_else(|| invalid_manifest(path, bump))?,
+                Location::Workspace(local) => member_dir("", local, bump).ok_or_else(|| invalid_manifest(path, bump))?,
+                Location::External => continue,
+            };
+            with alloc = alloc { edges.push((dep.name, next)); }
+        }
+        let stored = bump.alloc_slice_copy(edges.as_slice());
+        with alloc = alloc { pending.extend_from_slice(stored); }
+        let digest = crate_digest(fs, name, dir, &bytes, bump)?;
+        crates.insert(name, StageCrate { dir, digest, edges: stored });
+    }
+    Ok(crates)
+}
+
+/// Compute the compile-time environment in build-script order. Each section
+/// of the hash is length framed, including nested binary digests.
+pub fn compute_cli_stage_envs<'a>(
+    fs: &impl WorkspaceFs<'a>,
+    bump: Bump<'a>,
+) -> Result<StageEnvTable<'a>, BootstrapError<'a>> {
+    let root = fs.read_file("Cargo.toml")?;
+    let inherited: StageMap<'a, &'a str, Dependency<'a>> = StageMap::new_in(bump);
+    let workspace = read_manifest(&root, "Cargo.toml", &inherited, bump)?;
+    let mut manifests = StageHasher::new();
+    let cli = fs.read_file("crates/blaze-cli/Cargo.toml")?;
+    manifests.part(&root).part(&cli);
+    let manifest_digest = manifests.finalize();
+    let crates = stage_crates(fs, workspace, bump)?;
+    let mut drivers: StageMap<'a, &'a str, StageDigest> = StageMap::new_in(bump);
+    let alloc = bump.alloc();
+    let mut vars = LinearGuard::new(cap::Vec::<(&'a str, &'a str)>::new(), |v| v.drop_in_bump());
+    let mut pending = LinearGuard::new(cap::Vec::<&'a str>::new(), |v| v.drop_in_bump());
+    with alloc = alloc { vars.push(("BLAZE_STAGE_SCHEMA", "1")); }
+    for spec in SPECS {
+        let mut hash = StageHasher::stage(spec.domain_tag, spec.name, &manifest_digest.0);
+        let mut closure: StageMap<'a, &'a str, StageDigest> = StageMap::new_in(bump);
+        with alloc = alloc { pending.extend_from_slice(spec.root_crates); }
+        while let Some(name) = pending.pop() {
+            let krate = crates.get(name).ok_or_else(|| BootstrapError::Layout(fmt_msg(
+                format_args!("missing CLI stage dependency {name}"), bump.alloc(),
+            )))?;
+            if closure.insert(name, krate.digest).is_none() {
+                for &(edge, _) in krate.edges {
+                    with alloc = alloc { pending.push(edge); }
+                }
+            }
+        }
+        for (&name, digest) in closure.iter() {
+            hash.crate_part(name, &digest.0);
+        }
+        for &file in spec.cli_driver_files {
+            let digest = if let Some(&stored) = drivers.get(file) {
+                stored
+            } else {
+                let source = fs.read_file(file)?;
+                let digest = StageHasher::driver(&source);
+                drivers.insert(file, digest);
+                digest
+            };
+            hash.driver_part(file, &digest.0);
+        }
+        let mut hex = [0u8; 64];
+        let value = blaze_hex::encode_array_str(&hash.finalize().0, &mut hex);
+        with alloc = alloc { vars.push((spec.env_var, bump.alloc_str(value))); }
+    }
+    Ok(StageEnvTable { vars: bump.alloc_slice_copy(vars.as_slice()) })
 }
 
 #[cfg(test)]
@@ -1469,19 +1622,4 @@ version = "1.0.0"
 name = "duplicate"
 version = "1.0.0"
 "#, alloc).is_err());
-}
-
-#[cfg(test)]
-#[test]
-fn sha256_two_block_padding() {
-    // FIPS 180-4's 448-bit test message, split across updates.
-    let mut hash = StageHasher::new();
-    hash.push_bytes(b"abcdbcdecdefdefgefghfghighij");
-    hash.push_bytes(b"hijkijkljklmklmnlmnomnopnopq");
-    assert_eq!(hash.finalize().0, [
-        0x24, 0x8d, 0x6a, 0x61, 0xd2, 0x06, 0x38, 0xb8,
-        0xe5, 0xc0, 0x26, 0x93, 0x0c, 0x3e, 0x60, 0x39,
-        0xa3, 0x3c, 0xe4, 0x59, 0x64, 0xff, 0x21, 0x67,
-        0xf6, 0xec, 0xed, 0xd4, 0x19, 0xdb, 0x06, 0xc1,
-    ]);
 }

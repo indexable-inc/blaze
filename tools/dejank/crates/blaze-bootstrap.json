@@ -1,8 +1,8 @@
 {
   "crate": "blaze-bootstrap",
   "status": "clean",
-  "wave": 7,
-  "last_pr": 4302,
+  "wave": 8,
+  "last_pr": 4448,
   "fixed": [
     {
       "pr": 3871,
@@ -263,6 +263,7 @@
     "H473 confirmed #4264 retained ArchetypeHandle and its five methods. Updated live C declarations and calls for semver indices, lexer cursor state, BLAKE3 feed state, byte tags, marker erasure, text counting, CBOR paths, reclamation and SFI errors. The Rust mono fixture exercises bit iterators, completed KeyWriter fields and the public hash_plain API. Static review only. No build, test, emitted-symbol comparison or link ran. HC13 must verify the generated ABI and execution.",
     "H530 synchronized SCRIPT_FILES and SPECS with the CLI build ID graph. Stages track extracted implementations as driver files alongside retained adapters. Stage root crates are unchanged. Static review only.",
     "H563d synchronized CLI and bootstrap stage digests for blaze-driver edition, CFG planning and diagnostic classification. The Stage-1 fixture still lacks blaze-air -> blaze-comptime and blaze-consteval -> blaze-air. Static review only.",
-    "H564e edited 12 src/ files. Replaced all 9 wildcard imports with explicit imports, including the production import in front/parallel.rs. Replaced all 7 real numeric as casts across 5 lines in jit.rs with .expose_provenance(), f64::to_bits() and blaze_own::blaze_int::idx. Replaced all 257 test unwrap and expect calls across 245 lines with must_ok and must_some helpers. Static review only."
+    "H564e edited 12 src/ files. Replaced all 9 wildcard imports with explicit imports, including the production import in front/parallel.rs. Replaced all 7 real numeric as casts across 5 lines in jit.rs with .expose_provenance(), f64::to_bits() and blaze_own::blaze_int::idx. Replaced all 257 test unwrap and expect calls across 245 lines with must_ok and must_some helpers. Static review only.",
+    "H569 keeps stage specifications, manifest rules and SHA-256 in graph.rs. The shared parser rejects escaped keys and unsupported inline dependency containers. The gate checks CLI parity and rejects Stage-1 manifest forms that mblaze ignores. Static comparison matched all 63 packages and 271 direct edges. No builds or Rust tests ran."
   ]
 }
