@@ -219,7 +219,7 @@ fn old_closure(lock: &str, name: &str, version: &str, corrections: &Table<blaze_
             let mut parts = dep.splitn(3, ' ');
             let (dep_name, dep_version, dep_source) = (parts.next().unwrap_or(""), parts.next(), parts.next().map(|it| it.trim_matches(|c| c == '(' || c == ')')));
             let mut found = packages.iter().enumerate().filter(|(_, it)| {
-                it.name == dep_name && dep_version.is_none_or(|v| it.version == v) && dep_source.is_none_or(|s| it.source == Some(s))
+                it.name == dep_name && dep_version.map_or(true, |v| it.version == v) && dep_source.map_or(true, |s| it.source == Some(s))
             });
             let (Some((index, _)), None) = (found.next(), found.next()) else {
                 return Err(Err((*dep).to_owned()));

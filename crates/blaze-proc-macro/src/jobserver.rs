@@ -31,7 +31,7 @@ use core::num::NonZeroU32;
 #[cfg(unix)]
 use std::{
     fs::OpenOptions,
-    os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt},
 };
 use std::{
     fs::File,
@@ -166,8 +166,15 @@ impl Jobserver {
         }
         #[cfg(unix)]
         {
-            std::fs::create_dir_all(&folder).map_err(io(&folder, "making the jobservers' folder"))?;
-            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).map_err(io(&folder, "making the jobservers' folder its owner's alone"))?;
+            use blaze_sys::posix::io::OpenFlags;
+            let flags = OpenFlags::CLOSE_ON_EXEC | OpenFlags::NO_FOLLOW;
+            std::fs::DirBuilder::new().recursive(true).mode(0o700)
+                .create(&folder).map_err(io(&folder, "making the jobservers' folder"))?;
+            let directory = OpenOptions::new().read(true)
+                .custom_flags((flags | OpenFlags::DIRECTORY).bits() as core::ffi::c_int)
+                .open(&folder).map_err(io(&folder, "opening the jobservers' folder"))?;
+            directory.set_permissions(std::fs::Permissions::from_mode(0o700))
+                .map_err(io(&folder, "making the jobservers' folder its owner's alone"))?;
             match std::fs::remove_file(&fifo) {
                 Ok(()) => {}
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -176,15 +183,18 @@ impl Jobserver {
             let text = std::ffi::CString::new(fifo.as_bytes()).map_err(|_| JobserverError::NotFifo { path: fifo.clone() })?;
             blaze_sys::posix::proc::make_fifo(blaze_sys::Path::new(&text), 0o600)
                 .map_err(|errno| io(&fifo, "making the fifo")(std::io::Error::from_raw_os_error(i32::from(errno.raw()))))?;
-            // The umask can only take bits away; set exactly 0600 all the same.
-            std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o600)).map_err(io(&fifo, "making the fifo its owner's alone"))?;
             // Read and write: an open of a fifo for one side alone waits for the other.
-            let nonblock = blaze_sys::posix::io::OpenFlags::NONBLOCK.bits() as core::ffi::c_int;
-            let file = OpenOptions::new().read(true).write(true).custom_flags(nonblock).open(&fifo).map_err(io(&fifo, "opening the fifo"))?;
+            let file = OpenOptions::new().read(true).write(true)
+                .custom_flags((flags | OpenFlags::NONBLOCK).bits() as core::ffi::c_int)
+                .open(&fifo).map_err(io(&fifo, "opening the fifo"))?;
             let kind = file.metadata().map_err(io(&fifo, "looking at the opened fifo"))?;
             if !kind.file_type().is_fifo() {
                 return Err(JobserverError::NotFifo { path: fifo });
             }
+            // Change only the verified descriptor. A mask denying owner access
+            // fails at open instead of following a replacement path to repair it.
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(io(&fifo, "making the fifo its owner's alone"))?;
             let tokens = opts.workers.get() - 1;
             fill(&file, tokens, &fifo)?;
             Ok(Jobserver {

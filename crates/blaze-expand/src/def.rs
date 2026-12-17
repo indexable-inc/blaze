@@ -64,8 +64,9 @@ unsafe impl Portable for Export {}
 unsafe impl Portable for LocalInner {}
 // SAFETY: a def site of keys, an edition, flags and a transparency.
 unsafe impl Portable for DefAt {}
-// SAFETY: every field is `Portable` (streams, UTF-8 bytes, ranges of them, keys, closed
-// enums); the allocator is where the bytes are.
+// SAFETY: the streams, definition site, crate key, flags and digest have stable
+// meanings. Name ranges refer to the accompanying UTF-8 table. Only its contents
+// and ranges enter the record, excluding allocator handles and buffer addresses.
 unsafe impl Portable for MacroDefinition<'_> {}
 
 struct Names<'a> {

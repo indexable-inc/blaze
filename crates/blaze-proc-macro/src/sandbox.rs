@@ -641,7 +641,7 @@ pub fn call_file_digest(shown: &str) -> ContentId {
 pub struct UnknownSubject(pub String);
 
 fn decode_hex_path(hex: &str) -> Option<PathBuf> {
-    if !hex.len().is_multiple_of(2) {
+    if hex.len() % 2 != 0 {
         return None;
     }
     let mut bytes = [0u8; 0].to_vec();

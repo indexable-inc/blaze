@@ -474,7 +474,7 @@ fn script_deps_digest_inner<'a, S: AsRef<str>, E>(
 
         let (active_graph, active_root) = source.graph_and_root();
         let active_root_unit = active_graph.units.get(active_root.index());
-        if source.is_wasm() && !source.has_extra_wasm_root_feats() && active_root_unit.is_none_or(|u| u.deps.is_empty()) {
+        if source.is_wasm() && !source.has_extra_wasm_root_feats() && active_root_unit.map_or(true, |u| u.deps.is_empty()) {
             return Ok(None);
         }
 

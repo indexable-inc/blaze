@@ -142,6 +142,22 @@
         "crates/blaze-expand/src/tokens.rs",
         "crates/blaze-expand/src/writes.rs"
       ]
+    },
+    {
+      "lane": "H257",
+      "severity": "P1",
+      "summary": "Reject unexpected token text and update Stage-0 source and portability proofs",
+      "mechanism": "Enforced the zero-byte text limit for punctuation and delimiters in streams and atom validation. Added in-source regression assertions. Replaced is_none_or and each_ref and removed two allow lines from macro fixture strings. Reviewed all 32 blaze_id::Portable impls under their logical-value contract and clarified safety comments including Checked::atoms. The blaze_format record roots contain 14 or 15 eight-byte slices aligned to four bytes, without padding. Static review used local sources only. No origin/main comparison, compilation, tests or Miri.",
+      "files": [
+        "crates/blaze-expand/src/atoms.rs",
+        "crates/blaze-expand/src/batch.rs",
+        "crates/blaze-expand/src/def.rs",
+        "crates/blaze-expand/src/error.rs",
+        "crates/blaze-expand/src/expansion.rs",
+        "crates/blaze-expand/src/extent_tests.rs",
+        "crates/blaze-expand/src/rules/mod.rs",
+        "crates/blaze-expand/src/tokens.rs"
+      ]
     }
   ],
   "open": [],

@@ -1153,7 +1153,7 @@ pub fn source_outputs<'a>(
     // No metadata or dependency mounts are available here. Reject even an
     // unresolved edge instead of constructing a partial environment.
     if !unit.deps.is_empty() || unit.links.is_some() || served.links.is_some()
-        || served.deps.iter().any(|dep| graph.units.get(dep.unit.index()).is_none_or(|dep| dep.links.is_some()))
+        || served.deps.iter().any(|dep| graph.units.get(dep.unit.index()).map_or(true, |dep| dep.links.is_some()))
     {
         return InprocOutcome::Bail(BailReason::BuildDependencies);
     }
@@ -1937,8 +1937,12 @@ fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<GuardedVec
         let mut granted_dir_rels = Scratch::new();
         let mut specs: GuardedVec<'a, ReadSpec<'a>> = GuardedVec::new();
 
-        for same_path in candidates.chunk_by(|a, b| a.0.as_str() == b.0.as_str()) {
-            let rel_str = same_path.first()?.0.as_str();
+        let mut previous = None;
+        for rel_str in candidates.iter().map(|candidate| candidate.0.as_str()) {
+            if previous == Some(rel_str) {
+                continue;
+            }
+            previous = Some(rel_str);
             match TreeRead::File.answer(input.tree, rel_str) {
                 Err(_) => {
                     cleanup_cert_dir(fs_root, &cert_out_dir);

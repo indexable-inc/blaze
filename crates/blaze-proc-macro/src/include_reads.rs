@@ -612,7 +612,7 @@ mod publication {
         // fits in the inline array, and both handles remain live across the call.
         unsafe {
             win::SetFileInformationByHandle(handle(file), win::FileRenameInfoEx,
-                core::ptr::from_ref(&info).cast(), core::mem::size_of::<Rename>() as u32)
+                core::ptr::addr_of!(info).cast(), core::mem::size_of::<Rename>() as u32)
         }.ok().map_err(|error| io::Error::from_raw_os_error(error.0 as i32))
     }
 

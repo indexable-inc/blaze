@@ -199,6 +199,21 @@ pub enum TokenKind {
 }
 
 impl TokenKind {
+    /// Punctuation and delimiters carry their entire spelling in the kind.
+    pub(crate) fn check_text(self, head: &str, tail: &str) -> Result<(), StreamError> {
+        match self {
+            TokenKind::Ident { .. } => Ident::check(head),
+            TokenKind::Literal { .. } => Ok(()),
+            TokenKind::Punct { .. } | TokenKind::Open(_) | TokenKind::Close(_) => {
+                if head.is_empty() && tail.is_empty() {
+                    Ok(())
+                } else {
+                    Err(StreamError::TooLarge { table: Table::Text })
+                }
+            }
+        }
+    }
+
     /// The spacing of a leaf; a delimiter is `Alone`.
     pub fn spacing(self) -> Spacing {
         match self {
@@ -959,9 +974,7 @@ impl<'a> TokenStream<'a> {
         tail: &str,
         ctx: Ctx,
     ) -> Result<(), StreamError> {
-        if matches!(kind, TokenKind::Ident { .. }) {
-            Ident::check(head)?;
-        }
+        kind.check_text(head, tail)?;
         if ctx.node().is_some_and(|at| at as usize >= self.contexts().len()) {
             return Err(StreamError::NoSuchContext { ctx: ctx.0 });
         }
@@ -1701,14 +1714,15 @@ unsafe impl Portable for TokenKind {}
 unsafe impl Portable for Ctx {}
 // SAFETY: this expansion, or an earlier one by its record's content key.
 unsafe impl Portable for MarkOf {}
-// SAFETY: every field is `Portable`.
+// SAFETY: MarkOf identifies the expansion and the definition site uses item keys.
+// Edition, transparency and the local-inner flag are independent of the host.
 unsafe impl Portable for Mark {}
-// SAFETY: every field is `Portable`.
+// SAFETY: the parent is a root or an earlier row of the same table, paired with a portable mark.
 unsafe impl Portable for CtxNode {}
-// SAFETY: every field is `Portable`.
+// SAFETY: the kind is portable and the text range and context refer to the stream's tables.
 unsafe impl Portable for Token {}
-// SAFETY: the tables hold `Token`, UTF-8 bytes, `CtxNode` and u32 row indices, each `Portable`; the
-// allocator is where the bytes are, not what they mean.
+// SAFETY: records encode tokens, UTF-8 bytes and context nodes in stream order.
+// The derived context lookup slots, buffer addresses and allocator are excluded.
 unsafe impl Portable for TokenStream<'_> {}
 
 /// The bound checks behind the `unsafe impl`s of this module: never called, compiled.

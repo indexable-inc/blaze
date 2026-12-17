@@ -140,7 +140,7 @@ mod tests {
             MacroDefinition::rules(rules, at),
             MacroDefinition::builtin_fn(BuiltinFn::Concat, at, alloc),
         ];
-        let prepared = defs.each_ref().map(|def| prepare(def).expect("prepare"));
+        let prepared: [_; 11] = core::array::from_fn(|i| prepare(&defs[i]).expect("prepare"));
         let sites: [CallSite; 9] = core::array::from_fn(|i| derives.call_site(i, edition).expect("derive site"));
         let calls: [Call<'_>; 11] = core::array::from_fn(|i| match i {
             9 => Call::fn_like(&rule_input, CallSite::root(edition)),

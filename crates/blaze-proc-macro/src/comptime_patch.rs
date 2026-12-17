@@ -564,7 +564,7 @@ fn check_source_elision(
                 .ok_or(DynamicMacroExpansion)?;
             let builtin_test = owner.is_none() && name == "test" && args_at == close
                 && !async_function(tokens, at);
-            if !inner && !builtin_test && owner.is_none_or(|owner| attr_owner(&crate_name, owner)) {
+            if !inner && !builtin_test && owner.map_or(true, |owner| attr_owner(&crate_name, owner)) {
                 if catalog.unpatched_attrs.contains(&name) {
                     return Err(UnpatchedMacro);
                 }

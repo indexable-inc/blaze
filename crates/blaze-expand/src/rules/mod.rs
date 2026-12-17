@@ -1674,7 +1674,7 @@ impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
             }
             let error = scratch.err.expect("the first matching arm committed the call");
             let rank = (scratch.unmatched, Reverse(scratch.bound));
-            if best.is_none_or(|(prev, _)| rank < prev) {
+            if best.map_or(true, |(prev, _)| rank < prev) {
                 best = Some((rank, error));
             }
         }
