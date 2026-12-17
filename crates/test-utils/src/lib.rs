@@ -148,9 +148,10 @@ pub fn bench(label: &'static str) -> impl Drop {
     }
 
     impl Drop for Bencher {
-        #[expect(clippy::print_stderr, reason = "benchmark timing belongs on stderr")]
         fn drop(&mut self) {
-            eprintln!("{}: {:.2?}", self.label, self.start.elapsed());
+            use std::io::Write;
+            // Timing is best effort, including when a benchmark is already unwinding.
+            let _ = writeln!(std::io::stderr().lock(), "{}: {:.2?}", self.label, self.start.elapsed());
         }
     }
 

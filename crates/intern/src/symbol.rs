@@ -42,6 +42,7 @@ impl fmt::Debug for Symbol {
 
 const _: () = assert!(size_of::<Symbol>() == size_of::<u32>());
 const _: () = assert!(size_of::<Option<Symbol>>() == size_of::<u32>());
+const _: () = assert!(symbols::STATIC < u32::MAX as usize);
 
 /// The process's symbol table, every value of which is text. Only this module reaches it, so
 /// every value in it is a compiled-in `&str` or a copy of a `&str` interned: reading one as a
@@ -79,12 +80,12 @@ mod text {
     }
 
     pub(super) fn find(s: &str) -> Option<u32> {
-        table().find(s.as_bytes())
+        TABLE.get()?.find(s.as_bytes())
     }
 
     /// Whether `id` names a symbol of this process.
     pub(super) fn names(id: u32) -> bool {
-        table().get(id).is_some()
+        TABLE.get().is_some_and(|table| table.get(id).is_some())
     }
 
     pub(super) fn key(id: u32) -> u64 {
@@ -111,15 +112,20 @@ mod text {
 impl Symbol {
     /// Compiled-in symbol `index` of [`symbols::TEXTS`].
     pub(crate) const fn from_index(index: usize) -> Symbol {
-        assert!(index < symbols::STATIC);
-        match NonZeroU32::new(index as u32 + 1) {
-            Some(id) => Symbol { id },
-            None => unreachable!(),
+        if index < symbols::STATIC {
+            // STATIC fits in u32 and index is zero-based.
+            Symbol { id: NonZeroU32::MIN.saturating_add(index as u32) }
+        } else {
+            panic!("invalid compiled-in symbol index")
         }
     }
 
+    /// Names too large for a record are rejected before hashing or publication.
     #[inline]
     pub fn intern(s: &str) -> Self {
+        if !crate::typed::fits_record(s.len()) {
+            crate::space::capacity_exhausted("symbol exceeds the record length limit");
+        }
         Self::intern_at(s, symbols::COMPILED.get(s))
     }
 
@@ -132,6 +138,9 @@ impl Symbol {
     /// could pick thousands of names with one (`crate::table`'s doc).
     #[inline]
     pub fn intern_hashed(s: &str, hash: u64) -> Self {
+        if !crate::typed::fits_record(s.len()) {
+            crate::space::capacity_exhausted("symbol exceeds the record length limit");
+        }
         Self::intern_at(s, Self::compiled_hashed(s, hash))
     }
 
@@ -150,13 +159,16 @@ impl Symbol {
     fn intern_at(s: &str, compiled: Option<usize>) -> Self {
         match compiled {
             Some(index) => Symbol::from_index(index),
-            None => Symbol::from_table(text::intern(s)),
+            None => Symbol::from_held_id(text::intern(s)),
         }
     }
 
     /// The symbol of `s`, if one was interned.
     #[inline]
     pub fn find(s: &str) -> Option<Symbol> {
+        if !crate::typed::fits_record(s.len()) {
+            return None;
+        }
         Self::find_at(s, symbols::COMPILED.get(s))
     }
 
@@ -164,6 +176,9 @@ impl Symbol {
     /// [`Symbol::intern_hashed`].
     #[inline]
     pub fn find_hashed(s: &str, hash: u64) -> Option<Symbol> {
+        if !crate::typed::fits_record(s.len()) {
+            return None;
+        }
         Self::find_at(s, Self::compiled_hashed(s, hash))
     }
 
@@ -171,12 +186,8 @@ impl Symbol {
     fn find_at(s: &str, compiled: Option<usize>) -> Option<Symbol> {
         match compiled {
             Some(index) => Some(Symbol::from_index(index)),
-            None => text::find(s).map(Symbol::from_table),
+            None => text::find(s).map(Symbol::from_held_id),
         }
-    }
-
-    fn from_table(id: u32) -> Symbol {
-        Symbol { id: NonZeroU32::new(id).expect("the table never gives ID 0") }
     }
 
     /// The symbol's ID, which means this text in this process alone.
@@ -194,11 +205,12 @@ impl Symbol {
     }
 
     /// The symbol of an ID [`Symbol::id`] gave in this process, with no lookup: for columns of
-    /// IDs that were symbols when written (`tt`'s token trees). An ID that names no symbol
-    /// panics when its text is read.
+    /// IDs that were symbols when written (`tt`'s token trees). Zero is rejected immediately.
+    /// Other unknown IDs panic when read. Use [`Self::from_id`] to validate stored IDs.
     #[inline]
     pub fn from_held_id(id: u32) -> Symbol {
-        Symbol { id: NonZeroU32::new(id).expect("a symbol's ID is never 0") }
+        let Some(id) = NonZeroU32::new(id) else { panic!("a symbol ID is never zero") };
+        Symbol { id }
     }
 
     pub fn empty() -> Self {
@@ -243,7 +255,7 @@ impl Symbol {
     #[inline]
     pub fn declared_index(&self) -> Option<u16> {
         let index = self.id() as usize - 1;
-        (index < symbols::DECLARED).then_some(index as u16)
+        (index < symbols::DECLARED).then(|| index as u16)
     }
 
     /// The symbol's index in [`symbols::TEXTS`] when it is compiled in.

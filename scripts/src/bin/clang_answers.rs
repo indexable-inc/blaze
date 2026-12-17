@@ -122,10 +122,17 @@ fn placeholder(text: &str) -> Option<String> {
         (None, Some(rest)) => ("out", rest),
         (None, None) => return None,
     };
-    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-    let ext = &rest[digits..];
-    let ext_ok = ext.is_empty() || (ext.len() > 1 && ext.starts_with('.') && ext[1..].bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'_' | b'-')));
-    (digits > 0 && ext_ok).then(|| format!("{head}{rest}"))
+    let ext = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+    if ext.len() == rest.len() {
+        return None;
+    }
+    if !ext.is_empty() {
+        let suffix = ext.strip_prefix('.')?;
+        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'_' | b'-')) {
+            return None;
+        }
+    }
+    Some(format!("{head}{rest}"))
 }
 
 /// `text` with the guest spellings put back for the machine's paths: each placeholder's host

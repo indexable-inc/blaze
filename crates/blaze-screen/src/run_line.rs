@@ -23,7 +23,7 @@ use core::fmt;
 use crate::caps::Caps;
 use crate::command::Command;
 use crate::core_meter::CoreUtilization;
-use crate::dashboard::{DashboardFrame, DashboardSnapshot, FixedStr, LayoutMode, ThroughputRing};
+use crate::dashboard::{DashboardFrame, DashboardSnapshot, FixedStr, LayoutMode, ThroughputRing, WorkerLane};
 use crate::test_tui::{TestTuiFrame, TestTuiLayout, TestTuiSnapshot, compact_inline_rows};
 
 /// Nothing is drawn before the work has gone on this long: a fast command (< 150 ms,
@@ -354,7 +354,7 @@ pub enum StatusFrame<'a> {
     LeaveAltScreen,
     /// Single-line erase (`\x1b[K`), preserving any text before the cursor.
     Erase,
-    /// Multi-line erase (`rows >= 2` rows cleared with EL and cursor returned to row 0).
+    /// Multi-line erase with EL and cursor returned to row 0. Zero clears only OSC progress.
     EraseLines(u16),
 }
 
@@ -490,8 +490,7 @@ pub struct RunStatus {
     progress_cap: u8,
     /// A function is being answered (since the last stage began).
     item: bool,
-    path: [u8; PATH_BYTES],
-    path_len: usize,
+    path: FixedStr<PATH_BYTES>,
     path_cut: bool,
     found: u32,
     made: u32,
@@ -532,8 +531,7 @@ impl RunStatus {
             target: FixedStr::EMPTY,
             progress_cap: 10,
             item: false,
-            path: [0; PATH_BYTES],
-            path_len: 0,
+            path: FixedStr::EMPTY,
             path_cut: false,
             found: 0,
             made: 0,
@@ -590,6 +588,10 @@ impl RunStatus {
         if cols != self.caps.cols || rows != self.caps.rows {
             self.caps.cols = cols;
             self.caps.rows = rows;
+            // Keep the pending OSC clear even when the viewport disappears.
+            if rows > 0 {
+                self.drawn_rows = self.drawn_rows.min(rows);
+            }
             self.changed = true;
         }
     }
@@ -692,7 +694,8 @@ impl RunStatus {
                 self.test_tui = None;
                 self.progress_cap = 10;
                 self.item = false;
-                self.path_len = 0;
+                self.path = FixedStr::EMPTY;
+                self.path_cut = false;
             }
             Step::Placed { rows } => {
                 self.found = self.found.saturating_add(rows);
@@ -798,9 +801,8 @@ impl RunStatus {
 
     /// The end of `path` that fits [`PATH_BYTES`], cut at a character's start.
     fn keep_path(&mut self, path: &str) {
-        let kept = crate::utf8_tail(path, PATH_BYTES).as_bytes();
-        self.path[..kept.len()].copy_from_slice(kept);
-        self.path_len = kept.len();
+        let kept = crate::utf8_tail(path, PATH_BYTES);
+        self.path = FixedStr::new(kept);
         self.path_cut = kept.len() < path.len();
     }
 
@@ -829,6 +831,12 @@ impl RunStatus {
         snap.progress_cap.min(100).min(self.progress_cap.saturating_mul(10))
     }
 
+    /// A timer cannot make a missing label or an unusable viewport drawable.
+    fn can_draw(&self) -> bool {
+        self.caps.live && self.caps.cols >= MIN_COLS && self.caps.rows > 0
+            && !self.held && !self.over && (!self.remote || !self.target.is_empty())
+    }
+
     /// Whether the status may be on the terminal now.
     fn visible(&self) -> bool {
         let quiet = self.quiet_ms();
@@ -837,13 +845,15 @@ impl RunStatus {
             (true, Some(since)) => self.now.saturating_sub(since) >= RUN_QUIET_MS,
             (true, None) => false,
         };
-        self.caps.live && self.caps.cols >= MIN_COLS && !self.held && !self.over && quiet_over
+        self.can_draw() && quiet_over
     }
 
     /// Erase frame matching the currently drawn row count.
     fn erase_frame(&self, rows: u16) -> StatusFrame<'static> {
         if self.remote {
             StatusFrame::EraseRemote
+        } else if self.caps.cols == 0 || self.caps.rows == 0 {
+            StatusFrame::EraseLines(0)
         } else if rows > 1 {
             StatusFrame::EraseLines(rows)
         } else {
@@ -853,9 +863,6 @@ impl RunStatus {
 
     /// Maximum category rows allowed by the terminal's height (0 when terminal is 1 row tall).
     fn max_group_rows(&self) -> usize {
-        if self.caps.rows == 0 {
-            return WORK_KINDS;
-        }
         usize::from(self.caps.rows.saturating_sub(2)).min(WORK_KINDS)
     }
 
@@ -879,7 +886,7 @@ impl RunStatus {
             snapshot: &stored.snapshot,
             elapsed_ms: self.now.max(stored.snapshot.elapsed_ms),
             drift_ms,
-            prev_inline_rows,
+            prev_inline_rows: prev_inline_rows.min(self.caps.rows),
             cols: self.caps.cols,
             rows: self.caps.rows,
             unicode: self.caps.unicode,
@@ -901,7 +908,7 @@ impl RunStatus {
             drift_ms,
             progress_cap,
             total_workers: self.total_workers,
-            prev_inline_rows,
+            prev_inline_rows: prev_inline_rows.min(self.caps.rows),
             cols: self.caps.cols,
             rows: self.caps.rows,
             unicode: self.caps.unicode,
@@ -933,10 +940,11 @@ impl RunStatus {
             if !self.changed && self.drawn_rows > 0 {
                 return None;
             }
+            let label = self.target.nonempty()?;
             self.drawn_rows = 1;
             self.changed = false;
             return Some(StatusFrame::Remote {
-                label: self.target.nonempty().expect("remote phase has a label"),
+                label,
                 cols: self.caps.cols,
                 unicode: self.caps.unicode,
             });
@@ -964,13 +972,12 @@ impl RunStatus {
                     StatusFrame::DrawTestTui(tui)
                 });
             }
-            if let Some(dash) = self.dashboard_frame(inline_to_erase) {
-                return Some(if entering {
-                    StatusFrame::EnterAltScreen(dash)
-                } else {
-                    StatusFrame::DrawDashboard(dash)
-                });
-            }
+            let dash = self.dashboard_frame(inline_to_erase)?;
+            return Some(if entering {
+                StatusFrame::EnterAltScreen(dash)
+            } else {
+                StatusFrame::DrawDashboard(dash)
+            });
         }
 
         let prev_rows = self.drawn_rows;
@@ -980,9 +987,8 @@ impl RunStatus {
             if let Some(stored) = &self.test_tui {
                 let new_rows = compact_inline_rows(&stored.snapshot, self.caps.rows);
                 self.drawn_rows = new_rows;
-                if let Some(frame) = self.test_tui_frame(prev_rows) {
-                    return Some(StatusFrame::DrawTestInline { frame, prev_rows });
-                }
+                let frame = self.test_tui_frame(prev_rows)?;
+                return Some(StatusFrame::DrawTestInline { frame, prev_rows });
             }
             let kept = self.activity.as_ref().map(|act| usize::from(act.group_count).min(self.max_group_rows()))
                 .or_else(|| self.dashboard.as_ref().map(|stored| self.dashboard_group_count(stored)));
@@ -1027,6 +1033,7 @@ impl RunStatus {
         let workers = snap.workers();
         let limit = self.max_group_rows();
         let mut groups: [Option<StatusGroup<'_>>; WORK_KINDS] = [None; WORK_KINDS];
+        let mut destinations = groups.iter_mut().take(limit);
         let mut group_count = 0usize;
 
         for kind in WorkKind::ALL {
@@ -1034,27 +1041,19 @@ impl RunStatus {
                 break;
             }
             // Pick up to `MAX_GROUP_ITEMS` slowest workers of this `WorkKind`.
-            let mut top_idx: [Option<usize>; MAX_GROUP_ITEMS] = [None; MAX_GROUP_ITEMS];
+            let mut top: [Option<&WorkerLane>; MAX_GROUP_ITEMS] = [None; MAX_GROUP_ITEMS];
             let mut matching = 0usize;
-            for (idx, worker) in workers.iter().enumerate() {
+            for worker in workers {
                 if worker.kind != kind {
                     continue;
                 }
                 matching += 1;
-                let mut pos = MAX_GROUP_ITEMS;
-                for (slot, existing) in top_idx.iter().enumerate() {
-                    let beats = match *existing {
-                        None => true,
-                        Some(existing_idx) => worker.elapsed_ms > workers[existing_idx].elapsed_ms,
-                    };
-                    if beats {
-                        pos = slot;
-                        break;
-                    }
-                }
-                if pos < MAX_GROUP_ITEMS {
-                    top_idx[pos..].rotate_right(1);
-                    top_idx[pos] = Some(idx);
+                // Insert after ties, shifting the remaining references one slot.
+                let mut carry = Some(worker);
+                for slot in top.iter_mut().skip_while(|entry| {
+                    entry.is_some_and(|other| other.elapsed_ms >= worker.elapsed_ms)
+                }) {
+                    core::mem::swap(slot, &mut carry);
                 }
             }
             if matching == 0 {
@@ -1062,22 +1061,16 @@ impl RunStatus {
             }
             let mut items: [Option<StatusItem<'_>>; MAX_GROUP_ITEMS] = [None; MAX_GROUP_ITEMS];
             let mut item_count = 0usize;
-            for maybe_idx in top_idx {
-                if let Some(worker) = maybe_idx.and_then(|idx| workers.get(idx)) {
-                    let label = if !worker.label.is_empty() {
-                        worker.label.as_str()
-                    } else {
-                        worker.crate_name.as_str()
-                    };
-                    items[item_count] = Some(StatusItem {
-                        label,
-                        elapsed_ms: worker.elapsed_ms.saturating_add(drift),
-                    });
-                    item_count += 1;
-                }
+            for (dst, worker) in items.iter_mut().zip(top.into_iter().flatten()) {
+                *dst = Some(StatusItem {
+                    label: worker.label.nonempty().unwrap_or_else(|| worker.crate_name.as_str()),
+                    elapsed_ms: worker.elapsed_ms.saturating_add(drift),
+                });
+                item_count += 1;
             }
             let extra = u16::try_from(matching.saturating_sub(item_count)).unwrap_or(u16::MAX);
-            groups[group_count] = Some(StatusGroup {
+            let Some(dst) = destinations.next() else { break };
+            *dst = Some(StatusGroup {
                 kind,
                 items,
                 count: u8::try_from(item_count).unwrap_or(0),
@@ -1107,6 +1100,7 @@ impl RunStatus {
 
     /// The structured block as it would be drawn now (given `prev_rows` on screen).
     pub fn block(&self, prev_rows: u16) -> StatusBlock<'_> {
+        let prev_rows = prev_rows.min(self.caps.rows);
         let Some(act) = &self.activity else {
             if let Some(stored) = &self.dashboard {
                 return self.dashboard_block(stored, prev_rows);
@@ -1153,7 +1147,7 @@ impl RunStatus {
     /// The single line as it would be drawn now.
     pub fn line(&self) -> StatusLine<'_> {
         let has_path = self.item || self.progress.is_some();
-        let path = core::str::from_utf8(&self.path[..self.path_len]).ok().filter(|path| has_path && !path.is_empty());
+        let path = if has_path { self.path.nonempty() } else { None };
         let (word, progress) = match (self.item, self.progress, self.stage) {
             (true, _, _) => (if self.made == 0 && self.found > 0 { "loading cached" } else { "compiling" }, None),
             (false, Some((stage, done, total)), _) => (stage, Some((done, total))),
@@ -1167,7 +1161,7 @@ impl RunStatus {
     /// when only an event can change what it answers (off a terminal, held, over, or a
     /// program running that asks for nothing).
     pub fn next_ms(&self) -> Option<u64> {
-        if self.over || self.held || !self.caps.live || self.caps.cols < MIN_COLS {
+        if !self.can_draw() {
             return None;
         }
         if self.in_alt_screen && !self.wants_alt_screen() {
@@ -1178,12 +1172,12 @@ impl RunStatus {
         }
         let shows_at = match (self.started, self.waiting_since) {
             (false, _) => self.quiet_ms(),
-            (true, Some(since)) => since.saturating_add(RUN_QUIET_MS),
+            (true, Some(since)) => since.checked_add(RUN_QUIET_MS)?,
             (true, None) => return None,
         };
         let mut at = shows_at.max(self.now);
         if let Some(last) = self.last_draw {
-            at = at.max(last.saturating_add(RUN_EVERY_MS));
+            at = at.max(last.checked_add(RUN_EVERY_MS)?);
         }
         if (self.drawn_rows > 0 || self.in_alt_screen) && !self.changed {
             // The timer's next tenth.
@@ -1270,14 +1264,14 @@ impl fmt::Write for PlainText<'_> {
         let mut start = 0;
         for (at, ch) in text.char_indices() {
             if ch.is_control() {
-                self.0.write_str(&text[start..at])?;
+                self.0.write_str(text.get(start..at).ok_or(fmt::Error)?)?;
                 for escaped in ch.escape_default() {
                     self.0.write_char(escaped)?;
                 }
-                start = at + ch.len_utf8();
+                start = at.checked_add(ch.len_utf8()).ok_or(fmt::Error)?;
             }
         }
-        self.0.write_str(&text[start..])
+        self.0.write_str(text.get(start..).ok_or(fmt::Error)?)
     }
 }
 
@@ -1358,11 +1352,11 @@ impl<const N: usize> LineBuf<N> {
 
     pub fn as_str(&self) -> &str {
         // Only whole `str`s are written in.
-        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
+        crate::stored_str(&self.bytes, self.len)
     }
 
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..self.len]
+        self.bytes.get(..self.len).unwrap_or_default()
     }
 
     pub fn clear(&mut self) {
@@ -1378,7 +1372,7 @@ impl<const N: usize> Default for LineBuf<N> {
 
 impl<const N: usize> fmt::Write for LineBuf<N> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        let end = self.len + s.len();
+        let end = self.len.checked_add(s.len()).ok_or(fmt::Error)?;
         let Some(room) = self.bytes.get_mut(self.len..end) else { return Err(fmt::Error) };
         room.copy_from_slice(s.as_bytes());
         self.len = end;

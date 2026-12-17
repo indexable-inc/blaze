@@ -181,7 +181,7 @@ fn copy_percentages(dst: &mut [u8], samples: &[u8]) -> u8 {
     for (slot, &sample) in dst.iter_mut().zip(samples) {
         *slot = sample.min(100);
     }
-    u8::try_from(dst.len().min(samples.len())).expect("sample count fits in u8")
+    u8::try_from(dst.len().min(samples.len())).unwrap_or(u8::MAX)
 }
 
 pub(super) fn mean_pct(slice: &[u8]) -> u8 {
@@ -189,9 +189,11 @@ pub(super) fn mean_pct(slice: &[u8]) -> u8 {
         return 0;
     }
     // Folding can pass raw sample slices larger than the bounded display buffers.
-    let count = u128::try_from(slice.len()).expect("sample count fits in u128");
-    let sum: u128 = slice.iter().map(|&v| u128::from(v.min(100))).sum();
-    u8::try_from((sum + count / 2) / count).expect("percentage fits in u8")
+    // Even 100 times the largest addressable slice fits in u128 on 64-bit targets.
+    let (sum, count) = slice.iter().fold((0u128, 0u128), |(sum, count), &v| {
+        (sum + u128::from(v.min(100)), count + 1)
+    });
+    u8::try_from((sum + count / 2) / count).unwrap_or(100)
 }
 
 /// Zero-allocation sliding-window duty-cycle tracker for up to [`MAX_WORKERS`] (64) worker slots.
@@ -221,7 +223,7 @@ impl WorkerDutyTracker {
         if count == 0 {
             return;
         }
-        let count = u8::try_from(count.min(MAX_WORKERS)).expect("worker count fits in u8");
+        let count = u8::try_from(count.min(MAX_WORKERS)).unwrap_or(u8::MAX);
         self.slot_count = self.slot_count.max(count);
         self.samples = self.samples.saturating_add(1).min(WORKER_DUTY_WINDOW);
         for (i, mask) in self.history.iter_mut().take(usize::from(self.slot_count)).enumerate() {
@@ -410,7 +412,6 @@ pub fn write_core_meter(
     }
 
     let cores_per_cell = choose_cores_per_cell::<16>(n, max_cells);
-    let cells = n.div_ceil(cores_per_cell).min(max_cells);
 
     let mut used = 0usize;
     out.write_char(' ')?;
@@ -423,10 +424,8 @@ pub fn write_core_meter(
 
     // Emit bar cells, coalescing adjacent cells sharing a heat `Token` into one SGR span.
     let mut open_token: Option<Token> = None;
-    for cell_idx in 0..cells {
-        let start = cell_idx.saturating_mul(cores_per_cell);
-        let end = start.saturating_add(cores_per_cell).min(n);
-        let pct = bucket_pct(samples.get(start..end).unwrap_or(&[]));
+    for bucket in samples.chunks(cores_per_cell).take(max_cells) {
+        let pct = bucket_pct(bucket);
         let token = core_load_heat_token(pct);
         let ch = core_load_glyph(pct, unicode);
         if open_token != Some(token) {

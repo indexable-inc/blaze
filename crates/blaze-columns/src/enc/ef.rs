@@ -90,7 +90,7 @@ use blaze_int::{Int, idx};
 use blaze_own::{Alloc, AllocFailure, cap::Vec};
 
 use super::bits::{self, PAD};
-use super::{EncError, len32, patch32};
+use super::{EncError, Output, len32, patch32};
 
 /// The form number, the column's first byte.
 const KIND_SORTED_IDS: u8 = 4;
@@ -367,16 +367,15 @@ pub fn encode_sorted_ids(ids: &[u64], universe: u64, out: &mut Vec<u8>) -> Resul
         Some(&last) => n.checked_add(high(last)?).and_then(|b| b.checked_add(1)).ok_or_else(too_long)?,
     };
     let layout = Layout::of(n, w, upper_bits).ok_or_else(too_long)?;
-    let start = out.len();
-    out.try_reserve(layout.total)?;
-    out.extend_from_slice(&[KIND_SORTED_IDS, w]);
-    out.extend_from_slice(&len32(n, "a sorted id list")?.to_le_bytes());
-    out.extend_from_slice(&universe.to_le_bytes());
-    out.extend_from_slice(&len32(upper_bits, "a sorted id list's upper bits")?.to_le_bytes());
-    // The complete layout was reserved before writing the header.
-    let upper_at = out.len();
-    out.resize(upper_at + layout.upper_bytes + 4 * (layout.one_hints + layout.zero_hints), 0);
-    let (upper, hints) = out[upper_at..].split_at_mut(layout.upper_bytes);
+    let count = len32(n, "a sorted id list")?;
+    let upper_len = len32(upper_bits, "a sorted id list's upper bits")?;
+    // Use only offsets from the checked layout, relative to this column.
+    let bytes = out.zeros(layout.total)?;
+    bytes[..2].copy_from_slice(&[KIND_SORTED_IDS, w]);
+    patch32(bytes, 2, count);
+    bytes[6..14].copy_from_slice(&universe.to_le_bytes());
+    patch32(bytes, 14, upper_len);
+    let (upper, hints) = bytes[layout.upper_at..layout.low_at].split_at_mut(layout.upper_bytes);
     for (index, &id) in ids.iter().enumerate() {
         let at = high(id)? + index;
         upper[at / 8] |= 1u8 << (at % 8).truncate_to::<u32>();
@@ -391,12 +390,8 @@ pub fn encode_sorted_ids(ids: &[u64], universe: u64, out: &mut Vec<u8>) -> Resul
             })?;
         }
     }
-    let low_at = out.len();
-    out.resize(low_at + bits::packed_len(n, w), 0);
-    bits::pack_into(n, w, &mut out[low_at..], |j| ids[j] & bits::mask(w));
-    out.extend_from_slice(&[0; PAD]);
-    debug_assert_eq!(out.len() - start, layout.total, "a sorted id list's layout and its bytes disagree");
-    Ok(out.len() - start)
+    bits::pack_into(n, w, &mut bytes[layout.low_at..layout.total - PAD], |j| ids[j] & bits::mask(w));
+    Ok(layout.total)
 }
 
 /// A sorted id list, checked once by [`SortedIds::open`]: reads through it check nothing

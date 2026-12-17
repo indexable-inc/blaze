@@ -214,8 +214,9 @@ fn env_name(text: &str) -> Option<&str> {
 fn envs_in(line: &str) -> Vec<&str> {
     line.match_indices("\"BLAZE_")
         .filter_map(|(at, _)| {
-            let rest = &line[at + 1..];
-            env_name(&rest[..rest.find('"')?])
+            let rest = line.get(at..)?.strip_prefix('"')?;
+            let (name, _) = rest.split_once('"')?;
+            env_name(name)
         })
         .collect()
 }
@@ -237,11 +238,12 @@ fn env_problems(envs: &BTreeMap<String, String>, doc: &str) -> Vec<String> {
         match cells(line) {
             Some(row) => {
                 let switches = row.first().map(|it| names(it)).unwrap_or_default();
-                if !switches.is_empty() && (row.len() < 3 || row.last().is_none_or(|it| it.is_empty() || *it == "-")) {
-                    out.push(format!(
-                        "{LEDGER}: the switch `{}` has no last cell: say who removes it and when, or why it stays",
-                        switches[0]
-                    ));
+                if row.len() < 3 || row.last().is_none_or(|it| it.is_empty() || *it == "-") {
+                    if let Some(first) = switches.first() {
+                        out.push(format!(
+                            "{LEDGER}: the switch `{first}` has no last cell: say who removes it and when, or why it stays"
+                        ));
+                    }
                 }
                 known.extend(switches.into_iter().map(|it| (it, ())));
             }

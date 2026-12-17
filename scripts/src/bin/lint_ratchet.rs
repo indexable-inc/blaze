@@ -392,7 +392,7 @@ impl Input for Args {
 }
 
 struct LineCursor<'a> {
-    bytes: &'a [u8],
+    source: &'a str,
     counted: usize,
     line: usize,
 }
@@ -400,16 +400,28 @@ struct LineCursor<'a> {
 impl<'a> LineCursor<'a> {
     #[inline]
     fn new(text: &'a str) -> Self {
-        Self { bytes: text.as_bytes(), counted: 0, line: 1 }
+        if u32::try_from(text.len()).is_err() {
+            fail(SCRIPT, "source exceeds the 32-bit lint span limit");
+        }
+        Self { source: text, counted: 0, line: 1 }
+    }
+
+    fn site(&mut self, span: blaze_lint::Span) -> (usize, &'a str) {
+        let start = usize::try_from(span.start).unwrap_or_else(|e| fail(SCRIPT, &format!("lint start: {e}")));
+        let end = usize::try_from(span.end).unwrap_or_else(|e| fail(SCRIPT, &format!("lint end: {e}")));
+        let text = self.source.get(start..end)
+            .unwrap_or_else(|| fail(SCRIPT, &format!("invalid source range for lint span {span:?}")));
+        (self.line_of(start), text)
     }
 
     #[inline]
     fn line_of(&mut self, byte: usize) -> usize {
-        let at = byte.min(self.bytes.len());
+        let bytes = self.source.as_bytes();
+        let at = byte.min(bytes.len());
         if at >= self.counted {
-            self.line += self.bytes[self.counted..at].iter().filter(|b| **b == b'\n').count();
+            self.line += bytes[self.counted..at].iter().filter(|b| **b == b'\n').count();
         } else {
-            self.line = 1 + self.bytes[..at].iter().filter(|b| **b == b'\n').count();
+            self.line = 1 + bytes[..at].iter().filter(|b| **b == b'\n').count();
         }
         self.counted = at;
         self.line
@@ -418,6 +430,7 @@ impl<'a> LineCursor<'a> {
 
 /// One rule's findings in one file's text, as `(line, kind, detail)`.
 fn sites_rich(rule: Rule, text: &str, read_marks: bool, alloc: Alloc<'_>) -> Vec<(usize, &'static str, String)> {
+    let mut cursor = LineCursor::new(text);
     let rules = RuleSet::only(&[rule]);
     let mut out = Findings::new_in(alloc);
     let base_scope = Scope::file(TestBits::NONE, false, false);
@@ -426,13 +439,12 @@ fn sites_rich(rule: Rule, text: &str, read_marks: bool, alloc: Alloc<'_>) -> Vec
     if let Err(error) = lint(&rules, &unit, alloc, &mut out) {
         fail(SCRIPT, &format!("blaze-lint refused a file: {error:?}"));
     }
-    let mut cursor = LineCursor::new(text);
     out.list
         .iter()
         .map(|f| {
-            let line = cursor.line_of(f.range.start as usize);
+            let (line, snippet) = cursor.site(f.range);
             let kind = kind_of(f.template, out.args_of(f)).unwrap_or_else(|| f.template.kind());
-            let detail = format!("{kind} `{}`", f.range.of(text));
+            let detail = format!("{kind} `{snippet}`");
             (line, kind, detail)
         })
         .collect()
@@ -975,8 +987,8 @@ fn check_magic_tree(root: &Path, alloc: Alloc<'_>) -> (usize, Vec<String>) {
         let full = parts.iter().fold(root.to_path_buf(), |p, part| p.join(part));
         let text = blaze_script::read_text_lossy(&full)
             .unwrap_or_else(|e| fail(SCRIPT, &format!("{}: {e}", full.display())));
-        let scanned = magic::scan(&text, alloc);
         let mut cursor = LineCursor::new(&text);
+        let scanned = magic::scan(&text, alloc);
         for &hit in scanned.hits.iter() {
             let line = cursor.line_of(hit.byte);
             found.entry(scanned.bytes_of(hit).to_vec()).or_default().push((rel.clone(), line));
@@ -1126,7 +1138,8 @@ fn check_rustcsites_results(_root: &Path, _write: bool, found: &[(String, Vec<us
     for (path, lines) in asks {
         println!("{path}: {} place(s) ask blaze as `rustc`, not rustc (lines {})", lines.len(), joined(lines));
     }
-    let total: usize = found.iter().map(|(_, ls)| ls.len()).sum();
+    let total = found.iter().try_fold(0usize, |sum, (_, ls)| sum.checked_add(ls.len()))
+        .unwrap_or_else(|| fail(SCRIPT, "rustcsites count overflow"));
     if total > 0 {
         for (path, lines) in found {
             println!("NEW: {path}: {} places, held at hard zero (lines {})", lines.len(), joined(lines));
@@ -1274,6 +1287,7 @@ fn scan_tree(root: &Path, tests: &Tests, plan: ScanPlan, compilers: &[&str]) -> 
     let slots_mutex = std::sync::Mutex::new(&mut slots);
 
     std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
             let all_files_ref = &all_files;
             let is_member_ref = &is_member;
@@ -1281,7 +1295,7 @@ fn scan_tree(root: &Path, tests: &Tests, plan: ScanPlan, compilers: &[&str]) -> 
             let next_ref = &next;
             let slots_ref = &slots_mutex;
             let place_ref = place;
-            scope.spawn(move || {
+            let handle = std::thread::Builder::new().spawn_scoped(scope, move || {
                 let heap = blaze_own::Heap::process();
                 let alloc = heap.alloc();
                 let mut scratch = Scratch::new_in(alloc);
@@ -1316,6 +1330,7 @@ fn scan_tree(root: &Path, tests: &Tests, plan: ScanPlan, compilers: &[&str]) -> 
                         }
                     };
                     let text = universal_newlines(raw);
+                    let mut cursor = LineCursor::new(&text);
                     let mut res = FileScanResult::default();
 
                     let file_tests = if want_tests && (want_all_dirs || in_member) {
@@ -1373,10 +1388,9 @@ fn scan_tree(root: &Path, tests: &Tests, plan: ScanPlan, compilers: &[&str]) -> 
                             fail(SCRIPT, &format!("blaze-lint refused a file: {error:?}"));
                         }
                         if !out.list.is_empty() {
-                            let mut cursor = LineCursor::new(&text);
                             for f in out.list.iter() {
                                 let Some(sidx) = spec_index_for_rule(f.template.rule()) else { continue };
-                                let line = cursor.line_of(f.range.start as usize);
+                                let (line, snippet) = cursor.site(f.range);
                                 let non_test_spec = !matches!(sidx, 3 | 4);
                                 if non_test_spec
                                     && file_tests.as_ref().is_some_and(|ft| ft.test.get(line - 1).copied().unwrap_or(false))
@@ -1384,7 +1398,7 @@ fn scan_tree(root: &Path, tests: &Tests, plan: ScanPlan, compilers: &[&str]) -> 
                                     continue;
                                 }
                                 let kind = kind_of(f.template, out.args_of(f)).unwrap_or_else(|| f.template.kind());
-                                let detail = format!("{kind} `{}`", f.range.of(&text));
+                                let detail = format!("{kind} `{snippet}`");
                                 res.spec_hits[sidx].push((line, detail));
                             }
                         }
@@ -1403,7 +1417,6 @@ fn scan_tree(root: &Path, tests: &Tests, plan: ScanPlan, compilers: &[&str]) -> 
                     if need_magic {
                         let scanned = magic::scan(&text, alloc);
                         if !scanned.hits.is_empty() {
-                            let mut cursor = LineCursor::new(&text);
                             for &hit in scanned.hits.iter() {
                                 let line = cursor.line_of(hit.byte);
                                 res.magic_hits.push((scanned.bytes_of(hit).to_vec(), line));
@@ -1423,7 +1436,13 @@ fn scan_tree(root: &Path, tests: &Tests, plan: ScanPlan, compilers: &[&str]) -> 
                 for (idx, res) in local {
                     guard[idx] = Some(res);
                 }
-            });
+            }).unwrap_or_else(|e| fail(SCRIPT, &format!("starting scan worker: {e}")));
+            handles.push(handle);
+        }
+        for handle in handles {
+            if handle.join().is_err() {
+                fail(SCRIPT, "lint scan worker panicked");
+            }
         }
     });
 
@@ -1577,7 +1596,8 @@ fn check_spec_counts(
     tests: &Tests,
     plan: ScanPlan,
 ) -> bool {
-    let total: usize = counts.values().map(Vec::len).sum();
+    let total = counts.values().try_fold(0usize, |sum, sites| sum.checked_add(sites.len()))
+        .unwrap_or_else(|| fail(SCRIPT, "lint count overflow"));
     let summary = format!("{total} {} ({}), in {} crates", spec.policy.noun, spec.rule.name(), counts.len());
     if spec.hard_zero {
         if total == 0 {
@@ -1666,7 +1686,7 @@ fn check_fmt_counts(
     let mut totals = [0usize; 5];
     for sites in counts.values() {
         for (sum, n) in totals.iter_mut().zip(fmt_tally(sites)) {
-            *sum += n;
+            *sum = sum.checked_add(n).unwrap_or_else(|| fail(SCRIPT, "format site count overflow"));
         }
     }
     let [d, di, dd, m, p] = totals;
@@ -1811,11 +1831,12 @@ fn selftest(tests: &Tests, alloc: Alloc<'_>) {
     );
 
     let tmp = TempDir::new("lint-ratchet-selftest-").unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &e.to_string()));
-    let put = |path: &str, text: &str| {
-        let full = tmp.path().join(path);
+    let write_fixture = |root: &Path, path: &str, text: &str| {
+        let full = root.join(path);
         let made = full.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&full, text));
         made.unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &format!("{path} is not written: {e}")));
     };
+    let put = |path: &str, text: &str| write_fixture(tmp.path(), path, text);
     put("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
     put("crates/a/Cargo.toml", "[package]\nname = \"a\"\n");
     put("crates/a/src/lib.rs", DISCARDED_FIXTURE);
@@ -1884,13 +1905,11 @@ fn selftest(tests: &Tests, alloc: Alloc<'_>) {
     // 5. Magic cross-file collision detection (clean + planted duplicate).
     let mtmp = TempDir::new("lint-ratchet-magic-").unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &e.to_string()));
     let mroot = mtmp.path();
-    std::fs::create_dir_all(mroot.join("crates/a/src")).unwrap();
-    std::fs::create_dir_all(mroot.join("crates/b/src")).unwrap();
-    std::fs::write(mroot.join("crates/a/src/lib.rs"), "pub const M: [u8; 4] = *b\"BZAA\";\n").unwrap();
-    std::fs::write(mroot.join("crates/b/src/lib.rs"), "pub const N: [u8; 4] = *b\"BZBB\";\n").unwrap();
+    write_fixture(mroot, "crates/a/src/lib.rs", "pub const M: [u8; 4] = *b\"BZAA\";\n");
+    write_fixture(mroot, "crates/b/src/lib.rs", "pub const N: [u8; 4] = *b\"BZBB\";\n");
     let (mc, mp) = check_magic_tree(mroot, alloc);
     expect(mc == 2 && mp.is_empty(), &format!("magic clean: count={mc}, problems={mp:?}"));
-    std::fs::write(mroot.join("crates/b/src/lib.rs"), "pub const N: [u8; 4] = *b\"BZAA\";\n").unwrap();
+    write_fixture(mroot, "crates/b/src/lib.rs", "pub const N: [u8; 4] = *b\"BZAA\";\n");
     let (_, mp2) = check_magic_tree(mroot, alloc);
     expect(mp2.len() == 1 && mp2[0].contains("b\"BZAA\""), &format!("magic collision caught: {mp2:?}"));
 

@@ -246,41 +246,34 @@ fn said_get<'s>(said: &'s Said, name: &str) -> Option<&'s Vec<String>> {
 /// Lean source with its comments (`--` to the line's end, `/- .. -/` nested) and the insides of
 /// its string literals blanked; newlines stay, so a line number holds.
 fn without_comments(text: &str) -> String {
-    let text: Vec<char> = text.chars().collect();
-    let two = |i: usize| (text.get(i).copied(), text.get(i + 1).copied());
+    let mut chars = text.chars().peekable();
     let mut out = String::with_capacity(text.len());
-    let (mut i, mut depth, n) = (0, 0usize, text.len());
-    while i < n {
-        if depth > 0 {
-            if two(i) == (Some('/'), Some('-')) {
-                depth += 1;
-                i += 2;
-            } else if two(i) == (Some('-'), Some('/')) {
+    let mut depth = 0usize;
+    while let Some(ch) = chars.next() {
+        if ch == '/' && chars.next_if_eq(&'-').is_some() {
+            depth = depth.checked_add(1).unwrap_or_else(|| fail(SCRIPT, "Lean comment nesting overflow"));
+        } else if depth > 0 {
+            if ch == '-' && chars.next_if_eq(&'/').is_some() {
                 depth -= 1;
-                i += 2;
             } else {
-                out.push(if text[i] == '\n' { '\n' } else { ' ' });
-                i += 1;
+                out.push(if ch == '\n' { '\n' } else { ' ' });
             }
-        } else if two(i) == (Some('/'), Some('-')) {
-            depth = 1;
-            i += 2;
-        } else if two(i) == (Some('-'), Some('-')) {
-            while i < n && text[i] != '\n' {
-                i += 1;
+        } else if ch == '-' && chars.next_if_eq(&'-').is_some() {
+            if chars.any(|c| c == '\n') {
+                out.push('\n');
             }
-        } else if text[i] == '"' {
+        } else if ch == '"' {
             out.push('"');
-            i += 1;
-            while i < n && text[i] != '"' {
-                i += if text[i] == '\\' { 2 } else { 1 };
-                out.push(' ');
+            while let Some(c) = chars.next() {
+                if c == '"' {
+                    out.push('"');
+                    break;
+                }
+                let literal = if c == '\\' { chars.next().unwrap_or(' ') } else { c };
+                out.push(if literal == '\n' { '\n' } else { ' ' });
             }
-            out.push('"');
-            i += 1;
         } else {
-            out.push(text[i]);
-            i += 1;
+            out.push(ch);
         }
     }
     out
@@ -479,11 +472,13 @@ fn list_problems(p: &Patterns, listed: &Listed) -> Vec<String> {
 }
 
 /// The order of the page's rows: Python's `(r[:1], int(r[1:]) if r[1:].isdigit() else 0)`.
-fn row_key(row: &str) -> (String, u128) {
-    let first: String = row.chars().take(1).collect();
-    let rest = &row[first.len()..];
-    let number = if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) { rest.parse().unwrap_or(u128::MAX) } else { 0 };
-    (first, number)
+fn row_key(row: &str) -> (Option<char>, usize, &str) {
+    let mut chars = row.chars();
+    let first = chars.next();
+    let rest = chars.as_str();
+    // Compare decimal magnitudes without bounding the suffix to a machine integer.
+    let digits = if rest.bytes().all(|b| b.is_ascii_digit()) { rest.trim_start_matches('0') } else { "" };
+    (first, digits.len(), digits)
 }
 
 fn page(listed: &Listed, statements: &[(String, String)]) -> String {
@@ -491,10 +486,12 @@ fn page(listed: &Listed, statements: &[(String, String)]) -> String {
     let mut indices = BTreeMap::new();
     for t in &listed.theorems {
         let idx = indices.entry(t.row.as_str()).or_insert_with(|| {
+            let index = by_row.len();
             by_row.push((t.row.as_str(), Vec::new()));
-            by_row.len() - 1
+            index
         });
-        by_row[*idx].1.push(t);
+        let (_, group) = by_row.get_mut(*idx).unwrap_or_else(|| fail(SCRIPT, "missing theorem row"));
+        group.push(t);
     }
     let statements: BTreeMap<&str, &str> = statements.iter().map(|(name, text)| (name.as_str(), text.as_str())).collect();
     let axioms: Vec<String> = listed.axioms.iter().map(|a| format!("`{a}`")).collect();
@@ -524,7 +521,7 @@ fn page(listed: &Listed, statements: &[(String, String)]) -> String {
         format!("{} theorems: {}.", listed.theorems.len(), counts.join(", ")),
         String::new(),
     ];
-    by_row.sort_by_key(|(row, _)| row_key(row));
+    by_row.sort_by(|a, b| row_key(a.0).cmp(&row_key(b.0)));
     for (row, theorems) in by_row {
         lines.extend([format!("## {row}"), String::new()]);
         for t in theorems {
@@ -600,11 +597,15 @@ fn axioms_file(theorems: &[&Theorem]) -> String {
 fn axioms_said(p: &Patterns, output: &str) -> Said {
     let mut said = Said::new();
     for found in p.axioms.captures_iter(output) {
-        let axioms = found[2].split(',').map(strip).filter(|a| !a.is_empty()).map(str::to_owned).collect();
-        said_set(&mut said, &found[1], axioms);
+        let (Some(name), Some(list)) = (found.get(1), found.get(2)) else {
+            fail(SCRIPT, "missing theorem name or axiom list in Lean output");
+        };
+        let axioms = list.as_str().split(',').map(strip).filter(|a| !a.is_empty()).map(str::to_owned).collect();
+        said_set(&mut said, name.as_str(), axioms);
     }
     for found in p.no_axioms.captures_iter(output) {
-        said_set(&mut said, &found[1], Vec::new());
+        let Some(name) = found.get(1) else { fail(SCRIPT, "missing theorem name in Lean output") };
+        said_set(&mut said, name.as_str(), Vec::new());
     }
     said
 }
@@ -642,9 +643,10 @@ fn tail(text: &str, n: usize) -> &str {
 fn lake_run(argv: &[String], cwd: &Path) -> (i32, String) {
     let start = Instant::now();
     let args: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let Some((_, command)) = args.split_first() else { fail(SCRIPT, "missing lake executable") };
     let done = run(&args, cwd).unwrap_or_else(|e| fail(SCRIPT, &e));
     let took = start.elapsed().as_secs_f64();
-    println!("{SCRIPT}: `{}` in {}: exit {}, {took:.0} s", args[1..].join(" "), cwd.display(), done.status);
+    println!("{SCRIPT}: `{}` in {}: exit {}, {took:.0} s", command.join(" "), cwd.display(), done.status);
     (done.status, universal_newlines(done.out()) + &universal_newlines(done.err()))
 }
 
@@ -696,7 +698,8 @@ fn build(root: &Path, lake: &Path, package: &str) -> Vec<String> {
     for argv in steps {
         let (code, log) = lake_run(&argv, &cwd);
         if code != 0 {
-            return vec![format!("`lake {}` in {dir} failed ({code}):\n{}", argv[1..].join(" "), tail(&log, 6000))];
+            let Some((_, command)) = argv.split_first() else { fail(SCRIPT, "missing lake executable") };
+            return vec![format!("`lake {}` in {dir} failed ({code}):\n{}", command.join(" "), tail(&log, 6000))];
         }
         if log.contains(SORRY) {
             let lines: Vec<&str> = splitlines(&log).into_iter().filter(|line| line.contains(SORRY)).collect();
@@ -734,7 +737,8 @@ fn axioms(p: &Patterns, root: &Path, lake: &Path, package: &str, listed: &Listed
 }
 
 fn table(listed: &Listed, said: &Said) -> String {
-    let width = listed.theorems.iter().map(|t| t.name.chars().count()).max().unwrap_or(0);
+    // Formatting widths must fit in u16. Longer names still print in full.
+    let width = listed.theorems.iter().map(|t| t.name.chars().count()).max().unwrap_or(0).min(usize::from(u16::MAX));
     let mut rows = vec![format!("{:<width$}  row  axioms", "theorem")];
     for t in &listed.theorems {
         let got = match said_get(said, &t.name) {

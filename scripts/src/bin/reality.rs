@@ -244,7 +244,7 @@ fn collect_rs_files(root: &Path, base_rel: &str, skip_dirs: &[&str]) -> Result<V
 }
 
 fn line_index_at(text: &str, byte_offset: usize) -> usize {
-    text[..byte_offset].bytes().filter(|&b| b == b'\n').count()
+    text.bytes().take(byte_offset).filter(|&b| b == b'\n').count()
 }
 
 // ---------------------------------------------------------------------------
@@ -394,7 +394,7 @@ fn collect_inventory(root: &Path) -> Result<Inventory, String> {
             inv.other += 1;
         }
     }
-    inv.bstd_clean = inv.total_members.saturating_sub(inv.std_allow_rust + inv.std_vendored);
+    inv.bstd_clean = inv.total_members.saturating_sub(inv.std_allow_rust).saturating_sub(inv.std_vendored);
     inv.homes = count_ledger_rows(root, HOMES_PATH)?;
     inv.switches = count_ledger_rows(root, SWITCHES_PATH)?;
     inv.orphans = count_ledger_rows(root, ORPHANS_PATH)?;
@@ -418,14 +418,15 @@ fn parse_tier_names(seam_text: &str) -> Result<Vec<String>, String> {
     let Some(found) = enum_re.find(&code) else {
         return Err(format!("{TIER_SEAM_PATH}: `pub enum TierName` not found"));
     };
-    let Some(rel_open) = code[found.end()..].find('{') else {
+    let Some(rel_open) = code.get(found.end()..).and_then(|tail| tail.find('{')) else {
         return Err(format!("{TIER_SEAM_PATH}: `pub enum TierName` has no opening `{{`"));
     };
     let open = found.end() + rel_open;
     let Some(close) = close_of(&code, open) else {
         return Err(format!("{TIER_SEAM_PATH}: `pub enum TierName` has no closing `}}`"));
     };
-    let body = &code[open + 1..close];
+    let body = code.get(open + 1..close)
+        .ok_or_else(|| format!("{TIER_SEAM_PATH}: invalid TierName body offsets"))?;
     let mut variants = Vec::new();
     for part in body.split(',') {
         let mut rest = part.trim();
@@ -472,13 +473,15 @@ fn scan_tier_impls(root: &Path, tests: &Tests) -> Result<BTreeMap<String, Vec<St
             if file_tests.test.get(line).copied().unwrap_or(false) {
                 continue;
             }
-            let Some(rel_open) = code[m.end()..].find('{') else { continue };
-            if code[m.end()..m.end() + rel_open].contains(';') {
+            let tail = code.get(m.end()..).ok_or_else(|| format!("{rel}: invalid Tier impl offset"))?;
+            let Some((header, _)) = tail.split_once('{') else { continue };
+            if header.contains(';') {
                 continue;
             }
-            let open = m.end() + rel_open;
+            let open = m.end() + header.len();
             let Some(close) = close_of(&code, open) else { continue };
-            if let Some(cap) = name_re.captures(&code[open + 1..close]) {
+            let body = code.get(open + 1..close).ok_or_else(|| format!("{rel}: invalid Tier impl body offsets"))?;
+            if let Some(cap) = name_re.captures(body) {
                 if let Some(variant) = cap.get(1) {
                     found.entry(variant.as_str().to_owned()).or_default().insert(rel.clone());
                 }
@@ -722,8 +725,7 @@ struct DocsRollup {
 
 fn parse_doc_front_matter(text: &str) -> Option<(&str, bool)> {
     let rest = text.strip_prefix("---\n")?;
-    let end = rest.find("\n---\n")?;
-    let fm = &rest[..end];
+    let (fm, _) = rest.split_once("\n---\n")?;
     let mut status: Option<&str> = None;
     let mut has_unbuilt = false;
     for line in fm.split('\n') {
@@ -889,7 +891,7 @@ fn render_reality(root: &Path) -> Result<String, String> {
     out.push('\n');
 
     // (d) Active Pins
-    let short_llvm = &LLVM_COMMIT[..LLVM_COMMIT.len().min(SHORT_COMMIT_LEN)];
+    let short_llvm: String = LLVM_COMMIT.chars().take(SHORT_COMMIT_LEN).collect();
     push_fmt(&mut out, format_args!("## Active Pins (`blaze_pins` & `pins/*.json`)\n"));
     push_fmt(
         &mut out,

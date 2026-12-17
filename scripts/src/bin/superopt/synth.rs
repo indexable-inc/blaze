@@ -126,7 +126,7 @@ fn mismatch_penalty_64(src: &[EvalOutcome; 64], tgt: &[EvalOutcome; 64]) -> u32 
     let mut pen = 0u32;
     for i in 0..64 {
         match (src[i], tgt[i]) {
-            (EvalOutcome::Ub, _) => {}
+            (EvalOutcome::Ub, EvalOutcome::Ok(_) | EvalOutcome::Trap | EvalOutcome::Ub) => {}
             (EvalOutcome::Trap, EvalOutcome::Trap) => {}
             (EvalOutcome::Ok(a), EvalOutcome::Ok(b)) => {
                 if a != b {
@@ -151,7 +151,7 @@ pub(crate) fn synthesize_for_slice<C: CostModel>(
     budget: SynthBudget,
 ) -> Option<SynthCandidate> {
     let target_cost = cost_model.score_dag(target, isa);
-    if target_cost == 0 {
+    if target_cost == 0 || target_cost == u32::MAX {
         return None;
     }
     let vecs = build_obs_vectors_64(usize::from(target.num_vars), u32::from(target.width), budget.seed);
@@ -223,7 +223,9 @@ pub(crate) fn synthesize_for_slice<C: CostModel>(
 
     // --- Phase 4: Ruler Anti-Unification (generalize concrete slice pair into DataRule pattern) ---
     let (lhs_pat, rhs_pat, conds) = anti_unify_rule(target, &replacement, &vecs);
-    let cost_delta_milli = (target_cost as i32) - (replacement_cost_milli as i32);
+    let Ok(cost_delta_milli) = i32::try_from(target_cost - replacement_cost_milli) else {
+        return None;
+    };
     let name = derive_rule_name(&lhs_pat, &rhs_pat);
 
     Some(SynthCandidate {
@@ -461,7 +463,7 @@ fn combine_binary(op: SliceOp, a: &AirSlice, b: &AirSlice, width: u8) -> Option<
                 args: args.iter().map(|&x| x + offset).collect(),
                 flags: *flags,
             },
-            other => other.clone(),
+            SliceNode::Var(_) | SliceNode::Const(_) | SliceNode::AllOnes => node.clone(),
         };
         nodes.push(shifted);
     }
@@ -628,7 +630,7 @@ fn run_uct_mcts<C: CostModel>(
 ) -> Option<(AirSlice, u32, u64)> {
     struct MctsNode {
         slice: AirSlice,
-        visits: u32,
+        visits: u64,
         total_reward: f64,
         children: Vec<usize>,
         expanded: bool,
@@ -872,7 +874,8 @@ fn replace_lits_with_const_slots(pat: &PatExpr, next_slot: &mut u8, pred: ConstP
                 .map(|a| replace_lits_with_const_slots(a, next_slot, pred))
                 .collect(),
         },
-        other => other.clone(),
+        PatExpr::Var(_) | PatExpr::Lit(_) | PatExpr::LitAllOnes
+        | PatExpr::Const { .. } | PatExpr::ConstFold { .. } => pat.clone(),
     }
 }
 
@@ -886,7 +889,8 @@ fn replace_single_lit_with_fold(pat: &PatExpr, fold: PatExpr) -> PatExpr {
                 .map(|a| replace_single_lit_with_fold(a, fold.clone()))
                 .collect(),
         },
-        other => other.clone(),
+        PatExpr::Var(_) | PatExpr::Lit(_) | PatExpr::LitAllOnes
+        | PatExpr::Const { .. } | PatExpr::ConstFold { .. } => pat.clone(),
     }
 }
 

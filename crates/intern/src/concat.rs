@@ -8,29 +8,33 @@ const STACK: usize = 64;
 
 impl Symbol {
     /// [`Symbol::intern`] of `parts` joined, with no heap allocation when they come to at most
-    /// 64 bytes.
+    /// 64 bytes. Reject oversized joins before allocation.
     pub fn intern_concat(parts: &[&str]) -> Symbol {
         // Reject lengths the record cannot represent before allocating the joined text.
-        let len = parts
+        let Some(len) = parts
             .iter()
             .try_fold(0usize, |sum, part| sum.checked_add(part.len()))
-            .filter(|&len| len <= u32::MAX as usize)
-            .expect("concatenated symbol exceeds the record length limit");
-        let mut stack = [0u8; STACK];
-        let mut heap;
-        let buf: &mut [u8] = if len <= STACK {
-            &mut stack[..len]
-        } else {
-            // alloc: a name longer than 64 bytes, as the joined copies did
-            heap = vec![0u8; len];
-            &mut heap
+            .filter(|&len| crate::typed::fits_record(len))
+        else {
+            crate::space::capacity_exhausted("concatenated symbol exceeds the record length limit");
         };
-        let mut at = 0;
-        for part in parts {
-            buf[at..at + part.len()].copy_from_slice(part.as_bytes());
-            at += part.len();
+        let mut stack = [0u8; STACK];
+        if let Some(buf) = stack.get_mut(..len) {
+            // The checked sum above equals the flattened byte count. Copy whole
+            // UTF-8 strings, falling through to String if validation ever fails.
+            for (to, byte) in buf.iter_mut().zip(parts.iter().flat_map(|part| part.bytes())) {
+                *to = byte;
+            }
+            if let Ok(text) = core::str::from_utf8(buf) {
+                return Symbol::intern(text);
+            }
         }
-        Symbol::intern(core::str::from_utf8(buf).expect("`str`s joined are one"))
+        // alloc: a name longer than 64 bytes, as the joined copies did
+        let mut joined = String::with_capacity(len);
+        for part in parts {
+            joined.push_str(part);
+        }
+        Symbol::intern(&joined)
     }
 }
 

@@ -4,7 +4,7 @@
 //! changed regions are aligned by line first and each bounded change hunk is refined by
 //! character.
 
-use core::ops::{Index, IndexMut, Range};
+use core::ops::Range;
 
 /// Byte-length ceiling below which a changed region is diffed character by character.
 const CHAR_DIFF_LIMIT: usize = 4096;
@@ -192,7 +192,7 @@ struct Op {
 fn myers<T: PartialEq>(old: &[T], new: &[T]) -> Vec<Op> {
     // Bound both diagonal storage and search on unrelated multiline snapshots.
     // Every character-level hunk still fits in the full search.
-    let max_d = (old.len() + new.len()).min(CHAR_DIFF_LIMIT).div_ceil(2) + 1;
+    let max_d = old.len().saturating_add(new.len()).min(CHAR_DIFF_LIMIT).div_ceil(2) + 1;
     let mut forward = V::new(max_d);
     let mut backward = V::new(max_d);
     let mut ops = Vec::new();
@@ -201,27 +201,32 @@ fn myers<T: PartialEq>(old: &[T], new: &[T]) -> Vec<Op> {
 }
 
 struct V {
-    offset: isize,
+    offset: usize,
     v: Vec<usize>,
 }
 
 impl V {
     fn new(max_d: usize) -> Self {
-        let offset = isize::try_from(max_d).expect("bounded diff diagonal");
-        Self { offset, v: vec![0; 2 * max_d + 1] }
+        // max_d is bounded by ceil(CHAR_DIFF_LIMIT / 2) + 1.
+        Self { offset: max_d, v: vec![0; 2 * max_d + 1] }
     }
-}
 
-impl Index<isize> for V {
-    type Output = usize;
-    fn index(&self, k: isize) -> &usize {
-        &self.v[usize::try_from(k + self.offset).expect("negative diff index")]
+    fn get(&self, k: isize) -> Option<usize> {
+        self.v.get(self.offset.checked_add_signed(k)?).copied()
     }
-}
 
-impl IndexMut<isize> for V {
-    fn index_mut(&mut self, k: isize) -> &mut usize {
-        &mut self.v[usize::try_from(k + self.offset).expect("negative diff index")]
+    fn set(&mut self, k: isize, x: usize) -> Option<()> {
+        *self.v.get_mut(self.offset.checked_add_signed(k)?)? = x;
+        Some(())
+    }
+
+    fn advance(&self, k: isize, d: isize) -> Option<(usize, usize)> {
+        let x = if k == -d || (k != d && self.get(k - 1)? < self.get(k + 1)?) {
+            self.get(k + 1)?
+        } else {
+            self.get(k - 1)?.checked_add(1)?
+        };
+        Some((x, x.checked_add_signed(-k)?))
     }
 }
 
@@ -278,47 +283,48 @@ fn middle_snake<T: PartialEq>(
     backward: &mut V,
 ) -> Option<(usize, usize)> {
     let (rows, cols) = (o.len(), n.len());
-    let delta = isize::try_from(rows).expect("row count exceeds isize")
-        - isize::try_from(cols).expect("column count exceeds isize");
+    let (Ok(height), Ok(width)) = (isize::try_from(rows), isize::try_from(cols)) else {
+        return None;
+    };
+    let delta = height - width;
     let odd = delta & 1 == 1;
-    forward[1] = 0;
-    backward[1] = 0;
-    let limit = forward.offset - 1;
+    forward.set(1, 0)?;
+    backward.set(1, 0)?;
+    let Ok(limit) = isize::try_from(forward.offset.checked_sub(1)?) else {
+        return None;
+    };
     if delta.abs() > 2 * limit {
         return None;
     }
+    // Only split at a point inside the grid that shrinks both recursive problems.
+    let split = |x: usize, y: usize| {
+        if x > rows || y > cols || (x == 0 && y == 0) || (x == rows && y == cols) {
+            return None;
+        }
+        Some((o.start + x, n.start + y))
+    };
     for d in 0..=limit {
         for k in (-d..=d).rev().step_by(2) {
-            let mut x = if k == -d || (k != d && forward[k - 1] < forward[k + 1]) {
-                forward[k + 1]
-            } else {
-                forward[k - 1] + 1
-            };
-            let y = x.checked_add_signed(-k).expect("invalid forward diagonal");
+            let (mut x, y) = forward.advance(k, d)?;
             let start = (x, y);
             if x < rows && y < cols {
                 x += prefix(&old[o.start + x..o.end], &new[n.start + y..n.end]);
             }
-            forward[k] = x;
-            if odd && (k - delta).abs() < d && forward[k] + backward[-(k - delta)] >= rows {
-                return Some((o.start + start.0, n.start + start.1));
+            forward.set(k, x)?;
+            if odd && (k - delta).abs() < d && backward.get(delta - k)? >= rows.saturating_sub(x) {
+                return split(start.0, start.1);
             }
         }
         for k in (-d..=d).rev().step_by(2) {
-            let mut x = if k == -d || (k != d && backward[k - 1] < backward[k + 1]) {
-                backward[k + 1]
-            } else {
-                backward[k - 1] + 1
-            };
-            let mut y = x.checked_add_signed(-k).expect("invalid backward diagonal");
+            let (mut x, mut y) = backward.advance(k, d)?;
             if x < rows && y < cols {
                 let run = suffix(&old[o.start..o.end - x], &new[n.start..n.end - y]);
                 x += run;
                 y += run;
             }
-            backward[k] = x;
-            if !odd && (k - delta).abs() <= d && backward[k] + forward[-(k - delta)] >= rows {
-                return Some((o.end - x, n.end - y));
+            backward.set(k, x)?;
+            if !odd && (k - delta).abs() <= d && forward.get(delta - k)? >= rows.saturating_sub(x) {
+                return split(rows.checked_sub(x)?, cols.checked_sub(y)?);
             }
         }
     }
@@ -330,11 +336,12 @@ fn push_op(ops: &mut Vec<Op>, tag: Tag, old: Range<usize>, new: Range<usize>) {
         return;
     }
     if tag == Tag::Delete && ops.last().is_some_and(|last| last.tag == Tag::Insert) {
-        let insert = ops.pop().expect("insert just observed");
-        let old_end = old.end;
-        push_op(ops, Tag::Delete, old, insert.new.start..insert.new.start);
-        push_op(ops, Tag::Insert, old_end..old_end, insert.new);
-        return;
+        if let Some(insert) = ops.pop() {
+            let old_end = old.end;
+            push_op(ops, Tag::Delete, old, insert.new.start..insert.new.start);
+            push_op(ops, Tag::Insert, old_end..old_end, insert.new);
+            return;
+        }
     }
     if let Some(last) = ops.last_mut().filter(|last| last.tag == tag) {
         debug_assert_eq!(last.old.end, old.start);

@@ -330,13 +330,14 @@ pub struct Location {
 pub fn locate(file: &str, position: Position) -> Location {
     let mut target = None;
     let mut line_start = 0;
-    let target_line = usize::try_from(position.line).expect("line exceeds usize");
     for (i, line) in file.split_inclusive('\n').enumerate() {
-        if i + 1 == target_line {
+        if u32::try_from(i + 1) == Ok(position.line) {
             // `column` is the first character of the call: past it, the `!`, blanks and the
             // macro's delimiter is the argument.
-            let column = usize::try_from(position.column).expect("column exceeds usize");
-            let start = line.char_indices().nth(column.checked_sub(1).expect("zero column"));
+            let Ok(column) = usize::try_from(position.column) else {
+                panic!("invalid column at {position}")
+            };
+            let start = column.checked_sub(1).and_then(|index| line.char_indices().nth(index));
             let Some((offset, _)) = start else {
                 panic!("invalid column at {position}")
             };
@@ -351,42 +352,44 @@ pub fn locate(file: &str, position: Position) -> Location {
             {
                 panic!("no expect macro at {position}")
             }
-            let closing = match rest.chars().next() {
+            let mut argument = rest.chars();
+            let closing = match argument.next() {
                 Some('[') => ']',
                 Some('(') => ')',
                 Some('{') => '}',
                 Some(_) | None => panic!("missing expect delimiter at {position}"),
             };
             let indent = line.chars().take_while(|&it| it == ' ').count();
-            target = Some((file.len() - rest.len() + 1, indent, closing));
+            target = Some((argument.as_str().trim_start(), indent, closing));
             break;
         }
         line_start += line.len();
     }
-    let Some((literal_start, line_indent, closing)) = target else {
+    let Some((lit_to_eof_trimmed, line_indent, closing)) = target else {
         panic!("{position} is past the end of the file")
     };
-    let lit_to_eof = &file[literal_start..];
-    let lit_to_eof_trimmed = lit_to_eof.trim_start();
-    let literal_start = literal_start + (lit_to_eof.len() - lit_to_eof_trimmed.len());
+    let literal_start = file.len() - lit_to_eof_trimmed.len();
     let Some(literal_len) = locate_end(lit_to_eof_trimmed) else {
         panic!("no closing delimiter for the `expect!` at {position}")
     };
-    if !lit_to_eof_trimmed[literal_len..].trim_start().starts_with(closing) {
+    let Some(rest) = lit_to_eof_trimmed.get(literal_len..) else {
+        panic!("invalid literal length at {position}")
+    };
+    if !rest.trim_start().starts_with(closing) {
         panic!("wrong closing delimiter for the `expect!` at {position}")
     }
-    Location { line_indent, literal_range: literal_start..literal_start + literal_len }
+    Location { line_indent, literal_range: literal_start..file.len() - rest.len() }
 }
 
 /// The length of the argument starting `arg_start_to_eof`: `[` literal `]`, a literal, or none.
 fn locate_end(arg_start_to_eof: &str) -> Option<usize> {
     match arg_start_to_eof.chars().next()? {
         '[' => {
-            let str_start_to_eof = arg_start_to_eof[1..].trim_start();
+            let str_start_to_eof = arg_start_to_eof.strip_prefix('[')?.trim_start();
             let end = if str_start_to_eof.starts_with(']') {
                 str_start_to_eof
             } else {
-                str_start_to_eof[find_str_lit_len(str_start_to_eof)?..].trim_start()
+                str_start_to_eof.get(find_str_lit_len(str_start_to_eof)?..)?.trim_start()
             };
             Some(arg_start_to_eof.len() - end.strip_prefix(']')?.len())
         }
@@ -412,7 +415,7 @@ fn find_str_lit_len(text: &str) -> Option<usize> {
             let mut hashes = 0;
             loop {
                 match s.next()? {
-                    '#' => hashes += 1,
+                    '#' if hashes < 255 => hashes += 1,
                     '"' => break StrLitKind::Raw(hashes),
                     _ => return None,
                 }
@@ -429,7 +432,7 @@ fn find_str_lit_len(text: &str) -> Option<usize> {
             // A `"` closes a raw literal when `n` `#` follow it; else what follows is read on.
             ('"', StrLitKind::Raw(n)) => {
                 if s.as_str().as_bytes().get(..n).is_some_and(|it| it.iter().all(|&b| b == b'#')) {
-                    s = s.as_str()[n..].chars();
+                    s = s.as_str().get(n..)?.chars();
                     break;
                 }
             }
@@ -463,13 +466,22 @@ impl Patchwork {
                 }),
             "overlapping snapshot update at {range:?}"
         );
-        let (delete, insert) = self.indels[..at]
-            .iter()
-            .fold((0usize, 0usize), |(d, i), (delete, insert)| (d + delete.len(), i + insert));
         let original = range.clone();
-        range.start = (range.start - delete).checked_add(insert).expect("snapshot start overflow");
-        range.end = (range.end - delete).checked_add(insert).expect("snapshot end overflow");
+        let Some((delete, insert)) = self.indels[..at].iter().try_fold(
+            (0usize, 0usize),
+            |(d, i), (deleted, inserted)| Some((d.checked_add(deleted.len())?, i.checked_add(*inserted)?)),
+        ) else {
+            panic!("snapshot edit lengths overflow at {original:?}")
+        };
+        let shift = |pos: usize| pos.checked_sub(delete)?.checked_add(insert);
+        let (Some(start), Some(end)) = (shift(range.start), shift(range.end)) else {
+            panic!("invalid snapshot byte range {original:?}")
+        };
+        range = start..end;
         assert!(self.text.get(range.clone()).is_some(), "invalid snapshot byte range {original:?}");
+        if let Err(error) = self.text.try_reserve(patch.len().saturating_sub(range.len())) {
+            panic!("can't resize snapshot at {original:?}: {error}")
+        }
         self.text.replace_range(range, patch);
         self.indels.insert(at, (original, patch.len()));
     }
@@ -514,10 +526,25 @@ pub fn format_patch(desired_indent: Option<usize>, patch: &str) -> String {
         }
         return format!("{patch:?}");
     }
-    // With no nonblank line, trim_indent has no indentation to strip.
-    let indent = desired_indent.filter(|_| !patch.trim().is_empty()).map(|it| " ".repeat(it));
-
     let mut buf = String::new();
+    // Indentation is optional. Reserve the complete padded literal before emitting
+    // any spaces so even a caller-supplied usize::MAX cannot overflow repeat.
+    let indent = desired_indent
+        .filter(|_| is_multiline && !patch.trim().is_empty())
+        .filter(|&width| {
+            let lines = patch.split_inclusive('\n').filter(|&line| line != "\n").count();
+            let closing = if patch.ends_with('\n') { width } else { 0 };
+            let delimiters = match kind {
+                StrLitKind::Normal => 3,
+                StrLitKind::Raw(n) => 6 + 2 * n,
+            };
+            width.checked_add(4)
+                .and_then(|n| n.checked_mul(lines))
+                .and_then(|n| n.checked_add(closing))
+                .and_then(|n| n.checked_add(patch.len()))
+                .and_then(|n| n.checked_add(delimiters))
+                .is_some_and(|len| buf.try_reserve_exact(len).is_ok())
+        });
     if let StrLitKind::Raw(n) = kind {
         buf.push_str("[r");
         buf.extend(core::iter::repeat_n('#', n));
@@ -529,8 +556,8 @@ pub fn format_patch(desired_indent: Option<usize>, patch: &str) -> String {
     let mut final_newline = false;
     for line in patch.split_inclusive('\n') {
         if is_multiline && line != "\n" {
-            if let Some(indent) = &indent {
-                buf.push_str(indent);
+            if let Some(indent) = indent {
+                buf.extend(core::iter::repeat_n(' ', indent));
                 buf.push_str("    ");
             }
         }
@@ -538,8 +565,8 @@ pub fn format_patch(desired_indent: Option<usize>, patch: &str) -> String {
         final_newline = line.ends_with('\n');
     }
     if final_newline {
-        if let Some(indent) = &indent {
-            buf.push_str(indent);
+        if let Some(indent) = indent {
+            buf.extend(core::iter::repeat_n(' ', indent));
         }
     }
     buf.push('"');

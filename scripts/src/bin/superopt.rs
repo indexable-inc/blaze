@@ -243,20 +243,18 @@ impl Input for Args {
 }
 
 fn parse_cli_args(raw: &[String]) -> Result<Args, String> {
-    if raw.is_empty() {
-        return Err(DOC.to_owned());
-    }
-    if raw.len() == 1 && (raw[0].trim_start().starts_with('{') || raw[0] == "-") {
-        return Ok(input::parse::<Args>(&raw[0], SCRIPT));
+    let first = raw.first().ok_or_else(|| DOC.to_owned())?;
+    if raw.len() == 1 && (first.trim_start().starts_with('{') || first == "-") {
+        return Ok(input::parse::<Args>(first, SCRIPT));
     }
     let mut args = Args::default();
     let mut i = 0usize;
-    if let Some(cmd) = Command::parse(&raw[0]) {
+    if let Some(cmd) = Command::parse(first) {
         args.command = cmd;
         i = 1;
     }
-    while i < raw.len() {
-        let flag = raw[i].as_str();
+    while let Some(arg) = raw.get(i) {
+        let flag = arg.as_str();
         let next_val = |idx: &mut usize, name: &str| -> Result<String, String> {
             *idx += 1;
             raw.get(*idx)
@@ -539,7 +537,7 @@ fn cmd_train_cost(args: &Args) -> Result<(), String> {
     obj.put("status", json::text("ok"));
     obj.put("target", json::text(args.target.as_str()));
     obj.put("samples_used", json::of(&(report.samples_used as i64)));
-    obj.put("epochs", json::of(&(report.epochs as i64)));
+    obj.put("epochs", json::of(&report.epochs));
     obj.put("initial_mae_milli", json::of(&(report.initial_mae_milli as i64)));
     obj.put("final_mae_milli", json::of(&(report.final_mae_milli as i64)));
     obj.put("weight_blake3", json::text(&report.weight_hash_hex));
@@ -625,7 +623,9 @@ fn run_selftest() -> Result<(), String> {
                     return Err(format!("Lean 4 obligation malformed for `{expr}`"));
                 }
             }
-            other => return Err(format!("valid identity `{expr}` failed verification: {other:?}")),
+            other @ (verify::VerifyOutcome::Rejected { .. } | verify::VerifyOutcome::UnprovenCandidate { .. }) => {
+                return Err(format!("valid identity `{expr}` failed verification: {other:?}"));
+            }
         }
     }
 
@@ -641,7 +641,9 @@ fn run_selftest() -> Result<(), String> {
     };
     match verify::verify_rule(&unsound, budget, None, None) {
         verify::VerifyOutcome::Rejected { counterexample: Some(_), .. } => {}
-        other => {
+        other @ (verify::VerifyOutcome::Verified { .. }
+            | verify::VerifyOutcome::UnprovenCandidate { .. }
+            | verify::VerifyOutcome::Rejected { counterexample: None, .. }) => {
             return Err(format!(
                 "soundness gate MUST reject planted unsound `sdiv(x, 2) => ashr(x, 1)`, got {other:?}"
             ));
@@ -715,12 +717,18 @@ fn run_selftest() -> Result<(), String> {
 }
 
 fn main() {
-    let raw: Vec<String> = std::env::args().skip(1).collect();
-    if raw.len() == 1 && matches!(raw[0].as_str(), "--help" | "-h") {
+    let mut raw = Vec::new();
+    for arg in std::env::args_os().skip(1) {
+        let Ok(value) = arg.into_string() else {
+            fail(SCRIPT, "argument is not valid UTF-8");
+        };
+        raw.push(value);
+    }
+    if matches!(raw.as_slice(), [arg] if matches!(arg.as_str(), "--help" | "-h")) {
         print!("{DOC}");
         exit(0);
     }
-    if raw.len() == 1 && raw[0] == "selftest" {
+    if matches!(raw.as_slice(), [arg] if arg == "selftest") {
         if let Err(e) = run_selftest() {
             fail(SCRIPT, &e);
         }

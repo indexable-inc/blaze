@@ -143,7 +143,7 @@ struct Sha1 {
     state: [u32; 5],
     pending: [u8; 64],
     pending_len: usize,
-    len: u64,
+    bit_len: u64,
 }
 
 impl Sha1 {
@@ -152,7 +152,7 @@ impl Sha1 {
             state: [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0],
             pending: [0; 64],
             pending_len: 0,
-            len: 0,
+            bit_len: 0,
         }
     }
 
@@ -192,8 +192,11 @@ impl Sha1 {
         state[4] = state[4].wrapping_add(e);
     }
 
-    fn update(&mut self, mut data: &[u8]) {
-        self.len = self.len.wrapping_add(data.len() as u64);
+    fn update(&mut self, mut data: &[u8]) -> Result<(), &'static str> {
+        let bytes = u64::try_from(data.len()).map_err(|_| "SHA-1 input length exceeds u64")?;
+        self.bit_len = bytes.checked_mul(8)
+            .and_then(|bits| self.bit_len.checked_add(bits))
+            .ok_or("SHA-1 input exceeds the 64-bit bit count")?;
         if self.pending_len > 0 {
             let take = (64 - self.pending_len).min(data.len());
             self.pending[self.pending_len..self.pending_len + take].copy_from_slice(&data[..take]);
@@ -215,10 +218,10 @@ impl Sha1 {
             self.pending[..data.len()].copy_from_slice(data);
             self.pending_len = data.len();
         }
+        Ok(())
     }
 
     fn finish(mut self) -> [u8; 20] {
-        let bit_len = self.len.wrapping_mul(8);
         self.pending[self.pending_len] = 0x80;
         self.pending_len += 1;
         if self.pending_len > 56 {
@@ -228,7 +231,7 @@ impl Sha1 {
             self.pending_len = 0;
         }
         self.pending[self.pending_len..56].fill(0);
-        self.pending[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        self.pending[56..64].copy_from_slice(&self.bit_len.to_be_bytes());
         let block = self.pending;
         Self::compress(&mut self.state, &block);
         let mut digest = [0u8; 20];
@@ -241,7 +244,7 @@ impl Sha1 {
 
 fn sha1_hex(data: &[u8]) -> String {
     let mut hasher = Sha1::new();
-    hasher.update(data);
+    hasher.update(data).unwrap_or_else(|why| fail(SCRIPT, why));
     blaze_hex::Hex(&hasher.finish()).to_string()
 }
 
@@ -257,8 +260,9 @@ fn hash_file_sha1_sha256(path: &Path) -> Result<(String, String), String> {
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(format!("reading {}: {e}", path.display())),
         };
-        sha1.update(&buf[..n]);
-        sha256.update(&buf[..n]);
+        let chunk = buf.get(..n).ok_or_else(|| format!("reading {}: invalid byte count {n}", path.display()))?;
+        sha1.update(chunk).map_err(|why| format!("hashing {}: {why}", path.display()))?;
+        sha256.update(chunk);
     }
     Ok((
         blaze_hex::Hex(&sha1.finish()).to_string(),
@@ -480,12 +484,11 @@ fn native_info_plist(version: &str, icon_file: &str) -> String {
 
 fn plist_has_bundle_id(plist_text: &str, expected_id: &str) -> bool {
     let key_tag = "<key>CFBundleIdentifier</key>";
-    let Some(pos) = plist_text.find(key_tag) else {
+    let Some((_, rest)) = plist_text.split_once(key_tag) else {
         return false;
     };
-    let rest = plist_text[pos + key_tag.len()..].trim_start();
     let expected_tag = format!("<string>{}</string>", xml_escape(expected_id));
-    rest.starts_with(&expected_tag)
+    rest.trim_start().starts_with(&expected_tag)
 }
 
 fn read_toml_package_version(path: &Path) -> Result<Option<String>, String> {
@@ -732,7 +735,7 @@ fn stage_browser(root: &Path, staging: &Path, binary: &Path, dist: &Path) -> Res
             .map(|helper| {
                 let path_s = helper.to_string_lossy().into_owned();
                 let label = format!("sign {}", helper.file_name().unwrap_or_default().to_string_lossy());
-                s.spawn(move || {
+                std::thread::Builder::new().spawn_scoped(s, move || {
                     run_step(
                         &label,
                         &["/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none", &path_s],
@@ -741,13 +744,17 @@ fn stage_browser(root: &Path, staging: &Path, binary: &Path, dist: &Path) -> Res
                     )
                     .err()
                 })
+                .map_err(|why| format!("starting signing thread for {}: {why}", helper.display()))
             })
             .collect();
         handles
             .into_iter()
-            .filter_map(|h| match h.join() {
-                Ok(err) => err,
-                Err(_) => Some("helper signing thread panicked".to_owned()),
+            .filter_map(|spawned| match spawned {
+                Err(why) => Some(why),
+                Ok(handle) => match handle.join() {
+                    Ok(err) => err,
+                    Err(_) => Some("helper signing thread panicked".to_owned()),
+                },
             })
             .collect()
     });
@@ -972,7 +979,7 @@ fn selftest() {
     );
     let mut streamed = Sha1::new();
     for chunk in b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".chunks(7) {
-        streamed.update(chunk);
+        streamed.update(chunk).unwrap_or_else(|why| fail(SCRIPT, why));
     }
     expect(
         SCRIPT,

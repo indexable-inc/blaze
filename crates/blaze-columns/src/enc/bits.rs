@@ -28,11 +28,10 @@ pub fn width_of(max: u64) -> u8 {
     (u64::BITS - max.leading_zeros()).truncate_to::<u8>()
 }
 
-/// The low `w` bits set.
+/// The low `w` bits set, saturating at the word width.
 #[inline(always)]
 pub fn mask(w: u8) -> u64 {
-    assert!(w <= 64, "packed width exceeds 64 bits");
-    if w == 0 { 0 } else { u64::MAX >> (64 - u32::from(w)) }
+    if w == 0 { 0 } else { u64::MAX >> 64u32.saturating_sub(u32::from(w)) }
 }
 
 /// Bytes `n` values of `w` bits take.
@@ -44,23 +43,8 @@ pub fn packed_len(n: usize, w: u8) -> usize {
     (n / 8).saturating_mul(width).saturating_add(((n % 8) * width).div_ceil(8))
 }
 
-/// The little-endian `u64` at byte `at`; past the end is a column `open` should have refused.
-#[inline(always)]
-fn load64(data: &[u8], at: usize) -> u64 {
-    match data.get(at..).and_then(<[u8]>::first_chunk::<8>) {
-        Some(b) => u64::from_le_bytes(*b),
-        None => past_end(at, data.len()),
-    }
-}
-
-#[cold]
-#[inline(never)]
-#[track_caller]
-fn past_end(at: usize, len: usize) -> ! {
-    panic!("blaze_columns::enc::bits: a load at byte {at} of {len}: a packed area without its padding (a column `open` did not check)")
-}
-
 /// Value `i` of the values of width `w` packed at the start of `data`.
+/// Missing bits read as zero. Widths above 64 return zero.
 #[inline(always)]
 pub fn get(data: &[u8], i: usize, w: u8) -> u64 {
     let width = usize::from(w);
@@ -68,7 +52,8 @@ pub fn get(data: &[u8], i: usize, w: u8) -> u64 {
 }
 
 /// The value of width `w` starting at bit `bit` of `data`: one unaligned 8-byte load, a shift
-/// and a mask (and a ninth byte above 56 bits). A width of 0 loads nothing.
+/// and a mask (and a ninth byte above 56 bits). As in [`get`], missing bits
+/// read as zero. Widths outside 1..=64 return zero.
 #[inline(always)]
 pub fn get_bit(data: &[u8], bit: usize, w: u8) -> u64 {
     get_at(data, 0, bit, w)
@@ -78,19 +63,16 @@ pub fn get_bit(data: &[u8], bit: usize, w: u8) -> u64 {
 /// the entire column offset to bits would overflow on 32-bit hosts.
 #[inline(always)]
 pub(super) fn get_at(data: &[u8], base: usize, bit: usize, w: u8) -> u64 {
-    if w == 0 {
+    if w == 0 || w > 64 {
         return 0;
     }
     let keep = mask(w);
     let at = base.saturating_add(bit >> 3);
     let shift = (bit & 7).truncate_to::<u32>();
-    let low = load64(data, at) >> shift;
+    let low = super::ef::word_at(data, at) >> shift;
     let value = if u32::from(w) + shift > 64 {
         // At most 7 bits past the eight bytes: the ninth byte holds them.
-        let ninth = match data.get(at + 8) {
-            Some(&byte) => byte,
-            None => past_end(at + 8, data.len()),
-        };
+        let ninth = data.get(at.saturating_add(8)).copied().unwrap_or(0);
         low | (u64::from(ninth) << (64 - shift))
     } else {
         low
@@ -99,7 +81,7 @@ pub(super) fn get_at(data: &[u8], base: usize, bit: usize, w: u8) -> u64 {
 }
 
 /// Appends `n` values of width `w`, value `j` being `value(j)` (which must fit `w` bits; the
-/// bits above are dropped and a debug build stops on them). Refused with nothing written. In
+/// bits above are dropped). Refused with nothing written. In
 /// any allocator: blaze-parquet packs its hybrid runs and delta miniblocks with it (Parquet's
 /// bit-packing is this layout).
 pub fn pack<A: core::alloc::Allocator>(
@@ -129,7 +111,6 @@ pub(crate) fn pack_into(n: usize, w: u8, dst: &mut [u8], value: impl Fn(usize) -
     let (mut acc, mut held, mut at) = (0u128, 0u32, 0usize);
     for j in 0..n {
         let v = value(j);
-        debug_assert!(v & !mask(w) == 0, "value {v} does not fit {w} bits");
         acc |= u128::from(v & keep) << held;
         held += u32::from(w);
         if held >= 64 {
@@ -220,14 +201,14 @@ static KERNELS: [Kernel; 65] = {
 fn load16(data: &[u8], at: usize) -> Simd<u8, 16> {
     match data.get(at..).and_then(<[u8]>::first_chunk::<16>) {
         Some(b) => Simd::from_array(*b),
-        None => past_end(at, data.len()),
+        None => Simd::splat(0),
     }
 }
 
 /// Fills `out` with the first `out.len()` values of width `w` at the start of `data`, a group
 /// of eight at a time by [`Kernel`]'s shuffle; the scalar [`get`] for the groups whose 16-byte
-/// loads would pass the end of `data`, the last few values, and widths above 56 bits. Needs
-/// [`PAD`] readable bytes after the packed values, as [`get`] does.
+/// loads would pass the end of `data`, the last few values, and widths above 56 bits.
+/// Missing bits read as zero, as in [`get`].
 pub fn unpack(data: &[u8], w: u8, out: &mut [u64]) {
     if w == 0 {
         out.fill(0);

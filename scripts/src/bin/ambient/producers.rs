@@ -252,14 +252,14 @@ pub(super) fn producer_uses(text: &str) -> Vec<(usize, ProducerUse)> {
     for at in 0..toks.len() {
         let Some((name, open)) = call_at(&toks, at) else { continue };
         hashes = true;
-        match tok(open + 1) {
-            Some(Tok::Str(text)) => {
+        match toks.get(open + 1).copied() {
+            Some((line, Tok::Str(text))) => {
                 let why = if name == "producer" { Some(Why::Callee) } else { by_text(text) };
                 if let Some(why) = why {
-                    out.push((toks[open + 1].0, ProducerUse { why, text: text.to_owned() }));
+                    out.push((line, ProducerUse { why, text: text.to_owned() }));
                 }
             }
-            Some(Tok::Word(_)) => {
+            Some((_, Tok::Word(_))) => {
                 // A path to a constant (`DOMAIN`, `Self::DOMAIN`, `key::DOMAIN`) ended by `,` or `)`.
                 let mut end = open + 1;
                 // Bounded: `end` moves forward over the path's tokens, to the end at most.
@@ -272,7 +272,7 @@ pub(super) fn producer_uses(text: &str) -> Vec<(usize, ProducerUse)> {
                     }
                 }
             }
-            Some(Tok::Punct(_)) | None => {}
+            Some((_, Tok::Punct(_))) | None => {}
         }
     }
     // The string constants: `const|static [mut] NAME: <type> = "<text>"`.
@@ -287,13 +287,16 @@ pub(super) fn producer_uses(text: &str) -> Vec<(usize, ProducerUse)> {
         }
         // The type runs to the `=` (a type holds none); a `;` first is a declaration alone.
         let Some(eq) = (named + 2..toks.len()).find(|i| matches!(tok(*i), Some(Tok::Punct(b'=' | b';')))) else { continue };
-        let Some(Tok::Str(text)) = (tok(eq) == Some(Tok::Punct(b'='))).then(|| tok(eq + 1)).flatten() else { continue };
+        if tok(eq) != Some(Tok::Punct(b'=')) {
+            continue;
+        }
+        let Some((line, Tok::Str(text))) = toks.get(eq + 1).copied() else { continue };
         let code = hashes && has_word(name, &CODE_WORDS);
         if !(code || domains.contains(name) || has_word(name, &["DOMAIN"])) {
             continue;
         }
         if let Some(why) = by_text(text).or(code.then_some(Why::Named)) {
-            out.push((toks[eq + 1].0, ProducerUse { why, text: text.to_owned() }));
+            out.push((line, ProducerUse { why, text: text.to_owned() }));
         }
     }
     out.sort();
@@ -359,7 +362,7 @@ fn producer_problems(counts: &ProducerCounts) -> Vec<String> {
 
 pub(super) fn main_with(command: &str, _base: Option<&str>, root: &Path) {
     let counts = count_producers(root).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-    let in_tests: usize = counts.values().map(|(_, inside)| inside.len()).sum();
+    let in_tests = counts.values().map(|(_, inside)| inside.len()).fold(0usize, usize::saturating_add);
     if command == "producers-sites" {
         for (krate, (outside, _)) in &counts {
             for it in outside {

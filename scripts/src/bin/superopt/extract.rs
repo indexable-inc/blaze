@@ -329,11 +329,11 @@ fn tokenize_expr(s: &str) -> Option<Vec<Tok>> {
                     .trim_end_matches("usize")
                     .replace('_', "");
                 let val = if let Some(hex) = clean.strip_prefix("0x") {
-                    u128::from_str_radix(hex, 16).ok()?
+                    u64::from_str_radix(hex, 16).ok()?
                 } else {
-                    clean.parse::<u128>().ok()?
+                    clean.parse::<u64>().ok()?
                 };
-                toks.push(Tok::Num(val));
+                toks.push(Tok::Num(u128::from(val)));
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                 let start = i;

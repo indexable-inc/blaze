@@ -171,7 +171,7 @@ fn generate_breadth(n: usize) -> GeneratedWorkspace {
         for _ in 0..count {
             let idx = global_idx;
             let k1 = (idx as u64).wrapping_mul(0x9e37).wrapping_add(17);
-            let k2 = ((idx % 13) as u32) + 1;
+            let k2 = (idx % 13) + 1;
             drop(writeln!(
                 src,
                 "#[inline(never)]\npub fn f_{idx}(x: u64) -> u64 {{\n\
@@ -426,7 +426,10 @@ pub(super) fn apply_one_line_edit(
     let path = root.join(&spec.rel_path);
     let text = fs::read_to_string(&path)
         .map_err(|err| format!("read {}: {err}", path.display()))?;
-    let mut out = String::with_capacity(text.len() + 16);
+    // Allow for a full u64, semicolon and final newline even on a truncated anchor.
+    let mut out = String::new();
+    out.try_reserve_exact(text.len().saturating_add(22))
+        .map_err(|err| format!("reserve edited source for {}: {err}", path.display()))?;
     let mut replaced = false;
     for line in text.lines() {
         if !replaced && line.starts_with(&spec.needle_prefix) {

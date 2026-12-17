@@ -1,8 +1,8 @@
 {
   "crate": "blaze-screen",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3949,
+  "wave": 3,
+  "last_pr": 4044,
   "fixed": [
     {
       "pr": 3894,
@@ -64,6 +64,24 @@
         "crates/blaze-screen/src/theme.rs",
         "crates/blaze-screen/src/top_view.rs"
       ]
+    },
+    {
+      "pr": 4044,
+      "lane": "H180",
+      "severity": "P1",
+      "summary": "Bound dashboard counters and UTF-8 rendering.",
+      "mechanism": "Limit snapshot slices to available entries, truncate at character boundaries and skip zero-sized frames.",
+      "files": [
+        "crates/blaze-screen/src/core_meter.rs",
+        "crates/blaze-screen/src/dashboard.rs",
+        "crates/blaze-screen/src/encode.rs",
+        "crates/blaze-screen/src/lib.rs",
+        "crates/blaze-screen/src/run_line.rs",
+        "crates/blaze-screen/src/split_pane.rs",
+        "crates/blaze-screen/src/test_tui.rs",
+        "crates/blaze-screen/src/theme.rs",
+        "crates/blaze-screen/src/top_view.rs"
+      ]
     }
   ],
   "open": [],
@@ -75,6 +93,7 @@
   "conclusions": [
     "Preserves #![no_std], #![forbid(unsafe_code)], public APIs, and Stage-0 mblaze compatibility with zero let-chains or finite-enum wildcards (#3894, #3949).",
     "All four Wave-1 P2 findings (split-pane fragmented PTY interleaving, sparkline counter width in split_pane.rs, long test-name slot removal, and top-view right-border clipping) were resolved in H77 (#3949; source-only review pending runtime execution).",
-    "No unbounded history growth or quadratic redraw cliffs found in static audit (#3894, #3949)."
+    "No unbounded history growth or quadratic redraw cliffs found in static audit (#3894, #3949).",
+    "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review."
   ]
 }

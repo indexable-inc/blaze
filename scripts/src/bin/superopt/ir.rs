@@ -479,6 +479,9 @@ pub(crate) const fn signed_bounds(width: u32) -> (i128, i128) {
 
 /// Evaluates one `SliceOp` with exact `blaze-lir` trap/poison/UB semantics at `width` bits.
 pub(crate) fn eval_op(op: SliceOp, args: &[u128], flags: u8, width: u32) -> EvalOutcome {
+    if !(1..=128).contains(&width) || args.len() != op.arity() {
+        return EvalOutcome::Trap;
+    }
     let m = width_mask(width);
     let (smin, smax) = signed_bounds(width);
     let ua = args.first().copied().unwrap_or(0) & m;
@@ -674,6 +677,9 @@ pub(crate) fn eval_op(op: SliceOp, args: &[u128], flags: u8, width: u32) -> Eval
 
 /// Evaluates an [`AirSlice`] at concrete `width` bits on `inputs`.
 pub(crate) fn eval_slice(slice: &AirSlice, inputs: &[u128], width: u32) -> EvalOutcome {
+    if !(1..=128).contains(&width) {
+        return EvalOutcome::Trap;
+    }
     let m = width_mask(width);
     let mut vals = vec![0u128; slice.nodes.len()];
     for (i, node) in slice.nodes.iter().enumerate() {
@@ -682,18 +688,27 @@ pub(crate) fn eval_slice(slice: &AirSlice, inputs: &[u128], width: u32) -> EvalO
             SliceNode::Const(c) => *c & m,
             SliceNode::AllOnes => m,
             SliceNode::Op { op, args, flags } => {
+                if args.len() != op.arity() {
+                    return EvalOutcome::Trap;
+                }
                 let mut evaluated = [0u128; 3];
-                for (k, &a) in args.iter().enumerate().take(3) {
-                    evaluated[k] = vals[a as usize];
+                for (slot, &a) in evaluated.iter_mut().zip(args) {
+                    let Some(&value) = vals[..i].get(usize::from(a)) else {
+                        return EvalOutcome::Trap;
+                    };
+                    *slot = value;
                 }
                 match eval_op(*op, &evaluated[..args.len()], *flags, width) {
                     EvalOutcome::Ok(v) => v,
-                    err => return err,
+                    err @ (EvalOutcome::Trap | EvalOutcome::Ub) => return err,
                 }
             }
         };
     }
-    EvalOutcome::Ok(vals[slice.root as usize])
+    match vals.get(usize::from(slice.root)) {
+        Some(&value) => EvalOutcome::Ok(value),
+        None => EvalOutcome::Trap,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -944,6 +959,9 @@ impl PatExpr {
     }
 
     pub(crate) fn eval(&self, vars: &[u128], consts: &[u128], root_flags: u8, width: u32) -> EvalOutcome {
+        if !(1..=128).contains(&width) {
+            return EvalOutcome::Trap;
+        }
         self.eval_inner(vars, consts, root_flags, true, width)
     }
 
@@ -967,11 +985,14 @@ impl PatExpr {
                 EvalOutcome::Ok(op.eval(a, b, width))
             }
             Self::Op { op, args } => {
+                if args.len() != op.arity() {
+                    return EvalOutcome::Trap;
+                }
                 let mut evaluated = [0u128; 3];
-                for (i, a) in args.iter().enumerate().take(3) {
+                for (slot, a) in evaluated.iter_mut().zip(args) {
                     match a.eval_inner(vars, consts, 0, false, width) {
-                        EvalOutcome::Ok(v) => evaluated[i] = v,
-                        err => return err,
+                        EvalOutcome::Ok(v) => *slot = v,
+                        err @ (EvalOutcome::Trap | EvalOutcome::Ub) => return err,
                     }
                 }
                 let flags = if is_root { root_flags } else { 0 };

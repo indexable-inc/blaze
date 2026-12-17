@@ -68,7 +68,8 @@ impl MiniEGraph {
                 }
                 ENode::Op(op, cargs)
             }
-            other => other,
+            ENode::Var(_) | ENode::ConstSlot(_) | ENode::Lit(_) | ENode::AllOnes
+            | ENode::ConstFold(..) => node,
         }
     }
 
@@ -687,7 +688,7 @@ pub(crate) fn proposals_to_json(proposals: &[StructuralPassProposal]) -> Value {
         obj.put("summary", json::text(&p.summary));
         obj.put("example_snippet", json::text(&p.example_snippet));
         obj.put("corpus_hits", json::of(&i64::from(p.corpus_hits)));
-        obj.put("pgo_weight", json::of(&(p.pgo_weight as i64)));
+        obj.put("pgo_weight", json::of(&p.pgo_weight));
         obj.put("impact_score", json::text(&p.impact_score.to_string()));
         obj.put("suggested_ir_layer", json::text(&p.suggested_ir_layer));
         obj.put("verification_plan", json::text(&p.verification_plan));

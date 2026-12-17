@@ -132,9 +132,8 @@ fn read_varint(data: &[u8], at: &mut usize, end: usize, base: usize) -> Result<u
 
 /// The LEB128 length at `*at` of a column [`FrontView::open`] checked.
 #[inline(always)]
-fn varint_at(data: &[u8], at: &mut usize) -> usize {
-    let v = blaze_leb128::read_u32(data, at).expect("a length `FrontView::open` checked");
-    blaze_int::idx(v)
+fn varint_at(data: &[u8], at: &mut usize) -> Result<usize, EncError> {
+    read_varint(data, at, data.len(), 0).map(blaze_int::idx)
 }
 
 /// Appends `strs`, sorted by bytes and each once, as a front-coded column; refuses the first
@@ -212,7 +211,7 @@ impl Entry {
 pub struct FrontView<'a> {
     count: usize,
     longest: usize,
-    starts: &'a [u8],
+    starts: &'a [[u8; 4]],
     data: &'a [u8],
 }
 
@@ -228,14 +227,15 @@ impl<'a> FrontView<'a> {
         let data_len = blaze_int::idx(read32(bytes, 9, "a front-coded column's buckets' size")?);
         let buckets = count.div_ceil(BUCKET);
         let data_at = HEADER + 4 * buckets;
-        let size = data_at.saturating_add(data_len);
+        let size = data_at.checked_add(data_len)
+            .ok_or(corrupt("a front-coded column's size exceeds the address space", 9))?;
         if bytes.len() < size {
             return Err(corrupt("a front-coded column shorter than its header says", bytes.len()));
         }
         if bytes.len() > size {
             return Err(corrupt("bytes after the column", size));
         }
-        let view = FrontView { count, longest, starts: &bytes[HEADER..data_at], data: &bytes[data_at..] };
+        let view = FrontView { count, longest, starts: bytes[HEADER..data_at].as_chunks::<4>().0, data: &bytes[data_at..] };
         if count == 0 && data_len != 0 {
             return Err(corrupt("buckets in a column of no string", 9));
         }
@@ -295,15 +295,14 @@ impl<'a> FrontView<'a> {
     #[inline(always)]
     fn start(&self, b: usize) -> usize {
         // The checked directory holds exactly four bytes per bucket.
-        let word = self.starts[4 * b..].first_chunk::<4>().expect("a complete bucket start");
-        blaze_int::idx(u32::from_le_bytes(*word))
+        blaze_int::idx(u32::from_le_bytes(self.starts[b]))
     }
 
     /// Bucket `b`'s first string, where it lies.
-    fn head(&self, b: usize) -> &'a [u8] {
+    fn head(&self, b: usize) -> Result<&'a [u8], EncError> {
         let mut at = self.start(b);
-        let len = varint_at(self.data, &mut at);
-        &self.data[at..at + len]
+        let len = varint_at(self.data, &mut at)?;
+        Ok(&self.data[at..at + len])
     }
 
     /// String `i` (below `len`), copied into `buf`: refused by [`EncError::Buffer`] when `buf`
@@ -312,13 +311,15 @@ impl<'a> FrontView<'a> {
     /// be there).
     #[inline(always)]
     pub fn get<'b>(&self, i: usize, buf: &'b mut [u8]) -> Result<&'b [u8], EncError> {
-        assert!(i < self.count, "blaze_columns::enc::front: string {i} of a column of {}", self.count);
+        if i >= self.count {
+            return Err(EncError::Corrupt { what: "a string past the front-coded column's count", at: 1 });
+        }
         let (b, k) = (i / BUCKET, i % BUCKET);
         let mut entries = [Entry::EMPTY; BUCKET];
         let mut at = self.start(b);
         for (j, entry) in entries.iter_mut().enumerate().take(k + 1) {
-            let shared = if j == 0 { 0 } else { varint_at(self.data, &mut at) };
-            let rest_len = varint_at(self.data, &mut at);
+            let shared = if j == 0 { 0 } else { varint_at(self.data, &mut at)? };
+            let rest_len = varint_at(self.data, &mut at)?;
             *entry = Entry { shared, rest_at: at, rest_len };
             at += rest_len;
         }
@@ -348,10 +349,10 @@ impl<'a> FrontView<'a> {
     /// string so far matches (each entry's shared prefix says the rest, comparing only the
     /// bytes it adds). Nothing is decoded or copied.
     pub fn find(&self, key: &[u8]) -> Result<usize, usize> {
-        let (mut low, mut high) = (0usize, self.starts.len() / 4);
+        let (mut low, mut high) = (0usize, self.starts.len());
         while low < high {
             let mid = low + (high - low) / 2;
-            if self.head(mid) <= key {
+            if self.head(mid).map_err(|_| mid * BUCKET)? <= key {
                 low = mid + 1;
             } else {
                 high = mid;
@@ -361,20 +362,20 @@ impl<'a> FrontView<'a> {
             return Err(0);
         }
         let b = low - 1;
-        let head = self.head(b);
+        let head = self.head(b).map_err(|_| b * BUCKET)?;
         if head == key {
             return Ok(b * BUCKET);
         }
         // The string before is less than `key` and matches its first `matched` bytes.
         let mut matched = lcp(head, key);
         let mut at = self.start(b);
-        let head_len = varint_at(self.data, &mut at);
+        let head_len = varint_at(self.data, &mut at).map_err(|_| b * BUCKET)?;
         at += head_len;
         let n = self.bucket_len(b);
         for k in 1..n {
             let i = b * BUCKET + k;
-            let shared = varint_at(self.data, &mut at);
-            let rest_len = varint_at(self.data, &mut at);
+            let shared = varint_at(self.data, &mut at).map_err(|_| i)?;
+            let rest_len = varint_at(self.data, &mut at).map_err(|_| i)?;
             let rest = &self.data[at..at + rest_len];
             at += rest_len;
             match shared.cmp(&matched) {
@@ -429,8 +430,13 @@ impl Walk<'_, '_> {
             return None;
         }
         let data = self.view.data;
-        let shared = if self.next % BUCKET == 0 { 0 } else { varint_at(data, &mut self.at) };
-        let rest_len = varint_at(data, &mut self.at);
+        let shared = if self.next % BUCKET == 0 {
+            0
+        } else {
+            let Ok(len) = varint_at(data, &mut self.at) else { return None };
+            len
+        };
+        let Ok(rest_len) = varint_at(data, &mut self.at) else { return None };
         // `shared + rest_len` is a string's length, never past `longest`, which `buf` holds.
         self.buf[shared..shared + rest_len].copy_from_slice(&data[self.at..self.at + rest_len]);
         self.at += rest_len;

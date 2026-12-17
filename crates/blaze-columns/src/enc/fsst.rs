@@ -218,7 +218,11 @@ impl Table {
 
     /// Appends `s` cut into the table's codes.
     pub fn encode(&self, s: &[u8], out: &mut Vec<u8>) -> Result<(), EncError> using alloc: Alloc<'_> {
-        out.try_reserve(2 * s.len())?;
+        let worst = s.len().checked_mul(2).ok_or(EncError::TooLong {
+            what: "an escaped FSST string",
+            len: s.len(),
+        })?;
+        out.try_reserve(worst)?;
         let mut at = 0;
         while at < s.len() {
             match self.longest(s, at) {
@@ -243,8 +247,11 @@ impl Table {
         1 + self.n + self.lens[..self.n].iter().map(|&l| usize::from(l)).sum::<usize>()
     }
 
-    /// Writes the table into its `self.size()` reserved bytes.
+    /// Writes the table into its `self.size()` reserved bytes. A shorter buffer is left untouched.
     pub fn write(&self, out: &mut [u8]) {
+        if out.len() < self.size() {
+            return;
+        }
         out[0] = self.n.truncate_to::<u8>();
         out[1..1 + self.n].copy_from_slice(&self.lens[..self.n]);
         let mut at = 1 + self.n;

@@ -13,8 +13,11 @@
 //!
 //! Cost: a pass reads and writes each element once, plus a prefix sum of 256 or 2048 counters
 //! per chunk; the scratch is one buffer the size of the input (for [`sort_by_key`], of
-//! `(key, u32)` pairs, then one swap per misplaced item), the caller's with
+//! `(key, index)` pairs, then one swap per misplaced item), the caller's with
 //! [`sort_copy_by_key_in`]. A serial sort keeps its counters on the stack.
+//!
+//! If a key changes between reads or workers catch a job panic, an incomplete scatter
+//! is discarded and the sort panics with the items still a permutation.
 //!
 //! Grouping by a key below a known bound (a node, a row, a shard) is [`csr`]'s counting sort
 //! into compressed sparse rows, the same sort with one digit as wide as the bound.
@@ -94,7 +97,8 @@ macro_rules! key {
             }
             #[inline(always)]
             fn digit(self, shift: u32, mask: usize) -> usize {
-                (self >> shift) as usize & mask
+                // Only the masked low bits are requested, even for keys wider than usize.
+                self.checked_shr(shift).unwrap_or(0) as usize & mask
             }
         }
     )*};
@@ -216,7 +220,7 @@ pub fn sort_pairs<K: Key>(pairs: &mut [(K, u32)]) {
 }
 
 /// Sorts `items` by `key` stably, calling `key` once per item (as `slice::sort_by_cached_key`).
-/// At most 2^32 items. Deprecated as [`sort`] is.
+/// Deprecated as [`sort`] is.
 pub fn sort_by_key<T, K: Key>(items: &mut [T], key: impl FnMut(&T) -> K) {
     Radix::AMBIENT.sort_by_key(items, key);
 }
@@ -251,28 +255,36 @@ impl Radix<'_> {
         self.run(pairs, &|it: &(K, u32)| it.0, &mut Vec::new());
     }
 
+    /// Cache exactly one key per item.
     pub fn sort_by_key<T, K: Key>(self, items: &mut [T], mut key: impl FnMut(&T) -> K) {
         let n = items.len();
-        if n < 2 {
-            if let Some(item) = items.first() {
+        if n < 2 || core::mem::size_of::<T>() == 0 {
+            for item in items.iter() {
                 let _ = key(item);
             }
             return;
         }
-        assert!(u32::try_from(n - 1).is_ok(), "a radix sort by key of {n} items: at most 2^32");
-        if n <= SMALL {
-            let mut small = [(K::ZERO, 0u32); SMALL];
-            let small = &mut small[..n];
-            for (at, (slot, item)) in small.iter_mut().zip(items.iter()).enumerate() {
-                *slot = (key(item), at as u32);
-            }
-            insertion(small, &|it: &(K, u32)| it.0);
-            permute(items, small);
+        if n <= SMALL && core::mem::size_of::<(K, u32)>() <= 32 {
+            small_cached(items, key);
             return;
         }
-        let mut pairs: Vec<(K, u32)> =
-            items.iter().enumerate().map(|(at, item)| (key(item), at as u32)).collect();
-        self.sort_pairs(&mut pairs);
+        if u32::try_from(n - 1).is_ok() {
+            self.cached::<_, _, u32>(items, key);
+        } else {
+            self.cached::<_, _, usize>(items, key);
+        }
+    }
+
+    fn cached<T, K: Key, I: Count + Send + Sync>(
+        self,
+        items: &mut [T],
+        mut key: impl FnMut(&T) -> K,
+    ) {
+        let mut pairs = Vec::<(K, I)>::with_capacity(items.len());
+        for (at, item) in items.iter().enumerate() {
+            pairs.push((key(item), I::of(at)));
+        }
+        self.run(&mut pairs, &|it: &(K, I)| it.0, &mut Vec::new());
         permute(items, &mut pairs);
     }
 
@@ -301,6 +313,9 @@ impl Radix<'_> {
         scratch: &mut Vec<E>,
     ) {
         let n = items.len();
+        if core::mem::size_of::<E>() == 0 {
+            return;
+        }
         if n <= SMALL {
             insertion(items, key);
             return;
@@ -356,9 +371,21 @@ impl Radix<'_> {
     }
 }
 
+// Keep the array out of the caller's frame. Only tuples up to 32 bytes use this path.
+#[inline(never)]
+fn small_cached<T, K: Key>(items: &mut [T], mut key: impl FnMut(&T) -> K) {
+    let mut small = [(K::ZERO, 0u32); SMALL];
+    let small = &mut small[..items.len()];
+    for (at, (slot, item)) in small.iter_mut().zip(items.iter()).enumerate() {
+        *slot = (key(item), at as u32);
+    }
+    insertion(small, &|it: &(K, u32)| it.0);
+    permute(items, small);
+}
+
 /// Stable: an item moves left only past greater keys. Each place is found before anything
 /// moves, so a panicking key leaves a permutation.
-fn insertion<E: Copy, K: Key>(items: &mut [E], key: &impl Fn(&E) -> K) {
+fn insertion<E, K: Key>(items: &mut [E], mut key: impl FnMut(&E) -> K) {
     for at in 1..items.len() {
         let mine = key(&items[at]);
         let mut to = at;
@@ -373,12 +400,12 @@ fn insertion<E: Copy, K: Key>(items: &mut [E], key: &impl Fn(&E) -> K) {
 
 /// Puts the item at `order[at].1` at `at`, for each `at`, by following each cycle of the
 /// permutation once; `order`'s indices are spent as it goes (each set to its own place).
-fn permute<T, K>(items: &mut [T], order: &mut [(K, u32)]) {
+fn permute<T, K, I: Count>(items: &mut [T], order: &mut [(K, I)]) {
     for start in 0..items.len() {
         let mut at = start;
         loop {
-            let from = order[at].1 as usize;
-            order[at].1 = at as u32;
+            let from = order[at].1.get();
+            order[at].1 = I::of(at);
             if from == start {
                 break;
             }
@@ -437,6 +464,12 @@ struct Plan {
 }
 
 impl Plan {
+    // A safe, external Key implementation can return bits outside the requested mask.
+    #[inline]
+    fn bucket<K: Key>(&self, key: K, shift: u32) -> usize {
+        key.digit(shift, self.mask) & self.mask
+    }
+
     fn shifts(&self) -> &[u32] {
         &self.shifts[..self.len]
     }
@@ -491,6 +524,8 @@ trait Count: Copy {
 impl Count for u32 {
     #[inline(always)]
     fn of(n: usize) -> u32 {
+        // serial bounds every prefix by the checked length. cached and permute
+        // use u32 only when the last index fits.
         n as u32
     }
     #[inline(always)]
@@ -558,11 +593,15 @@ fn passes<E: Copy, K: Key, C: Count>(
     for item in items.iter() {
         let mine = key(item);
         for (row, &shift) in counts.chunks_exact_mut(buckets).zip(plan.shifts()) {
-            let at = &mut row[mine.digit(shift, plan.mask)];
+            let at = &mut row[plan.bucket(mine, shift)];
             *at = C::of(at.get() + 1);
         }
     }
     scratch.clear();
+    if scratch.try_reserve_exact(items.len()).is_err() {
+        insertion(items, key);
+        return;
+    }
     scratch.extend_from_slice(items);
     let (mut src, mut dst) = (&mut *items, &mut scratch[..]);
     for (pass, (starts, &shift)) in counts.chunks_exact_mut(buckets).zip(plan.shifts()).enumerate()
@@ -576,20 +615,24 @@ fn passes<E: Copy, K: Key, C: Count>(
         }
         let scattered = catch_unwind(AssertUnwindSafe(|| {
             for item in src.iter() {
-                let digit = key(item).digit(shift, plan.mask);
+                let digit = plan.bucket(key(item), shift);
                 let at = starts[digit].get();
                 if at >= ends[digit].get() {
-                    changed();
+                    return false;
                 }
                 dst[at] = *item;
                 starts[digit] = C::of(at + 1);
             }
+            true
         }));
-        if let Err(panic) = scattered {
+        if !matches!(scattered, Ok(true)) {
             if pass % 2 == 1 {
                 dst.copy_from_slice(src);
             }
-            resume_unwind(panic);
+            if let Err(panic) = scattered {
+                resume_unwind(panic);
+            }
+            panic!("incomplete radix scatter");
         }
         core::mem::swap(&mut src, &mut dst);
     }
@@ -632,12 +675,6 @@ impl<T: Copy> Parts<T> {
     }
 }
 
-#[cold]
-#[inline(never)]
-fn changed() -> ! {
-    panic!("a radix sort's key gave an item another digit in a later read of the same pass");
-}
-
 fn chunk_range(n: usize, chunk: usize, job: usize) -> Range<usize> {
     // A ZST slice may have usize::MAX elements. Rounding the chunk size up
     // can put the last boundary past even that.
@@ -659,8 +696,10 @@ fn parallel<E: Copy + Send + Sync, K: Key>(
 
     let surveys: Vec<_> = (0..jobs).map(|_| OnceLock::new()).collect();
     workers.run(jobs, &|job| {
-        let it = survey(&items[range(job)], key).expect("empty radix chunk");
-        assert!(surveys[job].set(it).is_ok(), "repeated radix survey");
+        if let Some(it) = survey(&items[range(job)], key) {
+            // Workers::run invokes each job at most once.
+            let _ = surveys[job].set(it);
+        }
     });
     // Each chunk is nonempty: rounding up costs fewer than MAX_JOBS
     // elements of the last chunk, which has at least MIN_CHUNK before rounding.
@@ -679,7 +718,10 @@ fn parallel<E: Copy + Send + Sync, K: Key>(
     let mut starts = vec![0usize; jobs * buckets];
     let mut ends = vec![0usize; jobs * buckets];
     scratch.clear();
-    scratch.reserve(n);
+    if scratch.try_reserve_exact(n).is_err() {
+        insertion(items, key);
+        return;
+    }
     for (pass, &shift) in plan.shifts().iter().enumerate() {
         let (src, to) = if pass % 2 == 0 {
             (&*items, scratch.as_mut_ptr())
@@ -695,7 +737,7 @@ fn parallel<E: Copy + Send + Sync, K: Key>(
                 let row = unsafe { &mut *counts.part(job * buckets..(job + 1) * buckets) };
                 row.fill(0);
                 for item in &src[range(job)] {
-                    row[key(item).digit(shift, plan.mask)] += 1;
+                    row[plan.bucket(key(item), shift)] += 1;
                 }
             });
         }
@@ -724,10 +766,10 @@ fn parallel<E: Copy + Send + Sync, K: Key>(
                     let starts = unsafe { &mut *rows.part(row.clone()) };
                     let ends = &ends[row];
                     for item in &src[range(job)] {
-                        let digit = key(item).digit(shift, plan.mask);
+                        let digit = plan.bucket(key(item), shift);
                         let at = starts[digit];
                         if at >= ends[digit] {
-                            changed();
+                            return;
                         }
                         starts[digit] = at + 1;
                         // SAFETY: `at` is in `starts[digit]..ends[digit]` as the prefix sum set
@@ -738,15 +780,17 @@ fn parallel<E: Copy + Send + Sync, K: Key>(
                     }
                 });
             }
-            assert!(starts == ends, "incomplete radix scatter");
         }));
-        if let Err(panic) = scattered {
+        if scattered.is_err() || starts != ends {
             // Every job has stopped (`run`'s promise); an odd pass was writing `items`, which
             // gets back the permutation `scratch` holds.
             if pass % 2 == 1 {
                 items.copy_from_slice(scratch);
             }
-            resume_unwind(panic);
+            if let Err(panic) = scattered {
+                resume_unwind(panic);
+            }
+            panic!("incomplete radix scatter");
         }
         if pass == 0 {
             // SAFETY: the first pass wrote every element of `scratch`'s first `n` (it was

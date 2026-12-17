@@ -171,8 +171,10 @@ fn read_artifact(path: &Path) -> Result<Artifact, String> {
         if n == 0 {
             return Ok(Artifact { hash: hash.finalize(), bytes });
         }
-        hash.update(&chunk[..n]);
-        bytes.extend_from_slice(&chunk[..n]);
+        let data = chunk.get(..n).ok_or_else(|| format!("{}: invalid read size {n}", path.display()))?;
+        bytes.try_reserve(n).map_err(|error| format!("reading {}: {error}", path.display()))?;
+        hash.update(data);
+        bytes.extend_from_slice(data);
     }
 }
 

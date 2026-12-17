@@ -26,7 +26,7 @@ use std::{
 };
 
 use blaze_own::{Alloc, DropWith};
-use blaze_surface::ItemDetail;
+use blaze_surface::{ItemDetail, Range};
 use blaze_zir::{Bodies, Edition, Extensions};
 
 /// Zero-cost policy seam (rule 78) enabling planted-bug controls in `blaze-sim` DSTs.
@@ -217,47 +217,33 @@ pub(crate) fn extract_zir_items_with(
     let mut file_attrs = Vec::new();
     {
         let outline = zir.view().outline();
+        let span = |range: Range| -> Option<(usize, usize)> {
+            let Ok(start) = usize::try_from(range.start) else { return None };
+            let Ok(end) = usize::try_from(range.end) else { return None };
+            source.get(start..end)?;
+            Some((start, end))
+        };
         for attr in outline.file_attrs() {
-            let s = attr.range.start as usize;
-            let e = attr.range.end as usize;
-            if valid_span(source, s, e) {
-                file_attrs.push((s, e));
+            if let Some(bounds) = span(attr.range) {
+                file_attrs.push(bounds);
             }
         }
         let surface: Vec<_> = outline.surface_items().collect();
         for entry in &surface {
             let item = &entry.item;
-            let start = item.range.start as usize;
-            let end = item.range.end as usize;
-            if !valid_span(source, start, end) {
+            let Some((start, end)) = span(item.range) else {
                 continue;
-            }
-            let sig_abs = item.in_file(item.signature);
-            let sig = {
-                let ss = sig_abs.start as usize;
-                let se = sig_abs.end as usize;
-                if valid_span(source, ss, se) { (ss, se) } else { (start, end) }
             };
-            let body = item.body.and_then(|rel| {
-                let abs = item.in_file(rel);
-                let bs = abs.start as usize;
-                let be = abs.end as usize;
-                valid_span(source, bs, be).then_some((bs, be))
-            });
+            let item_span = |rel| item.checked_in_file(rel).and_then(span);
+            let sig = item_span(item.signature).unwrap_or((start, end));
+            let body = item.body.and_then(item_span);
             let parent_range = item.parent.and_then(|parent_idx| {
-                surface.get(parent_idx.at()).and_then(|p| {
-                    let ps = p.item.range.start as usize;
-                    let pe = p.item.range.end as usize;
-                    valid_span(source, ps, pe).then_some((ps, pe))
-                })
+                surface.get(parent_idx.at()).and_then(|p| span(p.item.range))
             });
             let mut attr_spans = Vec::new();
             for attr in outline.attrs(item) {
-                let abs = item.in_file(attr.range);
-                let as_ = abs.start as usize;
-                let ae = abs.end as usize;
-                if valid_span(source, as_, ae) {
-                    attr_spans.push((as_, ae));
+                if let Some(bounds) = item_span(attr.range) {
+                    attr_spans.push(bounds);
                 }
             }
             let is_fn = matches!(item.detail, ItemDetail::Fn { .. });
@@ -301,13 +287,6 @@ pub(crate) fn zir_top_level_item_count_with(
     items.iter().filter(|it| it.is_top_level).count()
 }
 
-fn valid_span(source: &str, start: usize, end: usize) -> bool {
-    start <= end
-        && end <= source.len()
-        && source.is_char_boundary(start)
-        && source.is_char_boundary(end)
-}
-
 /// Removes sorted non-overlapping byte spans from `source`.
 fn excise_spans(source: &str, spans: &[(usize, usize)]) -> String {
     if spans.is_empty() {
@@ -317,7 +296,7 @@ fn excise_spans(source: &str, spans: &[(usize, usize)]) -> String {
     sorted.sort_unstable();
     let mut merged: Vec<(usize, usize)> = Vec::with_capacity(sorted.len());
     for (s, e) in sorted {
-        if s >= e || !valid_span(source, s, e) {
+        if s >= e || source.get(s..e).is_none() {
             continue;
         }
         if let Some(last) = merged.last_mut() {
@@ -342,16 +321,17 @@ fn excise_spans(source: &str, spans: &[(usize, usize)]) -> String {
     out
 }
 
-/// Replaces one byte span `[start..end]` with `replacement`.
-fn replace_span(source: &str, start: usize, end: usize, replacement: &str) -> String {
-    if !valid_span(source, start, end) {
-        return source.to_owned();
+/// Only propose valid, strictly shrinking replacements so a retry always progresses.
+fn replace_span(source: &str, start: usize, end: usize, replacement: &str) -> Option<String> {
+    let removed = source.get(start..end)?;
+    if replacement.len() >= removed.len() {
+        return None;
     }
-    let mut out = String::with_capacity(source.len() - (end - start) + replacement.len());
-    out.push_str(&source[..start]);
+    let mut out = String::with_capacity(source.len());
+    out.push_str(source.get(..start)?);
     out.push_str(replacement);
-    out.push_str(&source[end..]);
-    out
+    out.push_str(source.get(end..)?);
+    Some(out)
 }
 
 /// Generic Zeller `ddmin` over an indexed list of items `0..len`: finds a minimal subset of indices
@@ -364,34 +344,17 @@ where
     let mut n = 2usize;
     while active.len() >= 2 {
         let chunk_size = active.len().div_ceil(n);
-        let mut reduced = false;
-
         // First try keeping only one chunk (fast binary jump down).
-        for chunk_idx in 0..n {
-            let start = chunk_idx * chunk_size;
-            if start >= active.len() {
-                break;
-            }
-            let end = (start + chunk_size).min(active.len());
-            let subset = &active[start..end];
-            if subset.len() < active.len() && test_keep(subset) {
-                active = subset.to_vec();
-                n = 2;
-                reduced = true;
-                break;
-            }
-        }
-        if reduced {
+        if let Some(subset) = active.chunks(chunk_size).find(|chunk| test_keep(chunk)) {
+            active = subset.to_vec();
+            n = 2;
             continue;
         }
 
         // Next try deleting each chunk (complement).
-        for chunk_idx in 0..n {
-            let start = chunk_idx * chunk_size;
-            if start >= active.len() {
-                break;
-            }
-            let end = (start + chunk_size).min(active.len());
+        let mut reduced = false;
+        for start in (0..active.len()).step_by(chunk_size) {
+            let end = start.saturating_add(chunk_size).min(active.len());
             let mut complement = Vec::with_capacity(active.len() - (end - start));
             complement.extend_from_slice(&active[..start]);
             complement.extend_from_slice(&active[end..]);
@@ -406,7 +369,7 @@ where
             if n >= active.len() {
                 break;
             }
-            n = (n * 2).min(active.len());
+            n = n.saturating_mul(2).min(active.len());
         }
     }
     // Check if even the empty set still reproduces.
@@ -469,8 +432,8 @@ pub(crate) fn shrink_crate_with_policy<O: ShrinkOracle, P: ShrinkPolicy>(
 ) -> ShrinkReport<O::FailKind> {
     let extensions = target.extensions;
     let orig_source = files.get(entry_file).cloned().unwrap_or_default();
-    let original_bytes = files.values().map(String::len).sum();
-    let original_lines = files.values().map(|s| s.lines().count()).sum();
+    let original_bytes = files.values().map(String::len).fold(0usize, usize::saturating_add);
+    let original_lines = files.values().map(|s| s.lines().count()).fold(0usize, usize::saturating_add);
     let original_items = zir_top_level_item_count_with(&orig_source, extensions, alloc);
 
     let mut cur_files = files.clone();
@@ -479,7 +442,7 @@ pub(crate) fn shrink_crate_with_policy<O: ShrinkOracle, P: ShrinkPolicy>(
     let mut syntax_rejected = 0usize;
 
     let initial = oracle.test_crate(&cur_files, &cur_deps);
-    oracle_calls += 1;
+    oracle_calls = oracle_calls.saturating_add(1);
     let mut last_cluster_id = initial.cluster_id.clone();
     let mut last_fail_kind = initial.fail_kind.clone();
     let mut last_elapsed_ms = initial.elapsed_ms;
@@ -522,11 +485,11 @@ pub(crate) fn shrink_crate_with_policy<O: ShrinkOracle, P: ShrinkPolicy>(
                 zir_is_syntactically_valid_with(src, extensions, alloc)
             })
         {
-            syntax_rejected += 1;
+            syntax_rejected = syntax_rejected.saturating_add(1);
             return false;
         }
         let verdict = oracle.test_crate(cand_files, cand_deps);
-        oracle_calls += 1;
+        oracle_calls = oracle_calls.saturating_add(1);
         if target.matches::<P, _>(&verdict) {
             last_cluster_id = verdict.cluster_id;
             last_fail_kind = verdict.fail_kind;
@@ -581,8 +544,8 @@ pub(crate) fn shrink_crate_with_policy<O: ShrinkOracle, P: ShrinkPolicy>(
     pass4_cleanup(&mut cur_files, entry_file, &cur_deps, extensions, alloc, &mut try_crate);
 
     let final_source = cur_files.get(entry_file).cloned().unwrap_or_default();
-    let minimized_bytes = cur_files.values().map(String::len).sum();
-    let minimized_lines = cur_files.values().map(|s| s.lines().count()).sum();
+    let minimized_bytes = cur_files.values().map(String::len).fold(0usize, usize::saturating_add);
+    let minimized_lines = cur_files.values().map(|s| s.lines().count()).fold(0usize, usize::saturating_add);
     let minimized_items = zir_top_level_item_count_with(&final_source, extensions, alloc);
 
     ShrinkReport {
@@ -754,15 +717,7 @@ fn pass2_zir_item_ddmin<F>(
         }
         let orig_len = top_spans.len();
         let kept = ddmin_indices(orig_len, |keep_idx| {
-            let mut drop_spans = Vec::with_capacity(orig_len - keep_idx.len());
-            let mut k = 0usize;
-            for (i, &span) in top_spans.iter().enumerate() {
-                if k < keep_idx.len() && keep_idx[k] == i {
-                    k += 1;
-                } else {
-                    drop_spans.push(span);
-                }
-            }
+            let drop_spans = complement_spans(&top_spans, keep_idx);
             let candidate_src = excise_spans(&src, &drop_spans);
             let mut cand_files = cur_files.clone();
             cand_files.insert(entry_file.to_owned(), candidate_src);
@@ -771,15 +726,7 @@ fn pass2_zir_item_ddmin<F>(
         if kept.len() == orig_len {
             break;
         }
-        let mut drop_spans = Vec::new();
-        let mut k = 0usize;
-        for (i, &span) in top_spans.iter().enumerate() {
-            if k < kept.len() && kept[k] == i {
-                k += 1;
-            } else {
-                drop_spans.push(span);
-            }
-        }
+        let drop_spans = complement_spans(&top_spans, &kept);
         cur_files.insert(entry_file.to_owned(), excise_spans(&src, &drop_spans));
     }
 
@@ -793,10 +740,9 @@ fn pass2_zir_item_ddmin<F>(
         let (fresh_items, _) = extract_zir_items_with(&cur_src, extensions, alloc);
         let containers: Vec<(usize, usize)> =
             fresh_items.iter().filter(|it| it.is_container).map(|it| (it.start, it.end)).collect();
-        if container_idx >= containers.len() {
+        let Some(&container_range) = containers.get(container_idx) else {
             break;
-        }
-        let container_range = containers[container_idx];
+        };
         let child_spans: Vec<(usize, usize)> = fresh_items
             .iter()
             .filter(|it| it.parent_range == Some(container_range))
@@ -805,30 +751,14 @@ fn pass2_zir_item_ddmin<F>(
         if child_spans.len() >= 2 {
             let orig_len = child_spans.len();
             let kept = ddmin_indices(orig_len, |keep_idx| {
-                let mut drop_spans = Vec::with_capacity(orig_len - keep_idx.len());
-                let mut k = 0usize;
-                for (i, &span) in child_spans.iter().enumerate() {
-                    if k < keep_idx.len() && keep_idx[k] == i {
-                        k += 1;
-                    } else {
-                        drop_spans.push(span);
-                    }
-                }
+                let drop_spans = complement_spans(&child_spans, keep_idx);
                 let candidate_src = excise_spans(&cur_src, &drop_spans);
                 let mut cand_files = cur_files.clone();
                 cand_files.insert(entry_file.to_owned(), candidate_src);
                 try_crate(&cand_files, cur_deps, true)
             });
             if kept.len() < orig_len {
-                let mut drop_spans = Vec::new();
-                let mut k = 0usize;
-                for (i, &span) in child_spans.iter().enumerate() {
-                    if k < kept.len() && kept[k] == i {
-                        k += 1;
-                    } else {
-                        drop_spans.push(span);
-                    }
-                }
+                let drop_spans = complement_spans(&child_spans, &kept);
                 cur_files.insert(entry_file.to_owned(), excise_spans(&cur_src, &drop_spans));
             }
         }
@@ -858,19 +788,17 @@ fn pass3_body_hollowing_and_stmts<F>(
         let (items, _) = extract_zir_items_with(&src, extensions, alloc);
         let fn_bodies: Vec<(usize, usize)> =
             items.iter().filter(|it| it.is_fn).filter_map(|it| it.body).collect();
-        if fn_index >= fn_bodies.len() {
+        let Some(&(bs, be)) = fn_bodies.get(fn_index) else {
             break;
-        }
-        let (bs, be) = fn_bodies[fn_index];
-        let body_text = &src[bs..be];
+        };
+        let Some(body_text) = src.get(bs..be) else { break };
         let trimmed = body_text.trim();
         let mut hollowed = false;
         if trimmed != "{ loop {} }" && trimmed != "{ todo!() }" && trimmed != "{}" {
             for replacement in ["{ loop {} }", "{ todo!() }", "{}"] {
-                if replacement.len() >= body_text.len() {
+                let Some(cand_src) = replace_span(&src, bs, be, replacement) else {
                     continue;
-                }
-                let cand_src = replace_span(&src, bs, be, replacement);
+                };
                 let mut cand_files = cur_files.clone();
                 cand_files.insert(entry_file.to_owned(), cand_src.clone());
                 if try_crate(&cand_files, cur_deps, true) {
@@ -886,30 +814,14 @@ fn pass3_body_hollowing_and_stmts<F>(
             if stmt_spans.len() >= 2 {
                 let orig_len = stmt_spans.len();
                 let kept = ddmin_indices(orig_len, |keep_idx| {
-                    let mut drop_spans = Vec::with_capacity(orig_len - keep_idx.len());
-                    let mut k = 0usize;
-                    for (i, &span) in stmt_spans.iter().enumerate() {
-                        if k < keep_idx.len() && keep_idx[k] == i {
-                            k += 1;
-                        } else {
-                            drop_spans.push(span);
-                        }
-                    }
+                    let drop_spans = complement_spans(&stmt_spans, keep_idx);
                     let cand_src = excise_spans(&src, &drop_spans);
                     let mut cand_files = cur_files.clone();
                     cand_files.insert(entry_file.to_owned(), cand_src);
                     try_crate(&cand_files, cur_deps, true)
                 });
                 if kept.len() < orig_len {
-                    let mut drop_spans = Vec::new();
-                    let mut k = 0usize;
-                    for (i, &span) in stmt_spans.iter().enumerate() {
-                        if k < kept.len() && kept[k] == i {
-                            k += 1;
-                        } else {
-                            drop_spans.push(span);
-                        }
-                    }
+                    let drop_spans = complement_spans(&stmt_spans, &kept);
                     cur_files.insert(entry_file.to_owned(), excise_spans(&src, &drop_spans));
                 }
             }
@@ -945,11 +857,10 @@ where
         let (items, _) = extract_zir_items_with(&src, extensions, alloc);
         let fn_bodies: Vec<(usize, usize)> =
             items.iter().filter(|it| it.is_fn).filter_map(|it| it.body).collect();
-        if fn_index >= fn_bodies.len() {
+        let Some(&(bs, be)) = fn_bodies.get(fn_index) else {
             break;
-        }
-        let (bs, be) = fn_bodies[fn_index];
-        let trimmed = src[bs..be].trim();
+        };
+        let Some(trimmed) = src.get(bs..be).map(str::trim) else { break };
         if trimmed != "{ loop {} }" && trimmed != "{ todo!() }" && trimmed != "{}" {
             let arm_spans = super::slicer::match_arm_spans(&src, bs, be, extensions, alloc);
             if !arm_spans.is_empty() {
@@ -964,7 +875,7 @@ where
                 if kept.len() < orig_len {
                     let drop_spans = complement_spans(&arm_spans, &kept);
                     cur_files.insert(entry_file.to_owned(), excise_spans(&src, &drop_spans));
-                    reductions += orig_len - kept.len();
+                    reductions = reductions.saturating_add(orig_len - kept.len());
                 }
             }
         }
@@ -995,22 +906,19 @@ where
                 break;
             };
             let spans = super::slicer::rhs_expr_spans(&cur_src, fbs, fbe, extensions, alloc);
-            if expr_idx >= spans.len() {
+            let Some(&(es, ee)) = spans.get(expr_idx) else {
                 break;
-            }
-            let (es, ee) = spans[expr_idx];
-            let expr_len = ee.saturating_sub(es);
+            };
             let mut simplified = false;
             for replacement in ["0", "Default::default()", "todo!()", "loop {}"] {
-                if replacement.len() >= expr_len {
+                let Some(cand_src) = replace_span(&cur_src, es, ee, replacement) else {
                     continue;
-                }
-                let cand_src = replace_span(&cur_src, es, ee, replacement);
+                };
                 let mut cand_files = cur_files.clone();
                 cand_files.insert(entry_file.to_owned(), cand_src.clone());
                 if try_crate(&cand_files, cur_deps, true) {
                     cur_files.insert(entry_file.to_owned(), cand_src);
-                    reductions += 1;
+                    reductions = reductions.saturating_add(1);
                     simplified = true;
                     break;
                 }
@@ -1034,10 +942,9 @@ where
             .filter(|it| it.is_struct)
             .filter_map(|it| it.body)
             .collect();
-        if struct_idx >= structs.len() {
+        let Some(&(ss, se)) = structs.get(struct_idx) else {
             break;
-        }
-        let (ss, se) = structs[struct_idx];
+        };
         let field_spans = super::slicer::struct_field_spans(&src, ss, se, extensions, alloc);
         if !field_spans.is_empty() {
             let orig_len = field_spans.len();
@@ -1051,7 +958,7 @@ where
             if kept.len() < orig_len {
                 let drop_spans = complement_spans(&field_spans, &kept);
                 cur_files.insert(entry_file.to_owned(), excise_spans(&src, &drop_spans));
-                reductions += orig_len - kept.len();
+                reductions = reductions.saturating_add(orig_len - kept.len());
             }
         }
         struct_idx += 1;
@@ -1066,10 +973,9 @@ where
         let (items, _) = extract_zir_items_with(&src, extensions, alloc);
         let top_sigs: Vec<(usize, usize)> =
             items.iter().filter(|it| it.is_top_level).map(|it| it.sig).collect();
-        if item_idx >= top_sigs.len() {
+        let Some(&(ss, se)) = top_sigs.get(item_idx) else {
             break;
-        }
-        let (ss, se) = top_sigs[item_idx];
+        };
         if let Some((angle_span, param_spans)) =
             super::slicer::generic_param_spans(&src, ss, se, extensions, alloc)
         {
@@ -1079,7 +985,7 @@ where
             cand_files.insert(entry_file.to_owned(), drop_all.clone());
             if try_crate(&cand_files, cur_deps, true) {
                 cur_files.insert(entry_file.to_owned(), drop_all);
-                reductions += param_spans.len();
+                reductions = reductions.saturating_add(param_spans.len());
             } else if param_spans.len() >= 2 {
                 let orig_len = param_spans.len();
                 let kept = ddmin_indices(orig_len, |keep_idx| {
@@ -1101,7 +1007,7 @@ where
                         excise_spans(&src, &drop_spans)
                     };
                     cur_files.insert(entry_file.to_owned(), next_src);
-                    reductions += orig_len - kept.len();
+                    reductions = reductions.saturating_add(orig_len - kept.len());
                 }
             }
         }
@@ -1115,7 +1021,7 @@ fn complement_spans(spans: &[(usize, usize)], keep_idx: &[usize]) -> Vec<(usize,
     let mut drop_spans = Vec::with_capacity(spans.len().saturating_sub(keep_idx.len()));
     let mut k = 0usize;
     for (i, &span) in spans.iter().enumerate() {
-        if k < keep_idx.len() && keep_idx[k] == i {
+        if keep_idx.get(k) == Some(&i) {
             k += 1;
         } else {
             drop_spans.push(span);
@@ -1128,11 +1034,10 @@ fn complement_spans(spans: &[(usize, usize)], keep_idx: &[usize]) -> Vec<(usize,
 /// byte ranges in `source` (respecting strings, char literals, line/block comments, and nesting).
 fn split_block_statements(source: &str, body_start: usize, body_end: usize) -> Vec<(usize, usize)> {
     let bytes = source.as_bytes();
-    if body_start + 2 >= body_end
-        || body_end > bytes.len()
-        || bytes[body_start] != b'{'
-        || bytes[body_end - 1] != b'}'
-    {
+    let Some(body) = bytes.get(body_start..body_end) else {
+        return Vec::new();
+    };
+    if body.len() <= 2 || body.first() != Some(&b'{') || body.last() != Some(&b'}') {
         return Vec::new();
     }
     let inner_start = body_start + 1;
@@ -1196,7 +1101,7 @@ fn split_block_statements(source: &str, body_start: usize, body_end: usize) -> V
                 brace_depth = brace_depth.saturating_sub(1);
                 if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
                     let end = i + 1;
-                    if !source[stmt_start..end].trim().is_empty() {
+                    if source.get(stmt_start..end).is_some_and(|stmt| !stmt.trim().is_empty()) {
                         spans.push((stmt_start, end));
                     }
                     stmt_start = end;
@@ -1204,7 +1109,7 @@ fn split_block_statements(source: &str, body_start: usize, body_end: usize) -> V
             }
             b';' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
                 let end = i + 1;
-                if !source[stmt_start..end].trim().is_empty() {
+                if source.get(stmt_start..end).is_some_and(|stmt| !stmt.trim().is_empty()) {
                     spans.push((stmt_start, end));
                 }
                 stmt_start = end;
@@ -1213,7 +1118,7 @@ fn split_block_statements(source: &str, body_start: usize, body_end: usize) -> V
         }
         i += 1;
     }
-    if stmt_start < inner_end && !source[stmt_start..inner_end].trim().is_empty() {
+    if stmt_start < inner_end && source.get(stmt_start..inner_end).is_some_and(|stmt| !stmt.trim().is_empty()) {
         spans.push((stmt_start, inner_end));
     }
     spans
@@ -1252,30 +1157,14 @@ fn pass4_cleanup<F>(
             // Fall back to ddmin over attributes.
             let orig_len = all_attrs.len();
             let kept = ddmin_indices(orig_len, |keep_idx| {
-                let mut drop_spans = Vec::with_capacity(orig_len - keep_idx.len());
-                let mut k = 0usize;
-                for (i, &span) in all_attrs.iter().enumerate() {
-                    if k < keep_idx.len() && keep_idx[k] == i {
-                        k += 1;
-                    } else {
-                        drop_spans.push(span);
-                    }
-                }
+                let drop_spans = complement_spans(&all_attrs, keep_idx);
                 let cand_src = excise_spans(&src, &drop_spans);
                 let mut cand_files = cur_files.clone();
                 cand_files.insert(entry_file.to_owned(), cand_src);
                 try_crate(&cand_files, cur_deps, true)
             });
             if kept.len() < orig_len {
-                let mut drop_spans = Vec::new();
-                let mut k = 0usize;
-                for (i, &span) in all_attrs.iter().enumerate() {
-                    if k < kept.len() && kept[k] == i {
-                        k += 1;
-                    } else {
-                        drop_spans.push(span);
-                    }
-                }
+                let drop_spans = complement_spans(&all_attrs, &kept);
                 cur_files.insert(entry_file.to_owned(), excise_spans(&src, &drop_spans));
             }
         }
@@ -1289,30 +1178,14 @@ fn pass4_cleanup<F>(
         if !use_spans.is_empty() {
             let orig_len = use_spans.len();
             let kept = ddmin_indices(orig_len, |keep_idx| {
-                let mut drop_spans = Vec::with_capacity(orig_len - keep_idx.len());
-                let mut k = 0usize;
-                for (i, &span) in use_spans.iter().enumerate() {
-                    if k < keep_idx.len() && keep_idx[k] == i {
-                        k += 1;
-                    } else {
-                        drop_spans.push(span);
-                    }
-                }
+                let drop_spans = complement_spans(&use_spans, keep_idx);
                 let cand_src = excise_spans(&src, &drop_spans);
                 let mut cand_files = cur_files.clone();
                 cand_files.insert(entry_file.to_owned(), cand_src);
                 try_crate(&cand_files, cur_deps, true)
             });
             if kept.len() < orig_len {
-                let mut drop_spans = Vec::new();
-                let mut k = 0usize;
-                for (i, &span) in use_spans.iter().enumerate() {
-                    if k < kept.len() && kept[k] == i {
-                        k += 1;
-                    } else {
-                        drop_spans.push(span);
-                    }
-                }
+                let drop_spans = complement_spans(&use_spans, &kept);
                 cur_files.insert(entry_file.to_owned(), excise_spans(&src, &drop_spans));
             }
         }

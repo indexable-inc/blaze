@@ -274,16 +274,18 @@ fn hex(bytes: &[u8]) -> String {
 /// The one quote in `text` (a file, a pull request's body: other lines around it are allowed,
 /// and each line is read trimmed, so a code fence or an indent around it does not matter).
 fn parse_quote(text: &str) -> Result<Quote, String> {
-    let mut lines = Vec::new_in(Global);
-    lines.extend(text.lines().map(str::trim));
-    let mut starts = lines.iter().enumerate().filter(|(_, line)| **line == HEADER).map(|(at, _)| at);
-    let Some(start) = starts.next() else {
+    let mut lines = text.lines().map(str::trim);
+    if !lines.any(|line| line == HEADER) {
         return Err(format!("no `{HEADER}` line: the text holds no smoke quote"));
-    };
-    if starts.next().is_some() {
-        return Err(format!("more than one `{HEADER}` block: keep only the quote of the tree being merged"));
     }
-    let body = &lines[start + 1..];
+    let mut body_lines = Vec::new_in(Global);
+    for line in lines {
+        if line == HEADER {
+            return Err(format!("more than one `{HEADER}` block: keep only the quote of the tree being merged"));
+        }
+        body_lines.push(line);
+    }
+    let body = body_lines.as_slice();
     let tree_field = field(body, 0, "tree")?;
     let (tree, dirty) = match tree_field.split_once(" +dirty ") {
         Some((tree, dirty)) => (tree, Some(dirty)),
@@ -322,7 +324,7 @@ fn parse_quote(text: &str) -> Result<Quote, String> {
     }
     let mut projects = Vec::new_in(Global);
     for chunk in steps.chunks(STEPS.len()) {
-        let project = &chunk[0].project;
+        let project = &chunk.first().ok_or_else(|| "empty project step list".to_owned())?.project;
         if projects.contains(&project) {
             return Err(format!("the quote lists project {project} twice"));
         }
@@ -452,7 +454,7 @@ impl Input for Asked {
             return Ok(Asked::Verify(verify));
         }
         let projects = f.ones_of("projects", &PROJECTS, &["hello"])?;
-        let distinct = projects.iter().enumerate().all(|(at, name)| !projects[..at].contains(name));
+        let distinct = projects.iter().enumerate().all(|(at, name)| !projects.iter().take(at).any(|seen| seen == name));
         if projects.is_empty() || !distinct {
             return Err(InputError(format!("{} names each project at most once, and one at least", f.at("projects"))));
         }
@@ -496,7 +498,13 @@ fn value() -> u32 {
 
 // One call into each dependency, so each is linked: 1 + 1 + 2 + 1 + 3.
 fn others() -> usize {
-    let digits = regex::Regex::new(r"^[0-9]+$").unwrap();
+    let digits = match regex::Regex::new(r"^[0-9]+$") {
+        Ok(digits) => digits,
+        Err(error) => {
+            eprintln!("six regex: {error}");
+            std::process::exit(1);
+        }
+    };
     let mut map: hashbrown::HashMap<u32, u32> = hashbrown::HashMap::new();
     map.insert(1, 2);
     let mut buffer = itoa::Buffer::new();
@@ -551,8 +559,7 @@ const STEP_TRACES: [(&str, &str); 2] = [
 /// `<log>.<name>`, e.g. `logs/hello-cold.profile.txt` for `log = logs/hello-cold` and
 /// `name = "profile.txt"`.
 fn archived_trace_path(log: &Path, name: &str) -> PathBuf {
-    let mut path = OsString::with_capacity(log.as_os_str().len() + 1 + name.len());
-    path.push(log);
+    let mut path = log.as_os_str().to_os_string();
     path.push(".");
     path.push(name);
     PathBuf::from(path)
@@ -705,12 +712,16 @@ impl Smoke {
             Ended::Exited(measured) => measured,
         };
         let wall = Duration::from_nanos(measured.wall_ns);
-        let outcome = match (step, measured.status) {
-            (Step::Check, CHECK_STATUS) => Outcome::Ok,
-            (Step::Check, status) => Outcome::Failed(format!("exited {status}, expected {CHECK_STATUS}")),
-            (_, 0) => Outcome::Ok,
-            (_, -1) => Outcome::Failed("was ended by a signal".to_owned()),
-            (_, status) => Outcome::Failed(format!("exited {status}")),
+        let outcome = match step {
+            Step::Check => match measured.status {
+                CHECK_STATUS => Outcome::Ok,
+                status => Outcome::Failed(format!("exited {status}, expected {CHECK_STATUS}")),
+            },
+            Step::Cold | Step::NoOp | Step::BodyEdit | Step::Comment | Step::Test => match measured.status {
+                0 => Outcome::Ok,
+                -1 => Outcome::Failed("was ended by a signal".to_owned()),
+                status => Outcome::Failed(format!("exited {status}")),
+            },
         };
         if !matches!(outcome, Outcome::Ok) {
             return (outcome, Some(wall));

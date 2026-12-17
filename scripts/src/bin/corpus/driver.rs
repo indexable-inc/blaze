@@ -104,7 +104,9 @@ impl HarnessOptions {
             (Some("frontier" | "failed-only"), None) => Some(IterationMode::Frontier),
             (Some("full-sweep"), None) => Some(IterationMode::FullSweep),
             (Some("repros-only"), None) => Some(IterationMode::ReprosOnly),
-            _ => return Err(InputError("invalid iteration or cluster selection".to_owned())),
+            (Some(_), None) | (Some(_), Some(_)) => {
+                return Err(InputError("invalid iteration or cluster selection".to_owned()));
+            }
         };
         let timeout_ms = number("timeout_ms")?;
         if timeout_ms == Some(0) {
@@ -467,7 +469,7 @@ pub(crate) fn run_repro_files(
         let first_error = extract_first_error(&diagnostics);
         let (status, _) = classify_status(ended, &diagnostics, &first_error);
         if status == Status::Ok {
-            passed += 1;
+            passed = passed.saturating_add(1);
         }
         push_line(
             &mut report,
@@ -497,6 +499,10 @@ pub(crate) fn run_repro_files(
     }
     write_stdout(&report);
     Ok(passed)
+}
+
+fn require_unpoisoned<T>(name: &str, result: std::sync::LockResult<T>) -> T {
+    result.unwrap_or_else(|e| super::fail(SCRIPT, &format!("poisoned DAG {name}: {e}")))
 }
 
 /// Executes a corpus iteration using the 5-layer persistent ledger, leaf-first topological DAG
@@ -596,9 +602,7 @@ pub(crate) fn run_dag_iteration(
                                 break;
                             }
                             let claimed = {
-                                let mut sched = scheduler_ref
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let mut sched = require_unpoisoned("scheduler", scheduler_ref.lock());
                                 if let Some(id) = sched.next_ready() {
                                     Ok(Some(id))
                                 } else if sched.is_done() {
@@ -639,9 +643,7 @@ pub(crate) fn run_dag_iteration(
                             let entry = build_ledger_entry(&res, &metrics, args, blaze_version);
 
                             let newly_blocked = {
-                                let mut sched = scheduler_ref
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let mut sched = require_unpoisoned("scheduler", scheduler_ref.lock());
                                 if entry.passed_target(target_layer)
                                     || matches!(entry.fail_kind, FailKind::SkippedPlatform)
                                 {
@@ -667,14 +669,11 @@ pub(crate) fn run_dag_iteration(
                             };
 
                             {
-                                let mut guard = ledger_ref
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let mut guard = require_unpoisoned("ledger", ledger_ref.lock());
                                 if let Err(e) = CorpusLedger::append_jsonl(ledger_path_ref, &entry)
                                 {
-                                    let mut pbuf = progress_buf_ref
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    let mut pbuf =
+                                        require_unpoisoned("progress buffer", progress_buf_ref.lock());
                                     pbuf.push(format!("{SCRIPT}: warning: {e}\n"));
                                 }
                                 guard.upsert(entry.clone());
@@ -705,8 +704,8 @@ pub(crate) fn run_dag_iteration(
                                         signature: format!("blocked_by: {}", blk.blocked_by),
                                     };
                                     if let Err(e) = CorpusLedger::append_jsonl(ledger_path_ref, &blocked_entry) {
-                                        let mut pbuf = progress_buf_ref.lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                        let mut pbuf =
+                                            require_unpoisoned("progress buffer", progress_buf_ref.lock());
                                         pbuf.push(format!("{SCRIPT}: warning: {e}\n"));
                                     }
                                     guard.upsert(blocked_entry);
@@ -721,19 +720,19 @@ pub(crate) fn run_dag_iteration(
                                 logs_dir,
                                 false,
                             );
+                            // Each selected crate is either executed or blocked exactly once.
+                            let completed = newly_blocked.len().saturating_add(1);
                             let done_n = done_counter_ref
-                                .fetch_add(1 + newly_blocked.len(), Ordering::Relaxed)
-                                + 1
-                                + newly_blocked.len();
+                                .fetch_add(completed, Ordering::Relaxed)
+                                .saturating_add(completed);
                             let blk_note = if newly_blocked.is_empty() {
                                 String::new()
                             } else {
                                 format!(" [short-circuited {} downstream]", newly_blocked.len())
                             };
                             {
-                                let mut pbuf = progress_buf_ref
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let mut pbuf =
+                                    require_unpoisoned("progress buffer", progress_buf_ref.lock());
                                 pbuf.push(format!(
                                     "{SCRIPT}: [{done_n}/{total_target}] {} -> {} ({} ms, {} LOC){} {}\n",
                                     crate_key,
@@ -753,15 +752,20 @@ pub(crate) fn run_dag_iteration(
 
             loop {
                 let drained = {
-                    let mut pbuf = progress_buf
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut pbuf = require_unpoisoned("progress buffer", progress_buf.lock());
                     std::mem::take(&mut *pbuf)
                 };
                 for line in drained {
                     write_stderr(&line);
                 }
-                if workers.iter().all(std::thread::ScopedJoinHandle::is_finished) {
+                // Join finished workers promptly. A failed worker can leave a crate in flight
+                // forever, so waiting for every peer to finish first can deadlock the driver.
+                for worker in workers.extract_if(.., |handle| handle.is_finished()) {
+                    if worker.join().is_err() {
+                        super::fail(SCRIPT, "DAG worker panicked during corpus iteration");
+                    }
+                }
+                if workers.is_empty() {
                     break;
                 }
                 #[expect(
@@ -770,22 +774,17 @@ pub(crate) fn run_dag_iteration(
                 )]
                 std::thread::sleep(Duration::from_millis(100));
             }
-            for line in progress_buf
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .drain(..)
-            {
+            for line in require_unpoisoned("progress buffer", progress_buf.lock()).drain(..) {
                 write_stderr(&line);
             }
         });
     }
 
-    let sched = scheduler.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut final_ledger =
-        ledger_lock.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let sched = require_unpoisoned("scheduler", scheduler.into_inner());
+    let mut final_ledger = require_unpoisoned("ledger", ledger_lock.into_inner());
     let stats = sched.stats();
     if !sched.is_done() || halted.load(Ordering::Relaxed) {
-        let guard = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = require_unpoisoned("runner state", state.lock());
         super::fail(SCRIPT, guard.halted_reason.as_deref().unwrap_or("incomplete corpus iteration"));
     }
 
@@ -920,7 +919,8 @@ impl BlazeShrinkOracle<'_> {
         files: &BTreeMap<String, String>,
         active_deps: &[String],
     ) -> Result<OracleVerdict<FailKind>, String> {
-        self.call_idx += 1;
+        self.call_idx = self.call_idx.checked_add(1)
+            .ok_or_else(|| "shrink candidate counter overflow".to_owned())?;
         let tmp = TempDir::new("blaze-perses-cand-")
             .map_err(|e| format!("create shrink workspace: {e}"))?;
         let manifest = filter_manifest_deps(&self.manifest_template, active_deps);

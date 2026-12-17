@@ -34,7 +34,10 @@ pub fn encode_ids<const W: usize>(rows: &[[u8; W]], #[blaze::consumes] out: &mut
     }
     out.try_extend_from_slice(&[KIND_IDS, width])?;
     out.try_extend_from_slice(&len32(dict.distinct(), "an id column's table")?.to_le_bytes())?;
-    out.try_reserve(W * dict.distinct())?;
+    let bytes = W.checked_mul(dict.distinct()).ok_or(EncError::TooLong {
+        what: "an id column's table bytes", len: usize::MAX,
+    })?;
+    out.try_reserve(bytes)?;
     for id in dict.values() {
         out.try_extend_from_slice(id)?;
     }
@@ -76,12 +79,14 @@ impl<'a, const W: usize> IdView<'a, W> {
         } else if distinct == 0 {
             &[]
         } else if distinct == 1 {
-            core::slice::from_ref(table.first_chunk::<W>().expect("a zero-byte id"))
+            core::slice::from_ref(table.first_chunk::<W>().ok_or(EncError::Corrupt {
+                what: "a missing zero-width id", at: 6,
+            })?)
         } else {
             return Err(EncError::Corrupt { what: "multiple distinct zero-width ids", at: 2 });
         };
         let codes = IntView::open(&bytes[table_end..]).map_err(|e| match e {
-            EncError::Corrupt { what, at } => EncError::Corrupt { what, at: at + table_end },
+            EncError::Corrupt { what, at } => EncError::Corrupt { what, at: at.saturating_add(table_end) },
             other @ (EncError::Alloc(_) | EncError::TooLong { .. } | EncError::Buffer { .. }) => other,
         })?;
         // Verify once: no code past the table, so `get` indexes without a check that can fail.
@@ -108,11 +113,14 @@ impl<'a, const W: usize> IdView<'a, W> {
         self.table
     }
 
-    /// Row `i`'s id, `i` below `len`.
+    /// Row `i`'s id, or an all-zero id outside the column. Zero is also a
+    /// valid id, so check `i < len()` first to distinguish missing rows.
     #[inline(always)]
     pub fn get(&self, i: usize) -> &'a [u8; W] {
-        // `open` saw every code below the table's length.
+        if i >= self.len() {
+            return &[0; W];
+        }
         let code = usize::try_from(self.codes.get(i)).unwrap_or(usize::MAX);
-        &self.table[code]
+        self.table.get(code).unwrap_or(&[0; W])
     }
 }

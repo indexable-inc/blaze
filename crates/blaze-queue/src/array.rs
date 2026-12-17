@@ -175,7 +175,7 @@ impl<T, A: Allocator> ArrayQueue<T, A> {
             let lap = tail & !(self.one_lap - 1);
             let next =
                 if index + 1 < self.cap { tail + 1 } else { lap.wrapping_add(self.one_lap) };
-            let slot = &self.buffer[index];
+            let Some(slot) = self.buffer.get(index) else { return Err(value) };
             let stamp = slot.turn(index, Ordering::Acquire);
             if tail == stamp {
                 // Drain stale stamp observations before repeating a tail value.
@@ -241,7 +241,7 @@ impl<T, A: Allocator> ArrayQueue<T, A> {
             let head = self.head.index.load(Ordering::Relaxed);
             let index = head & (self.one_lap - 1);
             let lap = head & !(self.one_lap - 1);
-            let slot = &self.buffer[index];
+            let slot = self.buffer.get(index)?;
             let stamp = slot.turn(index, Ordering::Acquire);
             if head + 1 == stamp {
                 let next =

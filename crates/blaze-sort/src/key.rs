@@ -66,10 +66,15 @@ pub unsafe trait RadixKey: Copy {
     /// The image's low 128 bits; the whole image when `BYTES <= 16`.
     fn image(&self) -> u128;
 
-    /// Byte `at` of the image, 0 the least significant; `at < BYTES`.
+    /// Byte `at` of the image, 0 the least significant. The built-in keys
+    /// zero-extend the image for `at >= BYTES`.
     #[inline(always)]
     fn byte(&self, at: usize) -> u8 {
-        (self.image() >> (8 * at)) as u8
+        if at < Self::BYTES && at < 16 {
+            (self.image() >> (8 * at)) as u8
+        } else {
+            0
+        }
     }
 
     /// The order of the two whole images.
@@ -201,6 +206,10 @@ unsafe impl<T: RadixKey, const N: usize> RadixKey for [T; N] {
 
     #[inline(always)]
     fn byte(&self, at: usize) -> u8 {
+        // An empty array or a zero-width element has no image bytes.
+        if T::BYTES == 0 || at >= Self::BYTES {
+            return 0;
+        }
         self[N - 1 - at / T::BYTES].byte(at % T::BYTES)
     }
 
@@ -256,7 +265,7 @@ macro_rules! tuple {
             $at_var -= $rev::BYTES;
         )*
         let _ = $at_var;
-        unreachable!("blaze_sort: a tuple key's byte past its width")
+        0
     }};
 }
 

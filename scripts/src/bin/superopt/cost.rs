@@ -14,6 +14,7 @@ use super::ir::{AirSlice, SliceNode, SliceOp, SplitMix64, TargetIsa};
 /// Pluggable microarchitectural cost model scoring a straight-line [`AirSlice`] in milli-cycles.
 pub(crate) trait CostModel {
     fn name(&self) -> &'static str;
+    /// A malformed DAG receives the maximum cost and cannot win a comparison.
     fn score_dag(&self, slice: &AirSlice, isa: TargetIsa) -> u32;
 }
 
@@ -167,8 +168,8 @@ impl CostModel for StaticSiliconCost {
     }
 
     fn score_dag(&self, slice: &AirSlice, isa: TargetIsa) -> u32 {
-        if slice.nodes.is_empty() {
-            return 0;
+        if usize::from(slice.root) >= slice.nodes.len() {
+            return u32::MAX;
         }
         let mut ready_milli = vec![0u32; slice.nodes.len()];
         let mut total_pressure = 0u32;
@@ -183,18 +184,29 @@ impl CostModel for StaticSiliconCost {
                     ready_milli[i] = 0;
                     // Large immediates outside 12-bit/16-bit encoding require a `movz/movk` uOp.
                     if *c > 4095 {
-                        const_materializations += 350;
+                        const_materializations = const_materializations.saturating_add(350);
                     } else if *c > 0 {
-                        const_materializations += 100;
+                        const_materializations = const_materializations.saturating_add(100);
                     }
                 }
                 SliceNode::AllOnes => {
                     ready_milli[i] = 0;
-                    const_materializations += 100;
+                    const_materializations = const_materializations.saturating_add(100);
                 }
                 SliceNode::Op { op, args, .. } => {
+                    if args.len() != op.arity() {
+                        return u32::MAX;
+                    }
                     let prof = op_profile(*op, isa);
-                    let max_dep = args.iter().map(|&a| ready_milli[a as usize]).max().unwrap_or(0);
+                    // Only earlier nodes are valid dependencies. This also bounds
+                    // the child and grandchild lookups in fusion_discount_milli.
+                    let mut max_dep = 0u32;
+                    for &arg in args {
+                        let Some(&ready) = ready_milli[..i].get(usize::from(arg)) else {
+                            return u32::MAX;
+                        };
+                        max_dep = max_dep.max(ready);
+                    }
                     let discount = fusion_discount_milli(slice, i, isa);
                     let eff_lat = prof.latency_milli.saturating_sub(discount / 2);
                     ready_milli[i] = max_dep.saturating_add(eff_lat);
@@ -204,7 +216,7 @@ impl CostModel for StaticSiliconCost {
             }
         }
 
-        let crit_path = ready_milli.get(slice.root as usize).copied().unwrap_or(0);
+        let crit_path = ready_milli[usize::from(slice.root)];
         // Combined milli-cycle score: critical path latency + port pressure + const mat overhead.
         // A pure variable (`?0`) has score 0; a single constant has score <= 350; 1 ALU op >= 1250.
         crit_path
@@ -264,7 +276,8 @@ impl TinyNnueCost {
     }
 
     /// Extracts sparse active feature indices (`0..NNUE_INPUTS`) from a DAG + target ISA.
-    pub(crate) fn extract_sparse_features(slice: &AirSlice, isa: TargetIsa) -> Vec<usize> {
+    /// Both callers first validate every edge with `StaticSiliconCost::score_dag`.
+    fn extract_sparse_features(slice: &AirSlice, isa: TargetIsa) -> Vec<usize> {
         let mut feats = Vec::with_capacity(32);
         // 0..4: ISA one-hot
         let isa_idx = match isa {
@@ -465,14 +478,15 @@ impl CostModel for TinyNnueCost {
     }
 
     fn score_dag(&self, slice: &AirSlice, isa: TargetIsa) -> u32 {
-        let base = StaticSiliconCost.score_dag(slice, isa) as i32;
-        if slice.op_count() == 0 {
-            return base.max(0) as u32;
+        let base = StaticSiliconCost.score_dag(slice, isa);
+        if base == u32::MAX || slice.op_count() == 0 {
+            return base;
         }
         let feats = Self::extract_sparse_features(slice, isa);
         let (delta, _, _) = self.forward(&feats);
         // Clamp residual so learned corrections stay well-behaved and non-negative.
-        (base + delta.clamp(-base / 2, 16_000)).max(1) as u32
+        let correction = i64::from(delta).clamp(-i64::from(base) / 2, 16_000);
+        u32::try_from((i64::from(base) + correction).max(1)).unwrap_or(u32::MAX)
     }
 }
 
@@ -507,7 +521,10 @@ impl Default for SimulatedBenchHook {
 
 impl HardwareBenchHook for SimulatedBenchHook {
     fn measure_slice_cycles(&self, slice: &AirSlice, isa: TargetIsa) -> Option<u32> {
-        let base = StaticSiliconCost.score_dag(slice, isa) as i32;
+        let base = StaticSiliconCost.score_dag(slice, isa);
+        if base == u32::MAX {
+            return None;
+        }
         let has_mul = slice
             .nodes
             .iter()
@@ -517,14 +534,14 @@ impl HardwareBenchHook for SimulatedBenchHook {
             .iter()
             .filter(|n| matches!(n, SliceNode::Op { op: SliceOp::Xor, .. }))
             .count();
-        let mut adj = base;
+        let mut adj = i64::from(base);
         if has_mul {
-            adj += self.mul_bias_milli;
+            adj += i64::from(self.mul_bias_milli);
         }
         if xor_cnt >= 2 {
-            adj += self.xor_chain_bias_milli;
+            adj += i64::from(self.xor_chain_bias_milli);
         }
-        Some(adj.max(1) as u32)
+        Some(u32::try_from(adj.max(1)).unwrap_or(u32::MAX))
     }
 }
 
@@ -556,12 +573,13 @@ pub(crate) fn train_nnue_deterministic(
     }
 
     let eval_mae = |m: &TinyNnueCost| -> u32 {
-        let mut err_sum = 0u64;
+        let mut err_sum = 0u128;
         for s in samples {
             let pred = m.score_dag(&s.slice, s.isa);
-            err_sum += u64::from(pred.abs_diff(s.measured_milli_cycles));
+            err_sum += u128::from(pred.abs_diff(s.measured_milli_cycles));
         }
-        (err_sum / samples.len() as u64) as u32
+        // The average of u32 absolute differences is itself at most u32::MAX.
+        (err_sum / samples.len() as u128) as u32
     };
 
     let initial_mae_milli = eval_mae(model);
@@ -576,14 +594,16 @@ pub(crate) fn train_nnue_deterministic(
         }
         for &idx in &order {
             let s = &samples[idx];
-            if s.slice.op_count() == 0 {
+            let base = StaticSiliconCost.score_dag(&s.slice, s.isa);
+            // Only scores with a learned residual participate in the update,
+            // matching TinyNnueCost::score_dag.
+            if base == u32::MAX || s.slice.op_count() == 0 {
                 continue;
             }
-            let base = StaticSiliconCost.score_dag(&s.slice, s.isa) as i32;
-            let target_residual = (s.measured_milli_cycles as i32) - base;
+            let target_residual = i64::from(s.measured_milli_cycles) - i64::from(base);
             let feats = TinyNnueCost::extract_sparse_features(&s.slice, s.isa);
             let (pred_res, h1, h2) = model.forward(&feats);
-            let err = target_residual.saturating_sub(pred_res).clamp(-2000, 2000);
+            let err = (target_residual - i64::from(pred_res)).clamp(-2000, 2000) as i32;
             if err == 0 {
                 continue;
             }

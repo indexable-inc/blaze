@@ -470,12 +470,12 @@ fn read_rows(shape: &Shape, text: &str, paths: &[usize]) -> (Vec<Row>, Vec<ListP
         let fields: Vec<String> = line.split('\t').map(str::to_owned).collect();
         let shaped = fields.len() == shape.fields.len()
             && fields.iter().all(|it| !it.trim().is_empty() && it.trim() == it)
-            && paths.iter().all(|it| is_path(&fields[*it]));
-        if !shaped {
+            && paths.iter().all(|it| fields.get(*it).is_some_and(|field| is_path(field)));
+        let Some(key_fields) = fields.get(..shape.key).filter(|_| shaped) else {
             problems.push(ListProblem::NotARow { list: shape.list, line: at + 1, text: line.to_owned(), want: want.clone() });
             continue;
-        }
-        let key = fields[..shape.key].join("\t");
+        };
+        let key = key_fields.join("\t");
         if let Some(first) = seen.get(&key) {
             problems.push(ListProblem::TwoRows { list: shape.list, line: at + 1, key: key.replace('\t', " -> "), first: *first });
         } else if let Some(after) = last.as_ref().filter(|it| key < **it) {
@@ -936,8 +936,8 @@ fn visit_rust_string_literals(text: &str, mut visit: impl FnMut(usize, &str)) {
                             continue;
                         }
                         if bytes[i] == b'"'
-                            && i + 1 + hashes <= len
-                            && bytes[i + 1..i + 1 + hashes].iter().all(|&h| h == b'#')
+                            && bytes.get(i + 1..).and_then(|tail| tail.get(..hashes))
+                                .is_some_and(|suffix| suffix.iter().all(|&h| h == b'#'))
                         {
                             end = i;
                             i += 1 + hashes;
@@ -1228,8 +1228,8 @@ fn visit_rust_code_segments(text: &str, mut visit: impl FnMut(usize, &str)) {
                             continue;
                         }
                         if bytes[i] == b'"'
-                            && i + 1 + hashes <= len
-                            && bytes[i + 1..i + 1 + hashes].iter().all(|&h| h == b'#')
+                            && bytes.get(i + 1..).and_then(|tail| tail.get(..hashes))
+                                .is_some_and(|suffix| suffix.iter().all(|&h| h == b'#'))
                         {
                             i += 1 + hashes;
                             break;
@@ -1415,11 +1415,13 @@ const FIXTURE_VENDOR: (&str, &str) = ("vendor/v/Cargo.toml", "[package]\nname = 
 
 fn selftest() {
     let tmp = TempDir::new("homes-selftest-").unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &e.to_string()));
-    let put = |path: &str, text: &str| {
-        let full = tmp.path().join(path);
-        let made = full.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&full, text));
+    let write_fixture = |root: &Path, path: &str, text: &str| {
+        let full = root.join(path);
+        let parent = full.parent().unwrap_or_else(|| fail(SCRIPT, &format!("no parent for {}", full.display())));
+        let made = std::fs::create_dir_all(parent).and_then(|()| std::fs::write(&full, text));
         made.unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &format!("{path} is not written: {e}")));
     };
+    let put = |path: &str, text: &str| write_fixture(tmp.path(), path, text);
     for (path, text) in FIXTURE.iter().chain([&FIXTURE_VENDOR]) {
         put(path, text);
     }
@@ -1684,9 +1686,7 @@ fn selftest() {
         ("crates/apps/harness/harness/Cargo.toml", "[package]\nname = \"harness\"\n[dependencies]\nblaze-std.workspace = true\n"),
         ("crates/apps/harness/harness/src/main.rs", "fn main() {}\n"),
     ] {
-        let full = nested_tmp.path().join(rel);
-        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
-        std::fs::write(&full, body).unwrap();
+        write_fixture(nested_tmp.path(), rel, body);
     }
     let nested_graph = graph(nested_tmp.path()).unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &format!("nested fixture reads: {e}")));
     let nested_orphans: Vec<String> = nested_graph.orphans().into_keys().collect();

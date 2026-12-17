@@ -1,8 +1,8 @@
 {
   "crate": "test-utils",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3908,
+  "wave": 3,
+  "last_pr": 4044,
   "fixed": [
     {
       "pr": 3908,
@@ -10,6 +10,18 @@
       "severity": "P1",
       "summary": "Bound diff search complexity and fix Unicode slicing, snapshot updates, delimiter validation, and TextSize conversion in test-utils",
       "mechanism": "Bounded Myers/LCS diff search work, made string slicing UTF-8 char-boundary safe, preserved snapshot whitespace and validated raw-string delimiters on UPDATE_EXPECT, rejected overlapping snapshot edits, and hardened marker extraction and TextSize conversions.",
+      "files": [
+        "crates/test-utils/src/diff.rs",
+        "crates/test-utils/src/expect.rs",
+        "crates/test-utils/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 4044,
+      "lane": "H180",
+      "severity": "P1",
+      "summary": "Bound diff storage and validate expectation positions.",
+      "mechanism": "Cap edit distance before sizing the search and check source coordinates before slicing. Make timing output best effort during unwinding.",
       "files": [
         "crates/test-utils/src/diff.rs",
         "crates/test-utils/src/expect.rs",
@@ -24,6 +36,7 @@
     "notes": "Compact, cohesive test-helper crate; Wave-2 de-jank complete in H54 (#3908) with zero remaining P0/P1 issues."
   },
   "conclusions": [
-    "Diff search bounds, UTF-8 slicing, snapshot patching, and marker extraction are fixed by construction in H54 (#3908)."
+    "Diff search bounds, UTF-8 slicing, snapshot patching, and marker extraction are fixed by construction in H54 (#3908).",
+    "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review."
   ]
 }

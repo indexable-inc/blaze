@@ -138,15 +138,15 @@ pub(crate) fn sync_mirror(
             continue;
         }
         if find_tarball(&abs_mirror, &spec.name, &spec.version)?.is_some() {
-            stats.cached_hits += 1;
+            stats.cached_hits = stats.cached_hits.saturating_add(1);
             continue;
         }
         if offline {
-            stats.failed += 1;
+            stats.failed = stats.failed.saturating_add(1);
             continue;
         }
         let Some(final_path) = tarball_path(&abs_mirror, &spec.name, &spec.version) else {
-            stats.failed += 1;
+            stats.failed = stats.failed.saturating_add(1);
             continue;
         };
         let (stage, file) = StagingFile::create(&final_path)?;
@@ -176,7 +176,7 @@ pub(crate) fn sync_mirror(
             Ok(Some(out)) if out.status == 0 => match std::fs::metadata(part_path) {
                 Ok(m) if m.is_file() && m.len() > 0 => {
                     stage.commit(&final_path)?;
-                    stats.downloaded += 1;
+                    stats.downloaded = stats.downloaded.saturating_add(1);
                     continue;
                 }
                 Ok(_) => "empty or non-file download".to_owned(),
@@ -187,7 +187,7 @@ pub(crate) fn sync_mirror(
             Err(e) => format!("run curl: {e}"),
         };
         super::write_stderr(&format!("mirror {url}: {cause}\n"));
-        stats.failed += 1;
+        stats.failed = stats.failed.saturating_add(1);
     }
     Ok(stats)
 }

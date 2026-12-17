@@ -336,9 +336,9 @@ fn tail_file(path: &Path, max_lines: usize) -> String {
         Ok(text) => text,
         Err(err) => return format!("read {}: {err}", path.display()),
     };
-    let lines: Vec<&str> = text.lines().collect();
-    let start = lines.len().saturating_sub(max_lines);
-    lines[start..].join("\n")
+    let mut lines: Vec<&str> = text.lines().rev().take(max_lines).collect();
+    lines.reverse();
+    lines.join("\n")
 }
 
 fn output(text: &str) -> Result<(), String> {
@@ -404,10 +404,10 @@ fn record_kpi(opts: &CommonOpts, row: KpiRow) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args_os().skip(1)
-        .map(|arg| arg.into_string().unwrap_or_else(|bad| blaze_script::fail("perfladder", &format!("argument is not UTF-8: {bad:?}"))))
-        .collect();
-    match entry(&args) {
+    let args = env::args_os().skip(1)
+        .map(|arg| arg.into_string().map_err(|bad| format!("argument is not UTF-8: {bad:?}")))
+        .collect::<Result<Vec<_>, _>>();
+    match args.and_then(|args| entry(&args)) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(error) => {
@@ -443,6 +443,9 @@ fn json_dispatch(raw: &str) -> Result<bool, String> {
         .get("command")
         .and_then(Value::as_str)
         .ok_or_else(|| "JSON input missing string `command` field".to_owned())?;
+    if cmd.trim_start().starts_with('{') {
+        return Err("JSON command must be a subcommand name".to_owned());
+    }
     let mut synthesized: Vec<String> = vec![cmd.to_owned()];
     if let Some(map) = value.as_map() {
         for (key, v) in map.iter() {

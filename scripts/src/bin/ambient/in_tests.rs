@@ -175,12 +175,12 @@ fn count_tests_from(root: &Path, walked: &Walked) -> Result<BTreeMap<String, Vec
     let mut counted: BTreeSet<usize> = BTreeSet::new();
     let mut beside: BTreeSet<usize> = BTreeSet::new();
     let mut todo: Vec<usize> = Vec::new();
-    for (at, (parts, _)) in walked.scanned.iter().enumerate() {
-        if !walked.skipped.contains(&parts.join("/")) || fixture(&krates[at]) {
+    for (at, ((parts, _), krate)) in walked.scanned.iter().zip(&krates).enumerate() {
+        if !walked.skipped.contains(&parts.join("/")) || fixture(krate) {
             continue;
         }
         // The directories between the crate's and the file.
-        let depth = 1 + krates[at].split('/').count();
+        let depth = 1 + krate.split('/').count();
         let inner: &[String] = parts.get(depth..parts.len().saturating_sub(1)).unwrap_or(&[][..]);
         let target = match inner {
             [dir] => TEST_DIRS.contains(&dir.as_str()),
@@ -198,7 +198,10 @@ fn count_tests_from(root: &Path, walked: &Walked) -> Result<BTreeMap<String, Vec
     while let Some(at) = todo.pop() {
         let (parts, found) = &walked.scanned[at];
         let next: Vec<String> = if beside.contains(&at) {
-            let dir = parts[..parts.len() - 1].join("/");
+            let Some((_, dirs)) = parts.split_last() else {
+                return Err(TreeError::Unreadable { path: parts.join("/"), why: "empty test target path".to_owned() });
+            };
+            let dir = dirs.join("/");
             found
                 .mods
                 .iter()
@@ -218,7 +221,7 @@ fn count_tests_from(root: &Path, walked: &Walked) -> Result<BTreeMap<String, Vec
         }
     }
     let mut out: BTreeMap<String, Vec<TestSite>> = BTreeMap::new();
-    for (at, (parts, found)) in walked.scanned.iter().enumerate() {
+    for (at, ((parts, found), krate)) in walked.scanned.iter().zip(krates).enumerate() {
         let path = parts.join("/");
         let whole = counted.contains(&at);
         // A fixture, or a file under `tests` that no target declares.
@@ -238,7 +241,7 @@ fn count_tests_from(root: &Path, walked: &Walked) -> Result<BTreeMap<String, Vec
             continue;
         }
         sites.sort();
-        out.entry(krates[at].clone()).or_default().extend(sites);
+        out.entry(krate).or_default().extend(sites);
     }
     Ok(out)
 }
@@ -469,16 +472,16 @@ fn manifest_deps(text: &str) -> Option<(String, Vec<String>)> {
     let mut name = None;
     let mut deps: Vec<String> = Vec::new();
     let mut section = String::new();
-    // The section is a dependency's own table (`[dependencies.x]`): its index in `deps`.
-    let mut table: Option<usize> = None;
+    // A dependency's own table (`[dependencies.x]`) always names the last entry.
+    let mut dependency_table = false;
     for line in text.split('\n') {
         let line = line.trim();
         if line.starts_with('[') {
             section = line.trim_start_matches('[').split(']').next().unwrap_or("").trim().to_owned();
-            table = None;
+            dependency_table = false;
             if let Some(Some(dep)) = dependency_section(&section) {
                 deps.push(dep.to_owned());
-                table = Some(deps.len() - 1);
+                dependency_table = true;
             }
             continue;
         }
@@ -488,9 +491,9 @@ fn manifest_deps(text: &str) -> Option<(String, Vec<String>)> {
             name = Some(value.trim().trim_matches('"').to_owned());
             continue;
         }
-        if let Some(at) = table {
+        if dependency_table {
             if key == "package" {
-                deps[at] = value.trim().trim_matches('"').to_owned();
+                *deps.last_mut()? = value.trim().trim_matches('"').to_owned();
             }
             continue;
         }
@@ -508,11 +511,10 @@ fn manifest_deps(text: &str) -> Option<(String, Vec<String>)> {
 fn dependency_section(section: &str) -> Option<Option<&str>> {
     let rest = match section.strip_prefix("target.") {
         Some(rest) => {
-            let after = match rest.chars().next() {
-                Some(quote @ ('\'' | '"')) => rest[1..].find(quote).map(|end| &rest[end + 2..])?,
-                Some(_) | None => rest.find('.').map(|end| &rest[end..])?,
-            };
-            after.strip_prefix('.')?
+            match rest.chars().next() {
+                Some(quote @ ('\'' | '"')) => rest.strip_prefix(quote)?.split_once(quote)?.1.strip_prefix('.')?,
+                Some(_) | None => rest.split_once('.')?.1,
+            }
         }
         None => section,
     };
@@ -525,8 +527,7 @@ fn dependency_section(section: &str) -> Option<Option<&str>> {
 
 /// The package an inline dependency's `package = ".."` names, if it renames one.
 fn renamed(value: &str) -> Option<&str> {
-    let at = value.find("package")?;
-    let rest = value[at + "package".len()..].trim_start().strip_prefix('=')?.trim_start();
+    let rest = value.split_once("package")?.1.trim_start().strip_prefix('=')?.trim_start();
     rest.strip_prefix('"')?.split('"').next()
 }
 
@@ -543,7 +544,8 @@ fn rebuilt_path(root: &Path) -> Result<BTreeSet<String>, TreeError> {
         let Some((name, names)) = manifest_deps(&universal_newlines(String::from_utf8_lossy(&text).into_owned())) else {
             continue;
         };
-        let krate = parts[1..parts.len() - 1].join("/");
+        let [_, dirs @ .., _] = parts.as_slice() else { return Err(TreeError::NoRoot { manifest }) };
+        let krate = dirs.join("/");
         by_name.insert(name, krate.clone());
         deps.insert(krate, names);
     }

@@ -263,8 +263,8 @@ impl Patterns {
 /// Whether `line` has `// alloc: <reason>` with a reason that isn't empty: exempt.rs's `keeps`.
 fn keeps(line: &str) -> bool {
     let mut rest = line;
-    while let Some(at) = rest.find("//") {
-        rest = &rest[at + 2..];
+    while let Some((_, tail)) = rest.split_once("//") {
+        rest = tail;
         let reason = rest.trim_start().strip_prefix(TAG).and_then(|it| it.strip_prefix(':')).map(str::trim_start);
         if reason.is_some_and(|it| !it.is_empty()) {
             return true;
@@ -550,7 +550,7 @@ fn has_using_alloc(signature: &str) -> bool {
 /// Whether the identifier at `at` in `signature` is preceded by `::` (i.e. path-qualified) and,
 /// if so, returns whether the qualifying prefix is `std` or `alloc`.
 fn path_qualifier(signature: &str, at: usize) -> Option<bool> {
-    let before = signature[..at].trim_end();
+    let before = signature.get(..at)?.trim_end();
     let mut before = before.strip_suffix("::")?.trim_end();
     // Walk back a segment at a time. Whitespace around a separator does not change the root.
     let mut first = "";
@@ -559,7 +559,7 @@ fn path_qualifier(signature: &str, at: usize) -> Option<bool> {
         if prefix.len() == before.len() {
             break;
         }
-        first = &before[prefix.len()..];
+        first = before.get(prefix.len()..)?;
         let Some(parent) = prefix.trim_end().strip_suffix("::") else { break };
         before = parent.trim_end();
     }
@@ -637,7 +637,7 @@ fn fixes_allocator_with(signature: &str, own: &BTreeSet<String>) -> bool {
                 if let Some(&(_, arity)) = ALLOCATING.iter().find(|(name, _)| *name == word) {
                     if let Some((count, last)) = type_args(after) {
                         let explicit_global = count == arity && (last == GLOBAL || last.ends_with("::Global"));
-                        let implicit_default = count + 1 == arity && !is_own_cap;
+                        let implicit_default = count.checked_add(1) == Some(arity) && !is_own_cap;
                         if explicit_global || implicit_default {
                             return true;
                         }
@@ -661,8 +661,8 @@ fn type_args(text: &str) -> Option<(usize, &str)> {
     }
     let bytes = text.as_bytes();
     let mut depth: usize = 0;
-    let mut count = 1;
-    let mut last = 1;
+    let mut count = 1usize;
+    let mut last = 1usize;
     for (at, &byte) in bytes.iter().enumerate() {
         match byte {
             b'<' | b'(' | b'[' => depth += 1,
@@ -670,12 +670,16 @@ fn type_args(text: &str) -> Option<(usize, &str)> {
             b'>' | b')' | b']' => {
                 depth = depth.checked_sub(1)?;
                 if depth == 0 {
-                    let tail = text[last..at].trim();
-                    return Some(if tail.is_empty() { (count - 1, text[..last - 1].rsplit(',').next()?.trim()) } else { (count, tail) });
+                    let tail = text.get(last..at)?.trim();
+                    if tail.is_empty() {
+                        let prior = text.get(..last.checked_sub(1)?)?.rsplit(',').next()?.trim();
+                        return Some((count.checked_sub(1)?, prior));
+                    }
+                    return Some((count, tail));
                 }
             }
             b',' if depth == 1 => {
-                count += 1;
+                count = count.checked_add(1)?;
                 last = at + 1;
             }
             _ => {}
@@ -847,10 +851,10 @@ fn problems(
 
 /// The tree's counts, by kind.
 fn total(counts: &BTreeMap<String, Vec<Hit<Kind>>>) -> Row {
-    let mut row = [0; 4];
+    let mut row: Row = [0; 4];
     for sites in counts.values() {
         for (sum, n) in row.iter_mut().zip(tally(sites)) {
-            *sum += n;
+            *sum = sum.checked_add(n).unwrap_or_else(|| fail(SCRIPT, "allocation site total overflow"));
         }
     }
     row

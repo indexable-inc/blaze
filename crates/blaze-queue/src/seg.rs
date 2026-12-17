@@ -102,7 +102,7 @@ impl<T, const CAP: usize> Block<T, CAP> {
     /// `this` must be a live block allocated in `alloc`, retired from the head
     /// after draining snapshots. The caller owns the sole destruction pass.
     /// The last slot and all slots below `start` have completed their reads,
-    /// with `start < CAP`. Other slots may still have a reader. Each reader
+    /// with `start < slots.len()`. Other slots may still have a reader. Each reader
     /// must publish READ after its last access and resume if it saw DESTROY.
     unsafe fn destroy<A: Allocator>(
         this: *mut Block<T, CAP>,
@@ -124,7 +124,7 @@ impl<T, const CAP: usize> Block<T, CAP> {
         if early && start == 0 {
             mark_freed();
         }
-        for slot in &slots[start..CAP - 1] {
+        for slot in slots.iter().take(slots.len() - 1).skip(start) {
             if slot.state.load(Ordering::Acquire) & READ == 0
                 && slot.state.fetch_or(DESTROY, Ordering::AcqRel) & READ == 0
             {
@@ -221,10 +221,7 @@ impl<T, A: Allocator, const CAP: usize> SegQueue<T, A, CAP> {
     }
 
     /// Pushes `value`, allocating a block in the queue's allocator when the last is full.
-    ///
-    /// # Panics
-    ///
-    /// When the allocator refuses a block (blaze-own's rule for a method without `try_`).
+    /// Panics if the allocator refuses a block.
     pub fn push(&self, value: T) {
         let mut next_block = None;
         loop {
@@ -238,13 +235,6 @@ impl<T, A: Allocator, const CAP: usize> SegQueue<T, A, CAP> {
                 SpinWait::until("the next block a SegQueue push is installing", || {
                     self.tail.index.load(Ordering::Acquire) != tail
                 });
-                continue;
-            }
-            // This push may fill the block: have the next one ready before taking the slot,
-            // so the others wait for a store and not an allocation.
-            if offset + 1 == CAP && next_block.is_none() {
-                drop(pin);
-                next_block = Some(Block::<T, CAP>::new_in(&self.alloc));
                 continue;
             }
             if block.is_null() {
@@ -266,7 +256,20 @@ impl<T, A: Allocator, const CAP: usize> SegQueue<T, A, CAP> {
                 continue;
             }
             let new_tail = Self::advance(tail);
+            // Carry the successor through the CAS so a winner never has to
+            // allocate or recover a missing block after claiming the last slot.
+            let install = if offset + 1 == CAP {
+                let Some(ready) = next_block.take() else {
+                    drop(pin);
+                    next_block = Some(Block::<T, CAP>::new_in(&self.alloc));
+                    continue;
+                };
+                Some(ready)
+            } else {
+                None
+            };
             if new_tail >> SHIFT == Self::STEPS - 1 && !pin.try_close() {
+                next_block = install;
                 continue;
             }
             match self.tail.index.compare_exchange_weak(
@@ -280,14 +283,14 @@ impl<T, A: Allocator, const CAP: usize> SegQueue<T, A, CAP> {
                     // CAS. Its acquired block remains live until our slot is
                     // published and read. All mutation uses interior mutability.
                     let current = unsafe { &*block };
-                    if offset + 1 == CAP {
+                    if let Some(ready) = install {
                         // The block is full: install the next and skip the lap's last step.
-                        let (next, _) =
-                            Box::into_raw_with_allocator(next_block.take().expect("made above"));
+                        let (next, _) = Box::into_raw_with_allocator(ready);
                         self.tail.block.store(next, Ordering::Release);
                         self.tail.index.store(Self::advance(new_tail), Ordering::SeqCst);
                         current.next.store(next, Ordering::Release);
                     }
+                    // Modulo CAP + 1 and the sentinel branch above bound offset by CAP - 1.
                     let slot = &current.slots[offset];
                     let at = slot.value.get();
                     sync::wrote(at);
@@ -297,7 +300,11 @@ impl<T, A: Allocator, const CAP: usize> SegQueue<T, A, CAP> {
                     slot.state.fetch_or(WRITE, Ordering::Release);
                     return;
                 }
-                Err(_) => continue,
+                Err(_) => {
+                    if install.is_some() {
+                        next_block = install;
+                    }
+                }
             }
         }
     }
@@ -337,13 +344,13 @@ impl<T, A: Allocator, const CAP: usize> SegQueue<T, A, CAP> {
                 });
                 continue;
             }
-            // Wait before claiming anything: a timeout must leave the item
-            // reachable and the head outside the transition sentinel.
+            // Wait before claiming anything to keep the item reachable and
+            // the head outside the transition sentinel during publication.
             // SAFETY: the acquired non-null pointer identifies a fully initialized
             // block. Retirement must drain this pin, then wait for our READ if
             // the CAS succeeds. Concurrent mutations use interior mutability.
             let current = unsafe { &*block };
-            let slot = &current.slots[offset];
+            let slot = current.slots.get(offset)?;
             slot.wait_write();
             let next = if offset + 1 == CAP {
                 if !pin.try_close() {

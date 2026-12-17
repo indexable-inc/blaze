@@ -435,8 +435,8 @@ fn check_toolchain_pin(root: &Path, base: Option<&str>) {
         blaze_script::fail(
             "toolchain_pin",
             &format!(
-                "crates/blaze-toolchain/PINNED ({}) is stale: {} toolchain input file(s) changed in {range} without refreshing PINNED:\n  {}\nrefresh via: blaze run -q -p scripts-release --bin toolchain_cut -- '{{\"tree\": \".\", \"shelf\": \"/tmp/tc-shelf\", \"registry\": \"/tmp/tc-registry\", \"write_pin\": true, \"fetch\": true}}'",
-                &pinned[..12],
+                "crates/blaze-toolchain/PINNED ({:.12}) is stale: {} toolchain input file(s) changed in {range} without refreshing PINNED:\n  {}\nrefresh via: blaze run -q -p scripts-release --bin toolchain_cut -- '{{\"tree\": \".\", \"shelf\": \"/tmp/tc-shelf\", \"registry\": \"/tmp/tc-registry\", \"write_pin\": true, \"fetch\": true}}'",
+                pinned,
                 stale.len(),
                 preview.join("\n  "),
             ),
@@ -495,17 +495,19 @@ fn main() {
     let all: Vec<String> = std::env::args_os()
         .map(|arg| arg.into_string().unwrap_or_else(|bad| blaze_script::fail("blaze_scripts", &format!("non-UTF-8 argument {bad:?}"))))
         .collect();
-    let invoked = all.first().map(|s| argv0_name(s)).unwrap_or("");
+    let Some((program, args)) = all.split_first() else {
+        blaze_script::fail("blaze_scripts", "missing invocation name");
+    };
+    let invoked = argv0_name(program);
     if let Some(entry) = lookup(invoked) {
-        entry(&all[1..]);
+        entry(args);
         return;
     }
     if invoked == "blaze-scripts" || invoked == "blaze_scripts" || invoked == "scripts" {
-        let Some(sub) = all.get(1) else {
+        let Some((sub, args)) = args.split_first() else {
             eprintln!("{}", usage());
             std::process::exit(1);
         };
-        let args = &all[2..];
         match sub.as_str() {
             "--help" | "-h" if args.is_empty() => println!("{}", usage()),
             "selftests" => run_selftests(args),

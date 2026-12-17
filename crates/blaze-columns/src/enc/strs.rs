@@ -181,7 +181,7 @@ fn write_fsst(
     ends.push(0u64);
     for s in strs {
         table.encode(s, &mut codes)?;
-        ends.push(u64::try_from(codes.len()).unwrap_or(u64::MAX));
+        ends.push(codes.len().widen_to::<u64>());
     }
     out.put(&[KIND_FSST])?;
     out.put(&len32(strs.len(), "a string column")?.to_le_bytes())?;
@@ -221,7 +221,7 @@ using alloc: Alloc<'_> {
             for &c in dict.codes() {
                 codes.push(u64::from(c));
             }
-            let codes_size = 9 + ints_size(&codes, codes_policy, alloc)?;
+            let codes_size = ints_size(&codes, codes_policy, alloc)?.saturating_add(9);
             let (table, fsst_size) = fsst_estimate(strs)?;
             all_table = Some(table);
             let (table, dict_fsst_size) = fsst_estimate(dict.values())?;
@@ -313,9 +313,11 @@ impl<'a> Flat<'a> {
             return Err(corrupt("offsets of another size or count", offsets_at));
         }
         let data_at = offsets_at + size;
-        let data_len = usize::try_from(offsets.get(n)).unwrap_or(usize::MAX);
-        let data = bytes.get(data_at..data_at.saturating_add(data_len)).ok_or(corrupt("strings past the column's end", data_at))?;
-        Ok((Flat { offsets, bytes: data, fsst }, data_at + data_len))
+        let past_end = || corrupt("strings past the column's end", data_at);
+        let data_len = usize::try_from(offsets.get(n)).map_err(|_| past_end())?;
+        let end = data_at.checked_add(data_len).ok_or_else(past_end)?;
+        let data = bytes.get(data_at..end).ok_or_else(past_end)?;
+        Ok((Flat { offsets, bytes: data, fsst }, end))
     }
 
     pub fn len(&self) -> usize {
@@ -331,8 +333,11 @@ impl<'a> Flat<'a> {
         (clamp(start).min(end), end)
     }
 
-    /// The buffer string `i` may need.
+    /// The buffer string `i` may need, or zero for an absent row.
     pub fn need(&self, i: usize) -> usize {
+        if i >= self.len() {
+            return 0;
+        }
         match self.fsst {
             None => 0,
             Some(_) => {

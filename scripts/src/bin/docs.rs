@@ -153,7 +153,7 @@ impl Patterns {
     ///
     /// Hand-written, not a regex: it runs over every tracked file, and a substring search for
     /// `BLAZE_` is what makes `check` fast (a Unicode `\b` keeps the regex crate off its DFA).
-    fn settings<'t>(&self, text: &'t str) -> Vec<&'t str> {
+    fn settings<'t>(&self, text: &'t str, quoted_only: bool) -> Vec<&'t str> {
         let mut out = Vec::new();
         let mut from = 0;
         while let Some(at) = text[from..].find("BLAZE_").map(|at| from + at) {
@@ -167,6 +167,9 @@ impl Patterns {
             }
             let ends = text[..end].chars().next_back().is_some_and(|c| c != '_');
             let next = text[end..].chars().next();
+            if quoted_only && !(text[..at].ends_with('"') && next == Some('"')) {
+                continue;
+            }
             if ends && !next.is_some_and(|c| is_word(c) || c == '*') {
                 out.push(&text[at..end]);
             }
@@ -387,20 +390,20 @@ fn yaml_scalar(value: &str) -> Result<String, &'static str> {
 /// The front matter of the doc at `path`, its body after the front matter, and the line of the
 /// file (from 1) the body starts on.
 fn parse_front(p: &Patterns, path: &str, text: &str, errors: &mut Vec<String>) -> (Option<Front>, String, usize) {
-    if !text.starts_with("---\n") {
+    let Some(rest) = text.strip_prefix("---\n") else {
         errors.push(format!(
             "{path}: no front matter (`---`, then status, summary and the rest; scripts/src/bin/docs.rs)"
         ));
         return (None, text.to_owned(), 1);
-    }
-    let Some(end) = text[4..].find("\n---\n").map(|at| at + 4) else {
+    };
+    let Some((header, body)) = rest.split_once("\n---\n") else {
         errors.push(format!("{path}: front matter has no closing `---`"));
         return (None, text.to_owned(), 1);
     };
-    let first_line = text[..end + 5].matches('\n').count() + 1;
+    let first_line = header.matches('\n').count() + 4;
     // In the order written, a later value of a key replacing the earlier, as a dict's.
     let mut fields: Vec<(String, String)> = Vec::new();
-    for (n, line) in text[4..end].split('\n').enumerate() {
+    for (n, line) in header.split('\n').enumerate() {
         let n = n + 2;
         let (key, value) = match line.split_once(": ") {
             Some((key, value)) if !value.trim().is_empty() => (key, value.trim()),
@@ -432,7 +435,7 @@ fn parse_front(p: &Patterns, path: &str, text: &str, errors: &mut Vec<String>) -
             None => fields.push((key.to_owned(), value)),
         }
     }
-    let body = text[end + 5..].to_owned();
+    let body = body.to_owned();
     let unknown: BTreeSet<&str> =
         fields.iter().map(|(k, _)| k.as_str()).filter(|k| !FRONT_FIELDS.contains(k)).collect();
     if !unknown.is_empty() {
@@ -656,7 +659,8 @@ fn is_unbuilt_bullet(trimmed: &str) -> bool {
 }
 
 fn line_indent(line: &str) -> usize {
-    line.bytes().take_while(|&b| b == b' ' || b == b'\t').map(|b| if b == b'\t' { 4 } else { 1 }).sum()
+    line.bytes().take_while(|&b| b == b' ' || b == b'\t')
+        .fold(0usize, |width, b| width.saturating_add(if b == b'\t' { 4 } else { 1 }))
 }
 
 /// What a doc's backticked repository paths get wrong, each named by doc, line and path: in a
@@ -1009,7 +1013,9 @@ fn join_normal(base: &Path, path: &str) -> PathBuf {
                     out.push("..");
                 }
             }
-            other => out.push(other.as_os_str()),
+            std::path::Component::Prefix(_) | std::path::Component::RootDir | std::path::Component::Normal(_) => {
+                out.push(part.as_os_str());
+            }
         }
     }
     out
@@ -1261,13 +1267,7 @@ fn reads<'t>(p: &Patterns, text: &'t str) -> Vec<&'t str> {
         Some(at) => &text[..at],
         None => text,
     };
-    p.settings(code)
-        .into_iter()
-        .filter(|name| {
-            let at = name.as_ptr() as usize - code.as_ptr() as usize;
-            code[..at].ends_with('"') && code[at + name.len()..].starts_with('"')
-        })
-        .collect()
+    p.settings(code, true)
 }
 
 /// Each setting read in code (with the first file that reads it) that no doc names.
@@ -1307,7 +1307,7 @@ fn check(root: &Path, p: &Patterns) -> (Vec<String>, usize) {
             Err(e) => fail(SAYS, &format!("{path}: {e}")),
         };
         if !markdown && text.contains("BLAZE_") {
-            settings.extend(p.settings(&text).into_iter().map(str::to_owned));
+            settings.extend(p.settings(&text, false).into_iter().map(str::to_owned));
             if own_source(&path) {
                 for name in reads(p, &text) {
                     read.entry(name.to_owned()).or_insert_with(|| path.clone());
@@ -1336,7 +1336,7 @@ fn check(root: &Path, p: &Patterns) -> (Vec<String>, usize) {
     let whole: Vec<String> = docs.iter().map(|doc| {
         read_doc(&root.join(&doc.path))
     }).collect();
-    let documented: BTreeSet<&str> = whole.iter().flat_map(|text| p.settings(text)).collect();
+    let documented: BTreeSet<&str> = whole.iter().flat_map(|text| p.settings(text, false)).collect();
     errors.extend(undocumented(&read, &documented));
     let mut cache = BTreeMap::new();
     for doc in &docs {
@@ -1355,7 +1355,7 @@ fn check(root: &Path, p: &Patterns) -> (Vec<String>, usize) {
         }
         errors.extend(duplicate_rows(&doc.path, &doc.body));
         let prose = p.inline_link.replace_all(&doc.body, "");
-        let named: BTreeSet<&str> = p.settings(&prose).into_iter().collect();
+        let named: BTreeSet<&str> = p.settings(&prose, false).into_iter().collect();
         for name in named {
             if !settings.contains(name) {
                 errors.push(format!("{}: names {name}, which no code reads", doc.path));
@@ -1450,7 +1450,7 @@ fn selftest(p: &Patterns) {
     );
     // The patterns Python wrote with a lookaround or a backreference, one case each way.
     expect(
-        p.settings("BLAZE_HOME, BLAZE_X_ (BLAZE_A_B) BLAZE_*, BLAZE_FOO* xBLAZE_NO BLAZE_lower")
+        p.settings("BLAZE_HOME, BLAZE_X_ (BLAZE_A_B) BLAZE_*, BLAZE_FOO* xBLAZE_NO BLAZE_lower", false)
             == ["BLAZE_HOME", "BLAZE_A_B"],
         "a setting is a whole BLAZE_ name, not a prefix of one or a glob",
     );

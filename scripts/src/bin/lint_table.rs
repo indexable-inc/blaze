@@ -95,7 +95,7 @@ fn tokens(text: &str) -> Vec<Tok> {
                 i += 1;
             }
         } else if c == '/' && s.get(i + 1) == Some(&'*') {
-            let mut depth = 1;
+            let mut depth = 1usize;
             i += 2;
             while i < s.len() && depth > 0 {
                 if s[i] == '/' && s.get(i + 1) == Some(&'*') {
@@ -108,12 +108,14 @@ fn tokens(text: &str) -> Vec<Tok> {
                     i += 1;
                 }
             }
+            if depth != 0 {
+                fail(SCRIPT, "unterminated block comment");
+            }
         } else if c == '"' {
             let (value, end) = cooked(&s, i + 1);
             out.push(Tok::Str(value));
             i = end;
-        } else if (c == 'r' || c == 'b') && raw_start(&s, i).is_some() {
-            let (hashes, start) = raw_start(&s, i).unwrap_or((0, i));
+        } else if let Some((hashes, start)) = raw_start(&s, i) {
             let mut end = start;
             'find: while end < s.len() {
                 if s[end] == '"' && (0..hashes).all(|k| s.get(end + 1 + k) == Some(&'#')) {
@@ -121,7 +123,10 @@ fn tokens(text: &str) -> Vec<Tok> {
                 }
                 end += 1;
             }
-            out.push(Tok::Str(s[start..end.min(s.len())].iter().collect()));
+            if end == s.len() {
+                fail(SCRIPT, "unterminated raw string");
+            }
+            out.push(Tok::Str(s[start..end].iter().collect()));
             i = end + 1 + hashes;
         } else if c == 'b' && s.get(i + 1) == Some(&'"') {
             let (value, end) = cooked(&s, i + 2);
@@ -131,8 +136,15 @@ fn tokens(text: &str) -> Vec<Tok> {
             // A char literal or a lifetime: neither is read, both are stepped over.
             if s.get(i + 1) == Some(&'\\') {
                 i += 2;
+                // An escaped apostrophe is payload, not the closing quote.
+                if s.get(i) == Some(&'\'') {
+                    i += 1;
+                }
                 while i < s.len() && s[i] != '\'' {
                     i += 1;
+                }
+                if i == s.len() {
+                    fail(SCRIPT, "unterminated escaped character literal");
                 }
                 i += 1;
             } else if s.get(i + 2) == Some(&'\'') {
@@ -208,9 +220,12 @@ fn cooked(s: &[char], mut at: usize) -> (String, usize) {
                 continue;
             }
             Some(&other) => out.push(other),
-            None => {}
+            None => fail(SCRIPT, "unterminated string escape"),
         }
         at += 1;
+    }
+    if at == s.len() {
+        fail(SCRIPT, "unterminated string");
     }
     (out, at + 1)
 }
@@ -222,7 +237,8 @@ fn closing(toks: &[Tok], open: usize) -> usize {
         match tok {
             Tok::Open(_) => depth += 1,
             Tok::Close(_) => {
-                depth -= 1;
+                depth = depth.checked_sub(1)
+                    .unwrap_or_else(|| fail(SCRIPT, &format!("unexpected closing delimiter at token {i}")));
                 if depth == 0 {
                     return i;
                 }
@@ -534,7 +550,10 @@ impl Rustc {
         for i in open + 1..end {
             match &self.lib[i] {
                 Tok::Open(_) => depth += 1,
-                Tok::Close(_) => depth -= 1,
+                Tok::Close(_) => {
+                    depth = depth.checked_sub(1)
+                        .unwrap_or_else(|| fail(SCRIPT, &format!("unexpected closing delimiter at token {i}")));
+                }
                 Tok::Punct(',') if depth == 0 => start = true,
                 Tok::Ident(pass) if depth == 0 && start => {
                     out.push(pass.clone());

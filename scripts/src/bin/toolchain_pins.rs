@@ -108,12 +108,10 @@ fn parse_toolchain_text(text: &str) -> Result<(String, String, String), String> 
         return Err(format!("pins/toolchain:1: is `{text:?}`, not one `nightly-YYYY-MM-DD` line"));
     };
     let valid_date = date.len() == 10
-        && date.as_bytes()[4] == b'-'
-        && date.as_bytes()[7] == b'-'
         && date
             .bytes()
             .enumerate()
-            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit());
+            .all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() });
     if text != format!("{name}\n") || channel != "nightly" || !valid_date {
         return Err(format!("pins/toolchain:1: is `{text:?}`, not one `nightly-YYYY-MM-DD` line"));
     }
@@ -211,14 +209,14 @@ fn render_rust_txt(
         .and_then(|t| t.get("version"))
         .and_then(toml::Value::as_str)
         .ok_or_else(|| "channel manifest missing `pkg.cargo.version`".to_owned())?;
-    let paren_idx = cargo_raw
-        .find('(')
+    let (_, commit_tail) = cargo_raw
+        .split_once('(')
         .ok_or_else(|| format!("the manifest's cargo version `{cargo_raw}` names no commit"))?;
     let rustc_head = rustc
         .split_whitespace()
         .next()
         .ok_or_else(|| format!("the manifest's rustc version `{rustc}` is empty"))?;
-    let cargo = format!("{rustc_head} {}", &cargo_raw[paren_idx..]);
+    let cargo = format!("{rustc_head} ({commit_tail}");
 
     let mut out = String::new();
     push_line(&mut out, "# The Rust nightly blaze downloads as its own toolchain: written by");

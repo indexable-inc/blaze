@@ -55,7 +55,11 @@ pub fn encode_status(frame: &StatusFrame<'_>, terminal: &Terminal, out: &mut dyn
             write_osc_progress(out, osc_progress(block.progress, cap), terminal.progress, terminal.tmux)
         }
         StatusFrame::EnterAltScreen(dash) | StatusFrame::DrawDashboard(dash) => {
-            let enter = matches!(frame, StatusFrame::EnterAltScreen(_)).then_some(dash.prev_inline_rows);
+            if dash.rows == 0 || dash.cols == 0 {
+                return Ok(());
+            }
+            let enter = matches!(frame, StatusFrame::EnterAltScreen(_))
+                .then_some(dash.prev_inline_rows.min(dash.rows));
             alt_frame(out, enter, |out| crate::dashboard::encode_dashboard(dash, terminal, out))?;
             let osc = if dash.snapshot.total == 0 {
                 OscProgress::Indeterminate
@@ -416,7 +420,7 @@ pub(super) fn fitting(out: &mut dyn fmt::Write, text: &str, room: usize) -> Resu
     let mut used = 0;
     if text.is_ascii() && !text.bytes().any(|b| b.is_ascii_control()) {
         let end = room.min(text.len());
-        out.write_str(&text[..end])?;
+        out.write_str(text.get(..end).ok_or(fmt::Error)?)?;
         return Ok(end);
     }
     for cluster in blaze_unicode::graphemes(text) {
@@ -454,15 +458,15 @@ pub(super) fn styled<T>(
 /// Drop whole clusters from the front until the remaining suffix fits.
 pub(super) fn fitting_tail(text: &str, room: usize) -> &str {
     let mut remaining = columns(text);
-    let mut start = 0;
+    let mut tail = text;
     for cluster in blaze_unicode::graphemes(text) {
         if remaining <= room {
             break;
         }
-        remaining -= cluster_width(cluster).unwrap_or(0);
-        start += cluster.len();
+        remaining = remaining.saturating_sub(cluster_width(cluster).unwrap_or(0));
+        tail = tail.get(cluster.len()..).unwrap_or("");
     }
-    text[start..].trim_start_matches(':')
+    tail.trim_start_matches(':')
 }
 
 /// `path` in `room` columns: whole when it fits, else its first segment, the ellipsis and as
@@ -476,12 +480,14 @@ fn fit_path(out: &mut dyn fmt::Write, path: &str, cut: bool, room: usize, ellips
         out.write_str(ellipsis)?;
         return fitting(out, path, room - e).map(drop);
     }
-    let head = match path.find("::") {
-        Some(at) if !cut && columns(&path[..at + 2]) + e + 4 <= room => &path[..at + 2],
-        Some(_) | None => "",
+    let (head, rest) = match path.split_inclusive("::").next() {
+        Some(head) if !cut && head.ends_with("::") && columns(head) + e + 4 <= room => {
+            (head, path.strip_prefix(head).ok_or(fmt::Error)?)
+        }
+        Some(_) | None => ("", path),
     };
     let tail_room = room.saturating_sub(columns(head) + e);
-    let tail = fitting_tail(&path[head.len()..], tail_room);
+    let tail = fitting_tail(rest, tail_room);
     fitting(out, head, usize::MAX)?;
     out.write_str(ellipsis)?;
     fitting(out, tail, tail_room).map(drop)
