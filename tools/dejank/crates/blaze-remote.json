@@ -48,17 +48,7 @@
       ]
     }
   ],
-  "open": [
-    {
-      "severity": "P2",
-      "summary": "HTTP/3 duplicate response-header hardening on transport boundary: blaze-http/src/h3/endpoint/requests.rs:661 (now ResponseHead extraction via fields.get) takes the first header value when duplicate single-valued response headers (e.g. etag/content-range) arrive on anonymous H3 reads driven by blaze-remote/src/http3.rs",
-      "files": [
-        "crates/blaze-remote/src/http3.rs",
-        "crates/blaze-http/src/h3/endpoint/requests.rs"
-      ],
-      "blocked_by": "blaze-http"
-    }
-  ],
+  "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
@@ -68,6 +58,6 @@
     "H127 static audit found zero unsafe code sites in src, including tests. The crate root now enforces #![forbid(unsafe_code)] in place of #![deny(unsafe_code)].",
     "Wave-2 hardening closed trust rotation, CAS BLAKE3 verification, namespace privacy, authenticated cache identity, XML/wire/bundle framing, and atomic staging across 34 files (#3938).",
     "H102 cross-crate seam audit across (blaze-remote, blaze-fetch, blaze-p2p) verified digest domains, signed statements, namespaces, framing, and CAS contracts with zero P0/P1 mismatches (#3959).",
-    "Duplicate response-header rejection on the HTTP/3 transport seam (blaze-http/src/h3/endpoint/requests.rs:661) is tracked as a P2 cross-crate note owned by blaze-http."
+    "#3982 (H123) closed the HTTP/3 duplicate response-header observation on the blaze-http/src/h3/endpoint/requests.rs transport seam by rejecting duplicate singleton headers before delivery."
   ]
 }

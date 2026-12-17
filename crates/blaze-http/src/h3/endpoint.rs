@@ -2096,7 +2096,8 @@ impl<'a> Conn<'a> {
                     Some((429, self.error(Step::Connect, format_args!("a session is already active"))))
                 }
             }
-            (Some("CONNECT"), Some(protocol), ..) if protocol != "webtransport" => Some((
+            (Some("CONNECT"), Some(protocol), Some(_) | None, Some(_) | None, Some(_) | None)
+                if protocol != "webtransport" => Some((
                 501,
                 self.error(
                     Step::Connect,
@@ -2105,7 +2106,13 @@ impl<'a> Conn<'a> {
                     ),
                 ),
             )),
-            (method, protocol, scheme, authority, path) => Some((
+            (
+                method @ (None | Some(_)),
+                protocol @ (None | Some(_)),
+                scheme @ (None | Some(_)),
+                authority @ (None | Some(_)),
+                path @ (None | Some(_)),
+            ) => Some((
                 400,
                 self.error(
                     Step::Connect,

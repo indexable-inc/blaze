@@ -210,7 +210,7 @@ impl<'a> Proxies<'a> {
         let mut cgi = false;
         get("REQUEST_METHOD", &mut |value: Option<Var<'_>>| cgi = value.is_some());
         let http_vars: &[&'static str] = match (cgi, windows) {
-            (false, _) => &["http_proxy", "HTTP_PROXY"],
+            (false, true | false) => &["http_proxy", "HTTP_PROXY"],
             (true, false) => &["http_proxy"],
             (true, true) => &[],
         };
@@ -436,7 +436,7 @@ fn parse_proxy<'a>(var: &'static str, value: &str, alloc: SharedAlloc<'a>) -> Re
     // A port said (`:80`) is kept as said; none is curl's.
     let checked = match HostPort::parse(at) {
         Err(e) if e.why == HostPortWhy::NoPort => HostPort::new(at, DEFAULT_PORT),
-        parsed => parsed,
+        parsed @ (Ok(_) | Err(_)) => parsed,
     };
     let checked = checked.map_err(|e| refuse(ProxyWhy::HostPort(e.why)))?;
     // One per proxy variable set, the host the driver resolves (an IPv6 one bare).
@@ -484,7 +484,7 @@ fn percent_decoded<'a>(part: &str, alloc: SharedAlloc<'a>) -> Result<String<Shar
                 out.push((high << 4) | low);
                 at += 3;
             }
-            (byte, ..) => {
+            (byte, Some(_) | None, Some(_) | None) => {
                 out.push(byte);
                 at += 1;
             }

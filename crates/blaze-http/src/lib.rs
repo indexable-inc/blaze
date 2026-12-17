@@ -99,6 +99,131 @@
 // The drivers' and the third-party boundary's (above); no core module names it.
 extern crate std;
 
+/// Completions used by the HTTP drivers. Keep the original completion for
+/// diagnostics when neither driver handles it.
+pub(crate) enum NetDone {
+    Read(std::vec::Vec<u8>),
+    Accepted(blaze_core::Conn),
+    Connected(blaze_core::Conn),
+    Sent(std::vec::Vec<u8>),
+    Broken(blaze_core::IoError),
+    HungUp,
+    Resolved(std::vec::Vec<core::net::SocketAddr>),
+    Unresolved(blaze_core::dgram::Unresolved),
+    Bound {
+        sock: blaze_core::Dgram,
+        local: core::net::SocketAddr,
+    },
+    Datagrams(blaze_core::dgram::Batch),
+    SentDatagrams(blaze_core::dgram::Batch),
+    DatagramsFailed {
+        batch: blaze_core::dgram::Batch,
+        error: std::boxed::Box<blaze_core::dgram::DgramError>,
+    },
+    Fired,
+    Failed(blaze_core::IoError),
+    Other(blaze_core::Done),
+}
+
+impl NetDone {
+    pub(crate) fn classify(done: blaze_core::Done) -> Self {
+        use blaze_core::Done;
+
+        match done {
+            Done::Read(bytes) => Self::Read(bytes),
+            Done::Accepted { conn } => Self::Accepted(conn),
+            Done::Connected { conn } => Self::Connected(conn),
+            Done::Sent(bytes) => Self::Sent(bytes),
+            Done::Broken { error, .. } => Self::Broken(error),
+            Done::HungUp => Self::HungUp,
+            Done::Resolved(addrs) => Self::Resolved(addrs),
+            Done::Unresolved(error) => Self::Unresolved(error),
+            Done::Bound { sock, local, .. } => Self::Bound { sock, local },
+            Done::Datagrams(batch) => Self::Datagrams(batch),
+            Done::SentDatagrams(batch) => Self::SentDatagrams(batch),
+            Done::DatagramsFailed { batch, error } => Self::DatagramsFailed { batch, error },
+            Done::Fired => Self::Fired,
+            Done::Failed(error) => Self::Failed(error),
+            Done::ReadInto { .. }
+            | Done::ReadMany(_)
+            | Done::Appended
+            | Done::Synced
+            | Done::Ordered
+            | Done::WrittenBack
+            | Done::Truncated
+            | Done::Written
+            | Done::Listed(_)
+            | Done::Renamed
+            | Done::Moded
+            | Done::Private(_)
+            | Done::Timed
+            | Done::Cloned
+            | Done::Copied { .. }
+            | Done::Prewarmed { .. }
+            | Done::Linked
+            | Done::Stat(_)
+            | Done::Removed
+            | Done::Locked
+            | Done::Contended
+            | Done::Unlocked
+            | Done::Changed { .. }
+            | Done::Journaled(_)
+            | Done::Stamped(_)
+            | Done::Entries(_)
+            | Done::Unwatched
+            | Done::Pressed { .. }
+            | Done::Flushed
+            | Done::Mapped(_)
+            | Done::MappedWrite(_)
+            | Done::Exited(_)
+            | Done::Unlistened
+            | Done::Unbound
+            | Done::Wall(_)
+            | Done::Random(_)
+            | Done::Roots(_)
+            | Done::Untrusted(_)
+            | Done::MadeDir
+            | Done::RemovedDir
+            | Done::Ancestors(_)
+            | Done::Allocated
+            | Done::Discarded
+            | Done::Advised
+            | Done::Swapped
+            | Done::WrittenMany { .. } => Self::Other(done),
+        }
+    }
+}
+
+impl core::fmt::Debug for NetDone {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Read(bytes) => f.debug_tuple("Read").field(bytes).finish(),
+            Self::Accepted(conn) => f.debug_tuple("Accepted").field(conn).finish(),
+            Self::Connected(conn) => f.debug_tuple("Connected").field(conn).finish(),
+            Self::Sent(bytes) => f.debug_tuple("Sent").field(bytes).finish(),
+            Self::Broken(error) => f.debug_tuple("Broken").field(error).finish(),
+            Self::HungUp => f.write_str("HungUp"),
+            Self::Resolved(addrs) => f.debug_tuple("Resolved").field(addrs).finish(),
+            Self::Unresolved(error) => f.debug_tuple("Unresolved").field(error).finish(),
+            Self::Bound { sock, local } => f
+                .debug_struct("Bound")
+                .field("sock", sock)
+                .field("local", local)
+                .finish(),
+            Self::Datagrams(batch) => f.debug_tuple("Datagrams").field(batch).finish(),
+            Self::SentDatagrams(batch) => f.debug_tuple("SentDatagrams").field(batch).finish(),
+            Self::DatagramsFailed { batch, error } => f
+                .debug_struct("DatagramsFailed")
+                .field("batch", batch)
+                .field("error", error)
+                .finish(),
+            Self::Fired => f.write_str("Fired"),
+            Self::Failed(error) => f.debug_tuple("Failed").field(error).finish(),
+            Self::Other(done) => core::fmt::Debug::fmt(done, f),
+        }
+    }
+}
+
 pub mod client;
 pub mod driver;
 mod gzip;

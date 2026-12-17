@@ -29,7 +29,9 @@ use crate::{
 fn fault_of<T: core::fmt::Debug>(result: Result<T, H2Error>) -> (ErrorCode, Rule) {
     match result {
         Err(H2Error::Connection(fault)) => (fault.code, fault.rule),
-        other => panic!("wanted a connection error, got {other:?}"),
+        other @ (Ok(_) | Err(H2Error::Closed | H2Error::Refused(_) | H2Error::Alloc(_))) => {
+            panic!("wanted a connection error, got {other:?}")
+        }
     }
 }
 
@@ -318,7 +320,14 @@ fn malformed_fields_are_not_sent() {
         let head = RequestHead { fields: &fields, ..get(b"/") };
         match client.request(&head, true) {
             Err(H2Error::Refused(Refusal::Head(HeadFault { why: got, .. }))) => assert_eq!(got, why),
-            other => panic!("wanted {why:?}, got {other:?}"),
+            other @ (Ok(_)
+            | Err(H2Error::Connection(_) | H2Error::Closed | H2Error::Alloc(_))
+            | Err(H2Error::Refused(
+                Refusal::WrongRole { .. } | Refusal::StreamsFull { .. } | Refusal::IdsExhausted
+                | Refusal::GoingAway | Refusal::NoSuchStream { .. } | Refusal::NotSendable { .. }
+                | Refusal::HeadFirst { .. } | Refusal::HeadOverPeerLimit { .. }
+                | Refusal::PingsFull { .. } | Refusal::Limits(_),
+            ))) => panic!("wanted {why:?}, got {other:?}"),
         }
     }
     assert!(drain(&mut client).is_empty());

@@ -18,7 +18,7 @@ use core::{
 
 use blaze_core::{
     Address, Completion as Finished, Conn, Done, Driver, Effect, Tag, Waker,
-    chan::{self, Receiver},
+    chan::{self, Receiver, TryRecvError},
     dgram::{Batch, Ecn},
     // The server is locked: a simulated process's step is `Send` (`Sim::other_process`).
     lock::Lock,
@@ -32,7 +32,7 @@ use super::{
     Answer, Asker, FetchEvent, Fetched, IN_FLIGHT_MOST, Inbox, Loop, Message, NEXT_EVENT, PeerDriver, PeerState, Plant,
     ProbeStopped, Shared, SpawnError, TAG_UDP_RECV, Told, UDP_BASE, UdpBindWhy, UdpOut, UdpState, serve,
 };
-use crate::{Client, Config, Event, Kind, Request, RequestId, Step, client::ConfigOpts, mailbox::Unanswered};
+use crate::{Client, Config, Event, Kind, NetDone, Request, RequestId, Step, client::ConfigOpts, mailbox::Unanswered};
 
 /// Every request's timeout: the client's deadline for an answer that does not come.
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -192,19 +192,19 @@ impl Server {
 
     fn complete(&mut self, completion: Finished, effects: &mut std::vec::Vec<Effect>) {
         let Some(did) = self.tags.remove(&completion.tag.0) else { panic!("the server's {:?} was never asked", completion.tag) };
-        match (did, completion.done) {
-            (Did::Listen, Done::Accepted { conn }) => {
+        match (did, crate::NetDone::classify(completion.done)) {
+            (Did::Listen, NetDone::Accepted(conn)) => {
                 // The listen stays in flight: its tag is kept for the next.
                 self.tags.insert(completion.tag.0, Did::Listen);
                 self.peers.insert(conn, Peer::new());
                 self.recv(conn, effects);
             }
-            (Did::Recv(conn), Done::Read(bytes)) if bytes.is_empty() => {
+            (Did::Recv(conn), NetDone::Read(bytes)) if bytes.is_empty() => {
                 self.peers.remove(&conn);
                 let tag = self.tag(Did::Hangup);
                 effects.push(Effect::Hangup { conn, tag });
             }
-            (Did::Recv(conn), Done::Read(bytes)) => {
+            (Did::Recv(conn), NetDone::Read(bytes)) => {
                 let mut answers: Vec<Text, SharedAlloc<'static>> = Vec::new_in(a());
                 if let Some(peer) = self.peers.get_mut(&conn) {
                     peer.asked.extend_from_slice(&bytes);
@@ -225,7 +225,7 @@ impl Server {
                 self.pump(conn, effects);
                 self.recv(conn, effects);
             }
-            (Did::Send(conn), Done::Sent(_)) => {
+            (Did::Send(conn), NetDone::Sent(_)) => {
                 let hang = match self.peers.get_mut(&conn) {
                     Some(peer) => {
                         peer.sending = false;
@@ -245,11 +245,22 @@ impl Server {
             }
             // A fault the seed drew: the server lets go of the connection, and its client's
             // request ends by its deadline.
-            (Did::Recv(conn) | Did::Send(conn), Done::Broken { .. } | Done::Failed(_)) => {
+            (Did::Recv(conn) | Did::Send(conn), NetDone::Broken(_) | NetDone::Failed(_)) => {
                 self.peers.remove(&conn);
             }
-            (Did::Listen, Done::Failed(_)) | (Did::Hangup, _) => {}
-            (_, done) => panic!("the server's effect completed with {done:?}"),
+            (Did::Listen, NetDone::Failed(_)) => {}
+            (
+                did @ (Did::Listen | Did::Recv(_) | Did::Send(_) | Did::Hangup),
+                done @ (NetDone::Read(_) | NetDone::Accepted(_) | NetDone::Connected(_) | NetDone::Sent(_)
+                    | NetDone::Broken(_) | NetDone::HungUp | NetDone::Resolved(_) | NetDone::Unresolved(_)
+                    | NetDone::Bound { .. } | NetDone::Datagrams(_) | NetDone::SentDatagrams(_)
+                    | NetDone::DatagramsFailed { .. } | NetDone::Other(_) | NetDone::Fired
+                    | NetDone::Failed(_)),
+            ) => {
+                if !matches!(did, Did::Hangup) {
+                    panic!("the server's effect completed with {done:?}");
+                }
+            }
         }
     }
 }
@@ -351,11 +362,12 @@ fn run(seed: u64, faults: Faults, plant: Plant) -> Result<(), Text> {
             return Err(format_in!(a(), "seed {seed}: {url} ended at {ended:?}, past its deadline"));
         }
         let silent = path.starts_with("/silent");
-        match (silent, it.done, server.sent.get(path.as_str())) {
-            (true, true, _) => return Err(format_in!(a(), "seed {seed}: {url} is never answered, and was done")),
-            (true, false, _) => {}
-            (false, true, Some(body)) if it.status == Some(200) && it.body == *body => {}
-            (false, true, sent) => {
+        let sent = server.sent.get(path.as_str());
+        match (silent, it.done) {
+            (true, true) => return Err(format_in!(a(), "seed {seed}: {url} is never answered, and was done")),
+            (true, false) => {}
+            (false, true) if it.status == Some(200) && sent == Some(&it.body) => {}
+            (false, true) => {
                 return Err(format_in!(
                     a(),
                     "seed {seed}: {url} was done with {:?} and {} bytes; the server sent {:?} bytes",
@@ -364,8 +376,8 @@ fn run(seed: u64, faults: Faults, plant: Plant) -> Result<(), Text> {
                     sent.map(|it| it.len())
                 ));
             }
-            (false, false, _) if faulty => {}
-            (false, false, sent) => {
+            (false, false) if faulty => {}
+            (false, false) => {
                 return Err(format_in!(
                     a(),
                     "seed {seed}: {url} failed with no fault drawn; the server sent {:?} bytes",
@@ -702,7 +714,7 @@ fn served_run(tape: &Tape, fault: Fault) -> Result<(), Broke> {
             {
                 tape.reached("a request was refused");
             }
-            (_, fetched) => {
+            (Asked::Answered { .. } | Asked::Refused, Fetched::Answered { .. } | Fetched::Failed(_) | Fetched::TimedOut) => {
                 return Err(Broke::Oracle(std::format!("{url}, posted at {at:?}, ended at {when:?} in {fetched:?}: {WRONG}")));
             }
         }
@@ -863,7 +875,9 @@ fn a_request_through_the_stepped_driver_is_read_whole_through_its_answer() {
                 Ok(Some(Event::Head { status: it, .. })) => status = Some(it),
                 Ok(Some(Event::Body { bytes, .. })) => body.extend_from_slice(&bytes),
                 Ok(Some(Event::Done { .. })) => done = true,
-                other => panic!("seed {seed}: the answer read {other:?} before its end"),
+                other @ (Ok(Some(Event::Failed { .. }) | None) | Err(Unanswered::TimedOut { .. })) => {
+                    panic!("seed {seed}: the answer read {other:?} before its end")
+                }
             }
         }
         assert_eq!((status, body), (Some(200), body_of(10)), "seed {seed}");
@@ -912,7 +926,9 @@ fn a_peer_that_closes_mid_response_is_the_typed_error() {
                 Ok(Some(Event::Head { status: 200, .. })) => {}
                 Ok(Some(Event::Body { bytes, .. })) => body.extend_from_slice(&bytes),
                 Ok(Some(Event::Failed { error, .. })) => break error,
-                other => panic!("seed {seed}: the answer read {other:?}, not the failure of a body cut short"),
+                other @ (Ok(Some(Event::Head { .. } | Event::Done { .. }) | None) | Err(Unanswered::TimedOut { .. })) => {
+                    panic!("seed {seed}: the answer read {other:?}, not the failure of a body cut short")
+                }
             }
         };
         assert!(
@@ -991,7 +1007,10 @@ fn a_probe_socket_whose_bind_fails_fails_the_spawn_naming_why() {
             assert_eq!(at, probe_at());
             assert!(error.0.contains("in use"), "the bind failed for {error:?}, not the address in use");
         }
-        Err(other) => panic!("a bind at a held address failed the spawn with {other}"),
+        Err(other @ (
+            SpawnError::Thread(_) | SpawnError::Driver(_) | SpawnError::NoWaker | SpawnError::Ended
+            | SpawnError::TimedOut(_) | SpawnError::UdpBind { why: UdpBindWhy::Unanswered { .. }, .. }
+        )) => panic!("a bind at a held address failed the spawn with {other}"),
         Ok(ps) => panic!("a bind at a held address left the probe socket {:?}", ps.udp),
     }
     // No probing asked: no socket, nothing received or sent.
@@ -1033,7 +1052,10 @@ fn a_failed_probe_receive_stops_probing_and_is_told_once() {
     ps.udp_done(got, &mut effects);
     match heard.try_recv() {
         Ok(FetchEvent::Datagram { from, bytes }) => assert_eq!((from, bytes), (replier_at, [7; super::MAX_UDP_REPLY])),
-        other => panic!("a reply on a working probe socket was told as {other:?}"),
+        other @ (Ok(FetchEvent::Http { .. } | FetchEvent::ProbeStopped { .. })
+            | Err(TryRecvError::Empty | TryRecvError::Disconnected)) => {
+            panic!("a reply on a working probe socket was told as {other:?}")
+        }
     }
     assert!(
         matches!(&effects[..], [Effect::RecvFrom { tag: TAG_UDP_RECV, .. }]),
@@ -1049,7 +1071,11 @@ fn a_failed_probe_receive_stops_probing_and_is_told_once() {
     assert_eq!(ps.udp, UdpState::Stopped { sock });
     let why = match heard.try_recv() {
         Ok(FetchEvent::ProbeStopped { why: ProbeStopped::Recv(error) }) if error.sock == sock => ProbeStopped::Recv(error),
-        other => panic!("a failed probe receive was told as {other:?}"),
+        other @ (Ok(FetchEvent::Http { .. } | FetchEvent::Datagram { .. }
+            | FetchEvent::ProbeStopped { why: ProbeStopped::Send(_) | ProbeStopped::Recv(_) })
+            | Err(TryRecvError::Empty | TryRecvError::Disconnected)) => {
+            panic!("a failed probe receive was told as {other:?}")
+        }
     };
     // Told once: a second failure, and a send after the stop, tell and ask nothing.
     ps.stop_probing(why);

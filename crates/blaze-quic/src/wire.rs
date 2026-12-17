@@ -222,7 +222,8 @@ pub fn unprotect_and_open(
     } else {
         packet[0] ^= mask[0] & 0x1f;
     }
-    let pn_len = usize::from(packet[0] & 0x03) + 1;
+    let pn_bytes = (packet[0] & 0x03) + 1;
+    let pn_len = usize::from(pn_bytes);
     let payload_start = pn_offset.checked_add(pn_len).ok_or(OpenPacketError::DecryptFailed)?;
     if payload_start > packet.len() - AEAD_TAG_LEN {
         return Err(OpenPacketError::DecryptFailed);
@@ -234,7 +235,7 @@ pub fn unprotect_and_open(
         packet[pn_offset + i] ^= mask[1 + i];
         trunc_pn = (trunc_pn << 8) | u64::from(packet[pn_offset + i]);
     }
-    let pn = decode_packet_number(largest_pn, trunc_pn, (pn_len * 8) as u32);
+    let pn = decode_packet_number(largest_pn, trunc_pn, u32::from(pn_bytes) * 8);
     if pn > MAX_PACKET_NUMBER {
         // No valid AEAD nonce exists. Unauthenticated input must not close the connection.
         return Err(OpenPacketError::DecryptFailed);
@@ -296,7 +297,8 @@ pub(crate) fn write_long_packet_with_token<A: core::alloc::Allocator>(
     {
         return;
     }
-    let token_len = VarInt::from_u32(token.len() as u32);
+    let Ok(token_len) = u32::try_from(token.len()) else { return };
+    let token_len = VarInt::from_u32(token_len);
     let mut header_so_far = 7 + dcid.len() + scid.len();
     if ty == LongPacketType::Initial {
         header_so_far += token_len.encoded_len() + token.len();
@@ -309,7 +311,8 @@ pub(crate) fn write_long_packet_with_token<A: core::alloc::Allocator>(
     }
     let mut field_val = unpadded + usize::from(payload.is_empty());
     let length = loop {
-        let vi = VarInt::from_u32(field_val as u32);
+        let Ok(field) = u32::try_from(field_val) else { return };
+        let vi = VarInt::from_u32(field);
         let total = header_so_far + vi.encoded_len() + field_val;
         if total >= pad_to_min_total {
             if total > 65_527 {
@@ -318,7 +321,8 @@ pub(crate) fn write_long_packet_with_token<A: core::alloc::Allocator>(
             break vi;
         }
         let target = field_val + (pad_to_min_total - total);
-        let wider = VarInt::from_u32(target as u32).encoded_len() - vi.encoded_len();
+        let Ok(target_len) = u32::try_from(target) else { return };
+        let wider = VarInt::from_u32(target_len).encoded_len() - vi.encoded_len();
         field_val = target.saturating_sub(wider).max(field_val + 1);
     };
     let pad_len = field_val - unpadded;
@@ -327,9 +331,9 @@ pub(crate) fn write_long_packet_with_token<A: core::alloc::Allocator>(
     let first = 0xC0 | ((ty as u8) << 4) | 0x03;
     out.push(first);
     out.extend_from_slice(&QUIC_VERSION_1.to_be_bytes());
-    out.push(dcid.len() as u8);
+    out.push(dcid.wire_len());
     out.extend_from_slice(dcid.as_bytes());
-    out.push(scid.len() as u8);
+    out.push(scid.wire_len());
     out.extend_from_slice(scid.as_bytes());
     let mut len_buf = [0u8; 8];
     if ty == LongPacketType::Initial {

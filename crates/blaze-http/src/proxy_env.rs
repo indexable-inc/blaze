@@ -26,10 +26,6 @@ pub fn from_view<'a>(env: EnvView<'_>, windows: bool, alloc: SharedAlloc<'a>) ->
 
 /// The proxies this process's environment names, in `alloc`; an error names the variable that
 /// can't be used.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the proxy variables curl and cargo read, read once where a client is made and handed to it typed"
-)]
 pub fn from_env<'a>(alloc: SharedAlloc<'a>) -> Result<Proxies<'a>, ProxyError> {
     Proxies::from_vars(
         |name, put| {

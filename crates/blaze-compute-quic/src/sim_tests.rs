@@ -314,12 +314,13 @@ fn wire_protocol_canonical_round_trip() {
 
         let decoded_resp = match WireFrame::decode(encoded_resp.as_slice()) {
             Ok(WireFrame::SignedSliceResponse(r)) => r,
-            Ok(other) => {
-                let tag_ok = matches!(other, WireFrame::SignedSliceResponse(_));
+            Ok(other @ (WireFrame::HaveBlobsOffer(_)
+            | WireFrame::WantBlobsReply(_)
+            | WireFrame::BlobChunk(_)
+            | WireFrame::TaskSliceRequest(_))) => {
                 other.drop_with(alloc);
                 encoded_resp.drop_with(alloc);
-                assert!(tag_ok, "expected SignedSliceResponse");
-                return;
+                panic!("expected SignedSliceResponse");
             }
             Err(err) => {
                 encoded_resp.drop_with(alloc);
@@ -1398,7 +1399,12 @@ fn process_cluster_actions(
                 }
                 continue;
             }
-            other => {
+            other @ (ClusterAction::ShipBlob { .. }
+            | ClusterAction::CancelSlice { .. }
+            | ClusterAction::QuarantinePeer { .. }
+            | ClusterAction::TaskCompleted { .. }
+            | ClusterAction::ClusterCompleted
+            | ClusterAction::ClusterFailed(_)) => {
                 let copy = match &other {
                     ClusterAction::ShipBlob { peer_id, digest, .. } => {
                         CopyAction::ShipBlob { peer_id: *peer_id, digest: *digest }

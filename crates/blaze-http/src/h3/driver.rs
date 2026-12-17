@@ -66,7 +66,7 @@ use core::{fmt, net::SocketAddr, time::Duration};
 use std::time::Instant;
 
 use blaze_core::{
-    self as effects, Dgram, Done, Driver as _, Effect, Tag,
+    self as effects, Dgram, Driver as _, Effect, Tag,
     chan::{self, Receiver, Sender},
     dgram::{BATCH_MOST, Batch, Ecn, Options, RUN_MOST, SEGMENTS_MOST, Slots},
 };
@@ -76,7 +76,7 @@ use super::{
     ClientConfig, Closed, Direction, Endpoint, Error, Event, Identity, ServerConfig, SessionId,
     SessionRequest, Step, StreamRef, Transmit, Waited, Wire,
 };
-use crate::mailbox::{self, Latch, Setter, Unanswered};
+use crate::{NetDone, mailbox::{self, Latch, Setter, Unanswered}};
 
 /// The allocator of the handles and the loop on its own thread: a `SharedAlloc` (the handles
 /// cross threads) that lives as long as the thread may.
@@ -107,6 +107,14 @@ fn refused_by_peer(errno: Option<i32>) -> bool {
 /// How many runs one receive takes: each slot one run of up to [`RUN_MOST`] bytes, so a
 /// receive holds about a mebibyte, enough for a full congestion window's burst at a time.
 pub const RECV_SLOTS: usize = 16;
+
+fn receive_slots() -> Slots {
+    Slots {
+        most: u16::try_from(RECV_SLOTS).expect("the receive slot count fits u16"),
+        size: u32::try_from(RUN_MOST).expect("a UDP run fits u32"),
+    }
+}
+
 /// The most datagrams held for a session whose reader is behind.
 pub const DATAGRAMS_HELD: usize = 256;
 /// Completed streams and expired CONNECTs can outlive their QUIC credit in a queue.
@@ -245,7 +253,7 @@ impl<'a> Loop<'a> {
         let can_receive = !self.receiving && self.failed.is_none();
         if let Some((sock, _)) = self.sock.filter(|_| can_receive) {
             let into = self.spare.pop().unwrap_or_else(|| Batch::with_capacity(RECV_SLOTS, RECV_SLOTS * RUN_MOST));
-            let slots = Slots { most: RECV_SLOTS as u16, size: RUN_MOST as u32 };
+            let slots = receive_slots();
             let tag = self.tag(Op::Recv);
             self.effects.push(Effect::RecvFrom { sock, into, slots, tag });
             self.receiving = true;
@@ -309,17 +317,22 @@ fn pack(batch: &mut Batch, to: SocketAddr, bytes: &[u8]) -> bool {
     if bytes.is_empty() || bytes.len() > RUN_MOST {
         return false;
     }
-    let len = bytes.len() as u32;
-    let joins = batch.heads.last().is_some_and(|run| {
-        run.peer == to
-            && run.len % run.segment == 0
-            && len <= run.segment
-            && (run.len + len) as usize <= RUN_MOST
-            && run.datagrams() < SEGMENTS_MOST
-    });
-    if joins {
-        let run = batch.heads.last_mut().expect("`joins` looked at the last run");
-        run.len += len;
+    let len = u32::try_from(bytes.len()).expect("the datagram is bounded by RUN_MOST");
+    let mut joined = false;
+    if let Some(run) = batch.heads.last_mut() {
+        if let Some(total) = run.len.checked_add(len) {
+            if run.peer == to
+                && run.len % run.segment == 0
+                && len <= run.segment
+                && u64::from(total) <= RUN_MOST as u64
+                && run.datagrams() < SEGMENTS_MOST
+            {
+                run.len = total;
+                joined = true;
+            }
+        }
+    }
+    if joined {
         batch.bytes.extend_from_slice(bytes);
     } else {
         // The core says no codepoint: ECN-Capable Transport is not claimed.
@@ -351,9 +364,9 @@ impl Loop<'_> {
                 return;
             }
         }
-        match (op, done) {
-            (Op::Bind, Done::Bound { sock, local, .. }) => self.sock = Some((sock, local)),
-            (Op::Bind, Done::Failed(error)) => {
+        match (op, crate::NetDone::classify(done)) {
+            (Op::Bind, NetDone::Bound { sock, local }) => self.sock = Some((sock, local)),
+            (Op::Bind, NetDone::Failed(error)) => {
                 self.failed = Some(error_in(
                     self.alloc,
                     None,
@@ -361,7 +374,7 @@ impl Loop<'_> {
                     format_args!("binding the UDP socket at {}: {error}", self.at),
                 ));
             }
-            (Op::Recv, Done::Datagrams(mut batch)) => {
+            (Op::Recv, NetDone::Datagrams(mut batch)) => {
                 self.receiving = false;
                 for (head, bytes) in batch.each() {
                     // A datagram cut short is not a QUIC packet: it goes, as the network may
@@ -373,7 +386,7 @@ impl Loop<'_> {
                 batch.clear();
                 self.spare.push(batch);
             }
-            (Op::Recv, Done::DatagramsFailed { mut batch, error }) => {
+            (Op::Recv, NetDone::DatagramsFailed { mut batch, error }) => {
                 self.receiving = false;
                 batch.clear();
                 self.spare.push(batch);
@@ -388,21 +401,37 @@ impl Loop<'_> {
                     ));
                 }
             }
-            (Op::Send, Done::SentDatagrams(mut batch)) => {
+            (Op::Send, NetDone::SentDatagrams(mut batch)) => {
                 batch.clear();
                 self.spare.push(batch);
             }
-            (Op::Send, Done::DatagramsFailed { mut batch, .. }) => {
+            (Op::Send, NetDone::DatagramsFailed { mut batch, .. }) => {
                 self.sends_failed += 1;
                 batch.clear();
                 self.spare.push(batch);
             }
-            (Op::Timer { due }, Done::Fired) => {
+            (Op::Timer { due }, NetDone::Fired) => {
                 if self.armed == Some(due) {
                     self.armed = None;
                 }
             }
-            (op, done) => panic!("blaze-http's HTTP/3 driver: {op:?} completed with {done:?}, which blaze-core's effect never gives"),
+            (op @ Op::Bind, done @ (NetDone::Other(_) | NetDone::Read(_) | NetDone::Accepted(_)
+                | NetDone::Connected(_) | NetDone::Sent(_) | NetDone::Broken(_) | NetDone::HungUp
+                | NetDone::Resolved(_) | NetDone::Unresolved(_) | NetDone::Fired | NetDone::Datagrams(_)
+                | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. }))
+            | (op @ Op::Recv, done @ NetDone::SentDatagrams(_))
+            | (op @ Op::Send, done @ NetDone::Datagrams(_))
+            | (op @ (Op::Recv | Op::Send),
+                done @ (NetDone::Other(_) | NetDone::Read(_) | NetDone::Accepted(_) | NetDone::Connected(_)
+                    | NetDone::Sent(_) | NetDone::Broken(_) | NetDone::HungUp | NetDone::Resolved(_)
+                    | NetDone::Unresolved(_) | NetDone::Bound { .. } | NetDone::Fired | NetDone::Failed(_)))
+            | (op @ Op::Timer { .. }, done @ (NetDone::Other(_) | NetDone::Read(_) | NetDone::Accepted(_)
+                | NetDone::Connected(_) | NetDone::Sent(_) | NetDone::Broken(_) | NetDone::HungUp
+                | NetDone::Resolved(_) | NetDone::Unresolved(_) | NetDone::Bound { .. }
+                | NetDone::Datagrams(_) | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. }
+                | NetDone::Failed(_))) => {
+                panic!("blaze-http's HTTP/3 driver: {op:?} completed with {done:?}, which blaze-core's effect never gives")
+            }
         }
     }
 }
@@ -1328,8 +1357,11 @@ impl Routes {
             match endpoint.open(session, open.direction()) {
                 Ok(Some(stream)) => match (open, self.stream(stream, Opener::Here)) {
                     (Opening::Bi(reply), (Some(send), Some(recv))) => _ = reply.send(Ok((send, recv))),
-                    (Opening::Uni(reply), (Some(send), _)) => _ = reply.send(Ok(send)),
-                    (open, _) => open.fail(driver_gone(self.alloc, None)),
+                    (Opening::Uni(reply), (Some(send), Some(_) | None)) => _ = reply.send(Ok(send)),
+                    (open @ Opening::Bi(_), (Some(_), None))
+                    | (open @ (Opening::Bi(_) | Opening::Uni(_)), (None, Some(_) | None)) => {
+                        open.fail(driver_gone(self.alloc, None))
+                    }
                 },
                 Ok(None) => {
                     if let Some(tx) = self.sessions.get_mut(&session) {
@@ -1561,15 +1593,21 @@ impl<'a, D: effects::Driver> Wired<'a, D> {
         let (sock, local) = loop {
             driver.poll(&mut done, until);
             if let Some(at_bind) = done.iter().position(|it| it.tag == Tag(0)) {
-                match done.swap_remove(at_bind).done {
-                    Done::Bound { sock, local, .. } => break (sock, local),
-                    Done::Failed(why) => {
+                match crate::NetDone::classify(done.swap_remove(at_bind).done) {
+                    NetDone::Bound { sock, local } => break (sock, local),
+                    NetDone::Failed(why) => {
                         return Err(config_error(
                             alloc,
                             format_args!("binding the UDP socket at {at}: {why}"),
                         ));
                     }
-                    other => panic!("blaze-http's HTTP/3 wire: a bind completed with {other:?}, which blaze-core's effect never gives"),
+                    other @ (NetDone::Other(_) | NetDone::Read(_) | NetDone::Accepted(_)
+                        | NetDone::Connected(_) | NetDone::Sent(_) | NetDone::Broken(_) | NetDone::HungUp
+                        | NetDone::Resolved(_) | NetDone::Unresolved(_) | NetDone::Fired
+                        | NetDone::Datagrams(_) | NetDone::SentDatagrams(_)
+                        | NetDone::DatagramsFailed { .. }) => {
+                        panic!("blaze-http's HTTP/3 wire: a bind completed with {other:?}, which blaze-core's effect never gives")
+                    }
                 }
             }
             if until.passed(driver.now()) {
@@ -1656,7 +1694,7 @@ impl<D: effects::Driver> Wire for Wired<'_, D> {
         loop {
             if !self.receiving {
                 let into = self.spare.pop().unwrap_or_else(|| Batch::with_capacity(RECV_SLOTS, RECV_SLOTS * RUN_MOST));
-                let slots = Slots { most: RECV_SLOTS as u16, size: RUN_MOST as u32 };
+                let slots = receive_slots();
                 let tag = self.tag(WireOp::Recv);
                 self.effects.push(Effect::RecvFrom { sock: self.sock, into, slots, tag });
                 self.receiving = true;
@@ -1674,8 +1712,8 @@ impl<D: effects::Driver> Wire for Wired<'_, D> {
                 let Some(op) = self.flying.remove(&completion.tag.0) else {
                     panic!("blaze-http's HTTP/3 wire: {:?} names no effect of its in flight", completion.tag)
                 };
-                match (op, completion.done) {
-                    (WireOp::Recv, Done::Datagrams(batch)) => {
+                match (op, crate::NetDone::classify(completion.done)) {
+                    (WireOp::Recv, NetDone::Datagrams(batch)) => {
                         self.receiving = false;
                         for (head, bytes) in batch.each() {
                             // A datagram cut short is not a QUIC packet: it goes, as the
@@ -1687,7 +1725,7 @@ impl<D: effects::Driver> Wire for Wired<'_, D> {
                         }
                         self.recycle(batch);
                     }
-                    (WireOp::Recv, Done::DatagramsFailed { batch, error }) => {
+                    (WireOp::Recv, NetDone::DatagramsFailed { batch, error }) => {
                         self.receiving = false;
                         self.recycle(batch);
                         // An ICMP error a peer's datagram caused: that peer's connection times
@@ -1698,13 +1736,26 @@ impl<D: effects::Driver> Wire for Wired<'_, D> {
                         }
                     }
                     // A send that failed is dropped, as the network may drop it: QUIC sends again.
-                    (WireOp::Send, Done::SentDatagrams(batch) | Done::DatagramsFailed { batch, .. }) => self.recycle(batch),
-                    (WireOp::Timer { due }, Done::Fired) => {
+                    (WireOp::Send, NetDone::SentDatagrams(batch) | NetDone::DatagramsFailed { batch, .. }) => self.recycle(batch),
+                    (WireOp::Timer { due }, NetDone::Fired) => {
                         if self.armed == Some(due) {
                             self.armed = None;
                         }
                     }
-                    (op, done) => panic!("blaze-http's HTTP/3 wire: {op:?} completed with {done:?}, which blaze-core's effect never gives"),
+                    (op @ WireOp::Recv, done @ NetDone::SentDatagrams(_))
+                    | (op @ WireOp::Send, done @ NetDone::Datagrams(_))
+                    | (op @ (WireOp::Recv | WireOp::Send),
+                        done @ (NetDone::Other(_) | NetDone::Read(_) | NetDone::Accepted(_)
+                            | NetDone::Connected(_) | NetDone::Sent(_) | NetDone::Broken(_)
+                            | NetDone::HungUp | NetDone::Resolved(_) | NetDone::Unresolved(_)
+                            | NetDone::Bound { .. } | NetDone::Fired | NetDone::Failed(_)))
+                    | (op @ WireOp::Timer { .. }, done @ (NetDone::Other(_) | NetDone::Read(_)
+                        | NetDone::Accepted(_) | NetDone::Connected(_) | NetDone::Sent(_)
+                        | NetDone::Broken(_) | NetDone::HungUp | NetDone::Resolved(_)
+                        | NetDone::Unresolved(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
+                        | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Failed(_))) => {
+                        panic!("blaze-http's HTTP/3 wire: {op:?} completed with {done:?}, which blaze-core's effect never gives")
+                    }
                 }
             }
             self.done = done;

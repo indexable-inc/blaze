@@ -84,8 +84,8 @@ const HEADER: usize = 9;
 const MAX_ITEMS: usize = 4096;
 
 // Called only after the eight-byte prefix is present.
-fn payload_len(frame: &[u8]) -> usize {
-    u32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]) as usize
+fn payload_len(frame: &[u8]) -> Result<usize, FrameError> {
+    Cursor { data: &frame[4..8] }.length()
 }
 
 /// Sans-IO streaming frame encoder/decoder over any byte transport.
@@ -122,7 +122,13 @@ impl<'a> FrameCodec<'a> {
             } else if have < 8 {
                 8
             } else {
-                let len = payload_len(frame);
+                let len = match payload_len(frame) {
+                    Ok(len) => len,
+                    Err(err) => {
+                        self.error = Some(err);
+                        return;
+                    }
+                };
                 if len > max {
                     self.error = Some(FrameError::PayloadTooLarge { len, max });
                     return;
@@ -166,7 +172,7 @@ impl<'a> FrameCodec<'a> {
             };
         }
         let frame = &self.rx[self.head..self.ready];
-        let total = HEADER + payload_len(frame);
+        let total = HEADER + payload_len(frame)?;
         let decoded = with alloc = self.rx.alloc() {
             decode_payload(frame[8], &frame[HEADER..total])
         };
@@ -192,17 +198,19 @@ impl<'a> FrameCodec<'a> {
     /// Encode `msg` into `out` as a `BSH1` wire frame. Success always grows `out`.
     /// Invalid versions, cursors, completion counts and unrepresentable lengths leave it unchanged.
     pub fn encode(msg: &Message<'_>, out: &mut Vec<u8>) using alloc: Alloc<'_> {
-        let mut size = Payload { out: None, len: 0 };
+        let mut size = Payload { out: None, len: Some(0) };
         let Some(tag) = encode_payload(msg, &mut size) else { return };
-        let Ok(len) = u32::try_from(size.len) else { return };
-        if size.len.saturating_add(HEADER) > (isize::MAX as usize) - out.len() {
+        let Some(measured) = size.len else { return };
+        let Ok(len) = u32::try_from(measured) else { return };
+        let Some(frame_len) = measured.checked_add(HEADER) else { return };
+        if frame_len > (isize::MAX as usize) - out.len() {
             return;
         }
         let start = out.len();
         out.extend_from_slice(&MAGIC);
         out.extend_from_slice(&len.to_le_bytes());
         out.push(tag);
-        if encode_payload(msg, &mut Payload { out: Some(&mut *out), len: 0 }).is_none() {
+        if encode_payload(msg, &mut Payload { out: Some(&mut *out), len: Some(0) }).is_none() {
             out.truncate(start);
         }
     }
@@ -212,7 +220,7 @@ impl<'a> FrameCodec<'a> {
 // bounded by the measured payload length before any narrowed value reaches the wire.
 struct Payload<'a> {
     out: Option<&'a mut Vec<u8>>,
-    len: usize,
+    len: Option<usize>,
 }
 
 impl Payload<'_> {
@@ -220,18 +228,20 @@ impl Payload<'_> {
         if let Some(out) = &mut self.out {
             out.extend_from_slice(bytes);
         } else {
-            self.len = self.len.saturating_add(bytes.len());
+            self.len = self.len.and_then(|n| n.checked_add(bytes.len()));
         }
     }
 
     fn push(&mut self, byte: u8) using alloc: Alloc<'_> {
         self.extend_from_slice(&[byte]);
     }
-}
 
-fn push_str(buf: &mut Payload<'_>, s: &str) using alloc: Alloc<'_> {
-    buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
-    buf.extend_from_slice(s.as_bytes());
+    fn push_field(&mut self, bytes: &[u8]) -> Option<()> using alloc: Alloc<'_> {
+        let Ok(len) = u32::try_from(bytes.len()) else { return None };
+        self.extend_from_slice(&len.to_le_bytes());
+        self.extend_from_slice(bytes);
+        Some(())
+    }
 }
 
 fn encode_payload(msg: &Message<'_>, buf: &mut Payload<'_>) -> Option<u8> using alloc: Alloc<'_> {
@@ -241,7 +251,7 @@ fn encode_payload(msg: &Message<'_>, buf: &mut Payload<'_>) -> Option<u8> using 
                 return None;
             }
             buf.extend_from_slice(&version.to_le_bytes());
-            push_str(buf, client_id.as_str());
+            buf.push_field(client_id.as_str().as_bytes())?;
             TAG_HELLO
         }
         Message::Welcome { version, remote_host, cwd } => {
@@ -249,20 +259,19 @@ fn encode_payload(msg: &Message<'_>, buf: &mut Payload<'_>) -> Option<u8> using 
                 return None;
             }
             buf.extend_from_slice(&version.to_le_bytes());
-            push_str(buf, remote_host.as_str());
-            push_str(buf, cwd.as_str());
+            buf.push_field(remote_host.as_str().as_bytes())?;
+            buf.push_field(cwd.as_str().as_bytes())?;
             TAG_WELCOME
         }
         Message::Exec { job_id, command } => {
             buf.extend_from_slice(&job_id.to_le_bytes());
-            push_str(buf, command.as_str());
+            buf.push_field(command.as_str().as_bytes())?;
             TAG_EXEC
         }
         Message::ExecOutput { job_id, is_stderr, chunk } => {
             buf.extend_from_slice(&job_id.to_le_bytes());
             buf.push(u8::from(*is_stderr));
-            buf.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
-            buf.extend_from_slice(chunk);
+            buf.push_field(chunk)?;
             TAG_EXEC_OUTPUT
         }
         Message::ExecDone { job_id, exit_code, duration_ms } => {
@@ -276,11 +285,12 @@ fn encode_payload(msg: &Message<'_>, buf: &mut Payload<'_>) -> Option<u8> using 
             TAG_CANCEL
         }
         Message::CompleteReq { req_id, line, cursor } => {
-            if !line.as_str().is_char_boundary(*cursor as usize) {
+            let Ok(offset) = usize::try_from(*cursor) else { return None };
+            if !line.as_str().is_char_boundary(offset) {
                 return None;
             }
             buf.extend_from_slice(&req_id.to_le_bytes());
-            push_str(buf, line.as_str());
+            buf.push_field(line.as_str().as_bytes())?;
             buf.extend_from_slice(&cursor.to_le_bytes());
             TAG_COMPLETE_REQ
         }
@@ -289,10 +299,11 @@ fn encode_payload(msg: &Message<'_>, buf: &mut Payload<'_>) -> Option<u8> using 
                 return None;
             }
             buf.extend_from_slice(&req_id.to_le_bytes());
-            buf.extend_from_slice(&(items.len() as u32).to_le_bytes());
+            let Ok(count) = u32::try_from(items.len()) else { return None };
+            buf.extend_from_slice(&count.to_le_bytes());
             for item in items.iter() {
-                push_str(buf, item.label.as_str());
-                push_str(buf, item.detail.as_str());
+                buf.push_field(item.label.as_str().as_bytes())?;
+                buf.push_field(item.detail.as_str().as_bytes())?;
                 buf.push(u8::from(item.is_dir));
             }
             TAG_COMPLETE_RESP
@@ -303,8 +314,8 @@ fn encode_payload(msg: &Message<'_>, buf: &mut Payload<'_>) -> Option<u8> using 
         }
         Message::PromptResp { req_id, summary } => {
             buf.extend_from_slice(&req_id.to_le_bytes());
-            push_str(buf, summary.cwd.as_str());
-            push_str(buf, summary.branch.as_str());
+            buf.push_field(summary.cwd.as_str().as_bytes())?;
+            buf.push_field(summary.branch.as_str().as_bytes())?;
             buf.extend_from_slice(&summary.dirty_count.to_le_bytes());
             buf.extend_from_slice(&summary.stashed.to_le_bytes());
             TAG_PROMPT_RESP
@@ -356,6 +367,10 @@ impl<'b> Cursor<'b> {
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
+    fn length(&mut self) -> Result<usize, FrameError> {
+        usize::try_from(self.u32()?).map_err(|_| FrameError::Truncated)
+    }
+
     fn i32(&mut self) -> Result<i32, FrameError> {
         let b = self.take(4)?;
         Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -367,7 +382,7 @@ impl<'b> Cursor<'b> {
     }
 
     fn string<'a>(&mut self) -> Result<Text<'a>, FrameError> using alloc: Alloc<'a> {
-        let n = self.u32()? as usize;
+        let n = self.length()?;
         let b = self.take(n)?;
         let s = core::str::from_utf8(b).map_err(|_| FrameError::InvalidUtf8)?;
         Ok(Text::from_str(s))
@@ -390,7 +405,7 @@ fn decode_payload<'a>(
         TAG_EXEC_OUTPUT => {
             let job_id = c.u64()?;
             let is_stderr = c.flag()?;
-            let len = c.u32()? as usize;
+            let len = c.length()?;
             let bytes = c.take(len)?;
             let chunk = List::guard(Vec::from_slice(bytes));
             Ok(Message::ExecOutput { job_id, is_stderr, chunk })
@@ -405,14 +420,15 @@ fn decode_payload<'a>(
             let req_id = c.u64()?;
             let line = c.string()?;
             let cursor = c.u32()?;
-            if !line.as_str().is_char_boundary(cursor as usize) {
+            let offset = usize::try_from(cursor).map_err(|_| FrameError::InvalidUtf8)?;
+            if !line.as_str().is_char_boundary(offset) {
                 return Err(FrameError::InvalidUtf8);
             }
             Ok(Message::CompleteReq { req_id, line, cursor })
         }
         TAG_COMPLETE_RESP => {
             let req_id = c.u64()?;
-            let count = c.u32()? as usize;
+            let count = c.length()?;
             if count > MAX_ITEMS {
                 return Err(FrameError::PayloadTooLarge { len: count, max: MAX_ITEMS });
             }

@@ -107,7 +107,13 @@ fn read_some(conn: &mut Connection<'_>, id: StreamId, into: &mut StdVec<u8>, tap
                 total += n;
             }
             Err(H2Error::Refused(Refusal::NoSuchStream { .. })) => break,
-            Err(e) => return Err(broke("read", e)),
+            Err(e @ (H2Error::Connection(_) | H2Error::Closed | H2Error::Alloc(_)
+            | H2Error::Refused(
+                Refusal::WrongRole { .. } | Refusal::StreamsFull { .. } | Refusal::IdsExhausted
+                | Refusal::GoingAway | Refusal::NotSendable { .. } | Refusal::HeadFirst { .. }
+                | Refusal::Head(_) | Refusal::HeadOverPeerLimit { .. }
+                | Refusal::PingsFull { .. } | Refusal::Limits(_),
+            ))) => return Err(broke("read", e)),
         }
     }
     Ok(total > 0)
