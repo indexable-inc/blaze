@@ -27,7 +27,7 @@ use blaze_scope::body_macros::Prepares;
 use blaze_surface::Range;
 use blaze_typeck::zir::{ArgAt, ConstGapWhy, ConstTerm, LetLayer, LetPeel, Refused, TypeckBody, Types, to_typeck};
 use blaze_typeck::{ExprId, ItemKey, Name, OwnTys, PTy, PortableTys};
-use blaze_zir::body::by_name::{ByName, NoMacro, NotExpanded};
+use blaze_zir::body::by_name::{ByName, MacroNames, NoMacro, NotExpanded, PathAt, Resolved};
 use blaze_zir::body::expand::MacroLookupError;
 use blaze_zir::body::{ZirBody, ZirBodyView, form as lf};
 
@@ -522,6 +522,36 @@ impl<'n> Body<'n> {
     }
 }
 
+/// ZIR's cfg-aware BodyCx forwards the edition but has no library lookup.
+/// Carry the defining crate's permission on the definition across that boundary.
+struct BodyMacros<M, L> {
+    scope: M,
+    library: L,
+}
+
+impl<'d, M: MacroNames<'d>, L: Fn(blaze_id::CrateItemKey) -> bool> MacroNames<'d> for BodyMacros<M, L> {
+    fn resolve<'a>(&self, path: &str, at: PathAt, kind: blaze_expand::ProcKind, alloc: Alloc<'a>) -> Result<Resolved<'d, 'a>, NoMacro<'a>>
+    where
+        'd: 'a,
+    {
+        match self.scope.resolve(path, at, kind, alloc)? {
+            Resolved::Def(def) => {
+                let library = (self.library)(def.at().site.krate);
+                Ok(Resolved::Def(def.with_library_macro(library)))
+            }
+            kept @ (Resolved::Prepared(_) | Resolved::Failed { .. }) => Ok(kept),
+        }
+    }
+
+    fn local_site(&self) -> Option<blaze_expand::DefSite> {
+        self.scope.local_site()
+    }
+
+    fn expansion_block(&self, expansions: blaze_zir::body::Expansions<'_>, call: Range) -> Result<Option<LibKey>, &'static str> {
+        self.scope.expansion_block(expansions, call)
+    }
+}
+
 /// Signature expansion knows the caller's edition but refuses all host reads.
 pub(super) struct NoHost(pub(super) Option<edition::BlazeEdition>);
 
@@ -532,6 +562,11 @@ fn refused(ask: HostAsk) -> HostError {
 impl ExpandCx for NoHost {
     fn blaze_edition(&self) -> Option<edition::BlazeEdition> {
         self.0
+    }
+
+    fn allows_library_macros(&self, _: blaze_id::CrateItemKey) -> bool {
+        // Signature expansion supplies no graph. Only a marked definition can opt in.
+        false
     }
 
     fn env(&self, _: &str) -> Result<Option<&str>, HostError> {
@@ -2372,8 +2407,15 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
         }
         None => (module, scope_body.or_else(|| at.map(|place| place.lib)).unwrap_or(item)),
     };
-    let scoped = ScopedBy { names, module: macro_module, prepared: Some(prepared), blocks: blocks.as_ref().map(super::scoped::BodyBlocks::modules) }
-        .with_owner(macro_owner);
+    // A shared preparation may have been built by a Rust caller without a library mark.
+    let strict = blaze_expand::denies_rust_macros(names.blaze_edition(krate));
+    let scoped = BodyMacros {
+        scope: ScopedBy {
+            names, module: macro_module, prepared: (!strict).then_some(prepared),
+            blocks: blocks.as_ref().map(super::scoped::BodyBlocks::modules),
+        }.with_owner(macro_owner),
+        library: move |key| strict && super::body_host::library_macros(names, key),
+    };
     let arena = blaze_own::Erased::new(store.locals.frame);
     let includes = super::body_host::IncludeFiles::new(arena.bump());
     let mut included_sites = Covariant::new(blaze_hash::cap::Map::new(), arena.bump().alloc());

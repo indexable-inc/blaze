@@ -1016,6 +1016,7 @@ fn module_chains<'a, 'r>(
 pub struct CrateNames<'a> {
     pub name: &'a str,
     pub key: CrateItemKey,
+    library_keys: [Option<CrateItemKey>; 3],
     pub edition: Edition,
     pub implicit: Implicit,
     /// For a proc-macro crate, the key its proc-macro runner knows it by
@@ -1417,6 +1418,17 @@ impl<'a> Names<'a> {
 }
 
 impl<'a> Names<'a> {
+    // Names::of_crates may assemble earlier solves under a new sysroot.
+    fn library_keys(&self) -> [Option<CrateItemKey>; 3] {
+        let root = self.graph.sysroot();
+        [root.core, root.alloc, root.std].map(|slot| slot.and_then(|id| self.crates.get(id.index()).map(|owner| owner.key)))
+    }
+
+    /// Only the graph's sysroot slots confer trust, never a crate or import name.
+    pub fn allows_library_macros(&self, krate: CrateItemKey) -> bool {
+        self.library_keys().contains(&Some(krate))
+    }
+
     /// The definition the macro path `written` in `module` names, called as `shape`: for a
     /// body's call of a dependency's macro, built where the fill builds its own
     /// ([`definition_of`]), in the defining crate's `$crate` and edition.
@@ -1435,7 +1447,9 @@ impl<'a> Names<'a> {
     pub(crate) fn definition_at(&self, found: ItemAt<'a>, shape: CallShape, caller: Option<edition::BlazeEdition>, alloc: Alloc<'a>) -> Result<MacroDefinition<'a>, MacroDefError<'a>> {
         let Some(src) = found.macro_src else { return Err(MacroDefError::NoSource { def: found.def, krate: found.krate }) };
         let owner = self.crates.get(found.krate).ok_or(MacroDefError::NoSource { def: found.def, krate: found.krate })?;
-        let def = definition_of(src, owner.key, owner.proc_key, owner.edition, shape, alloc).map_err(MacroDefError::Refused)?;
+        let def = definition_of(src, owner.key, owner.proc_key, owner.edition, shape, alloc)
+            .map_err(MacroDefError::Refused)?
+            .with_library_macro(self.allows_library_macros(owner.key));
         blaze_expand::check_macro_allowed(&def, caller)
             .map_err(|error| MacroDefError::Refused(ExpandNote::Expand { macro_name: src.name, error }))?;
         Ok(def)
@@ -2045,6 +2059,12 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     // in a per-crate one ([`crate::crate_scope::resolve_crate`]).
     let index = source;
     let edition = input.edition;
+    let root = graph.sysroot();
+    let library_keys = [root.core, root.alloc, root.std].map(|slot| match slot {
+        Some(owner) if owner == id => Some(input.key),
+        Some(owner) => built.at(owner.index()).map(|dep| dep.key()),
+        None => None,
+    });
     // `input.cfg` already holds the build script's `cargo:rustc-cfg`s: the caller joins them
     // (blaze-world's `ScriptOutputs`), as the crate's key does.
     let cfg = Cfg::from_atoms(input.cfg, alloc);
@@ -2159,6 +2179,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         let base = Base {
             index,
             key: input.key,
+            library_keys: &library_keys,
             edition,
             blaze_edition: input.implicit.std.blaze_edition(),
             defaults: edition::default_extensions_for_path(input.root, input.implicit.std.default_extensions()),
@@ -2419,6 +2440,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     let mut names = CrateNames {
         name: input.name,
         key: input.key,
+        library_keys,
         edition,
         implicit: input.implicit,
         proc_key: if input.implicit.proc_macro { sources.proc_macro_key(index) } else { None },
@@ -2459,6 +2481,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         let in_body = names.made.get(&site.module).map_or(false, |it| it.in_body);
         Host {
             cfg: &names.cfg,
+            library_keys: &library_keys,
             blaze_edition: input.implicit.std.blaze_edition(),
             file: ExpansionFile::new(file, site.loc.offset),
             package: input.shown_from,
@@ -2576,6 +2599,8 @@ impl fmt::Display for BodySolveError<'_> {
 /// per-crate solve's records (crate_scope.rs, `BodyDeps::of_built`).
 pub struct BodyDeps<'r, 'a> {
     slots: GuardedVec<'a, Option<Dep<'a>>>,
+    // A record-backed body can still have dependencies supplied by a solved graph.
+    library_keys: Option<[Option<CrateItemKey>; 3]>,
     // The infallible record constructor retains a refusal until the first solve.
     by_prefix: Result<&'r HashMap<[u8; 8], usize, Alloc<'a>>, &'static str>,
 }
@@ -2587,12 +2612,13 @@ impl<'r, 'a> BodyDeps<'r, 'a> {
         if let Some(own) = slots.get_mut(krate) {
             *own = None;
         }
-        BodyDeps { slots, by_prefix: Ok(&names.by_prefix) }
+        let library_keys = Some(names.library_keys());
+        BodyDeps { slots, library_keys, by_prefix: Ok(&names.by_prefix) }
     }
 
     /// The dependencies a per-crate solve read (its own slot is already `None`).
     pub(crate) fn of_built(built: &Built<'r, 'a>, alloc: Alloc<'a>) -> BodyDeps<'r, 'a> {
-        BodyDeps { slots: GuardedVec::from_slice_in(built.crates, alloc), by_prefix: Ok(built.by_prefix) }
+        BodyDeps { slots: GuardedVec::from_slice_in(built.crates, alloc), library_keys: None, by_prefix: Ok(built.by_prefix) }
     }
 
     /// Builds [`BodyDeps`] directly from opened in-place [`crate::scope_record::DepRecord`]s
@@ -2608,18 +2634,18 @@ impl<'r, 'a> BodyDeps<'r, 'a> {
         let mut by_prefix: HashMap<[u8; 8], usize, Alloc<'a>> = HashMap::with_capacity_in(records.len(), alloc);
         for &(idx, dep_rec) in records {
             let Some(slot) = slots.get_mut(idx) else {
-                return BodyDeps { slots, by_prefix: Err("crate index past the slot count") };
+                return BodyDeps { slots, library_keys: None, by_prefix: Err("crate index past the slot count") };
             };
             if slot.is_some() {
-                return BodyDeps { slots, by_prefix: Err("two dependency records in one slot") };
+                return BodyDeps { slots, library_keys: None, by_prefix: Err("two dependency records in one slot") };
             }
             if by_prefix.insert(dep_rec.key().prefix(), idx).is_some() {
-                return BodyDeps { slots, by_prefix: Err("two dependency records share an item prefix") };
+                return BodyDeps { slots, library_keys: None, by_prefix: Err("two dependency records share an item prefix") };
             }
             *slot = Some(Dep::InPlace(bump.alloc_val(dep_rec)));
         }
         let by_prefix: &'a HashMap<[u8; 8], usize, Alloc<'a>> = bump.alloc_val(by_prefix);
-        BodyDeps { slots, by_prefix: Ok(by_prefix) }
+        BodyDeps { slots, library_keys: None, by_prefix: Ok(by_prefix) }
     }
 
     fn built<'s>(&'s self, body: ItemKey, asked: &'s crate::asked::Asked<'a>) -> Result<Built<'s, 'a>, BodySolveError<'a>> {
@@ -2749,6 +2775,7 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
     let base = Base {
         index: source,
         key: c.key,
+        library_keys: deps.library_keys.as_ref().unwrap_or(&c.library_keys),
         edition: c.edition,
         blaze_edition: c.implicit.std.blaze_edition(),
         defaults: edition::default_extensions_for_path(input.root, c.implicit.std.default_extensions()),
@@ -3282,6 +3309,8 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
     let base = Base {
         index: source,
         key: krate_key,
+        // Dependency records alone carry no trusted sysroot slots.
+        library_keys: deps.library_keys.as_ref().unwrap_or(&[None; 3]),
         edition,
         blaze_edition: host.items.std_is().blaze_edition(),
         defaults,
@@ -4221,6 +4250,7 @@ fn push_fmt(out: &mut GuardedString<'_>, args: fmt::Arguments<'_>) {
 // The fill's environment: the crate's records, the finished crates, and what expansions add.
 
 struct Base<'r, 'a, S> {
+    library_keys: &'r [Option<CrateItemKey>; 3],
     index: usize,
     key: CrateItemKey,
     edition: Edition,
@@ -5199,6 +5229,7 @@ impl<'a> ExpansionFile<'a> {
 /// expansion. Any file-reading `include*!` or unsupported/failing proc-macro sets `needs_serial`
 /// so Phase 3 re-runs that single call sequentially on the main thread with the full [`Host`].
 struct ParHost<'r, 's, 'a, S> {
+    library_keys: &'r [Option<CrateItemKey>; 3],
     cfg: &'r Cfg<'a, 'a>,
     blaze_edition: Option<edition::BlazeEdition>,
     crate_env: Option<&'r crate::crate_env::CrateEnv<'a>>,
@@ -5234,6 +5265,10 @@ fn host_cfg(cfg: &Cfg<'_, '_>, predicate: &TokenStream<'_>, alloc: Alloc<'_>) ->
 }
 
 impl<'a, S: SourceTexts<'a>> ExpandCx for ParHost<'_, '_, 'a, S> {
+    fn allows_library_macros(&self, krate: CrateItemKey) -> bool {
+        self.library_keys.contains(&Some(krate))
+    }
+
     fn env(&self, name: &str) -> Result<Option<&str>, HostError> {
         host_env(self.crate_env, self.cfg, name)
     }
@@ -5430,6 +5465,7 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
             let shadowed_r = self.run.shadowed_macros.0.read();
             let base_shadowed_slice = shadowed_r.names.as_slice();
             let base = ParExpansionCx {
+                library_keys: self.base.library_keys,
                 index: self.base.index,
                 key: self.base.key,
                 edition: self.base.edition,
@@ -5659,6 +5695,7 @@ fn skip_block_builtin(name: &str, input: &str) -> bool {
 /// Read-only wave inputs. Keep the crate-local allocator handles in Base on the
 /// publishing thread, and pass only the shared bump to workers.
 struct ParExpansionCx<'r, 'a, S> {
+    library_keys: &'r [Option<CrateItemKey>; 3],
     index: usize,
     key: CrateItemKey,
     edition: Edition,
@@ -5723,7 +5760,7 @@ fn expand_one_par<'a, S: SourceTexts<'a>>(
         }
         WaveDefinition::Written => match definition_of_in(mac, in_call.def_krate, in_call.runner, in_call.def_edition, src.kind, par_alloc) {
             Ok(def) => {
-                written = def;
+                written = def.with_library_macro(base.library_keys.contains(&Some(in_call.def_krate)));
                 Kept::Written(&written)
             }
             Err(ExpandNote::NoDefinition { .. }) if matches!(mac.body, MacroBody::Proc { .. }) && in_call.runner.is_none() => {
@@ -5852,6 +5889,7 @@ fn expand_one_par<'a, S: SourceTexts<'a>>(
     let call_key = keyed.then(|| kept_call_key(base.kept, own_key, def.def(), &call_of));
     let needs_serial = core::cell::Cell::new(false);
     let par_host = || ParHost {
+        library_keys: base.library_keys,
         cfg: base.cfg,
         blaze_edition: base.blaze_edition,
         crate_env,
@@ -5866,7 +5904,7 @@ fn expand_one_par<'a, S: SourceTexts<'a>>(
     let mut found = None;
     if let Some(key) = call_key {
         // A cache hit skips expand_prepared, including its caller-edition check.
-        if let Err(error) = blaze_expand::check_macro_allowed(def.def(), par_host().blaze_edition()) {
+        if let Err(error) = blaze_expand::check_macro_allowed_for_cx(def.def(), &par_host()) {
             return fail_with(ExpandNote::Expand { macro_name: mac.name, error }, &mut notes, &mut last, eager_checked_cell.into_inner());
         }
         match base.kept.lookup(key, mac.name, cfg_atom, |expansion| {
@@ -6202,6 +6240,7 @@ fn expand_one_par<'a, S: SourceTexts<'a>>(
 
 /// The outside of an expansion: the crate's cfg, environment, source reads and proc macros.
 struct Host<'r, 'a, S> {
+    library_keys: &'r [Option<CrateItemKey>; 3],
     cfg: &'r Cfg<'a, 'a>,
     blaze_edition: Option<edition::BlazeEdition>,
     file: ExpansionFile<'a>,
@@ -6230,6 +6269,10 @@ struct Host<'r, 'a, S> {
 const REFUSED: HostError = HostError { ask: HostAsk::ProcMacro, why: HostWhy::Refused };
 
 impl<'a, S: SourceTexts<'a>> ExpandCx for Host<'_, 'a, S> {
+    fn allows_library_macros(&self, krate: CrateItemKey) -> bool {
+        self.library_keys.contains(&Some(krate))
+    }
+
     /// The crate's environment ([`SourceTexts::crate_env`]), the one a body of the crate reads
     /// too; a source without one, or a variable cargo sets whose value is not known, is refused
     /// (rule 3), never answered unset.
@@ -7526,6 +7569,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     // one around it is a block's. A walked module is in no body.
     let in_body = made_info.map_or(false, |(_, in_body)| in_body);
     let host = || Host {
+        library_keys: base.library_keys,
         cfg: base.cfg,
         blaze_edition: base.blaze_edition,
         file: ExpansionFile::new(file, src.loc.offset),
@@ -7567,7 +7611,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
         },
         None => match definition_of_in(mac, def_krate, runner, def_edition, src.kind, home) {
             Ok(def) => {
-                written = def;
+                written = def.with_library_macro(base.library_keys.contains(&Some(def_krate)));
                 Kept::Written(&written)
             }
             // A proc macro with no runner key has no definition: said as its crate's module
@@ -7748,7 +7792,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     if let Some(key) = call_key {
         use crate::expansions::Lookup;
         // A cache hit skips expand_prepared, including its caller-edition check.
-        if let Err(error) = blaze_expand::check_macro_allowed(def.def(), host().blaze_edition()) {
+        if let Err(error) = blaze_expand::check_macro_allowed_for_cx(def.def(), &host()) {
             note(ExpandNote::Expand { macro_name: mac.name, error });
             return None;
         }

@@ -65,7 +65,7 @@ impl<'d> Kept<'d> {
             Kept::Written(def) => expand(def, call, cx, alloc),
             Kept::Failed { def, error } => {
                 // A cached preparation error must not mask the caller's policy.
-                blaze_expand::check_macro_allowed(def, cx.blaze_edition())?;
+                blaze_expand::check_macro_allowed_for_cx(def, cx)?;
                 Err(error)
             }
         }
@@ -195,7 +195,8 @@ impl<'d> Prepares<'d> {
                 ).expect("existing helper table fits unchanged")
             }
         };
-        self.insert(item, owned.with_dollar_crate(def.dollar_crate()))
+        let owned = owned.with_dollar_crate(def.dollar_crate()).with_library_macro(def.is_library_macro());
+        self.insert(item, owned)
     }
 
     /// Lex directly in the destination arena on the resolver's cold path.

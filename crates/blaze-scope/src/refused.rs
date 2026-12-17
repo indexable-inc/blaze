@@ -17,7 +17,7 @@ use core::cell::Cell;
 
 use blaze_expand::{BlazeEdition, ExpandCx, HostAsk, HostError, IncludeAs, Included, MacroDefinition, Place, PlaceOf, ProcCall, Produced, TokenStream};
 use blaze_hash::HashMap;
-use blaze_id::ItemKey;
+use blaze_id::{CrateItemKey, ItemKey};
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, Bump};
 use blaze_surface::{RefusedWhy, ScopeError};
@@ -79,22 +79,28 @@ impl<'a> EnvRefusal<'a> {
     }
 }
 
-/// Keep the caller's edition across the build-script overlay and optionally track refused reads.
+/// Keep the caller's macro policy across the build-script overlay and optionally track refused reads.
 pub(crate) struct Watched<'c, 'a, C> {
     inner: C,
     env: Option<&'c EnvRefusal<'a>>,
     edition: Option<BlazeEdition>,
+    library_macros: fn(&C, CrateItemKey) -> bool,
 }
 
 impl<'c, 'a, C: ExpandCx> Watched<'c, 'a, C> {
     pub(crate) fn new(inner: C, env: Option<&'c EnvRefusal<'a>>) -> Self {
-        Self { edition: inner.blaze_edition(), inner, env }
+        Self { edition: inner.blaze_edition(), inner, env, library_macros: C::allows_library_macros }
     }
 
-    // ScriptCx supplies env and include answers but inherits ExpandCx's Rust edition default.
+    // ScriptCx supplies env and include answers but has no library lookup of its own.
     #[cfg(feature = "build-script")]
     pub(crate) fn script<'o>(self, out: blaze_build_script::outputs::OutputsRef<'o>) -> Watched<'c, 'a, blaze_build_script::cx::ScriptCx<'o, C>> {
-        Watched { inner: blaze_build_script::cx::ScriptCx { inner: self.inner, out }, env: self.env, edition: self.edition }
+        Watched {
+            inner: blaze_build_script::cx::ScriptCx { inner: self.inner, out },
+            env: self.env,
+            edition: self.edition,
+            library_macros: |script, krate| script.inner.allows_library_macros(krate),
+        }
     }
 }
 
@@ -117,6 +123,10 @@ impl<C: ExpandCx> ExpandCx for Watched<'_, '_, C> {
 
     fn blaze_edition(&self) -> Option<BlazeEdition> {
         self.edition
+    }
+
+    fn allows_library_macros(&self, krate: CrateItemKey) -> bool {
+        (self.library_macros)(&self.inner, krate)
     }
 
     fn include(&self, path: &str, how: IncludeAs) -> Result<Included<'_>, HostError> {
