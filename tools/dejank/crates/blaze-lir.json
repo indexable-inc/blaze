@@ -1,8 +1,8 @@
 {
   "crate": "blaze-lir",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3996,
+  "wave": 4,
+  "last_pr": 4091,
   "fixed": [
     {
       "pr": 3865,
@@ -188,6 +188,61 @@
         "crates/blaze-lir/src/portable_pgo.rs",
         "crates/blaze-lir/src/verify.rs"
       ]
+    },
+    {
+      "pr": 4091,
+      "lane": "H211",
+      "severity": "P0",
+      "summary": "Deep optimizer pass soundness audit (memory/alias/effect, int/float/vector/e-graph, SSA/CFG/inline/LTO/BCE/loops) and Stage-0 sweep across 46 blaze-lir files",
+      "mechanism": "Hardened memory/alias/effect motion and forwarding (memssa, alias, escape, sroa, licm, pre, dce, heapfwd, heapfwd_tests, stack_color, sched, soa, prefetch) against volatile/atomic barrier bypasses, speculative zero-trip/conditional/trapping hoists, unsound alias/escape/provenance assumptions, and workgroup-shared forwarding; hardened algebraic/e-graph/vector/validator passes (aegraph, mach_egraph, rules/mod, rules/rule_data, prop, superopt, semproof, vectorize, slp, simd_idioms, gemm, amac, cert_validate, validate) against unjustified FP/int promise propagation, unfrozen Uninit/post-suspend value conflation, trap-altering rules, non-REASSOC widening reductions, and missing ABI/trap-identity checks; hardened CFG/SSA/inline/LTO/devirt/BCE/loop passes (inline, lto, devirt, loop_entry, bce, bce_hoist, counted, jump_thread, ifconv, unswitch, unroll, loopnest, modulo_sched) for TCO ABI parity, function-pointer devirt guards, cloned slot lifetimes, release dominance checks, GPU convergence, and loop/modulo fault ordering; replaced all 8 split_at_checked and 2 checked_next_multiple_of Stage-0 traps across pack_wire, portable_pgo, op, func, interp, and persist.",
+      "files": [
+        "crates/blaze-lir/src/func.rs",
+        "crates/blaze-lir/src/inline.rs",
+        "crates/blaze-lir/src/interp.rs",
+        "crates/blaze-lir/src/loop_entry.rs",
+        "crates/blaze-lir/src/lto.rs",
+        "crates/blaze-lir/src/op.rs",
+        "crates/blaze-lir/src/pack_wire.rs",
+        "crates/blaze-lir/src/persist.rs",
+        "crates/blaze-lir/src/portable_pgo.rs",
+        "crates/blaze-lir/src/pre.rs",
+        "crates/blaze-lir/src/simplify/aegraph.rs",
+        "crates/blaze-lir/src/simplify/alias.rs",
+        "crates/blaze-lir/src/simplify/amac.rs",
+        "crates/blaze-lir/src/simplify/bce.rs",
+        "crates/blaze-lir/src/simplify/bce_hoist.rs",
+        "crates/blaze-lir/src/simplify/cert_validate.rs",
+        "crates/blaze-lir/src/simplify/counted.rs",
+        "crates/blaze-lir/src/simplify/dce.rs",
+        "crates/blaze-lir/src/simplify/devirt.rs",
+        "crates/blaze-lir/src/simplify/escape.rs",
+        "crates/blaze-lir/src/simplify/gemm.rs",
+        "crates/blaze-lir/src/simplify/heapfwd.rs",
+        "crates/blaze-lir/src/simplify/heapfwd_tests.rs",
+        "crates/blaze-lir/src/simplify/ifconv.rs",
+        "crates/blaze-lir/src/simplify/jump_thread.rs",
+        "crates/blaze-lir/src/simplify/licm.rs",
+        "crates/blaze-lir/src/simplify/loopnest.rs",
+        "crates/blaze-lir/src/simplify/mach_egraph.rs",
+        "crates/blaze-lir/src/simplify/memssa.rs",
+        "crates/blaze-lir/src/simplify/modulo_sched.rs",
+        "crates/blaze-lir/src/simplify/prefetch.rs",
+        "crates/blaze-lir/src/simplify/prop.rs",
+        "crates/blaze-lir/src/simplify/rules/mod.rs",
+        "crates/blaze-lir/src/simplify/rules/rule_data.rs",
+        "crates/blaze-lir/src/simplify/sched.rs",
+        "crates/blaze-lir/src/simplify/semproof.rs",
+        "crates/blaze-lir/src/simplify/simd_idioms.rs",
+        "crates/blaze-lir/src/simplify/slp.rs",
+        "crates/blaze-lir/src/simplify/soa.rs",
+        "crates/blaze-lir/src/simplify/sroa.rs",
+        "crates/blaze-lir/src/simplify/stack_color.rs",
+        "crates/blaze-lir/src/simplify/superopt.rs",
+        "crates/blaze-lir/src/simplify/unroll.rs",
+        "crates/blaze-lir/src/simplify/unswitch.rs",
+        "crates/blaze-lir/src/simplify/validate.rs",
+        "crates/blaze-lir/src/simplify/vectorize.rs"
+      ]
     }
   ],
   "open": [],
@@ -205,6 +260,7 @@
     "The Wave-2 audit (H63, #3946) replaced finite-enum wildcard matches, Stage-0 let-chains and #[allow(...)] attributes and addressed superlinear work and P1 soundness findings in LIR passes.",
     "H113 (#3961) migrated all 9 remaining blaze-lir BrandedAlloc::new files (27 call sites) to BrandedAlloc::scope (0 remaining), added and wired canonical VtableMethodOffset/VtableSlotOffset (architecture.json Tuple #2) across devirt.rs and lto.rs (keeping find_vtable_load_site for blaze-ladder adoption post-H82), verified arith.rs signed MIN % -1/div/shift semantics, and fixed 65..127-bit mulhi intermediate overflow.",
     "H128 (#3996, static review only). lib.rs declares #![forbid(unsafe_code)]. Changes cover allocation IDs, pointer fragments, target-width offsets, empty bulk alignment, relocation bounds, interpreter stack lifetimes and load promises. pack_wire shares literal width, vector padding and switch case width checks with verify. Only verify checks duplicate switch cases. PGO decay uses widened products and indirect target counts are scaled to fit BPG1 totals.",
-    "H128 (#3996) revises integer division, remainder, shifts, rotates, high products and overflow handling. The evaluator adds casts, comparisons, selects and float extrema reductions for fixed numeric vectors that fit in 128 bits. The shared soft-float code covers f16/f32/f64/f128, including NaN and signed-zero handling, fused multiply-add, square root and conversions. Float-to-int reports range validity separately from the saturated result."
+    "H128 (#3996) revises integer division, remainder, shifts, rotates, high products and overflow handling. The evaluator adds casts, comparisons, selects and float extrema reductions for fixed numeric vectors that fit in 128 bits. The shared soft-float code covers f16/f32/f64/f128, including NaN and signed-zero handling, fused multiply-add, square root and conversions. Float-to-int reports range validity separately from the saturated result.",
+    "H211 (#4091, static review only, building on #4046 H163) audited all blaze-lir optimizer passes and test files, fixing memory/alias/effect/barrier/speculation holes, algebraic/FP-promise/Uninit/coroutine-rebound/vector/validator soundness bugs, SSA/CFG/inline/TCO/devirt/BCE/loop-fault holes across 46 files, and removing all 10 remaining Stage-0 split_at_checked/checked_next_multiple_of calls while preserving #![no_std], #![forbid(unsafe_code)], and 100% public API."
   ]
 }

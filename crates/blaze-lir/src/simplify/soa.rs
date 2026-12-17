@@ -702,6 +702,18 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
         if hot_fields.is_empty() {
             continue;
         }
+        // A unit step does not prove a trip bound. An out-of-slot cold
+        // store may be the first fault, even if the loop also touches a
+        // hot field later. Require an earlier retained access to this row.
+        let mut checked_row = filled(v.blocks(), NONE, &alloc);
+        for acc in accesses.iter() {
+            let block = to_idx(cfg.inst_block[acc.inst]);
+            if fields[acc.field_idx].loaded {
+                set_at(&mut checked_row, block, acc.iv_inst);
+            } else if at(&checked_row, block) != acc.iv_inst {
+                continue 'slots;
+            }
+        }
         // Only rewrite if we strictly turn strided accesses into narrower contiguous columns.
         let max_field_size = hot_fields.iter().map(|f| u64::from(f.size)).max().unwrap_or(0);
         if struct_stride <= max_field_size {

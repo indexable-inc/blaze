@@ -208,7 +208,13 @@ impl EvalMem {
         let id = AllocId(self.bufs.len() as u32);
         let exhausted = EvalOutcome::EvalFailed("synthetic address space exhausted");
         let alignment = 1u64.checked_shl(u32::from(align)).ok_or(exhausted)?;
-        let base = self.next_base?.checked_next_multiple_of(alignment).ok_or(exhausted)?;
+        let next = self.next_base?;
+        let rem = next.checked_rem(alignment).ok_or(exhausted)?;
+        let base = if rem == 0 {
+            next
+        } else {
+            next.checked_add(alignment - rem).ok_or(exhausted)?
+        };
         let end = base.checked_add((len as u64).max(1)).ok_or(exhausted)?;
         if u128::from(end) > width_mask(ptr_bits) {
             return Err(exhausted);

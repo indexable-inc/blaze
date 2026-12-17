@@ -115,7 +115,7 @@ pub struct BceHoistOutput<A: Allocator> {
 #[inline]
 fn same_val_or_const(view: &View<'_>, a: u32, b: u32) -> bool {
     if a == b {
-        return true;
+        return view.op(to_idx(a)) != Op::Uninit;
     }
     let (ai, bi) = (to_idx(a), to_idx(b));
     at(view.tys, ai) == at(view.tys, bi)
@@ -705,7 +705,8 @@ fn classify_invariant<A: Allocator + Copy>(
     cfg: &CfgInfo<A>,
 ) -> Option<TermVal> {
     let vi = to_idx(val);
-    if Ty(at(view.tys, vi)) != expected_ty {
+    // A dispatch guard and the loop can observe different bits of Uninit.
+    if Ty(at(view.tys, vi)) != expected_ty || view.op(vi) == Op::Uninit {
         return None;
     }
     if let Some(c) = Unflagged.const_u64(view, vi) {
@@ -871,7 +872,7 @@ fn eval_idx_expr<A: Allocator + Copy>(
                 break;
             }
             let vi = to_idx(cur);
-            if Ty(at(view.tys, vi)) != idx_ty {
+            if Ty(at(view.tys, vi)) != idx_ty || view.op(vi) == Op::Uninit {
                 res_opt = Some(IdxExpr::Unknown);
                 break;
             }
@@ -1096,7 +1097,7 @@ fn proves_ule(view: &View<'_>, lhs: u32, rhs: u32) -> bool {
                     let (t_eff, f_eff) = if flipped { (fv, tv) } else { (tv, fv) };
                     let is_umin = (matches!(ic, IntCond::Ult | IntCond::Ule) && t_eff == x && f_eff == y)
                         || (matches!(ic, IntCond::Ugt | IntCond::Uge) && t_eff == y && f_eff == x);
-                    if is_umin {
+                    if is_umin && view.op(to_idx(x)) != Op::Uninit && view.op(to_idx(y)) != Op::Uninit {
                         if sp < stack.len() {
                             set_at(&mut stack, sp, x);
                             sp += 1;
@@ -1707,6 +1708,9 @@ fn find_version_plan<A: Allocator + Copy>(
             else {
                 continue;
             };
+            if view.op(to_idx(idx_val)) == Op::Uninit || view.op(to_idx(len_val)) == Op::Uninit {
+                continue;
+            }
             if checks.len() >= opts.max_checks {
                 break;
             }
@@ -1760,7 +1764,8 @@ fn find_version_plan<A: Allocator + Copy>(
                         None => IdxExpr::Unknown,
                     }
                 }
-                other => other,
+                other @ (IdxExpr::Const(_) | IdxExpr::Inv(_) | IdxExpr::Linear { .. }
+                    | IdxExpr::Scaled { .. } | IdxExpr::Affine2D { .. } | IdxExpr::Bounded { .. }) => other,
             };
             let Some(guard) = build_guard_cond(expr, active_at_blk.as_slice(), len_tv, ty) else {
                 if known {
@@ -1932,7 +1937,10 @@ fn find_version_plan<A: Allocator + Copy>(
             let ex_ok = ex != 0
                 && !view.block_kind(Block(ex)).is_landing()
                 && !ps.is_empty()
-                && ps.iter().all(|&p| at(&outer.in_loop, to_idx(p)))
+                && ps.iter().all(|&p| {
+                    at(&outer.in_loop, to_idx(p))
+                        && matches!(view.op(view.terminator(Block(p))), Op::Jump | Op::Br | Op::Switch)
+                })
                 && escape_use_blocks.iter().all(|&ub| cfg.dominates(ex, ub));
             if ex_ok {
                 Some(ex)
@@ -1943,6 +1951,18 @@ fn find_version_plan<A: Allocator + Copy>(
             continue;
         };
 
+        // preds() excludes dead sources. Their edges are still copied and
+        // cannot target a removed header or omit new exit parameters.
+        if !unique_guards.is_empty() && cfg.graph.rpo.len() != blocks {
+            for b in 0..blocks {
+                let src = to_u32(b);
+                if !cfg.graph.is_reachable(src) && cfg.graph.succs(src).iter().any(|&dst| {
+                    at(&outer.in_loop, to_idx(dst)) || direct_exit == Some(dst)
+                }) {
+                    continue 'candidates;
+                }
+            }
+        }
         return Some(VersionPlan {
             preheader: outer.preheader,
             header: outer.header,

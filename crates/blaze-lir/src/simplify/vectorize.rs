@@ -1822,8 +1822,15 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
                     acc_ty: p_ty,
                     init_val: at(&pre_args, pos),
                     op: red_op,
-                    // Partial signed sums can overflow even when every scalar prefix fits.
-                    flags: if elem_ty.is_int() { bflags.without(Flags::NSW) } else { bflags },
+                    // Scalar prefixes can all be finite while lane sums overflow to
+                    // opposite infinities and their combination produces NaN.
+                    flags: if elem_ty.is_int() {
+                        Flags::NONE
+                    } else if bflags.contains(Flags::REASSOC) {
+                        bflags.without(Flags::NNAN | Flags::NINF)
+                    } else {
+                        bflags
+                    },
                     update_inst: back_v,
                     input: red_input,
                 });

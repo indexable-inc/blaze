@@ -1027,7 +1027,9 @@ pub fn superopt_a64<A: Allocator + Copy>(
     let wave_alloc = wave_allocator.handle();
     let len = view.len();
     let ptr_bits = view.head.ptr_bits;
-    if view.blocks() == 0 {
+    // A derived value may be saved across suspension while its equivalent
+    // entry argument is rebound on resume (e.g. replacing x + 0 with x).
+    if view.blocks() == 0 || view.ops.contains(&Op::Suspend.to_byte()) {
         return Ok(SuperoptOutput { func: view.to_func_in(alloc), stats: SuperoptStats::default() });
     }
 
@@ -1112,6 +1114,10 @@ pub fn superopt_a64<A: Allocator + Copy>(
         // Helper to resolve an operand `v` to an EId (either in-block pure op or external `Var`).
         let resolve_operand = |eg: &mut EGraph<A>, inst_eid: &[u32], v: u32, ty: Ty, bits: u32| -> Option<EId> {
             let vi = to_idx(v);
+            // Two uses of unspecified bits need not denote the same value.
+            if view.op(vi) == Op::Uninit {
+                return None;
+            }
             if vi >= range.start && vi < range.end {
                 let eid = inst_eid.get(vi - range.start).copied().unwrap_or(NONE);
                 if eid != NONE {

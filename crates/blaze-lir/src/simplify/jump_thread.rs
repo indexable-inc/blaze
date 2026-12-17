@@ -1426,7 +1426,9 @@ fn match_nonzero_len_guard(
             return false;
         }
         if to_u32(cur) == nz_v {
-            return true;
+            // The comparison and the end offset can observe different bits
+            // of Uninit, even when one use is underneath a Freeze.
+            return view.op(cur) != Op::Uninit;
         }
         let flags = view.flags(cur);
         match fact_op(view.op(cur)) {
@@ -3555,6 +3557,12 @@ pub fn thread_jumps<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Fun
     let wave_alloc = wave_allocator.handle();
     if view.blocks() == 0 {
         return Err(SimplifyError::Refused { inst: 0, what: "a function with no blocks" });
+    }
+    // A dominating branch can constrain a poll parameter only until Suspend
+    // rebinds it. Thread the split coroutine once those definitions are explicit.
+    if view.ops.contains(&Op::Suspend.to_byte()) {
+        verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
+        return Ok(view.to_func_in(alloc));
     }
     let oversized = view.blocks() > MAX_THREAD_BLOCKS || view.len() > MAX_THREAD_INSTS;
     let mut cur = if has_uninit_args(&view) {

@@ -4264,7 +4264,8 @@ pub fn optimize_mach_egraph_hot<A: Allocator + Copy>(
     let wave_alloc = wave_allocator.handle();
     let len = view.len();
     let ptr_bits = view.head.ptr_bits;
-    if view.blocks() == 0 {
+    // Hash-consing and extraction require repeated uses of a value to agree.
+    if view.blocks() == 0 || super::aegraph::unstable_values(&view) {
         return Ok(MachEGraphOutput {
             func: view.to_func_in(alloc),
             stats: MachEGraphStats::default(),

@@ -82,9 +82,11 @@ fn is_pure_non_sret_call(view: &View<'_>, inst: usize) -> bool {
         return false;
     };
     let sig = view.sig(crate::func::SigId(sig_id));
-    !sig.params
-        .iter()
-        .any(|p| crate::func::ParamKind::from_byte(p.kind) == Some(crate::func::ParamKind::Sret))
+    // PURE guarantees totality only on valid inputs. The loop guard may
+    // establish a parameter range, such as a nonzero divisor.
+    sig.params.iter().all(|p| {
+        p.facts == 0 && crate::func::ParamKind::from_byte(p.kind) == Some(crate::func::ParamKind::Value)
+    })
 }
 
 /// Verified `#[blaze::pure]` (`Flags::PURE`) non-void, non-sret direct `Op::Call` taking only
@@ -539,7 +541,8 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
                     let already_hoisted_here = h_blk != NONE
                         && h_blk <= preheader
                         && dom.dominates(h_blk, preheader);
-                    if !defined_outside && !already_hoisted_here {
+                    // Uninit may choose fresh bits on each dynamic use.
+                    if (!defined_outside && !already_hoisted_here) || view.op(vi) == Op::Uninit {
                         all_ok = false;
                     }
                 });

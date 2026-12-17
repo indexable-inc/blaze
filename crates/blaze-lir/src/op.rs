@@ -1322,10 +1322,16 @@ impl<'a> Iterator for Cases<'a> {
             return None;
         }
         self.left -= 1;
-        let (value, rest) = self.words.split_at_checked(self.width)?;
+        if self.words.len() < self.width {
+            return None;
+        }
+        let (value, rest) = self.words.split_at(self.width);
         let (&block, rest) = rest.split_first()?;
         let (&n, rest) = rest.split_first()?;
-        let (args, rest) = rest.split_at_checked(n as usize)?;
+        if rest.len() < n as usize {
+            return None;
+        }
+        let (args, rest) = rest.split_at(n as usize);
         self.words = rest;
         Some((value, Target { block: Block(block), args: Values(args) }))
     }

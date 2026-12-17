@@ -6,9 +6,9 @@ use blaze_own::{Alloc, cap::Vec};
 
 use super::{
     AliasAnalysis,
-    dce::{NONE, for_each_use},
+    dce::{NONE, constant_of, for_each_use},
 };
-use crate::{Block, Func, Op, VerifyError, View, cfg::for_each_succ, func::SlotKind, guard_vec, verify_in};
+use crate::{Block, Flags, Func, Op, VerifyError, View, cfg::for_each_succ, func::SlotKind, guard_vec, verify_in};
 
 const WIDTH: usize = u64::BITS as usize;
 // At most 512 KiB of conflict bits and 32 MiB of block inputs.
@@ -45,7 +45,8 @@ pub fn color_stack<'a>(
         }
         let slot = view.data[inst];
         let row = view.slots[slot as usize];
-        if ids[slot as usize] == NONE && row.size != 0 && alias.is_non_escaping(slot)
+        // An absolute PtrWithAddr replacement need not follow relocated storage.
+        if ids[slot as usize] == NONE && row.size != 0 && alias.slot_escape(slot).is_const_only()
             && matches!(SlotKind::from_byte(row.kind), Some(SlotKind::Named | SlotKind::Temp))
         {
             ids[slot as usize] = selected as u32;
@@ -106,6 +107,36 @@ pub fn color_stack<'a>(
                         if id != NONE {
                             let id = id as usize;
                             rejected[id / WIDTH] |= state[id / WIDTH].closed & bit(id);
+                            // A larger backing slot must not turn a fault into a
+                            // successful access. Require the original byte extent.
+                            let size = i64::from(view.slots[slot as usize].size);
+                            let fits = |offset: i64, width: i64| {
+                                alias.resolve_slot_ptr_const(value, offset)
+                                    .is_some_and(|(_, off)| off >= 0 && off <= size - width)
+                            };
+                            let bounded = if matches!(op, Op::Load | Op::Store) {
+                                let mut operands = view.operands(inst);
+                                let ty = if op == Op::Store {
+                                    view.ty(operands.value())
+                                } else {
+                                    crate::Ty(view.tys[inst])
+                                };
+                                let _ = operands.value();
+                                let offset = i64::from(operands.offset());
+                                ty.small_copy_bytes(view.head.ptr_bits).is_some_and(|width| fits(offset, width))
+                            } else if matches!(op, Op::Memcpy | Op::Memmove | Op::Memset) {
+                                let mut operands = view.operands(inst);
+                                let _ = operands.value();
+                                let _ = operands.value();
+                                constant_of(&view, operands.value().0)
+                                    .and_then(|n| i64::try_from(n).ok())
+                                    .is_some_and(|width| fits(0, width))
+                            } else {
+                                true
+                            };
+                            if !bounded || view.flags(inst).contains(Flags::VOLATILE) {
+                                rejected[id / WIDTH] |= bit(id);
+                            }
                         }
                     }
                 });

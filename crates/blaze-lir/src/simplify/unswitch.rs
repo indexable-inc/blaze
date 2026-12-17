@@ -25,7 +25,12 @@ use super::{
     },
     at, idx_or_zero as to_idx, set_at, stream_fusion::known_defined, to_u32,
 };
-use crate::{Block, BlockKind, Func, Op, Ty, View, cfg::{AllPreds, CfgAnalysis, build_csr}, verify};
+use crate::{
+    Block, BlockKind, Flags, Func, Op, Ty, View,
+    cfg::{AllPreds, CfgAnalysis, build_csr},
+    func::{Conv, SigId},
+    verify,
+};
 
 /// Telemetry returned by [`unswitch_loops`].
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -873,6 +878,7 @@ fn find_unswitch_candidate<A: Allocator + Copy>(
     }
 
     let inst_block = owners(view, &alloc);
+    let gpu = Conv::from_byte(view.sig(SigId(view.head.sig)).conv).is_some_and(Conv::is_gpu);
     let cfg = CfgAnalysis::build(view, alloc);
     let preds = AllPreds::from_cfg(&cfg, alloc);
     let defined = known_defined(view, |b| preds.get(b).is_some_and(|ps| !ps.is_empty()), alloc);
@@ -968,8 +974,14 @@ fn find_unswitch_candidate<A: Allocator + Copy>(
             if total_insts > MAX_UNSWITCH_INSTS
                 || view.block_kind(Block(bb)).is_landing()
                 || !matches!(view.op(term), Op::Jump | Op::Br | Op::Switch)
-                || view.block(Block(bb)).any(|i| matches!(view.op(i),
-                    Op::Asm | Op::GpuBarrier | Op::SubgroupOp | Op::GpuDeriv | Op::TexSample))
+                || view.block(Block(bb)).any(|i| {
+                    let op = view.op(i);
+                    // A GPU helper can contain a workgroup barrier. Unswitching
+                    // can move its call under a lane-varying branch.
+                    matches!(op, Op::Asm | Op::GpuBarrier | Op::SubgroupOp | Op::GpuDeriv | Op::TexSample)
+                        || (gpu && matches!(op, Op::Call | Op::CallIndirect)
+                            && !view.flags(i).contains(Flags::PURE))
+                })
             {
                 cloneable = false;
                 break;

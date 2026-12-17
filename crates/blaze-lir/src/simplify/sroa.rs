@@ -70,7 +70,14 @@ pub fn scalar_replace_planted<A: Allocator + Copy>(
     plant: Plant,
     alloc: A,
 ) -> Result<Func<A>, SimplifyError> {
-    if view.slots.is_empty() {
+    // Reaching definitions span entire dominance subtrees, and pointer-phi
+    // promotion can move a read onto predecessor edges. Neither models an
+    // ordering cut, even for a barrier without a slot operand.
+    if view.slots.is_empty() || (0..view.len()).any(|at| {
+        use crate::flags::FlagClass;
+        matches!(view.op(at).info().flags, FlagClass::Atomic | FlagClass::Cmpxchg | FlagClass::Fence)
+            || view.flags(at).contains(Flags::VOLATILE)
+    }) {
         if cfg!(debug_assertions) {
             verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
         }
@@ -1912,8 +1919,9 @@ fn split_accesses<A: Allocator + Copy>(
             }
         }
     }
-    // An endpoint may be external memory. A known slot must be private, in bounds
-    // and free of bulk operations. The two loads remain at the original load site.
+    // An external read stays at its original site. Only split stores to
+    // private, in-bounds slots: a fault on the upper half of an external
+    // store could otherwise leave a visible write to the lower half.
     let endpoint = |at: usize| -> Option<(Option<u32>, bool)> {
         let mut o = view.operands(at);
         if view.op(at) == Op::Store {
@@ -1922,7 +1930,7 @@ fn split_accesses<A: Allocator + Copy>(
         let ptr = o.value().0;
         o.offset().checked_add(4)?;
         let Some(a) = scan.accesses.get(to_idx(scan.access_of[at])) else {
-            return (scan.roots[to_idx(ptr)] == NONE).then_some((None, false));
+            return (view.op(at) == Op::Load && scan.roots[to_idx(ptr)] == NONE).then_some((None, false));
         };
         let layout = cuts[to_idx(a.slot)];
         if layout.skip {
@@ -2109,6 +2117,20 @@ fn find<A: Allocator + Copy>(w: Walk<'_, A>, cfg: &Cfg<A>, alloc: &A) -> Result<
     // Coalesce same-offset `Ty::PTR` <-> pointer-sized integer accesses to canonical `Ty::PTR`.
     let ptr_int = ptr_int_ty(view.head.ptr_bits);
     coalesce_ptr_pun_candidates(&mut cand, ptr_int);
+
+    // A raw integer store does not select an exposed provenance. Only the
+    // zero niche has a known pointer representation. Check the final layout
+    // because a copy can introduce a pointer reader in another slot.
+    for access in accesses.iter() {
+        if let Kind::Store { value, .. } = access.kind {
+            if Some(access.ty) == ptr_int
+                && cand.binary_search(&(access.slot, access.offset, Ty::PTR.0)).is_ok()
+                && constant(view, value) != Some(0)
+            {
+                kept[to_idx(access.slot)] = true;
+            }
+        }
+    }
 
     // A slot whose fields leave it, or overlap without being the same field, is kept.
     let mut last: Option<(u32, i128, u16, i128)> = None;
@@ -3502,12 +3524,9 @@ fn emit<A: Allocator + Copy>(
                                     let c = out.raw(Op::Bitcast, 0, field_ty.0, value, 0, loc);
                                     out.fixups.push((c, true, to_u32(at)));
                                     c
-                                } else if constant(view, value) == Some(0) {
-                                    out.raw(Op::Null, 0, Ty::PTR.0, 0, 0, loc)
                                 } else {
-                                    let c = out.raw(Op::FromExposed, 0, Ty::PTR.0, value, 0, loc);
-                                    out.fixups.push((c, true, to_u32(at)));
-                                    c
+                                    debug_assert_eq!(constant(view, value), Some(0));
+                                    out.raw(Op::Null, 0, Ty::PTR.0, 0, 0, loc)
                                 };
                                 set_at(&mut map, at, conv);
                             }

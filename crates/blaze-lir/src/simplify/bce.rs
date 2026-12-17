@@ -2497,7 +2497,13 @@ fn eliminate_impl<A: Allocator + Copy>(
     let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
-    if blocks == 0 {
+    // Relational facts, structural bounds and threaded edge arguments all
+    // identify values by instruction alone. Uninit can change at each use,
+    // and entry parameters can change on resume even under the same dominator.
+    if blocks == 0
+        || view.ops.contains(&Op::Suspend.to_byte())
+        || view.ops.contains(&Op::Uninit.to_byte())
+    {
         return Ok(BceOutput { func: view.to_func_in(alloc), stats: BceStats::default() });
     }
 

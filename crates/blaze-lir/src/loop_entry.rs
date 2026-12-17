@@ -53,7 +53,7 @@
 //! (simplify/sroa.rs) and LLVM's make it a value again. Every path to a use passes the head or
 //! the definition, so the load reads the right one.
 //!
-//! The output is checked by the ordinary verifier in debug builds; no flag says "variant".
+//! The ordinary verifier checks dominance after adding the new entry path.
 //!
 //! Work lists only, no recursion. Every list is in the caller's allocator.
 
@@ -96,7 +96,7 @@ pub enum LoopEntryError {
     Key { key: u32 },
     /// A listed value whose type has no word (the module's "The convention").
     Unpassable { value: u32, ty: u16 },
-    /// A value used in a block reached from the header, made outside them and not listed.
+    /// A used header parameter, external value or address-taken slot missing from the loop map.
     NotInMap { value: u32 },
     /// A listed slot named by an instruction other than `slot_addr`, `slot_live`, `slot_dead`.
     RowSlotOperand { inst: u32 },
@@ -122,7 +122,7 @@ impl fmt::Display for LoopEntryError {
                 write!(f, "v{value} (type {ty}) is live into the loop but has no word to be passed in {rule}")
             }
             LoopEntryError::NotInMap { value } => {
-                write!(f, "v{value} is used in the loop, made before it, and not in its loop map {rule}")
+                write!(f, "live key {value} is missing from the loop map {rule}")
             }
             LoopEntryError::RowSlotOperand { inst } => {
                 write!(f, "instruction {inst} names a slot the fast frame keeps, other than by its address {rule}")
@@ -362,8 +362,11 @@ pub fn entry_variant_planted<A: Allocator + Copy>(
             true => &mut func.data[place as usize],
             false => &mut func.extra[place as usize],
         };
-        let to = map[*word as usize];
-        if to == NONE {
+        // Header parameters are never demoted, so every use reaches this
+        // fixup. Only an unused parameter can take the head's uninit.
+        let value = *word as usize;
+        let to = map[value];
+        if to == NONE || (header_params.contains(&value) && !listed[value]) {
             return Err(LoopEntryError::NotInMap { value: *word });
         }
         *word = to;
@@ -371,9 +374,9 @@ pub fn entry_variant_planted<A: Allocator + Copy>(
     if u32::try_from(func.ops.len()).is_err() || u32::try_from(func.extra.len()).is_err() {
         return Err(LoopEntryError::TooLarge);
     }
-    if cfg!(debug_assertions) {
-        verify::verify_in(func.view(), func.allocator()).map_err(LoopEntryError::Output)?;
-    }
+    // A missing outer-loop live-in can still have a mapped definition
+    // on the next iteration. The new entry path bypasses that definition.
+    verify::verify_in(func.view(), func.allocator()).map_err(LoopEntryError::Output)?;
     Ok(func)
 }
 
@@ -696,6 +699,11 @@ impl<A: Allocator + Copy> Emit<'_, A> {
         let op = view.op(at);
         if let Op::SlotAddr | Op::SlotLive | Op::SlotDead = op {
             let slot = view.data[at] as usize;
+            // Recreating an address-taken slot in this frame would lose its
+            // contents and break aliases held by pointers from the fast frame.
+            if op == Op::SlotAddr && self.slot_row[slot] != NONE {
+                return Err(LoopEntryError::NotInMap { value: (view.len() + slot) as u32 });
+            }
             if self.slot_row[slot] == NONE {
                 // A slot the fast frame keeps: its address is the head's pointer, its storage
                 // the fast frame's.

@@ -22,7 +22,7 @@ use super::{
     dce::{
         EmitVal, Item, NONE, ValFixup, apply_val_fixups, coalesce_cfg, constant_of, copy_remapped_with_fixups, dead, each,
         filled, for_each_use, incoming, push_bin, push_emit_val, push_icmp_emit, push_iconst, push_jump_emit,
-        push_raw_inst, reachable, removable, trivial,
+        push_raw_inst, push_unary_emit, reachable, removable, trivial,
     },
     stream_fusion::{known_defined, strict_operands},
     at_u16, at_u32, set_at, to_idx, to_u32,
@@ -165,6 +165,7 @@ fn branch_budget(target: IfConvTarget, taken_permille: u16) -> BranchBudget {
 enum FindOutcome {
     Matched {
         pat: IfPattern,
+        freeze_control: bool,
         predictable_preserved: u32,
     },
     Done {
@@ -708,6 +709,7 @@ fn find_if_pattern<A: Allocator + Copy>(
         if term_op == Op::Switch {
             if let Some(sw) = try_match_switch(view, head, term, target.max_arm_raw_insts, &arm_ok) {
                 return FindOutcome::Matched {
+                    freeze_control: !defined[to_idx(sw.scrut)],
                     pat: IfPattern::Switch(sw),
                     predictable_preserved,
                 };
@@ -743,6 +745,7 @@ fn find_if_pattern<A: Allocator + Copy>(
                     && join_args_selectable(join, at + 3, e_at + 2)
                 {
                     return FindOutcome::Matched {
+                        freeze_control: !defined[to_idx(cond)],
                         pat: IfPattern::DirectSelect { head, cond, join },
                         predictable_preserved,
                     };
@@ -767,6 +770,7 @@ fn find_if_pattern<A: Allocator + Copy>(
                         continue;
                     }
                     return FindOutcome::Matched {
+                        freeze_control: !defined[to_idx(cond)],
                         pat: IfPattern::Triangle {
                             head,
                             cond,
@@ -796,6 +800,7 @@ fn find_if_pattern<A: Allocator + Copy>(
                         continue;
                     }
                     return FindOutcome::Matched {
+                        freeze_control: !defined[to_idx(cond)],
                         pat: IfPattern::Triangle {
                             head,
                             cond,
@@ -828,6 +833,7 @@ fn find_if_pattern<A: Allocator + Copy>(
                         continue;
                     }
                     return FindOutcome::Matched {
+                        freeze_control: !defined[to_idx(cond)],
                         pat: IfPattern::Diamond {
                             head,
                             cond,
@@ -875,6 +881,7 @@ fn match_reduction_on_acc(func: &Func<impl Allocator>, val: u32, acc: u32, ty: T
 fn emit_switch_head<A: Allocator + Copy>(
     view: &View<'_>,
     sw: SwitchPattern,
+    freeze_control: bool,
     val_map: &mut [u32],
     fixups: &mut Vec<ValFixup, A>,
     func: &mut Func<A>,
@@ -916,7 +923,12 @@ fn emit_switch_head<A: Allocator + Copy>(
         set_at(&mut dense_order, slot, i);
     }
 
-    let scrut = resolve_val(val_map, sw.scrut);
+    // A select or block parameter can forward unspecified bits. All comparisons
+    // must observe the same value as the original single dispatch.
+    let mut scrut = resolve_val(val_map, sw.scrut);
+    if freeze_control {
+        scrut = EmitVal::New(push_unary_emit(func, Op::Freeze, sw.scrut_ty, scrut, fixups));
+    }
     let mut ctx = SwitchEmitCtx {
         scrut,
         scrut_ty: sw.scrut_ty,
@@ -1077,6 +1089,7 @@ fn remap_taken_for_cleanup<A: Allocator + Copy>(
 fn apply_if_pattern<A: Allocator + Copy>(
     view: &View<'_>,
     pat: IfPattern,
+    freeze_control: bool,
     taken_by_block: &[u16],
     alloc: A,
 ) -> Result<AppliedPattern<A>, SimplifyError> {
@@ -1125,7 +1138,7 @@ fn apply_if_pattern<A: Allocator + Copy>(
 
             let (cond_old, join, t_args_old, e_args_old) = match pat {
                 IfPattern::Switch(sw) => {
-                    emit_switch_head(view, sw, &mut val_map, &mut fixups, &mut func, alloc)?;
+                    emit_switch_head(view, sw, freeze_control, &mut val_map, &mut fixups, &mut func, alloc)?;
                     continue;
                 }
                 IfPattern::DirectSelect { cond, join, .. } => {
@@ -1233,7 +1246,15 @@ fn apply_if_pattern<A: Allocator + Copy>(
                 }
             };
 
-            let cond_new = at_u32(&val_map, to_idx(cond_old));
+            let mut cond = resolve_val(&val_map, cond_old);
+            if freeze_control && t_args_old.len() > 1 {
+                // All join parameters must take the same edge.
+                cond = EmitVal::New(push_unary_emit(&mut func, Op::Freeze, Ty::I1, cond, &mut fixups));
+            }
+            let cond_new = match cond {
+                EmitVal::New(v) => v,
+                EmitVal::Pending(_) => NONE,
+            };
             let j_params = view.params(Block(join));
             let mut merged_vals = blaze_own::LinearGuard::new(
                 with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(t_args_old.len()) },
@@ -1269,7 +1290,7 @@ fn apply_if_pattern<A: Allocator + Copy>(
                 } else {
                     let sel = push_select_emit(
                         pty,
-                        resolve_val(&val_map, cond_old),
+                        cond,
                         resolve_val(&val_map, tv_old),
                         resolve_val(&val_map, ev_old),
                         &mut fixups,
@@ -1830,17 +1851,17 @@ pub fn if_convert_with_opts<A: Allocator + Copy>(
         let profile = BranchProfile {
             taken_permille_by_block: &tracked_taken,
         };
-        let pat = match find_if_pattern(&cur.view(), opts.target, profile, alloc) {
-            FindOutcome::Matched { pat, predictable_preserved } => {
+        let (pat, freeze_control) = match find_if_pattern(&cur.view(), opts.target, profile, alloc) {
+            FindOutcome::Matched { pat, freeze_control, predictable_preserved } => {
                 stats.predictable_branches_preserved = predictable_preserved;
-                pat
+                (pat, freeze_control)
             }
             FindOutcome::Done { predictable_preserved } => {
                 stats.predictable_branches_preserved = predictable_preserved;
                 break;
             }
         };
-        let applied = apply_if_pattern(&cur.view(), pat, &tracked_taken, alloc)?;
+        let applied = apply_if_pattern(&cur.view(), pat, freeze_control, &tracked_taken, alloc)?;
         cur = applied.func;
         tracked_taken = applied.taken_by_block;
         stats.branches_converted += 1;

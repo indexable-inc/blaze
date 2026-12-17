@@ -263,7 +263,8 @@ fn find_unrollable_loop<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Optio
         };
         let cmp_lhs = at(view.extra, cat + 1);
         let bound = at(view.extra, cat + 2);
-        if is_loop_blk(at(&inst_block, to_idx(bound))) {
+        // The guard, remainder and tail must agree on the same bound.
+        if is_loop_blk(at(&inst_block, to_idx(bound))) || view.op(to_idx(bound)) == Op::Uninit {
             continue;
         }
 
@@ -300,6 +301,12 @@ fn find_unrollable_loop<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Optio
         let Some((iv_pos, iv_inst, iv_next_inst, iv_ty)) = found_iv else {
             continue;
         };
+        let iv_init = at(&pre_args, iv_pos);
+        // Splitting one incoming edge operand across several arithmetic uses
+        // would let an unfrozen initializer choose a different start each time.
+        if view.op(to_idx(iv_init)) == Op::Uninit {
+            continue;
+        }
 
         let body_range = view.block(Block(body_block));
         let body_start = if body_block == header { h_params.end } else { body_range.start };
@@ -534,6 +541,7 @@ fn find_unrollable_loop<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Optio
                     // scales in i64 and carries a generic pointer, so it cannot
                     // replace a narrow wrapping offset or another address space.
                     if !is_loop_blk(at(&inst_block, to_idx(base)))
+                        && view.op(to_idx(base)) != Op::Uninit
                         && Ty(at(view.tys, to_idx(base))) == Ty::PTR
                         && Ty(at(view.tys, by)) == Ty::I64
                     {
@@ -687,7 +695,6 @@ fn find_unrollable_loop<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Optio
             continue;
         }
 
-        let iv_init = at(&pre_args, iv_pos);
         return Some(UnrollPlan {
             preheader,
             shape,
@@ -1865,14 +1872,15 @@ fn plan_rotation<A: Allocator + Copy>(
     // `pre_args` and each latch's `back_args` are laid out before their edges.
     for k in 0..n_params {
         let pa = at(view.extra, pre_args_at + k);
-        if at(inst_block, to_idx(pa)) > preheader {
+        // The cloned guard and the body edge both consume this incoming value.
+        if at(inst_block, to_idx(pa)) > preheader || view.op(to_idx(pa)) == Op::Uninit {
             return no(No::ArgsNotReady);
         }
     }
     for &(lb, bat) in &latches {
         for k in 0..n_params {
             let ba = at(view.extra, bat + k);
-            if at(inst_block, to_idx(ba)) > lb {
+            if at(inst_block, to_idx(ba)) > lb || view.op(to_idx(ba)) == Op::Uninit {
                 return no(No::ArgsNotReady);
             }
         }

@@ -3846,6 +3846,11 @@ fn egraph_changes<'a, P: RulePlantPolicy>(
         error,
     })?;
 
+    // Branch facts and shared expressions require stable SSA values. Resume
+    // rebinds entry parameters and unfrozen uninit can differ between uses.
+    if super::aegraph::unstable_values(&view) {
+        return Ok((None, RuleStats::default()));
+    }
     let cpu = !Conv::from_byte(view.sig(SigId(view.head.sig)).conv).is_some_and(Conv::is_gpu);
     let initial_cfg = CfgAnalysis::build(&view, alloc);
     let promoted = if cpu {

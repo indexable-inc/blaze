@@ -1001,7 +1001,7 @@ enum ENode {
     /// Rewritten binary op (`Add`, `Sub`, `Mul`, `And`, `Or`, `Xor`, `Shl`, `Lshr`, `Ashr`).
     Binary { op: Op, ty: u16, a: EClassId, b: EClassId },
     /// Hardware FMA contracted from `fadd[contract](fmul[contract](a, b), c)`.
-    Fma { ty: u16, flags: u8, a: EClassId, b: EClassId, c: EClassId },
+    Fma { ty: u16, a: EClassId, b: EClassId, c: EClassId },
     /// Granlund–Montgomery magic 64-bit unsigned division / remainder (`is_rem`).
     MagicDiv64 { a: EClassId, plan: DivId, is_rem: bool },
 }
@@ -1683,6 +1683,24 @@ fn memory_frontier<'a>(
     in_idf
 }
 
+pub(super) fn unstable_values(view: &View<'_>) -> bool {
+    // A resume substitutes new entry arguments. Ordinary dominance alone
+    // cannot carry GVN keys or predicate facts across this boundary.
+    // Unfrozen bits can differ at every use, so they cannot participate in
+    // congruence, branch facts or memory forwarding as a single SSA value.
+    let unstable = view.ops.contains(&Op::Uninit.to_byte()) && (0..view.len()).any(|inst| {
+        if view.op(inst) == Op::Freeze {
+            return false;
+        }
+        let mut found = false;
+        super::dce::for_each_use(view, inst, |raw| {
+            found |= view.op(u32_ix(raw)) == Op::Uninit;
+        });
+        found
+    });
+    unstable || view.ops.contains(&Op::Suspend.to_byte())
+}
+
 /// Runs the single-pass Cranelift-style Acyclic E-Graph optimizer on `view`.
 pub fn aegraph_optimize<'a>(
     view: View<'_>,
@@ -1698,21 +1716,7 @@ pub fn aegraph_optimize<'a>(
 
     verify_in(view, alloc).map_err(SimplifyError::Verify)?;
 
-    // A resume substitutes new entry arguments. Ordinary dominance alone
-    // cannot carry GVN keys or predicate facts across this boundary.
-    // Unfrozen bits can differ at every use, so they cannot participate in
-    // congruence, branch facts or memory forwarding as a single SSA value.
-    let unstable = view.ops.contains(&Op::Uninit.to_byte()) && (0..len).any(|inst| {
-        if view.op(inst) == Op::Freeze {
-            return false;
-        }
-        let mut found = false;
-        super::dce::for_each_use(&view, inst, |raw| {
-            found |= view.op(u32_ix(raw)) == Op::Uninit;
-        });
-        found
-    });
-    if unstable || view.ops.contains(&Op::Suspend.to_byte()) {
+    if unstable_values(&view) {
         let func = view.to_func_in(alloc);
         let count = usize_u32(len);
         let stats = AegraphStats { insts_before: count, insts_after: count, ..AegraphStats::default() };
@@ -2105,7 +2109,7 @@ pub fn aegraph_optimize<'a>(
                                 continue;
                             }
                             let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
-                            eg.add_enode(c, ENode::Fma { ty: ty.0, flags: flags.0, a: fa, b: fb, c: fc })?;
+                            eg.add_enode(c, ENode::Fma { ty: ty.0, a: fa, b: fb, c: fc })?;
                             gvn.insert(key, c);
                             if let Some(slot) = inst_class.get_mut(inst) {
                                 *slot = c.0;
@@ -4185,7 +4189,6 @@ fn elaborate<'a>(
                 let loc = view_loc(view, inst);
                 let emitted_v = emit_enode(
                     view,
-                    inst,
                     eg.best(c),
                     flags_and,
                     eg,
@@ -4342,7 +4345,6 @@ fn resolve_class_operand(
 )]
 fn emit_enode(
     view: &View<'_>,
-    inst: usize,
     node: ENode,
     flags_and: &[u8],
     eg: &AeGraph<'_>,
@@ -4422,7 +4424,7 @@ fn emit_enode(
             push_extra(func, vb)?;
             push_raw_inst(func, op, Flags::NONE, Ty(ty), at, 0, loc)
         }
-        ENode::Fma { ty, flags, a, b, c: fc } => {
+        ENode::Fma { ty, a, b, c: fc } => {
             let at = output_index(func.extra.len(), 1)?;
             let pa = func.extra.len();
             let va = resolve_class_operand(a, eg, class_emitted, fixups, true, pa, loc, func)?;
@@ -4433,12 +4435,12 @@ fn emit_enode(
             let pc = func.extra.len();
             let vc = resolve_class_operand(fc, eg, class_emitted, fixups, true, pc, loc, func)?;
             push_extra(func, vc)?;
-            let fma_flags = Flags(flags & flags_and.get(inst).copied().unwrap_or(u8::MAX));
-            push_raw_inst(func, Op::Fma, fma_flags, Ty(ty), at, 0, loc)
+            // Contraction consumes CONTRACT. Add-only promises do not cover the
+            // multiply inputs or the result after single rounding.
+            push_raw_inst(func, Op::Fma, Flags::NONE, Ty(ty), at, 0, loc)
         }
         ENode::MagicDiv64 { a, plan, is_rem } => {
             let (divisor, plan) = eg.divisions[u32_ix(plan.0)];
-            let _ = inst;
             let a_root = eg.find_const(a);
             let push_bin = |func: &mut Func<Alloc<'_>>, op: Op, lhs: u32, rhs: u32| -> Result<u32, SimplifyError> {
                 let at = output_index(func.extra.len(), 1)?;

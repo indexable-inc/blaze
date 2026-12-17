@@ -980,7 +980,11 @@ fn drain_worklist<A: Allocator + Copy>(
                 let name = facts.resolve(other);
                 // Aliases apply to every use, including saved values read after
                 // suspension. Reject rebound names before any dependent fold.
-                if name != v_u32 && !facts.rebound.contains(&to_idx(name)) {
+                // A select or edge reads Uninit once. Substituting it at
+                // every use would let those reads choose different bits.
+                if name != v_u32 && !facts.rebound.contains(&to_idx(name))
+                    && view.op(to_idx(name)) != Op::Uninit
+                {
                     users.alias(facts, v, name);
                     *any_stands = true;
                 }

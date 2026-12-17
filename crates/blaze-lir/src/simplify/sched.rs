@@ -1642,6 +1642,15 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                 }
             }
 
+            // Even ordinary loads can fault. Keep their original fault order while
+            // allowing independent arithmetic to move around them. Add these edges
+            // after computing SSA-use heuristics: ordering is not a value use.
+            let loads = (0..seg_len).filter(|&i| view.op(seg_start + i) == Op::Load);
+            let mut next_load = loads.skip(1);
+            for i in next_load.clone() {
+                seg.pred_rems_mut()[i] += 1;
+            }
+
             let mut ready = blaze_own::LinearGuard::new(
                 with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(seg_len) },
                 move |v: blaze_own::cap::Vec<usize>| with alloc = wave_alloc { v.free() },
@@ -1870,6 +1879,16 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
 
                 {
                     let (pred_rem, lats, _, _, ready_at, _, _, _) = seg.columns_mut();
+                    // Release the ordering edge at issue. Only actual SSA edges
+                    // below must wait for the load result (e.g. pointer chasing).
+                    if view.op(seg_start + pick) == Op::Load {
+                        if let Some(s) = next_load.next() {
+                            pred_rem[s] -= 1;
+                            if pred_rem[s] == 0 {
+                                with alloc = wave_alloc { ready.push(s) };
+                            }
+                        }
+                    }
                     let finish = cycle.max(at_u32(ready_at, pick)) + at_u32(lats, pick);
                     if let Some(sp) = succs.get(pick) {
                         for &s in sp {

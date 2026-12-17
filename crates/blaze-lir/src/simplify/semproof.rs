@@ -60,11 +60,46 @@ use super::{
 };
 use crate::{
     Block, BlockKind, Func, IntCond, Op, Ty, View,
-    arith::{iconst_value, wide_value},
+    arith::{iconst_value, mask, wide_value},
     cfg::CfgAnalysis,
     func::{ParamKind, SigId},
     op::{ConstKind, MemoryRole},
 };
+
+/// Body equivalence alone cannot establish that callers see the same ABI and
+/// contracts. Resolve fact and range indices in their own function's tables.
+#[cfg(any(test, feature = "eval", feature = "cert"))]
+pub(super) fn compatible_signatures(before: View<'_>, after: View<'_>) -> bool {
+    use crate::func::FnAttrs;
+    let Some(b) = before.try_sig(SigId(before.head.sig)) else { return false };
+    let Some(a) = after.try_sig(SigId(after.head.sig)) else { return false };
+    let semantic = FnAttrs::NORETURN | FnAttrs::NOUNWIND | FnAttrs::NAKED
+        | FnAttrs::GPU_CONVERGENT | FnAttrs::PURE;
+    if before.head.ptr_bits != after.head.ptr_bits
+        || (before.head.attrs ^ after.head.attrs) & semantic != 0
+        || crate::interp::same_sig(b, a) != Ok(true)
+    {
+        return false;
+    }
+    for (src, dst) in b.params.iter().chain(b.rets).zip(a.params.iter().chain(a.rets)) {
+        if src.facts == 0 && dst.facts == 0 {
+            continue;
+        }
+        let (Some(x), Some(y)) = (before.facts(src), after.facts(dst)) else { return false };
+        if x.range != 0 || y.range != 0 {
+            let Some(range) = before.range(x.range) else { return false };
+            if after.range(y.range) != Some(range) {
+                return false;
+            }
+        }
+        let mut resolved = *y;
+        resolved.range = x.range;
+        if *x != resolved {
+            return false;
+        }
+    }
+    true
+}
 
 /// Semantic proof attached to an entry parameter of a function.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -550,22 +585,31 @@ enum Effect {
 /// Checks whether instruction `inst` is a pure, non-void, non-sret direct `Op::Call` (either
 /// carrying `Flags::PURE` minted from `PureProof`/`FnAttrs::PURE` or approved by `is_pure_callee`).
 #[inline]
-fn is_eligible_pure_call(view: &View<'_>, inst: usize, is_pure_callee: &impl Fn(u32) -> bool) -> bool {
+fn eligible_pure_signature<'a>(
+    view: &View<'a>,
+    inst: usize,
+    is_pure_callee: &impl Fn(u32) -> bool,
+) -> Option<crate::func::Sig<'a>> {
     if view.op(inst) != Op::Call {
-        return false;
+        return None;
     }
     if Ty(at_u16(view.tys, inst)).is_none() {
-        return false;
+        return None;
     }
     let at = to_idx(at_u32(view.data, inst));
     let ref_id = at_u32(view.extra, at);
     let sig_id = at_u32(view.extra, at + 1);
     let has_pure_flag = crate::Flags(at_u8(view.flags, inst)).contains(crate::Flags::PURE);
     if !has_pure_flag && !is_pure_callee(ref_id) {
-        return false;
+        return None;
     }
     let sig = view.sig(SigId(sig_id));
-    !sig.params.iter().any(|p| ParamKind::from_byte(p.kind) == Some(ParamKind::Sret))
+    // An unfrozen argument may choose different bits on every call.
+    let argc = to_idx(at_u32(view.extra, at + 2));
+    if (0..argc).any(|k| view.op(to_idx(at_u32(view.extra, at + 3 + k))) == Op::Uninit) {
+        return None;
+    }
+    sig.params.iter().all(|p| ParamKind::from_byte(p.kind) != Some(ParamKind::Sret)).then_some(sig)
 }
 
 /// Returns `true` if `Op::Call` at `inst` passes any pointer or compound argument (so the pure
@@ -589,10 +633,12 @@ fn call_takes_ptr(view: &View<'_>, inst: usize) -> bool {
 fn effect(view: &View<'_>, inst: usize, is_pure_callee: &impl Fn(u32) -> bool) -> Effect {
     let op = view.op(inst);
     let flags = crate::Flags(at_u8(view.flags, inst));
-    if is_eligible_pure_call(view, inst, is_pure_callee) {
+    if let Some(sig) = eligible_pure_signature(view, inst, is_pure_callee) {
+        // Purity only covers valid inputs. A branch guarding the call may
+        // establish a parameter promise (e.g. a nonzero divisor range).
         return if call_takes_ptr(view, inst) {
             Effect::MemoryCall
-        } else if flags.contains(crate::Flags::PURE) {
+        } else if flags.contains(crate::Flags::PURE) && sig.params.iter().all(|param| param.facts == 0) {
             Effect::TotalValueCall
         } else {
             Effect::ValueCall
@@ -831,9 +877,11 @@ pub fn extract_param_proofs_from_view<A: Allocator + Copy>(
             .checked_sub(1)
             .and_then(|ri| view.ranges.get(to_idx(ri)))
             .and_then(|r| {
-                if r.start <= r.end {
-                    let lo = u64::try_from(r.start).ok()?;
-                    let hi = u64::try_from(r.end).ok()?;
+                let ty = Ty(prec.ty);
+                if ty.is_scalar() && ty.is_int() && r.start <= r.end && r.end <= mask(ty.bits(view.head.ptr_bits)) {
+                    let (Ok(lo), Ok(hi)) = (u64::try_from(r.start), u64::try_from(r.end)) else {
+                        return None;
+                    };
                     if lo >= 1 {
                         non_zero = true;
                     }
@@ -871,7 +919,9 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
     let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
-    if blocks == 0 || len == 0 {
+    // Dominance across suspension does not preserve entry arguments: a
+    // resumed call reads the next poll's arguments, not the saved result.
+    if blocks == 0 || len == 0 || view.ops.contains(&Op::Suspend.to_byte()) {
         return Ok(SemProofOutput {
             func: view.to_func_in(alloc),
             stats: SemProofStats::default(),
@@ -908,7 +958,10 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
         if proof.non_zero {
             set_at(&mut val_non_zero, p_inst, true);
         }
-        if let Some((lo, hi)) = proof.range.filter(|(lo, hi)| lo <= hi) {
+        let ty = Ty(at_u16(view.tys, p_inst));
+        if let Some((lo, hi)) = proof.range.filter(|&(lo, hi)| {
+            ty.is_scalar() && ty.is_int() && lo <= hi && u128::from(hi) <= mask(ty.bits(view.head.ptr_bits))
+        }) {
             let existing = val_range.get(p_inst).copied().flatten();
             let merged = match existing {
                 Some((elo, ehi)) => {

@@ -1009,6 +1009,9 @@ impl AffineInt {
             return Self::invalid();
         };
         let new_inv = if self.is_pure_inv() { self.inv_term.scale_const(k) } else { StrideTerm::Zero };
+        if matches!(new_inv, StrideTerm::Unknown) {
+            return Self::invalid();
+        }
         Self {
             coeff: [c0, c1, c2],
             const_off: new_off,
@@ -1236,15 +1239,19 @@ fn eval_affine_int<A: Allocator>(view: &View<'_>, root: u32, nest: &NestRef<'_, 
             }
             if !at(nest.in_outer, to_idx(at(nest.inst_block, vi))) {
                 let term = eval_outside_stride(view, cur, nest.in_outer, nest.inst_block);
-                res_opt = Some(if matches!(term, StrideTerm::Unknown) {
-                    AffineInt::invalid()
-                } else {
-                    AffineInt {
+                // An external shift or multiply can itself resolve to a constant.
+                // Preserve that displacement when adding it to a varying index.
+                res_opt = Some(match term {
+                    StrideTerm::Unknown => AffineInt::invalid(),
+                    StrideTerm::Zero => AffineInt::zero(),
+                    StrideTerm::Const(c) => i64::try_from(c)
+                        .map_or(AffineInt::invalid(), AffineInt::from_const),
+                    StrideTerm::Dyn { .. } => AffineInt {
                         coeff: [StrideTerm::Zero; 3],
                         const_off: 0,
                         inv_term: term,
                         valid: true,
-                    }
+                    },
                 });
                 break;
             }
@@ -2396,6 +2403,15 @@ fn detect_gemm_nest<A: Allocator + Copy>(
     let lj = loop_at(j_ax);
     let lk = loop_at(k_ax);
 
+    // A pretested header executes once more than its body. The kernel
+    // must perform exactly one update per k, reading the current C.
+    if at(&l2.in_loop, to_idx(store_blk)) {
+        let load_blk = at(&cfg.inst_block, to_idx(load_c_opt?));
+        if store_blk != l2.body_entry || !at(&lk.in_loop, to_idx(load_blk)) {
+            return None;
+        }
+    }
+
     // If a preceding sibling zero-init loop `l_zero` was found inside `l0`, verify it zeroes the
     // exact same `C` row `C[i * ldc + 0..N]` and upgrade the entire nest to overwrite mode (`flags = 0`)!
     if let (Some(lz), Some(zero_store)) = (l_zero, zero_store_opt) {
@@ -2403,6 +2419,9 @@ fn detect_gemm_nest<A: Allocator + Copy>(
             return None;
         }
         let zsi = to_idx(zero_store);
+        if at(&cfg.inst_block, zsi) != lz.body_entry {
+            return None;
+        }
         let zsp = to_idx(at(view.data, zsi));
         let z_val = at(view.extra, zsp);
         let z_ptr = at(view.extra, zsp + 1);
@@ -3395,6 +3414,9 @@ fn detect_epilogue_loop<A: Allocator + Copy>(
 
     let store_out = at(&stores, 0);
     let st_i = to_idx(store_out);
+    if at(&cfg.inst_block, st_i) != lp.body_entry {
+        return None;
+    }
     let st_pos = to_idx(at(view.data, st_i));
     let store_val = at(view.extra, st_pos);
     let store_ptr = at(view.extra, st_pos + 1);
@@ -3755,7 +3777,11 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
         let compact_strides = k.lda.matches_bound(&view, k.k_dim)
             && k.ldb.matches_bound(&view, k.n_dim)
             && k.ldc.matches_bound(&view, k.n_dim);
-        let sme2_rounding_ok = !k.elem.acc_ty().is_float() || k.use_fused_fma;
+        // Widening MOPA combines pairs of products before accumulating.
+        // Ordinary FMOPA and the NEON kernel retain the scalar k order.
+        let paired = matches!(k.elem, GemmElem::Bf16ToF32 | GemmElem::F16ToF32);
+        let sme2_rounding_ok = !k.elem.acc_ty().is_float()
+            || (k.use_fused_fma && (!paired || k.fma_flags.contains(Flags::REASSOC)));
         let emit_sme2 =
             opts.enable_sme2 && k.elem.sme2_intrinsic().is_some() && compact_strides && sme2_rounding_ok;
         let emit_neon = opts.enable_neon_4x16 && k.elem.supports_neon_4x16();
@@ -5081,7 +5107,7 @@ mod tests {
     /// Builds `fn gemm_bf16_f32(c: *mut f32, a: *const u16, b: *const u16, m: u64, n: u64, k: u64)`
     /// computing `C[i*n + j] += bf16_to_f32(A[i*k + kk]) * bf16_to_f32(B[kk*n + j])` where
     /// `bf16_to_f32(u) = f32::from_bits((u as u32) << 16)`.
-    fn build_ikj_bf16_f32_gemm(c_noalias: bool) -> Func<TestHeap> {
+    fn build_ikj_bf16_f32_gemm(c_noalias: bool, flags: Flags) -> Func<TestHeap> {
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let mut c_param = Param::of(Ty::PTR);
         if c_noalias {
@@ -5172,8 +5198,8 @@ mod tests {
         let c_off = b.binary(Op::Shl, Flags::NONE, c_idx, two);
         let c_ptr = b.ptr_add(Flags::NONE, pc, c_off);
         let c_val = b.load(Ty::F32, Flags::NONE, c_ptr, 0, MemAttrs::aligned(2));
-        let prod = b.binary(Op::Fmul, Flags::CONTRACT, a_f32, b_f32);
-        let c_new = b.binary(Op::Fadd, Flags::CONTRACT, c_val, prod);
+        let prod = b.binary(Op::Fmul, flags, a_f32, b_f32);
+        let c_new = b.binary(Op::Fadd, flags, c_val, prod);
         b.store(Flags::NONE, c_new, c_ptr, 0, MemAttrs::aligned(2));
         let j2 = b.binary(Op::Add, Flags::NONE, j, one);
         b.jump((j_hdr, &[j2]));
@@ -5194,7 +5220,7 @@ mod tests {
     /// Builds `fn gemm_f16_f32(c: *mut f32, a: *const f16, b: *const f16, m: u64, n: u64, k: u64)`
     /// computing `C[i*n + j] += fpext(A[i*k + kk]) * fpext(B[kk*n + j])` (via direct `Load(F16)`
     /// or `Bitcast(F16, Load(I16))`).
-    fn build_ikj_f16_f32_gemm(bitcast_u16: bool) -> Func<TestHeap> {
+    fn build_ikj_f16_f32_gemm(bitcast_u16: bool, flags: Flags) -> Func<TestHeap> {
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let mut c_param = Param::of(Ty::PTR);
         c_param.facts = Facts {
@@ -5288,7 +5314,7 @@ mod tests {
         let c_off = b.binary(Op::Shl, Flags::NONE, c_idx, two);
         let c_ptr = b.ptr_add(Flags::NONE, pc, c_off);
         let c_val = b.load(Ty::F32, Flags::NONE, c_ptr, 0, MemAttrs::aligned(2));
-        let c_new = b.ternary(Op::Fma, Flags::NONE, a_f32, b_f32, c_val);
+        let c_new = b.ternary(Op::Fma, flags, a_f32, b_f32, c_val);
         b.store(Flags::NONE, c_new, c_ptr, 0, MemAttrs::aligned(2));
         let j2 = b.binary(Op::Add, Flags::NONE, j, one);
         b.jump((j_hdr, &[j2]));
@@ -5390,7 +5416,11 @@ mod tests {
     fn bf16_f32_gemm_lowers_to_sme2_bfmopa() {
         // 1. bf16 -> f32 widening GEMM (`u16` load -> `zext i32` -> `shl 16` -> `bitcast f32`)
         //    lowers to `"blaze.sme2.gemm_bf16_f32"` with 7 C-ABI args `(c, a, b, m, n, k, flags)`.
-        let bf16_fn = build_ikj_bf16_f32_gemm(false);
+        let ordered = build_ikj_bf16_f32_gemm(false, Flags::CONTRACT);
+        let strict = optimize_gemm_loops(ordered.view(), GemmOpts::sme2(), TestHeap).unwrap();
+        assert_eq!(strict.stats.sme2_lowered, 0);
+        let flags = Flags::CONTRACT | Flags::REASSOC;
+        let bf16_fn = build_ikj_bf16_f32_gemm(false, flags);
         let out = optimize_gemm_loops(bf16_fn.view(), GemmOpts::sme2(), TestHeap).unwrap();
         verify(out.func.view()).unwrap();
         assert_eq!(out.stats.gemms_detected, 1);
@@ -5406,7 +5436,7 @@ mod tests {
         );
 
         // 2. NOALIAS C skips runtime alias guards.
-        let noalias_fn = build_ikj_bf16_f32_gemm(true);
+        let noalias_fn = build_ikj_bf16_f32_gemm(true, flags);
         let noalias_out = optimize_gemm_loops(noalias_fn.view(), GemmOpts::sme2(), TestHeap).unwrap();
         verify(noalias_out.func.view()).unwrap();
         assert_eq!(noalias_out.stats.sme2_lowered, 1);
@@ -5423,7 +5453,10 @@ mod tests {
     #[test]
     fn f16_f32_gemm_lowers_to_sme2_fmopa() {
         for bitcast_u16 in [false, true] {
-            let f16_fn = build_ikj_f16_f32_gemm(bitcast_u16);
+            let ordered = build_ikj_f16_f32_gemm(bitcast_u16, Flags::NONE);
+            let strict = optimize_gemm_loops(ordered.view(), GemmOpts::sme2(), TestHeap).unwrap();
+            assert_eq!(strict.stats.sme2_lowered, 0);
+            let f16_fn = build_ikj_f16_f32_gemm(bitcast_u16, Flags::REASSOC);
             let out = optimize_gemm_loops(f16_fn.view(), GemmOpts::sme2(), TestHeap).unwrap();
             verify(out.func.view()).unwrap();
             assert_eq!(out.stats.gemms_detected, 1);

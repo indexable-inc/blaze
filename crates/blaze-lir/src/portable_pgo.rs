@@ -598,6 +598,15 @@ impl<'a> VerifiedPortablePgo<'a> {
     }
 }
 
+fn take_row<'a>(remaining: &mut &'a [u8], size: usize) -> Option<&'a [u8]> {
+    if remaining.len() < size {
+        return None;
+    }
+    let (row, rest) = remaining.split_at(size);
+    *remaining = rest;
+    Some(row)
+}
+
 /// Zero-copy iterator over verified [`BodyObservation`] rows.
 #[derive(Clone, Copy)]
 pub struct VerifiedBodyIter<'a> {
@@ -608,8 +617,7 @@ impl Iterator for VerifiedBodyIter<'_> {
     type Item = BodyObservation;
 
     fn next(&mut self) -> Option<BodyObservation> {
-        let (chunk, rest) = self.remaining.split_at_checked(BODY_OBS_WIRE_SIZE)?;
-        self.remaining = rest;
+        let chunk = take_row(&mut self.remaining, BODY_OBS_WIRE_SIZE)?;
         decode_body_row(chunk).ok()
     }
 
@@ -633,8 +641,7 @@ impl Iterator for VerifiedCallIter<'_> {
     type Item = CallSiteObservation;
 
     fn next(&mut self) -> Option<CallSiteObservation> {
-        let (chunk, rest) = self.remaining.split_at_checked(CALL_OBS_WIRE_SIZE)?;
-        self.remaining = rest;
+        let chunk = take_row(&mut self.remaining, CALL_OBS_WIRE_SIZE)?;
         decode_call_row(chunk).ok()
     }
 
@@ -658,8 +665,7 @@ impl Iterator for VerifiedIndirectIter<'_> {
     type Item = IndirectObservation;
 
     fn next(&mut self) -> Option<IndirectObservation> {
-        let (chunk, rest) = self.remaining.split_at_checked(INDIRECT_OBS_WIRE_SIZE)?;
-        self.remaining = rest;
+        let chunk = take_row(&mut self.remaining, INDIRECT_OBS_WIRE_SIZE)?;
         decode_indirect_row(chunk).ok()
     }
 
@@ -683,8 +689,7 @@ impl Iterator for VerifiedBranchIter<'_> {
     type Item = BranchObservation;
 
     fn next(&mut self) -> Option<BranchObservation> {
-        let (chunk, rest) = self.remaining.split_at_checked(BRANCH_OBS_WIRE_SIZE)?;
-        self.remaining = rest;
+        let chunk = take_row(&mut self.remaining, BRANCH_OBS_WIRE_SIZE)?;
         decode_branch_row(chunk).ok()
     }
 

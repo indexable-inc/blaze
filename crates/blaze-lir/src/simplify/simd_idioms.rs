@@ -1060,7 +1060,7 @@ fn match_lut_index_expr(
     Some((load_cand, mode))
 }
 
-fn find_lut_plan(view: &View<'_>, cfg: &CfgInfo<impl Allocator>) -> Option<LutPlan> {
+fn find_lut_plan(view: &View<'_>, cfg: &CfgInfo<impl Allocator>, enable_dotprod: bool) -> Option<LutPlan> {
     for h in 1..view.blocks() {
         let Some(lp) = match_counted_loop(view, cfg, to_u32(h)) else {
             continue;
@@ -1108,6 +1108,10 @@ fn find_lut_plan(view: &View<'_>, cfg: &CfgInfo<impl Allocator>) -> Option<LutPl
                 continue;
             }
             let sink = if view.op(upd) == Op::Add {
+                // Widening sums use UDOT with a vector of ones, even for a pure lookup loop.
+                if lp.acc_ty != Ty::I8 && !enable_dotprod {
+                    continue;
+                }
                 LutSink::ReduceAdd
             } else if view.op(upd) == Op::Xor {
                 LutSink::ReduceXor
@@ -1653,8 +1657,17 @@ fn apply_lut_plan<A: Allocator + Copy>(
 /// Lowers byte-table lookup loops (`dst[i] = lut[src[i] & 15]`, `dst[i] = lut[src[i] & 63]`,
 /// high-nibble `lut[src[i] >> 4]`, and LUT reductions) into 4x-unrolled (64 B/iter) NEON `TBL`
 /// loops (`"blaze.neon.tbl16"` / `"blaze.neon.tbl64"`) with sound alias guards and scalar tail.
+/// Widening sums require FEAT_DotProd. Use `lower_simd_idioms` to disable them.
 pub fn lower_byte_lut_loops<A: Allocator + Copy>(
     view: View<'_>,
+    alloc: A,
+) -> Result<SimdIdiomOutput<A>, SimplifyError> {
+    lower_lut_with_features(view, true, alloc)
+}
+
+fn lower_lut_with_features<A: Allocator + Copy>(
+    view: View<'_>,
+    enable_dotprod: bool,
     alloc: A,
 ) -> Result<SimdIdiomOutput<A>, SimplifyError> {
     if view.blocks() < 3 || view.head.ptr_bits != 64 {
@@ -1673,7 +1686,7 @@ pub fn lower_byte_lut_loops<A: Allocator + Copy>(
             None => view,
         };
         let cfg = build_cfg_info(&cur_view, &alloc);
-        let Some(plan) = find_lut_plan(&cur_view, &cfg) else {
+        let Some(plan) = find_lut_plan(&cur_view, &cfg, enable_dotprod) else {
             break;
         };
         let next = apply_lut_plan(&cur_view, plan, alloc)?;
@@ -3730,7 +3743,9 @@ fn emit_verify_and_fast_crc_path<A: Allocator>(
     let c3 = push_target_intrinsic(func, crc_x_id, Ty::I32, &[c2, w2]);
     let c4 = push_target_intrinsic(func, crc_x_id, Ty::I32, &[c3, w3]);
     let p32_next = push_bin(func, Op::PtrAdd, Flags::NONE, Ty::PTR, p32, k32);
-    let more32 = push_icmp(func, IntCond::Ult, p32_next, end32);
+    // The byte counts are exact multiples of each stride. Address order can
+    // wrap at the one-past endpoint even when the IV itself never wraps.
+    let more32 = push_icmp(func, IntCond::Ne, p32_next, end32);
     push_br(func, more32, fast32_loop_blk, &[p32_next, c4], fast8_check_blk, &[p32_next, c4]);
 
     // 4. `fast8_check(p: PTR, crc: I32)`: dispatch remaining 8..=24 B words to `fast8_loop`.
@@ -3738,7 +3753,7 @@ fn emit_verify_and_fast_crc_path<A: Allocator>(
     func.block_kinds.push(BlockKind::Normal.to_byte());
     let p8_chk = push_inst(func, Op::Param, Flags::NONE, Ty::PTR, 0, 0);
     let crc8_chk = push_inst(func, Op::Param, Flags::NONE, Ty::I32, 0, 0);
-    let has8 = push_icmp(func, IntCond::Ult, p8_chk, end8);
+    let has8 = push_icmp(func, IntCond::Ne, p8_chk, end8);
     push_br(func, has8, fast8_loop_blk, &[p8_chk, crc8_chk], tail_check_blk, &[p8_chk, crc8_chk]);
 
     // 5. `fast8_loop(p: PTR, crc: I32)`: 8 B/iter hardware `crc32{,c}x`.
@@ -3749,7 +3764,7 @@ fn emit_verify_and_fast_crc_path<A: Allocator>(
     let w = push_load(func, Ty::I64, p8, 0, 0);
     let c_next = push_target_intrinsic(func, crc_x_id, Ty::I32, &[crc8_in, w]);
     let p8_next = push_bin(func, Op::PtrAdd, Flags::NONE, Ty::PTR, p8, k8);
-    let more8 = push_icmp(func, IntCond::Ult, p8_next, end8);
+    let more8 = push_icmp(func, IntCond::Ne, p8_next, end8);
     push_br(func, more8, fast8_loop_blk, &[p8_next, c_next], tail_check_blk, &[p8_next, c_next]);
 
     // 6. `tail_check(p: PTR, crc: I32)`: dispatch `< 8` B tail to original scalar loop (or exit).
@@ -4139,7 +4154,7 @@ pub fn lower_simd_idioms<A: Allocator + Copy>(
             Some(f) => f.view(),
             None => view,
         };
-        let out = lower_byte_lut_loops(cur_view, alloc)?;
+        let out = lower_lut_with_features(cur_view, opts.enable_dotprod, alloc)?;
         if out.stats.tbl_loops > 0 {
             stats.tbl_loops = out.stats.tbl_loops;
             current = Some(out.func);

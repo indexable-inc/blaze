@@ -2412,7 +2412,7 @@ pub trait IndirectProfiles {
     }
 
     /// Persisted `BPG1` [`IndirectSiteEntry`] observations keyed by callee `BodyId` (resolved to
-    /// caller `RefId`s and paired with expected vtable guards automatically by CHA/PIC).
+    /// caller `RefId`s and guarded by function address automatically by CHA/PIC).
     fn indirect_sites(&self, _body: BodyId) -> &[IndirectSiteEntry] {
         &[]
     }
@@ -2972,10 +2972,7 @@ fn is_eligible_self_tail_call(
     entry_params: &core::ops::Range<usize>,
     own_sig: &crate::func::Sig<'_>,
 ) -> bool {
-    use crate::{
-        Ty,
-        func::{RefKind, SigRec},
-    };
+    use crate::{Ty, func::RefKind};
 
     let mut o = view.operands(call_inst);
     let callee_ref = o.reference();
@@ -2990,7 +2987,9 @@ fn is_eligible_self_tail_call(
     }
 
     let call_sig = view.sig(call_sig_id);
-    if (call_sig.bits & SigRec::VARIADIC) != 0 || call_sig.conv != own_sig.conv {
+    // Both signatures use this body's tables. A jump cannot implement a
+    // byval copy or change extension, return, or parameter contracts.
+    if call_sig != *own_sig {
         return false;
     }
     if call_args.len() != entry_params.len() {
@@ -3000,11 +2999,6 @@ fn is_eligible_self_tail_call(
         if view.ty(call_args.get(k)) != Ty(at(view.tys, param_inst, 0)) {
             return false;
         }
-    }
-    if call_sig.rets.len() != own_sig.rets.len()
-        || !call_sig.rets.iter().map(|r| r.ty).eq(own_sig.rets.iter().map(|r| r.ty))
-    {
-        return false;
     }
 
     let mut ro = view.operands(term);
@@ -3258,7 +3252,7 @@ fn eliminate_self_tail_calls_if_any<A: Allocator + Copy>(
     if (own_sig.bits & SigRec::VARIADIC) != 0 {
         return Ok(None);
     }
-    if own_sig.params.iter().any(|p| ParamKind::from_byte(p.kind) == Some(ParamKind::Byval)) {
+    if own_sig.params.iter().any(|p| p.kind != ParamKind::Value.to_byte()) {
         return Ok(None);
     }
 
@@ -3586,9 +3580,6 @@ struct ChaImplEntry {
 #[derive(Clone, Copy)]
 struct VtableSlotEntry {
     vtable_id: DatumId,
-    vtable_source_body: BodyId,
-    vtable_source_ref: RefId,
-    vtable_ref_kind: u32,
     slot_offset: VtableSlotOffset,
     sig_fp: u64,
     callee_id: BodyId,
@@ -3644,84 +3635,12 @@ fn ensure_cha_callee_ref<A: Allocator>(
     Some(caller_ref)
 }
 
-/// Ensures `func.refs` contains a `RefKind::Vtable` `RefId` targeting `vt.vtable_id` (reusing an
-/// existing ref when present, or importing a fresh `RefRec` tracked in `cha_imports`).
-fn ensure_cha_vtable_ref<A: Allocator>(
-    caller_id: BodyId,
-    func: &mut Func<A>,
-    vt: VtableSlotEntry,
-    external: &dyn Bodies,
-    cha_imports: &mut OwnVec<ImportedRef, A>,
-) -> Option<RefId> {
-    for (idx, rec) in func.refs.iter().enumerate() {
-        if RefKind::from_word(rec.kind) != Some(RefKind::Vtable) {
-            continue;
-        }
-        let Ok(idx_u32) = u32::try_from(idx) else {
-            continue;
-        };
-        let rid = RefId(idx_u32);
-        if external.target(caller_id, rid) == Some(Target::Datum(vt.vtable_id)) {
-            return Some(rid);
-        }
-        if let Some(imp) = lookup_import(cha_imports, rid) {
-            if external.target(imp.source_body, imp.source_ref) == Some(Target::Datum(vt.vtable_id)) {
-                return Some(rid);
-            }
-        }
-    }
-
-    let mut next_place = 0u32;
-    for rec in func.refs.iter() {
-        if RefKind::from_word(rec.kind) == Some(RefKind::Vtable) {
-            next_place = next_place.max(rec.place.saturating_add(1));
-        }
-    }
-    let caller_ref = RefId(u32::try_from(func.refs.len()).ok()?);
-    let rec = RefRec { place: next_place, kind: vt.vtable_ref_kind };
-    func.refs.push(rec);
-    cha_imports.push(ImportedRef {
-        caller_ref,
-        source_body: vt.vtable_source_body,
-        source_ref: vt.vtable_source_ref,
-        rec,
-    });
-    Some(caller_ref)
-}
-
-/// Only dynamic method calls can use slot-based vtable guards and candidate sets.
+/// Only dynamic method calls can use slot-based candidate sets.
 fn dynamic_method_offset(view: View<'_>, inst: usize) -> Option<VtableMethodOffset> {
     let (None, VtableSlotOffset::Method(method_off), _) = find_vtable_load_slot(view, inst)? else {
         return None;
     };
     Some(method_off)
-}
-
-/// Returns the unique [`VtableSlotEntry`] for `(slot_offset, sig_fp, callee_id)` iff exactly one
-/// vtable in `vtable_slots` maps that slot to `callee_id` (sound condition for emitting a fast
-/// `if vtable == EXPECTED_VTABLE` PIC guard).
-fn unique_vtable_for_callee(
-    vtable_slots: &[VtableSlotEntry],
-    slot_offset: VtableMethodOffset,
-    sig_fp: u64,
-    callee_id: BodyId,
-) -> Option<VtableSlotEntry> {
-    let mut found: Option<VtableSlotEntry> = None;
-    for &entry in vtable_slots {
-        if entry.slot_offset == VtableSlotOffset::Method(slot_offset)
-            && entry.sig_fp == sig_fp
-            && entry.callee_id == callee_id
-        {
-            if let Some(prev) = found {
-                if prev.vtable_id != entry.vtable_id {
-                    return None;
-                }
-            } else {
-                found = Some(entry);
-            }
-        }
-    }
-    found
 }
 
 /// Looks up a [`ChaImplEntry`] for `callee_id` (preferring an existing entry in `impls`, falling
@@ -3764,8 +3683,7 @@ fn cha_entry_for_callee(
 ///    - or `fp` is loaded from a concrete `Op::DataAddr(RefKind::Vtable)` whose datum resolves the slot.
 /// 2. Profile-Guided PIC (`speculative_devirt`) from `IndirectProfiles::targets` and persisted
 ///    `BPG1` [`IndirectSiteEntry`] records (`>= 90%` dominant monomorphic or top-2 bimorphic),
-///    preferring fast `if vtable == EXPECTED_VTABLE { direct_call(); } else { indirect_call(); }`
-///    guards for vtable-site calls!
+///    guarded by equality with the loaded function pointer.
 /// 3. Open-world guarded mono/bimorphic CHA `speculative_devirt` for remaining unprofiled indirect
 ///    sites whose vtable slot or signature has 1 or 2 reachable implementers in the module.
 fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
@@ -3845,9 +3763,6 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
                     };
                     vtable_slots.push(VtableSlotEntry {
                         vtable_id: id,
-                        vtable_source_body: mb.id,
-                        vtable_source_ref: rid,
-                        vtable_ref_kind: r.kind,
                         slot_offset,
                         sig_fp: fp,
                         callee_id: cid,
@@ -4032,9 +3947,6 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
         }
 
         // Step 2b-ii: Persisted `BPG1` `IndirectSiteEntry` Profile-Guided PIC!
-        // Emits `if vtable == EXPECTED_VTABLE { direct_call(); } else { indirect_call(); }` when
-        // a target maps to a unique vtable at that slot (monomorphic when `>= 90%`, or top-2
-        // bimorphic when combined hits `>= min_hit_percent`).
         if let Some(bpg_sites) = (!renumbered.contains(&mb.id)).then(|| indirect.indirect_sites(mb.id))
             .filter(|sites| !sites.is_empty())
         {
@@ -4043,8 +3955,7 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
                 sig_id: SigId,
                 e1: ChaImplEntry,
                 hit1: u8,
-                vt1: Option<VtableSlotEntry>,
-                second: Option<(ChaImplEntry, u8, Option<VtableSlotEntry>)>,
+                second: Option<(ChaImplEntry, u8)>,
             }
             let mut pending_pic: OwnVec<PendingPic, A> = OwnVec::with_capacity_in(bpg_sites.len(), alloc);
             {
@@ -4081,11 +3992,6 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
                     else {
                         continue;
                     };
-                    let dyn_vt_off = dynamic_method_offset(view, inst);
-                    let vt1 = dyn_vt_off.and_then(|off| {
-                        unique_vtable_for_callee(&vtable_slots, off, fp, t0.target)
-                    });
-
                     let second = if hit0 < PIC_DOMINANT_PERCENT {
                         let t1 = site.top_targets[1];
                         let hit1 = site.hit_percent(1);
@@ -4095,12 +4001,7 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
                             && hit0.saturating_add(hit1) >= min_hit_percent
                         {
                             cha_entry_for_callee(&impls, id_to_index, &body_sig_fps, t1.target, fp).map(
-                                |e2| {
-                                    let vt2 = dyn_vt_off.and_then(|off| {
-                                        unique_vtable_for_callee(&vtable_slots, off, fp, t1.target)
-                                    });
-                                    (e2, hit1, vt2)
-                                },
+                                |e2| (e2, hit1),
                             )
                         } else {
                             None
@@ -4110,7 +4011,7 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
                     };
 
                     let total_hit = match second {
-                        Some((_, h2, _)) => hit0.saturating_add(h2),
+                        Some((_, h2)) => hit0.saturating_add(h2),
                         None => hit0,
                     };
                     if total_hit >= min_hit_percent {
@@ -4119,7 +4020,6 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
                             sig_id,
                             e1,
                             hit1: hit0,
-                            vt1,
                             second,
                         });
                     }
@@ -4133,26 +4033,15 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
                     else {
                         continue;
                     };
-                    let second = p.second.and_then(|(e2, h2, vt2)| {
+                    let second = p.second.and_then(|(e2, h2)| {
                         let r2 = ensure_cha_callee_ref(mb.id, &mut mb.func, e2, external, imps)?;
-                        Some((r2, h2, vt2))
+                        Some((r2, h2))
                     });
-                    let mut target = if let Some((r2, h2, vt2)) = second {
-                        let mut t = IndirectTarget::bimorphic(p.inst_u32, r1, p.hit1, r2, h2, p.sig_id);
-                        if let Some(vref2) = vt2.and_then(|vt| {
-                            ensure_cha_vtable_ref(mb.id, &mut mb.func, vt, external, imps)
-                        }) {
-                            t = t.with_secondary_vtable(vref2);
-                        }
-                        t
+                    let target = if let Some((r2, h2)) = second {
+                        IndirectTarget::bimorphic(p.inst_u32, r1, p.hit1, r2, h2, p.sig_id)
                     } else {
                         IndirectTarget::monomorphic(p.inst_u32, r1, p.sig_id, p.hit1)
                     };
-                    if let Some(vref1) = p.vt1.and_then(|vt| {
-                        ensure_cha_vtable_ref(mb.id, &mut mb.func, vt, external, imps)
-                    }) {
-                        target = target.with_vtable(vref1);
-                    }
                     pic_targets.push(target);
                 }
                 if !pic_targets.is_empty() {
@@ -4170,8 +4059,7 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
             inst_u32: u32,
             sig_id: SigId,
             e1: ChaImplEntry,
-            vt1: Option<VtableSlotEntry>,
-            e2: Option<(ChaImplEntry, Option<VtableSlotEntry>)>,
+            e2: Option<ChaImplEntry>,
         }
         let mut pending_guarded: OwnVec<PendingGuarded, A> = OwnVec::new_in(alloc);
         {
@@ -4217,14 +4105,12 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
                         continue;
                     }
                     let candidate = |cid| {
-                        let entry = cha_entry_for_callee(&impls, id_to_index, &body_sig_fps, cid, fp)?;
-                        let vt = unique_vtable_for_callee(&vtable_slots, method_off, fp, cid);
-                        Some((entry, vt))
+                        cha_entry_for_callee(&impls, id_to_index, &body_sig_fps, cid, fp)
                     };
-                    if let Some((e1, vt1)) = cands[0].and_then(candidate) {
+                    if let Some(e1) = cands[0].and_then(candidate) {
                         let e2 = cands[1].and_then(candidate);
                         if ccount == 1 || e2.is_some() {
-                            pending_guarded.push(PendingGuarded { inst_u32, sig_id, e1, vt1, e2 });
+                            pending_guarded.push(PendingGuarded { inst_u32, sig_id, e1, e2 });
                             continue;
                         }
                     }
@@ -4236,14 +4122,13 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
                     end += 1;
                 }
                 if let [e1] = &impls[start..end] {
-                    pending_guarded.push(PendingGuarded { inst_u32, sig_id, e1: *e1, vt1: None, e2: None });
+                    pending_guarded.push(PendingGuarded { inst_u32, sig_id, e1: *e1, e2: None });
                 } else if let [e1, e2] = &impls[start..end] {
                     pending_guarded.push(PendingGuarded {
                         inst_u32,
                         sig_id,
                         e1: *e1,
-                        vt1: None,
-                        e2: Some((*e2, None)),
+                        e2: Some(*e2),
                     });
                 }
             }
@@ -4255,26 +4140,14 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
                 let Some(r1) = ensure_cha_callee_ref(mb.id, &mut mb.func, p.e1, external, imps) else {
                     continue;
                 };
-                let second = p.e2.and_then(|(e2, vt2)| {
-                    let r2 = ensure_cha_callee_ref(mb.id, &mut mb.func, e2, external, imps)?;
-                    Some((r2, vt2))
+                let second = p.e2.and_then(|e2| {
+                    ensure_cha_callee_ref(mb.id, &mut mb.func, e2, external, imps)
                 });
-                let mut target = if let Some((r2, vt2)) = second {
-                    let mut t = IndirectTarget::bimorphic(p.inst_u32, r1, 50, r2, 50, p.sig_id);
-                    if let Some(vref2) = vt2.and_then(|vt| {
-                        ensure_cha_vtable_ref(mb.id, &mut mb.func, vt, external, imps)
-                    }) {
-                        t = t.with_secondary_vtable(vref2);
-                    }
-                    t
+                let target = if let Some(r2) = second {
+                    IndirectTarget::bimorphic(p.inst_u32, r1, 50, r2, 50, p.sig_id)
                 } else {
                     IndirectTarget::monomorphic(p.inst_u32, r1, p.sig_id, 100)
                 };
-                if let Some(vref1) = p.vt1.and_then(|vt| {
-                    ensure_cha_vtable_ref(mb.id, &mut mb.func, vt, external, imps)
-                }) {
-                    target = target.with_vtable(vref1);
-                }
                 guarded_targets.push(target);
             }
             if !guarded_targets.is_empty() {
@@ -5851,7 +5724,7 @@ mod tests {
             "dispatch must retain a cold indirect fallback for callers outside the module"
         );
         assert!(
-            (0..dv.len()).any(|i| dv.op(i) == Op::DataAddr),
+            (0..dv.len()).any(|i| dv.op(i) == Op::FuncAddr),
             "the single known vtable should still get a fast path"
         );
 
@@ -6106,14 +5979,14 @@ mod tests {
         let dv = opt_dispatch.func.view();
         verify(dv).unwrap();
 
-        // Must emit a vtable guard (`Op::DataAddr` against `VTABLE_A`), inline `impl_a` directly
+        // Guard the loaded function pointer against `impl_a`, inline `impl_a` directly
         // on the hot path (0 remaining `Op::Call`!), and keep a cold `Op::CallIndirect [COLD]`
         // fallback for `impl_b` (no second hot guard because `impl_a` is >= 90% dominant).
-        let has_vtable_guard = (0..dv.len()).any(|i| {
-            dv.op(i) == Op::DataAddr
-                && dv.refs.get(RefId(dv.data[i]).index()).is_some_and(|r| RefKind::from_word(r.kind) == Some(RefKind::Vtable))
+        let has_target_guard = (0..dv.len()).any(|i| {
+            dv.op(i) == Op::FuncAddr
+                && dv.refs.get(RefId(dv.data[i]).index()).is_some_and(|r| RefKind::from_word(r.kind) == Some(RefKind::Func))
         });
-        assert!(has_vtable_guard, "expected BPG1 PIC to guard against EXPECTED_VTABLE via Op::DataAddr");
+        assert!(has_target_guard, "expected BPG1 PIC to guard the loaded function pointer");
         let direct_calls_left = (0..dv.len()).filter(|&i| dv.op(i) == Op::Call).count();
         assert_eq!(direct_calls_left, 0, "guarded direct Call to dominant impl_a must be inlined completely");
         let cold_indirects = (0..dv.len())
