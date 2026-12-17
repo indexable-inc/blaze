@@ -766,12 +766,13 @@ impl StdPaths {
         })?;
         // A concurrent rename cannot change either slice of this mapping.
         let (image, expires) = if signed {
-            let (image, trailer) = mapping.bytes().split_last_chunk::<72>()
+            let image_len = mapping.bytes().len().checked_sub(72)
                 .ok_or(SysrootError::GlobalShard("truncated signed std shard"))?;
+            let (image, trailer) = mapping.bytes().split_at(image_len);
             let keys = self.pins.as_deref()
                 .ok_or_else(|| SysrootError::GlobalShard("signed std requires BLAZE_SHARD_PUBLIC_KEYS"))?;
-            let (expiry, signature) = trailer.split_first_chunk::<8>()
-                .ok_or(SysrootError::GlobalShard("truncated std shard expiry"))?;
+            let (expiry, signature) = trailer.split_at(8);
+            let expiry: &[u8; 8] = expiry.try_into().map_err(|_| SysrootError::GlobalShard("truncated std shard expiry"))?;
             let signature = signature.try_into().map_err(|_| SysrootError::GlobalShard("invalid std shard signature length"))?;
             let mut valid = false;
             for key in keys.split(',') {
@@ -2660,7 +2661,7 @@ fn stage_sysroot_https<D: Driver>(
                 };
                 match ev {
                     blaze_http::Event::Body { bytes, .. } => {
-                        if body.len().checked_add(bytes.len()).is_none_or(|n| n as u64 > declared_span) {
+                        if body.len().checked_add(bytes.len()).map_or(true, |n| n as u64 > declared_span) {
                             return Err(SysrootError::Http {
                                 url: url.to_owned(),
                                 detail: format!("HTTP 206 range body exceeded Content-Range span {declared_span} bytes"),
@@ -3167,7 +3168,7 @@ mod signed_shard_tests {
             let envelope = &objects[&format!("{relative}.signed")];
             assert!(!objects.contains_key(&relative));
             assert!(!objects.contains_key(&format!("{relative}.sig")));
-            let (raw, trailer) = envelope.split_last_chunk::<72>().unwrap();
+            let (raw, trailer) = envelope.split_at(envelope.len().checked_sub(72).expect("signed std trailer"));
             for path in &paths.bundled {
                 let signed = path.with_extension("bzex01.signed");
                 super::write_atomic_exclusive(path, raw).unwrap();
@@ -3270,7 +3271,7 @@ mod signed_shard_tests {
             let key = CasKey(ContentId(data.bytes.try_into().expect("one pinned extent")));
             let extent = reopened.get_extent(key).expect("mapped lookup").expect("published extent");
             assert_eq!(extent.spec.family, ExtentFamily::PrivShard);
-            assert!(extent.file_offset.is_multiple_of(STORE_EXTENT_ALIGNMENT));
+            assert!(extent.file_offset % STORE_EXTENT_ALIGNMENT == 0);
             assert!(extent.verify_bytes());
             let again = reopened.get_extent(key).expect("repeat lookup").expect("still mounted");
             assert!(core::ptr::eq(extent.bytes, again.bytes));
@@ -4309,7 +4310,7 @@ mod shard_http {
     impl<'a> ShardHttp<'a> {
         pub(super) fn new(base: &'a str, heap: &'static Heap, max_in_flight: usize) -> Result<Self, Error> {
             let deadline = Instant::now().checked_add(BATCH).ok_or_else(|| Error::Miss(Miss::Timeout))?;
-            if base.strip_prefix("https://").is_none_or(|rest| rest.is_empty() || rest.starts_with('/'))
+            if base.strip_prefix("https://").map_or(true, |rest| rest.is_empty() || rest.starts_with('/'))
                 || base.contains(['?', '#', '@', '\\'])
                 || base.bytes().any(|byte| !byte.is_ascii_graphic())
             {

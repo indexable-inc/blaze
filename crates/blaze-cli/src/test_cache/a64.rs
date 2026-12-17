@@ -34,7 +34,7 @@ fn block_start(view: &RecordView<'_>, call: u64) -> Option<u64> {
     // can skip its ADRP or LDR, even outside this call's argument window.
     let len = u64::try_from(code.len()).ok()?;
     let splits_import = |to: u64| {
-        if to.checked_add(4).is_none_or(|end| end > len) {
+        if to.checked_add(4).map_or(true, |end| end > len) {
             return false;
         }
         let inst = read32(code, to);
@@ -69,7 +69,7 @@ fn block_start(view: &RecordView<'_>, call: u64) -> Option<u64> {
         }
         let target = if inst & 0x7e00_0000 == 0x3600_0000 {
             // TBZ/TBNZ encode a signed imm14 in bits 18..5, in words.
-            let delta = i64::from((inst << 13).cast_signed() >> 18) * 4;
+            let delta = i64::from((inst << 13) as i32 >> 18) * 4;
             Some(pc.wrapping_add_signed(delta))
         } else {
             // BC.cond and B.cond have the same destination field.
@@ -155,7 +155,7 @@ pub(super) fn proves_call(
         } else if matches!(op & 0xffff_fc00, 0x9340_7c00 | 0xd340_7c00) {
             // SXTW/UXTW following a baseline cell reload.
             regs[usize::try_from((op >> 5) & 31).ok()?].map(|v| {
-                if op >> 30 == 2 { ((v << 32).cast_signed() >> 32).cast_unsigned() } else { v & 0xffff_ffff }
+                if op >> 30 == 2 { ((v << 32) as i64 >> 32) as u64 } else { v & 0xffff_ffff }
             })
         } else if matches!(op & 0xffc0_03e0, 0xf900_03e0 | 0xf940_03e0) {
             let cell = cells.get_mut(usize::try_from((op >> 10) & 0xfff).ok()?)?;

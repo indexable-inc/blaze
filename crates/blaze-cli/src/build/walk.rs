@@ -2577,7 +2577,7 @@ pub(super) fn stage_export_walk<D: blaze_core::Driver>(
                 )?;
                 break;
             }
-            if state.next_row == 0 || state.next_row.is_multiple_of(16) {
+            if state.next_row % 16 == 0 {
                 let elapsed_ms = inputs.phases.since(walk_began) / 1_000_000;
                 report_build_activity(
                     inputs.watch,

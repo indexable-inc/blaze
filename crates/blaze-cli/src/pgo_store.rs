@@ -246,7 +246,7 @@ impl<'a> PgoRecord<'a> {
         self.flat
     }
     fn verify(key: CasKey, bytes: &'a [u8]) -> Result<Self, PgoRecordError> {
-        let Some(header) = bytes.first_chunk::<PGO_HEADER_BYTES>() else {
+        let Some(header) = bytes.get(..PGO_HEADER_BYTES) else {
             return Err(PgoRecordError::TooShort);
         };
         if &header[..4] != b"BPG3" {
@@ -813,7 +813,8 @@ fn encode_pgo_record<'a>(
     }
     if let Some(prior) = prior {
         for (key, weight) in prior.contexts() {
-            contexts.push((key, weight - weight.div_ceil(PGO_DECAY_DEN)));
+            let decay = weight / PGO_DECAY_DEN + u64::from(weight % PGO_DECAY_DEN != 0);
+            contexts.push((key, weight - decay));
         }
     }
     contexts.sort_unstable_by_key(|&(key, _)| key);

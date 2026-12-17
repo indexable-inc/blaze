@@ -794,7 +794,7 @@ pub(super) fn assemble_rows_parallel<'p, 'n>(
     let dispatch_order = with alloc = heap.alloc() { lpt_assemble_dispatch_order(inputs_slice) };
     let dispatch_slice = dispatch_order.as_slice();
     let format_symbols_in_workers = maker.program().is_none();
-    let num_chunks = row_count.div_ceil(ASSEMBLE_CHUNK_SIZE);
+    let num_chunks = row_count / ASSEMBLE_CHUNK_SIZE + usize::from(row_count % ASSEMBLE_CHUNK_SIZE != 0);
     let worker_count = assemble_workers.min(num_chunks).max(1);
     let next = bstd::sync::CachePadded::new(core::sync::atomic::AtomicUsize::new(0));
     let next_ref = &next;
@@ -1081,7 +1081,7 @@ pub(super) fn assemble_rows_serial<'p, 'n>(
     let tls_desc_sym = blaze_ladder::symbols::tls_desc_symbol();
 
     for (row, input) in assemble_inputs.iter().enumerate() {
-        if row.is_multiple_of(256) {
+        if row % 256 == 0 {
             let elapsed_ms = phases.since(assemble_began) / 1_000_000;
             report_build_activity(
                 watch,

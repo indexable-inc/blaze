@@ -289,11 +289,11 @@ pub(crate) struct ProgramImage<'w> {
 }
 
 /// The program's laid-out native image, Rust C exports, and Rust `.init_array`/`__mod_init_func`
-/// initializer statics for `blaze export` (`engine_export.rs`, `blaze_export::ProgramIn`).
+/// initializer statics for `blaze export` (`build/mod.rs`, `blaze_export::RecordsProgramIn`).
 pub(crate) struct ExportNative<'a> {
     /// `None` when the program links no native C objects, initializers, Rust words, or extra libs.
     pub(crate) image: Option<blaze_native::image::Image<'a>>,
-    /// Sorted by `name`, for `blaze_export::ProgramIn::exports`.
+    /// Sorted by `name`, for `blaze_export::RecordsProgramIn::exports`.
     pub(crate) exports: Covariant<'a, CapVec<blaze_export::CExport<'a>>>,
     /// The library items of the Rust functions the native image's C words call, for `run_roots`.
     pub(crate) items: Covariant<'a, CapVec<blaze_id::ItemKey>>,
@@ -354,7 +354,7 @@ fn elf_holds_native(file: &[u8]) -> Result<bool, ElfNativeRead> {
     let shnum = usize::from(u16_at(60)?);
     let shstrndx = usize::from(u16_at(62)?);
     if shoff > 0 && shnum > 0 && shentsize == 64 && shstrndx < shnum {
-        if file.get(shoff..).is_none_or(|tail| shnum > tail.len() / 64) {
+        if file.get(shoff..).map_or(true, |tail| shnum > tail.len() / 64) {
             return Err(ElfNativeRead::Bounds("section headers"));
         }
         let shstr_hdr = shoff + shstrndx * 64;
@@ -379,7 +379,7 @@ fn elf_holds_native(file: &[u8]) -> Result<bool, ElfNativeRead> {
     if phentsize != 56 {
         return Err(ElfNativeRead::BadPhEntSize);
     }
-    if file.get(phoff..).is_none_or(|tail| phnum > tail.len() / 56) {
+    if file.get(phoff..).map_or(true, |tail| phnum > tail.len() / 56) {
         return Err(ElfNativeRead::Bounds("program headers"));
     }
     let mut dynamic: Option<(usize, usize)> = None;
@@ -395,7 +395,7 @@ fn elf_holds_native(file: &[u8]) -> Result<bool, ElfNativeRead> {
     let Some((dyn_off, dyn_len)) = dynamic else { return Ok(false) };
     // descriptor::read bounds the program headers, not the PT_DYNAMIC bytes
     // they describe. Bound both passes before adding entry offsets.
-    if file.get(dyn_off..).is_none_or(|tail| dyn_len > tail.len()) {
+    if file.get(dyn_off..).map_or(true, |tail| dyn_len > tail.len()) {
         return Err(ElfNativeRead::Bounds("PT_DYNAMIC"));
     }
     let (mut strtab_va, mut strsz) = (None, None);

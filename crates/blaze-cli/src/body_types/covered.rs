@@ -154,7 +154,7 @@ fn body_text_at<'n>(records: &'n Records<'n>, body: BodyRef<'n>) -> Option<At> {
             };
             let mut written_by = None;
             records.each_member_row(container, &mut |m| {
-                if want.is_none_or(|w| m.kind == w) && m.name == Some(name) && m.written_by.is_some() {
+                if want.map_or(true, |w| m.kind == w) && m.name == Some(name) && m.written_by.is_some() {
                     written_by = m.written_by;
                 }
             });
@@ -393,7 +393,7 @@ pub(crate) fn body_key<'n>(records: &'n Records<'n>, body: BodyRef<'n>) -> Optio
             };
             let mut key = None;
             NamesSource::each_member(records, container, &mut |m| {
-                if want.is_none_or(|w| m.kind == w) && m.name == Some(name) {
+                if want.map_or(true, |w| m.kind == w) && m.name == Some(name) {
                     key = Some(m.key);
                 }
             });

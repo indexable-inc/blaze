@@ -705,7 +705,7 @@ pub(crate) fn compute_affected_tests<'a>(
     }
 
     let node_count = map.node_items.len();
-    let word_count = node_count.div_ceil(64).max(1);
+    let word_count = (node_count / 64 + usize::from(node_count % 64 != 0)).max(1);
     let mut direct_bits: Scratch<'a, u64> = with alloc = alloc { Scratch::with_capacity(word_count) };
     with alloc = alloc { direct_bits.resize(word_count, 0); }
     let mut visited_bits: Scratch<'a, u64> = with alloc = alloc { Scratch::with_capacity(word_count) };

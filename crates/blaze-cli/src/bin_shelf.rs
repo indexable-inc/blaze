@@ -369,7 +369,7 @@ fn select_rollback_target<'a>(
 ) -> Option<&'a GenerationRecord> {
     let active = current_hash.and_then(|hash| latest_for_hash(gens, hash));
     gens.iter().filter(|generation| {
-        generation.verified && Some(&generation.short_hash) != current_hash && active.is_none_or(|a| generation.gen_id < a.gen_id)
+        generation.verified && Some(&generation.short_hash) != current_hash && active.map_or(true, |a| generation.gen_id < a.gen_id)
     }).max_by_key(|generation| generation.gen_id)
 }
 

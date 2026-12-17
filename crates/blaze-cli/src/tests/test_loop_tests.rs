@@ -361,7 +361,7 @@ fn request(tape: &Tape, world: &mut World, plant: Plant) -> Result<Seen, Broke> 
             let next_end = running.iter().filter_map(|run| run.2).min();
             let deadline = machine.next_deadline();
             match (next_end, deadline) {
-                (Some(end), deadline) if deadline.is_none_or(|deadline| end <= deadline) => {
+                (Some(end), deadline) if deadline.map_or(true, |deadline| end <= deadline) => {
                     let ending = with alloc = g {
                         let mut at = Scratch::new();
                         for (k, run) in running.iter().enumerate() {

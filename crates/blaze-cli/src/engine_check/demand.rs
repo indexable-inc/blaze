@@ -690,7 +690,7 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
                     } else if matches!(item.kind(), ItemKind::Trait | ItemKind::TraitAlias) {
                         defined_traits.insert(unraw);
                     } else if item.kind() == ItemKind::TypeAlias
-                        && parent.is_none_or(|p| nodes[p].item.kind() == ItemKind::Module)
+                        && parent.map_or(true, |p| nodes[p].item.kind() == ItemKind::Module)
                     {
                         // Keep every possible target of an ambiguous spelling.
                         if let Some(full) = item.range.get(file.text) {
@@ -857,7 +857,7 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
         if is_entry_file
             && node.item.kind() == ItemKind::Function
             && entry_items.binary_search(&node.name).is_ok()
-            && node.parent.is_none_or(|p| nodes[p].item.kind() == ItemKind::Module)
+            && node.parent.map_or(true, |p| nodes[p].item.kind() == ItemKind::Module)
         {
             is_root = true;
             entry_fn_seeded = true;

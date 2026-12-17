@@ -274,7 +274,7 @@ pub(crate) fn inspect_macho_fast_resign(
             return None;
         }
         let page = 1usize << usize::from(page_shift);
-        if code_limit.div_ceil(page) != n_code_slots {
+        if code_limit / page + usize::from(code_limit % page != 0) != n_code_slots {
             return None;
         }
         let hashes_start = cd_off.checked_add(hash_offset)?;

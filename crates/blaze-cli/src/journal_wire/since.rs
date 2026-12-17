@@ -1076,7 +1076,7 @@ mod tests {
     /// The oracle (the module's doc).
     fn vouched(read: &Tree, at_ask: &Tree, names: &[Name], from: Place) -> Result<(), Broke> {
         let named = |path: &str| names.iter().any(|told| since::covers(told.as_str(), path));
-        let moved = |entry: &Entry, now: Option<&Entry>| now.is_none_or(|now| now.dir != entry.dir || now.version != entry.version);
+        let moved = |entry: &Entry, now: Option<&Entry>| now.map_or(true, |now| now.dir != entry.dir || now.version != entry.version);
         let before = read.entries.iter().filter(|entry| moved(entry, at_ask.find(entry.path.as_str())));
         let made = at_ask.entries.iter().filter(|entry| read.find(entry.path.as_str()).is_none());
         for entry in before.chain(made) {

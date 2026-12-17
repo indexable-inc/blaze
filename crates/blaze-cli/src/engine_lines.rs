@@ -1240,7 +1240,7 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
     let mut unchecked_bodies: blaze_own::BTreeSet<Name, &Frame> = blaze_own::BTreeSet::new_in(&scratch_frame);
     let mut borrows_bodies: blaze_own::BTreeSet<Name, &Frame> = blaze_own::BTreeSet::new_in(&scratch_frame);
     fn first_of_body(bodies: &mut blaze_own::BTreeSet<Name, &Frame>, view: Option<RowView<'_>>) -> bool {
-        view.is_none_or(|at| bodies.insert(at.base))
+        view.map_or(true, |at| bodies.insert(at.base))
     }
     for (name, block) in blocks {
         let mut reader = Reader { bytes: block, at: 0 };
@@ -2485,10 +2485,10 @@ impl<'p, 'm, 'a, 's, 'f> Files<'f, Capture<'m, 'a, 's, 'f>> for Sectioned<'p, 'm
             }
         }
         let first = shown.listed.len();
-        print::list_some(cx, root, prints, wanted, scratch, frame, &mut shown.listed, |path, bytes| out.source(path, bytes), |path| path.is_none_or(|path| read.contains(path)))?;
+        print::list_some(cx, root, prints, wanted, scratch, frame, &mut shown.listed, |path, bytes| out.source(path, bytes), |path| path.map_or(true, |path| read.contains(path)))?;
         // Each run placed now in its drawing order, as [`Whole`] draws it.
         for &(path, from, past) in runs.iter() {
-            if path.is_none_or(|path| read.contains(path)) {
+            if path.map_or(true, |path| read.contains(path)) {
                 by_place(&mut shown.listed[first + from..first + past]);
             }
         }

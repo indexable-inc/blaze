@@ -102,8 +102,9 @@ pub(crate) fn open(bytes: &[u8], plant: Plant) -> Result<(&[u8], &[u8]), Torn> {
     if plant != Plant::CheckIgnored && check(claims, body) != header[8..HEADER] {
         return Err(torn);
     }
-    let (word, payload) = body.split_first_chunk::<4>().ok_or(torn)?;
-    let last_len = usize::try_from(u32::from_le_bytes(*word)).map_err(|_| torn)?;
+    let word = body.get(..4).ok_or(torn)?.try_into().map_err(|_| torn)?;
+    let payload = &body[4..];
+    let last_len = usize::try_from(u32::from_le_bytes(word)).map_err(|_| torn)?;
     Ok((payload.get(..last_len).ok_or(torn)?, payload.get(last_len..).ok_or(torn)?))
 }
 

@@ -445,7 +445,7 @@ fn valid_dependencies(receipt: &ReplayReceipt) -> bool {
         && receipt.tracked_env.iter().all(|(name, value)| {
             !name.is_empty()
                 && !name.contains(['=', '\0'])
-                && value.as_ref().is_none_or(|value| {
+                && value.as_ref().map_or(true, |value| {
                     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
                 })
         })
@@ -615,7 +615,7 @@ impl OsGitReplay {
                         root.children().all(|item| matches!(item.key(), "package" | "dependencies"))
                             && root
                                 .get("dependencies")
-                                .is_none_or(|deps| deps.is_table() && deps.is_empty())
+                                .map_or(true, |deps| deps.is_table() && deps.is_empty())
                             && root.get("package").map_or(false, |package| {
                                 package.is_table()
                                     && package.children().all(|item| match item.key() {
@@ -1231,7 +1231,7 @@ impl ReplayFs for OsGitReplay {
             return uncertain_files_match(self, files);
         }
         std::thread::scope(|scope| {
-            let width = files.len().div_ceil(workers);
+            let width = 1 + (files.len() - 1) / workers;
             let (first, remaining) = files.split_at(width);
             let chunks = remaining.chunks(width);
             let handles: Vec<_> = chunks
@@ -1386,7 +1386,7 @@ impl GitObjectReader {
         let mut bytes = 0u64;
         for entry in entries {
             let path = entry?.path();
-            if path.extension().is_none_or(|ext| ext != "idx") {
+            if path.extension().map_or(true, |ext| ext != "idx") {
                 continue;
             }
             if indexes.len() == blaze_git::Limits::SHIPPED.most_packs {
@@ -1614,7 +1614,8 @@ mod tests {
         bytes.extend_from_slice(PATH.as_bytes());
         bytes.push(0);
         if version != 4 {
-            bytes.resize(entry_start + (bytes.len() - entry_start).next_multiple_of(8), 0);
+            let padding = (8 - (bytes.len() - entry_start) % 8) % 8;
+            bytes.resize(bytes.len() + padding, 0);
         }
         let checksum = blaze_sha1::digest(&bytes);
         bytes.extend_from_slice(&checksum);

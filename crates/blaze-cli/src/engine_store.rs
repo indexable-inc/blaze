@@ -472,7 +472,9 @@ impl Ledger {
         if put == blaze_keyed::store::Put::Written {
             let copies = &mut self.extra_copies[stage.index()];
             copies.0 += 1;
-            copies.1 += (bytes.len().div_ceil(16).max(1) * 16) as u64;
+            // Slice lengths fit in isize, leaving room for alignment in u64.
+            let padded = ((bytes.len() as u64).max(1) + 15) & !15;
+            copies.1 += padded;
         }
     }
 
@@ -554,8 +556,10 @@ impl Ledger {
 
     #[cfg(test)]
     fn fold_digest(&mut self, id: ContentId) {
-        for (slot, chunk) in self.digest.iter_mut().zip(id.0.as_chunks::<8>().0) {
-            *slot = slot.wrapping_add(u64::from_le_bytes(*chunk));
+        for (slot, chunk) in self.digest.iter_mut().zip(id.0.chunks_exact(8)) {
+            let mut word = [0; 8];
+            word.copy_from_slice(chunk);
+            *slot = slot.wrapping_add(u64::from_le_bytes(word));
         }
     }
 

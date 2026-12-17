@@ -2821,11 +2821,7 @@ fn fetch_wave_from_lan_peer<'w>(
     let mut offset = 0usize;
     let mut rem_workers = worker_count;
     while rem_workers > 0 && !rem_rows.is_empty() {
-        let take_len = if rem_workers == 1 {
-            rem_rows.len()
-        } else {
-            rem_rows.len().div_ceil(rem_workers)
-        };
+        let take_len = 1 + (rem_rows.len() - 1) / rem_workers;
         let (rows_chunk, next_rows) = rem_rows.split_at(take_len);
         let (bufs_chunk, next_bufs) = rem_bufs.split_at_mut(take_len);
         let chunk_offset = offset;

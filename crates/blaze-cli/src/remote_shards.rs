@@ -22,6 +22,7 @@ mod directory {
     use blaze_core::Driver;
     use blaze_ids::ContentId;
     use blaze_keyed::kind::ReservedTag;
+    use blaze_own::pod::cast_slice;
 
     use super::{Error, local};
     use crate::engine_check::global::GLOBAL_SHARDS_DIR_ROOT;
@@ -51,9 +52,10 @@ mod directory {
         let (Some(header), Some(data)) = (bytes.get(..12), bytes.get(12..)) else {
             return Err(Error::Local("short global shard directory".into()));
         };
-        let (rows, tail) = data.as_chunks::<STRIDE>();
+        let rows = cast_slice::<u8, [u8; STRIDE]>(data)
+            .map_err(|_| Error::Local("invalid BZGD01 header or directory length".into()))?;
         let count = u32::from_le_bytes(header[8..].try_into().map_err(local)?);
-        if !header.starts_with(HEADER) || !tail.is_empty() || rows.is_empty() || rows.len() > ROOT_INDEXES_MOST
+        if !header.starts_with(HEADER) || rows.is_empty() || rows.len() > ROOT_INDEXES_MOST
             || u32::try_from(rows.len()) != Ok(count)
         {
             return Err(Error::Local("invalid BZGD01 header or directory length".into()));
@@ -131,8 +133,9 @@ mod directory {
         let slots: Vec<Key> = rows.values().map(|row| row.slot).collect();
         let mut pins = apis.to_vec();
         if let Some(old) = root(lent, APIS)? {
-            let (keys, tail) = old.as_chunks::<32>();
-            if !tail.is_empty() || keys.len() > ROOT_INDEXES_MOST || keys.windows(2).any(|pair| pair[0] >= pair[1]) {
+            let keys = cast_slice::<u8, [u8; 32]>(old)
+                .map_err(|_| Error::Local("invalid global API extent pins".into()))?;
+            if keys.len() > ROOT_INDEXES_MOST || keys.windows(2).any(|pair| pair[0] >= pair[1]) {
                 return Err(Error::Local("invalid global API extent pins".into()));
             }
             pins.extend(keys.iter().map(|id| Key(ContentId(*id))));
@@ -346,7 +349,7 @@ fn heads<'a, D: Driver>(
         let found = lent.get_extent(row.slot).map_err(local)?.ok_or(INVALID)?;
         if !global::is_shard_extent(found.spec) || found.spec.family != ExtentFamily::PrivShard
             || found.spec.logical != row.identity || found.spec.key().map_err(local)? != row.slot
-            || !found.file_offset.is_multiple_of(STORE_EXTENT_ALIGNMENT) || !found.verify_bytes()
+            || found.file_offset % STORE_EXTENT_ALIGNMENT != 0 || !found.verify_bytes()
         {
             return Err(INVALID);
         }
@@ -388,7 +391,7 @@ fn aligned_extent_end(end: usize) -> Option<usize> {
 fn append_extent(
     out: &mut Vec<u8>, family: ExtentFamily, logical: ContentId, bytes: &[u8], budget: usize,
 ) -> Result<(), Error> {
-    if bytes.is_empty() || !out.len().is_multiple_of(BLOCK) {
+    if bytes.is_empty() || out.len() % BLOCK != 0 {
         return Err(INVALID);
     }
     let start = out.len().checked_add(BLOCK).ok_or(INVALID)?;
@@ -735,13 +738,13 @@ pub(super) fn verify<D: Driver>(
 fn admit<D: Driver>(store: &mut Driven<D, StoreAlloc>, part: &Part, object: &[u8]) -> Result<Key, Error> {
     let key = part.spec.key().map_err(local)?;
     if let Some(old) = store.get_extent(key).map_err(local)? {
-        if old.spec != part.spec || !old.file_offset.is_multiple_of(STORE_EXTENT_ALIGNMENT) || !old.verify_bytes() {
+        if old.spec != part.spec || old.file_offset % STORE_EXTENT_ALIGNMENT != 0 || !old.verify_bytes() {
             return Err(INVALID);
         }
         return Ok(key);
     }
     let admitted = store.admit_extent(Namespace::LOCAL, part.spec, &object[part.range.clone()]).map_err(local)?;
-    if admitted.key() != key || !admitted.payload_at().is_multiple_of(STORE_EXTENT_ALIGNMENT) {
+    if admitted.key() != key || admitted.payload_at() % STORE_EXTENT_ALIGNMENT != 0 {
         return Err(INVALID);
     }
     Ok(key)

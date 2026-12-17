@@ -7520,7 +7520,7 @@ fn checking<'f, 's: 'f>(
                     let list = names.list();
                     (scoped.is_none() && list.macros().next().is_some())
                         || (0..list.len()).any(|at| {
-                            scoped.as_ref().is_none_or(|s| s.allows(at))
+                            scoped.as_ref().map_or(true, |s| s.allows(at))
                                 && (list.proc_macro(at) || names.script_of(at).is_some())
                         })
                 };
@@ -7529,7 +7529,7 @@ fn checking<'f, 's: 'f>(
                 }
                 if should_resolve_linux_sysroot(
                     crate::graph::TRIPLE,
-                    names.has_native_script(|at| scoped.as_ref().is_none_or(|s| s.allows(at))),
+                    names.has_native_script(|at| scoped.as_ref().map_or(true, |s| s.allows(at))),
                 ) {
                     env.linux_sysroot = lazy.resolve_linux_sysroot_with_id(env.heap.alloc());
                 }
@@ -8023,7 +8023,7 @@ fn checking<'f, 's: 'f>(
                         let list = world.list();
                         (scoped.is_none() && list.macros().next().is_some())
                             || (0..list.len()).any(|at| {
-                                scoped.as_ref().is_none_or(|s| s.allows(at))
+                                scoped.as_ref().map_or(true, |s| s.allows(at))
                                     && (list.proc_macro(at) || world.script_of(at).is_some())
                             })
                     };
@@ -8032,7 +8032,7 @@ fn checking<'f, 's: 'f>(
                     }
                     if should_resolve_linux_sysroot(
                         crate::graph::TRIPLE,
-                        world.has_native_script(|at| scoped.as_ref().is_none_or(|s| s.allows(at))),
+                        world.has_native_script(|at| scoped.as_ref().map_or(true, |s| s.allows(at))),
                     ) {
                         env.linux_sysroot = lazy.resolve_linux_sysroot_with_id(env.heap.alloc());
                     }
@@ -8472,14 +8472,14 @@ fn checking<'f, 's: 'f>(
                         let mut missing_ranks: SVec<'_, u32> = SVec::new_in(alloc);
                         for at in 0..blaze_world::crate_list::CrateGraph::len(list) {
                             if list.member(at)
-                                && scoped.is_none_or(|s| s.allows(at))
+                                && scoped.map_or(true, |s| s.allows(at))
                                 && blaze_world::check_scope::has_check_scope(list, at)
                             {
                                 let scope_name = blaze_drive::key::crate_scope_name(&list.key(at));
                                 let tables_name = blaze_ladder::front2::buckets::impl_tables_name(list.key(at));
                                 if start.owed_tasks.contains_key(&tables_name)
                                     || start.owed_tasks.contains_key(&scope_name)
-                                    || last.header(tables_name).map_err(crate::engine_answer::page_error)?.is_none_or(|h| h.facts.failed)
+                                    || last.header(tables_name).map_err(crate::engine_answer::page_error)?.map_or(true, |h| h.facts.failed)
                                 {
                                     missing_scopes.push(scope_name);
                                     if let Some(rank) = reach.and_then(|r| r.rank_of(scope_name)) {
@@ -8737,7 +8737,7 @@ fn checking<'f, 's: 'f>(
                                 let owed = last_root.map_or(false, |root| root.owed_tasks.contains_key(&task.name));
                                 let old = start.row_facts(task.name).map_err(EngineError::from)?;
                                 if plan.roots.binary_search(&task.name).is_ok() {
-                                    opener |= old.is_none_or(|row| row.key != tools.key(task.name, &task.source));
+                                    opener |= old.map_or(true, |row| row.key != tools.key(task.name, &task.source));
                                 } else if old.is_none() && !owed {
                                     admissions.insert(task.name);
                                 }
@@ -9075,7 +9075,7 @@ fn checking<'f, 's: 'f>(
         // 3. Print: the whole answer's lines, in a call of their own ([`lines_of`]).
         let topology_changed = own_whole
             || base != crate::engine_ready_edit::StoredBase::Own
-            || followed_kept.as_ref().is_none_or(|f| f.layout_moved)
+            || followed_kept.as_ref().map_or(true, |f| f.layout_moved)
             || serving.served.get().is_some();
         let made = {
             let lines_span = cx.span("engine: assemble diagnostics");
@@ -9247,7 +9247,7 @@ fn checking<'f, 's: 'f>(
         let next_grains = bodies.grains_record().or(grains_record);
         let next_members = bodies.members_record().or(members_record);
         let new_data_file = bodies.data_files().any(|(kind, path, _)| {
-            followed_kept.as_ref().is_none_or(|f| {
+            followed_kept.as_ref().map_or(true, |f| {
                 !f.now.rows.iter().any(|leaf| leaf.kind == kind.leaf() && f.now.path(leaf) == path)
             })
         });
@@ -11232,7 +11232,7 @@ impl ScopeIndex {
         let scopes = blaze_world::check_scope::WorkspaceScopes::new(list, erased.handle())
             .map_err(|_| CliError::Text { what: "could not allocate workspace scopes for the check schedule" })?;
         let count = CrateGraph::len(list);
-        let member = |c| list.member(c) && scoped.is_none_or(|s| s.allows(c));
+        let member = |c| list.member(c) && scoped.map_or(true, |s| s.allows(c));
         let mut roots = Vec::new_in(frame);
         for c in (0..count).filter(|&c| member(c)) {
             roots.push((crate::engine_body_plan::root_file(list, c), u32::try_from(c).map_err(|_| scope_overflow())?));
@@ -12432,7 +12432,7 @@ fn serve_found<'d, 'f: 'm, 'r, 's, 'w, 'm>(
     }
     for at in 0..blaze_world::crate_list::CrateGraph::len(list) {
         if !list.member(at)
-            && rq.scoped.is_none_or(|s| s.allows(at))
+            && rq.scoped.map_or(true, |s| s.allows(at))
         {
             if let Some(path) = list.root(at).strip_prefix("/0/") {
                 let root = Name::file(path.as_bytes());
@@ -12691,7 +12691,7 @@ fn serve_found<'d, 'f: 'm, 'r, 's, 'w, 'm>(
         }
         // A required-features skip still applies until a selected member
         // reaches this file through the reconciled module graph.
-        if reach.is_none_or(|r| r.ranks(file).is_empty())
+        if reach.map_or(true, |r| r.ranks(file).is_empty())
             && (serve.skipped.binary_search(&file).is_ok() || rq.scoped.is_some() || reach.map_or(false, |r| r.is_test_cut(file)))
         {
             skipped_now.push(file);
@@ -12718,7 +12718,7 @@ fn serve_found<'d, 'f: 'm, 'r, 's, 'w, 'm>(
     // root guarantees that consider() will actually enter a Bodies batch.
     let admitting = body_plan.as_ref().map_or(false, |plan| plan_now.iter().any(|task| {
         task.name.kind == Kind::BodyCheck && plan.roots.binary_search(&task.name).is_ok()
-            && engine.view().row(task.name).is_none_or(|old| old.key != rq.tools.key(task.name, &task.source))
+            && engine.view().row(task.name).map_or(true, |old| old.key != rq.tools.key(task.name, &task.source))
     }));
     if !admitting && !rq.admissions.is_empty() {
         for task in rq.planned {
@@ -15483,7 +15483,7 @@ pub(crate) mod stack_probe {
     #[inline(never)]
     fn here() -> usize {
         let local = 0u8;
-        core::hint::black_box(&raw const local).addr()
+        core::hint::black_box(&raw const local) as usize
     }
 
     /// `stage` was entered here; the lowest entry of each stage is kept.
@@ -16618,7 +16618,7 @@ fn try_read_back_units_without_layout<'f, 's, 'r, 'q>(
     for r in 0..list_view.len() {
         if let Some(file_path) = list_view.root(r).strip_prefix("/0/") {
             let file = Name::file(file_path.as_bytes());
-            if scoped_check.as_ref().is_none_or(|s| s.allows(r))
+            if scoped_check.as_ref().map_or(true, |s| s.allows(r))
                 && !last_root.places.get(&file).map_or(false, |place| work::FileEdition::from_byte(place.edition).is_some())
             {
                 return Ok(None);
@@ -17149,7 +17149,8 @@ fn plan<'h, 'm>(
         // Workers see only the hit mask. A cached sibling must neither serialize
         // unrelated misses nor consume a standing result belonging to a miss.
         let parallel = stored.is_some() && wave.len() > 1 && workers.get() > 1;
-        let chunk = wave.len().div_ceil(usize::try_from(workers.get()).unwrap_or(1));
+        let width = usize::try_from(workers.get()).unwrap_or(1);
+        let chunk = wave.len() / width + usize::from(wave.len() % width != 0);
         let mut chunks = Vec::new_in(&scratch);
         if parallel {
             for slice in wave.chunks(chunk) {

@@ -2752,7 +2752,8 @@ pub(crate) fn emit_stream_bundle_to_dir(
 
         // Partition built artifact into deterministic <= 64 KiB `SlotPayload` slices.
         let chunk_sz = usize::try_from(STREAM_CHUNK_SIZE).map_err(|_| StreamDriverError::BundleIoFailed)?;
-        let slot_count = artifact_bytes.len().div_ceil(chunk_sz);
+        let chunks = artifact_bytes.chunks(chunk_sz);
+        let slot_count = chunks.len();
         let mut slots = with alloc = alloc { Scratch::new() };
         let mut profiles = with alloc = alloc { Scratch::new() };
         let mut weights = with alloc = alloc { Scratch::new() };
@@ -2768,7 +2769,7 @@ pub(crate) fn emit_stream_bundle_to_dir(
                 }
             }
         }
-        for (idx, slice) in artifact_bytes.chunks(chunk_sz).enumerate() {
+        for (idx, slice) in chunks.enumerate() {
             let sid = u32::try_from(idx).map_err(|_| StreamDriverError::BundleIoFailed)?;
             let hot_entry_count = weights.as_slice().get(idx).copied().unwrap_or(0);
             with alloc = alloc {
@@ -3673,8 +3674,9 @@ fn executable_stamp(fd: blaze_sys::Fd) -> Result<bstd::fs::Stamp, CliError> {
     #[cfg(target_os = "linux")]
     let dev = stat.st_dev;
     #[cfg(target_os = "macos")]
-    let dev = u64::from(stat.st_dev.cast_unsigned());
-    let ns = |s: i64, n: i64| s.cast_unsigned().wrapping_mul(1_000_000_000).wrapping_add(n.cast_unsigned());
+    let dev = u64::from(u32::from_ne_bytes(stat.st_dev.to_ne_bytes()));
+    let bits = |value: i64| u64::from_ne_bytes(value.to_ne_bytes());
+    let ns = |s: i64, n: i64| bits(s).wrapping_mul(1_000_000_000).wrapping_add(bits(n));
     Ok(bstd::fs::Stamp {
         dev,
         ino: stat.st_ino,
@@ -3682,8 +3684,8 @@ fn executable_stamp(fd: blaze_sys::Fd) -> Result<bstd::fs::Stamp, CliError> {
         modified_ns: if stat.st_mtime < 0 {
             0
         } else {
-            stat.st_mtime.cast_unsigned().saturating_mul(1_000_000_000)
-                .saturating_add(stat.st_mtime_nsec.cast_unsigned())
+            bits(stat.st_mtime).saturating_mul(1_000_000_000)
+                .saturating_add(bits(stat.st_mtime_nsec))
         },
         changed_ns: ns(stat.st_ctime, stat.st_ctime_nsec),
     })

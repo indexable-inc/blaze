@@ -296,7 +296,7 @@ impl SharedNativeCodeCache {
         for (key, content) in pointers {
             // Another writer may have repointed a key since our initial load. Retain
             // only our unsaved changes, never roll back disk state with a stale hit.
-            if guard.pointers.get(&key).is_none_or(|p| p.shard == shard && p.changed_at <= saved) {
+            if guard.pointers.get(&key).map_or(true, |p| p.shard == shard && p.changed_at <= saved) {
                 guard.pointers.insert(key, CachedPointer { content, shard, changed_at: 0 });
             }
         }
@@ -345,7 +345,7 @@ impl SharedNativeCodeCache {
                     .saved_path_gens
                     .iter()
                     .find(|(p, _)| p == path)
-                    .is_none_or(|&(_, saved)| saved != dirty)
+                    .map_or(true, |&(_, saved)| saved != dirty)
             }
         };
         if !needs_save {
@@ -5821,7 +5821,7 @@ struct NativeToolchainBodyIds<'a> {
     shareable_keys: crate::guarded::Scratch<'a, CrateItemKey>,
     /// Transitive dependency reachability bitset over `0..shareable_keys.len()`:
     /// bit `dep_slot` is set in row `src_slot` iff `src_slot` equals or transitively depends on
-    /// `dep_slot`. Flat `[num_shareable * reach_words]` slab (`reach_words = num.div_ceil(64)`).
+    /// `dep_slot`. Flat `[num_shareable * reach_words]` slab, one word per 64 slots rounded up.
     shareable_reach: crate::guarded::Scratch<'a, u64>,
     reach_words: usize,
     mode: CompileMode,
@@ -5899,7 +5899,7 @@ impl<'a> NativeToolchainBodyIds<'a> {
                 crates.push((key.prefix(), key, is_tc || is_dep, is_tc, slot));
             }
             let num_shareable = shareable_keys.len();
-            let reach_words = num_shareable.div_ceil(64);
+            let reach_words = num_shareable / 64 + usize::from(num_shareable % 64 != 0);
             let mut shareable_reach =
                 crate::guarded::Scratch::with_capacity(num_shareable.saturating_mul(reach_words));
             shareable_reach.resize(num_shareable.saturating_mul(reach_words), 0u64);
@@ -6113,7 +6113,7 @@ fn verify_outside_targets<'a>(
 ) -> Result<(), SelfCompileError> {
     for target in targets.filter(|t| t.space.is_outside()) {
         let symbol = name(target.symbol);
-        if symbol.is_none_or(|s| !is_compiler_emitted_outside_symbol(s)) {
+        if symbol.map_or(true, |s| !is_compiler_emitted_outside_symbol(s)) {
             return Err(SelfCompileError::Failed(std::format!(
                 "VerifiedSafe Layer-3 check refused `{module_name}`: untrusted crate `{crate_name}` directly references outside C symbol `{}`",
                 symbol.unwrap_or("<unnamed>")
@@ -6475,7 +6475,7 @@ impl ExportRunner for NativeExportRunner<'_> {
             f(0, out);
             return Ok(());
         }
-        let chunk_len = out.len().div_ceil(num_chunks);
+        let chunk_len = out.len() / num_chunks + usize::from(out.len() % num_chunks != 0);
         let f_ref = &f;
         let scope = self.cx.scope();
         scope.narrow_workers(self.workers, bstd::task::Class::Foreground);
@@ -6530,7 +6530,7 @@ impl ExportRunner for NativeExportRunner<'_> {
             return Ok(());
         }
         let num_workers = active.min(num_parts);
-        let parts_per_worker = num_parts.div_ceil(num_workers);
+        let parts_per_worker = num_parts / num_workers + usize::from(num_parts % num_workers != 0);
         let f_ref = &f;
         let scope = self.cx.scope();
         scope.narrow_workers(self.workers, bstd::task::Class::Foreground);
@@ -7222,7 +7222,7 @@ fn assemble_native_rows<'r, 'a, P: NativePosSource>(
     }
 
     let assembly = &assembly;
-    let est_per_worker = row_count.div_ceil(worker_count);
+    let est_per_worker = row_count / worker_count + usize::from(row_count % worker_count != 0);
     let scope = cx.scope();
     scope.narrow_workers(workers, bstd::task::Class::Foreground);
     let mut handles = OwnVec::with_capacity_in(worker_count - 1, shared);

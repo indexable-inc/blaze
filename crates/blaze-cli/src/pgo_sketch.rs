@@ -456,7 +456,7 @@ mod tests {
             let mut filtered = TinySketch::new();
             filtered.total_observations = right.total_observations();
             for entry in right.iter() {
-                if left.get(&entry.key).is_none_or(|old| old.count != entry.count) {
+                if left.get(&entry.key).map_or(true, |old| old.count != entry.count) {
                     filtered.merge_entry(entry.key, entry.count, entry.overcount_error);
                 }
             }
@@ -517,10 +517,10 @@ mod tests {
                 joined.merge(&tree[2 * i + 1]);
                 tree[i] = joined;
             }
-            if !live.is_multiple_of(2) {
+            if live % 2 != 0 {
                 tree[live / 2] = tree[live - 1];
             }
-            live = live.div_ceil(2);
+            live = live / 2 + live % 2;
         }
         require_join_law(baseline == tree[0], "tree reduction")
     }

@@ -221,13 +221,13 @@ fn item_deltas(before: Option<&ItemSummary>, after: Option<&ItemSummary>) -> Vec
                 }
             }
         }
-        deltas.extend(core::iter::repeat_n(ItemDelta::Modified, old.len().min(new.len()) - equal));
-        deltas.extend(core::iter::repeat_n(ItemDelta::Removed, old.len().saturating_sub(new.len())));
-        deltas.extend(core::iter::repeat_n(ItemDelta::Added, new.len().saturating_sub(old.len())));
+        deltas.extend(core::iter::repeat(ItemDelta::Modified).take(old.len().min(new.len()) - equal));
+        deltas.extend(core::iter::repeat(ItemDelta::Removed).take(old.len().saturating_sub(new.len())));
+        deltas.extend(core::iter::repeat(ItemDelta::Added).take(new.len().saturating_sub(old.len())));
     }
     for (key, new) in after {
         if !before.contains_key(key) {
-            deltas.extend(core::iter::repeat_n(ItemDelta::Added, new.len()));
+            deltas.extend(core::iter::repeat(ItemDelta::Added).take(new.len()));
         }
     }
     deltas
@@ -651,7 +651,13 @@ impl SourceTree {
     /// Restore both digest domains and the accumulated root without opening the
     /// PACK or computing any per-file hashes. A torn or stale extent is a miss.
     pub(crate) fn open_verified(commit: Oid, bytes: &[u8], heap: &'static Heap) -> Option<Self> {
-        let (body, checksum) = bytes.split_last_chunk::<32>()?;
+        fn take<'a>(rows: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+            let prefix = rows.get(..n)?;
+            *rows = rows.get(n..)?;
+            Some(prefix)
+        }
+
+        let (body, checksum) = bytes.split_at(bytes.len().checked_sub(32)?);
         let limits = blaze_git_fetch::TreeLimits::SHIPPED;
         let pack = blaze_git_fetch::PackLimits::SHIPPED;
         let max_body = VERIFIED_HEADER as u64 + pack.most_total
@@ -666,16 +672,15 @@ impl SourceTree {
         if &blaze_blake3::hash(body) != checksum {
             return None;
         }
-        let (root, rest) = rows.split_first_chunk()?;
-        rows = rest;
+        let Ok(root) = take(&mut rows, blaze_cas::lthash::BYTES)?.try_into() else { return None };
         let mut remaining = pack.most_total;
         let mut files = BTreeMap::<String, Vec<u8>>::new();
         let mut meta = BTreeMap::new();
         let mut state = BTreeMap::new();
         let mut executables = BTreeSet::new();
         while !rows.is_empty() {
-            let len = u16::from_le_bytes(rows.split_off(..2)?.try_into().ok()?);
-            let path = core::str::from_utf8(rows.split_off(..usize::from(len))?).ok()?;
+            let len = u16::from_le_bytes(take(&mut rows, 2)?.try_into().ok()?);
+            let path = core::str::from_utf8(take(&mut rows, usize::from(len))?).ok()?;
             if len > limits.most_path || files.len() >= limits.most_files as usize
                 || files.last_key_value().map_or(false, |(prev, _)| prev.as_str() >= path)
                 || path.matches('/').count() > usize::from(limits.most_depth)
@@ -684,19 +689,19 @@ impl SourceTree {
             {
                 return None;
             }
-            match *rows.split_off_first()? {
+            match *take(&mut rows, 1)?.first()? {
                 0 => {}
                 1 => { executables.insert(path.to_owned()); }
                 _ => return None,
             }
-            let content_id = ContentId(rows.split_off(..32)?.try_into().ok()?);
-            let contribution = rows.split_off(..32)?.try_into().ok()?;
-            let size = u64::from_le_bytes(rows.split_off(..8)?.try_into().ok()?);
+            let content_id = ContentId(take(&mut rows, 32)?.try_into().ok()?);
+            let contribution = take(&mut rows, 32)?.try_into().ok()?;
+            let size = u64::from_le_bytes(take(&mut rows, 8)?.try_into().ok()?);
             if size > pack.most_object {
                 return None;
             }
             remaining = remaining.checked_sub(size)?;
-            let bytes = rows.split_off(..usize::try_from(size).ok()?)?;
+            let bytes = take(&mut rows, usize::try_from(size).ok()?)?;
             let edition = inferred_rust_file(path).map(|rust| rust.edition);
             state.insert(path.to_owned(), FileState { contribution, edition, items: None });
             meta.insert(path.to_owned(), FileMeta { content_id, stamp: None });

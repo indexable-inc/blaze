@@ -248,7 +248,7 @@ impl ExportRunner for CliExportRunner<'_> {
         let done_items = core::sync::atomic::AtomicUsize::new(0);
         let done_ref = &done_items;
         let prog_ref = self.progress.as_ref();
-        let chunk_len = out.len().div_ceil(num_chunks);
+        let chunk_len = total_len / num_chunks + usize::from(total_len % num_chunks != 0);
         let f_ref = &f;
         let scope = self.cx.scope();
         scope.narrow_workers(self.workers, bstd::task::Class::Foreground);
@@ -332,7 +332,7 @@ impl ExportRunner for CliExportRunner<'_> {
         let done_parts = core::sync::atomic::AtomicUsize::new(0);
         let done_ref = &done_parts;
         let prog_ref = self.progress.as_ref();
-        let parts_per_worker = num_parts.div_ceil(num_workers);
+        let parts_per_worker = num_parts / num_workers + usize::from(num_parts % num_workers != 0);
         let f_ref = &f;
         let scope = self.cx.scope();
         scope.narrow_workers(self.workers, bstd::task::Class::Foreground);
@@ -366,7 +366,7 @@ impl ExportRunner for CliExportRunner<'_> {
                         cur_buf = tail;
                         prev = end;
                         local_done = local_done.saturating_add(1);
-                        if local_done.is_multiple_of(64) {
+                        if local_done % 64 == 0 {
                             let completed = done_ref
                                 .fetch_add(64, core::sync::atomic::Ordering::Relaxed)
                                 .saturating_add(64);
@@ -709,7 +709,8 @@ impl<'a> PosixNativeSliceWriter<'a> {
             }
             // Bound total pinned buffers to 4 MiB. A patch emitter runs sequentially.
             let lanes = len.map_or(1, |len| {
-                len.div_ceil(LinuxSliceLane::SLOT_BYTES)
+                let slot = LinuxSliceLane::SLOT_BYTES;
+                (len / slot + usize::from(len % slot != 0))
                     .min(sink.cx.workers() as usize)
                     .clamp(1, 16)
             });
@@ -1644,7 +1645,7 @@ fn file_stamp(stat: blaze_sys::posix::proc::stat) -> FileStamp {
     FileStamp {
         dev: stat.st_dev as u64,
         ino: stat.st_ino,
-        len: stat.st_size.cast_unsigned(),
+        len: u64::from_ne_bytes(stat.st_size.to_ne_bytes()),
         mtime: stat.st_mtime,
         mtime_nsec: stat.st_mtime_nsec,
         ctime: stat.st_ctime,

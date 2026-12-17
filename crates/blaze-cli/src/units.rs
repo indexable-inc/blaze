@@ -954,8 +954,8 @@ fn emit_macro_files<'a>(
     frame: &Frame,
 ) -> Result<(), CliError> {
     let scoped_reach = reachable_for_selected_packages(units, lock, parts, frame);
-    let member_in_scope = |idx: usize| scoped_reach.as_ref().is_none_or(|r| r.members.get(idx).copied().unwrap_or(false));
-    let path_in_scope = |idx: usize| scoped_reach.as_ref().is_none_or(|r| r.paths.get(idx).copied().unwrap_or(false));
+    let member_in_scope = |idx: usize| scoped_reach.as_ref().map_or(true, |r| r.members.get(idx).copied().unwrap_or(false));
+    let path_in_scope = |idx: usize| scoped_reach.as_ref().map_or(true, |r| r.paths.get(idx).copied().unwrap_or(false));
 
     // The layout has resolved explicit and implicit build scripts and path
     // proc macros. Their sandboxes and module digests need real checkout paths.

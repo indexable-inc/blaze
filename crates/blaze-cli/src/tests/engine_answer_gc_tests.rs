@@ -134,7 +134,7 @@ fn visible(
     let reach_name = format!("{name}.{REACH_ROOT}");
     let reach = held_root_bytes(lent, &reach_name).expect("read reach root")
         .ok_or_else(|| oracle("visible answer lost its reach root"))?;
-    let lists = |bytes: &[u8], key: blaze_cas::Key| bytes.as_chunks::<32>().0.contains(&key.0.0);
+    let lists = |bytes: &[u8], key: blaze_cas::Key| bytes.chunks_exact(32).any(|chunk| chunk == &key.0.0);
     for (task, record) in records.tasks {
         if decoded.records.get(&task) != Some(&record) {
             return Err(oracle("visible row lost its record key"));

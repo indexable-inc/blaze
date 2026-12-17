@@ -134,7 +134,7 @@ fn editing_one_of_fifty_thousand_rows_reads_only_its_file_and_row_pages() {
         let mut out = std::vec::Vec::with_capacity(dir.page_count());
         for (shard_idx, &shard_key) in dir.page_shards.iter().enumerate() {
             if shard_key == Key::default() {
-                out.extend(core::iter::repeat_n(Key::default(), pages::RADIX_LEAF_PAGES));
+                out.extend(core::iter::repeat(Key::default()).take(pages::RADIX_LEAF_PAGES));
             } else {
                 let bytes = st.get(&cx, shard_key).expect("read shard").expect("shard exists");
                 let shard = pages::decode_radix_shard(
@@ -172,7 +172,8 @@ fn editing_one_of_fifty_thousand_rows_reads_only_its_file_and_row_pages() {
         let reach = store.named("answer.reach").expect("read published reach root").expect("published reach root");
         carried.extend(reach.chunks_exact(32).map(|bytes| <[u8; 32]>::try_from(bytes).expect("a whole key")));
     } else {
-        let num_shards = next.page_count().div_ceil(REACH_SHARD_PAGES);
+        let pages = next.page_count();
+        let num_shards = pages / REACH_SHARD_PAGES + usize::from(pages % REACH_SHARD_PAGES != 0);
         for shard in 0..num_shards {
             let shard_name = std::format!("answer.reach.{shard:02x}");
             if let Some(reach) = store.named(&shard_name).expect("read published reach shard") {

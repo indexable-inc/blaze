@@ -13,7 +13,7 @@ const fn harmonic_nano(k: usize) -> u64 {
     let mut sum = 0;
     let mut i = 1;
     while i <= k && i <= 1_000_000_000 {
-        sum += 1_000_000_000u64.div_ceil(i as u64);
+        sum += 1 + 999_999_999u64 / i as u64;
         i += 1;
     }
     sum
@@ -21,7 +21,8 @@ const fn harmonic_nano(k: usize) -> u64 {
 
 #[cfg(test)]
 pub(crate) const fn harmonic_milli(k: usize) -> u64 {
-    harmonic_nano(k).div_ceil(1_000_000)
+    let nano = harmonic_nano(k);
+    nano / 1_000_000 + (nano % 1_000_000 != 0) as u64
 }
 
 /// Returns the configured `(1 + λ) × 2H_k` comparison target in milli-units,
@@ -31,8 +32,9 @@ pub(crate) const fn harmonic_milli(k: usize) -> u64 {
 /// request sequence independent of its random draws. That theorem applies to
 /// the Marking shadow. Switching on decayed windows is a heuristic.
 pub(crate) const fn guard_competitive_ratio_bound_milli(k: usize, lambda_milli: u64) -> u64 {
-    let scaled = (2 * harmonic_nano(k) as u128 * (RATIO_SCALE as u128 + lambda_milli as u128))
-        .div_ceil(1_000_000 * RATIO_SCALE as u128);
+    let numerator = 2 * harmonic_nano(k) as u128 * (RATIO_SCALE as u128 + lambda_milli as u128);
+    let denominator = 1_000_000 * RATIO_SCALE as u128;
+    let scaled = numerator / denominator + (numerator % denominator != 0) as u128;
     if scaled > u64::MAX as u128 { u64::MAX } else { scaled as u64 }
 }
 

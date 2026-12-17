@@ -779,7 +779,7 @@ impl<'r> Board<'r> {
                 *count = count.saturating_add(1);
             }
             if let Some(row) = top.get_mut(k) {
-                if let Some(at) = row.iter().position(|existing| existing.is_none_or(|e| one.from_ns < e.from_ns)) {
+                if let Some(at) = row.iter().position(|existing| existing.map_or(true, |e| one.from_ns < e.from_ns)) {
                     row.copy_within(at..blaze_screen::MAX_GROUP_ITEMS - 1, at + 1);
                     if let Some(cell) = row.get_mut(at) {
                         *cell = Some(one);
@@ -804,7 +804,7 @@ impl<'r> Board<'r> {
             };
             let Some(one) = *slot else { continue };
             running += 1;
-            let Some(at) = kept.iter().position(|k| k.is_none_or(|k| one.from_ns < k.from_ns)) else { continue };
+            let Some(at) = kept.iter().position(|k| k.map_or(true, |k| one.from_ns < k.from_ns)) else { continue };
             kept.copy_within(at..LONGEST - 1, at + 1);
             kept[at] = Some(one);
         }

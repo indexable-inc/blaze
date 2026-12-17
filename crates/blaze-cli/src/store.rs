@@ -246,7 +246,7 @@ impl<'a> SnapshotPack<'a> {
     ) -> Result<(ContentId, blaze_surface::FileItemsView<'a>), blaze_scope::items_record::ItemsRecordError> {
         use blaze_scope::items_record::{ItemsRecordError, OpenRefusal};
         let (found, payload) = crate::front_load::pack_payload(self.bytes, self.key, file, digest)?;
-        let range = (payload.as_ptr().addr(), payload.len());
+        let range = (payload.as_ptr() as usize, payload.len());
         let shard = &self.owner.pack_checks[(range.0 >> 4) % self.owner.pack_checks.len()];
         let existing = shard.read().get(&range).map(Share::share);
         let check = existing.unwrap_or_else(|| {
@@ -383,7 +383,7 @@ impl blaze_cas::plain::Par for CxPar<'_> {
             return blaze_own::Vec::new_in(alloc);
         }
         let step = grain.max(1);
-        let chunks = count.div_ceil(step);
+        let chunks = 1 + (count - 1) / step;
         let w = self.workers();
         if chunks <= 1 || w <= 1 {
             let mut out = blaze_own::Vec::with_capacity_in(chunks, alloc);
@@ -467,7 +467,7 @@ impl blaze_cas::plain::Par for CxPar<'_> {
             return;
         }
         let step = grain.max(1);
-        let chunks = items.len().div_ceil(step);
+        let chunks = 1 + (items.len() - 1) / step;
         let w = self.workers();
         if chunks <= 1 || w <= 1 {
             for (idx, chunk) in items.chunks_mut(step).enumerate() {

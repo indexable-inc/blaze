@@ -434,7 +434,7 @@ fn set_up<'e, 'w>(
             (setting, SdkKey::Digest(bytes), Some(pin))
         }
         TargetSdk::PinnedCross { env_override } => {
-            if env_override.is_none_or(|v| v.trim_end_matches('/').is_empty())
+            if env_override.map_or(true, |v| v.trim_end_matches('/').is_empty())
                 && blaze_proc_macro::clang_shelf::resolve_cross_sysroot_paths(home, target.as_str()).is_ok()
             {
                 blaze_proc_macro::clang_shelf::ensure_cross_sysroot(

@@ -1146,7 +1146,7 @@ impl PageReuseOracle<'_> {
     }
 
     fn is_page_changed(bits: &[u64], page: usize) -> bool {
-        bits.get(page / 64).is_none_or(|word| (*word & (1u64 << (page % 64))) != 0)
+        bits.get(page / 64).map_or(true, |word| (*word & (1u64 << (page % 64))) != 0)
     }
 
     fn collect_skipped_diff<'a>(
@@ -1192,7 +1192,7 @@ impl PageReuseOracle<'_> {
         if prev_pages.len() != page_count {
             return None;
         }
-        let words = page_count.div_ceil(64).max(1);
+        let words = (page_count / 64 + usize::from(page_count % 64 != 0)).max(1);
         let mut changed_pages = with alloc = alloc {
             let mut changed_pages = crate::guarded::Scratch::with_capacity(words);
             changed_pages.resize(words, 0u64);
@@ -1444,7 +1444,8 @@ fn build_page_reuse_oracle<'a, 'm>(
     if prev.page_shards.len() != curr.page_shards.len() {
         return Ok((None, Some(curr)));
     }
-    let words = curr.page_count().div_ceil(64).max(1);
+    let page_count = curr.page_count();
+    let words = (page_count / 64 + usize::from(page_count % 64 != 0)).max(1);
     let mut changed_pages = with alloc = alloc {
         let mut changed_pages = crate::guarded::Scratch::with_capacity(words);
         changed_pages.resize(words, 0u64);
@@ -2039,9 +2040,9 @@ fn load_native_image_memo<'w, D: blaze_core::Driver>(
         return Ok(None);
     }
     // A memo of another shape is a miss: the image is made again and the memo rewritten.
-    let Some(arr) = lend.bytes.first_chunk::<32>() else { return Ok(None) };
     let Some(&has_send) = lend.bytes.get(32) else { return Ok(None) };
-    let image_key = Key(ContentId(*arr));
+    let Ok(arr) = <[u8; 32]>::try_from(&lend.bytes[..32]) else { return Ok(None) };
+    let image_key = Key(ContentId(arr));
     match has_send {
         0 => {
             if lend.bytes.len() != 33 {
@@ -2080,9 +2081,10 @@ fn load_native_image_memo<'w, D: blaze_core::Driver>(
             let mut items: blaze_own::Vec<blaze_id::ItemKey, &'w bstd::mem::Frame> =
                 blaze_own::Vec::with_capacity_in(count, words_frame);
             for pair in lend.bytes[38..].chunks_exact(64) {
-                let (Some(sym), Some(item)) = (pair.first_chunk::<32>(), pair.last_chunk::<32>()) else { return Ok(None) };
-                words.push(blaze_launch::wire::run::Symbol(*sym));
-                items.push(blaze_id::ItemKey(ContentId(*item)));
+                let (sym, item) = pair.split_at(32);
+                let (Ok(sym), Ok(item)) = (sym.try_into(), item.try_into()) else { return Ok(None) };
+                words.push(blaze_launch::wire::run::Symbol(sym));
+                items.push(blaze_id::ItemKey(ContentId(item)));
             }
             Ok(Some(DecodedNativeMemo {
                 key: image_key,

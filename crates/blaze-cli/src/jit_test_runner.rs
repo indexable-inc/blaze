@@ -308,13 +308,13 @@ pub(crate) fn verify_sfi_test_record<'a>(
         return Err(SfiTrapKind::UnsupportedHostEntry);
     }
     let raw = view.code();
-    if raw.is_empty() || !raw.len().is_multiple_of(4) {
+    if raw.is_empty() || raw.len() % 4 != 0 {
         return Err(SfiTrapKind::MalformedRecord);
     }
     let mut words = with alloc = alloc { Scratch::with_capacity(raw.len() / 4) };
-    let (chunks, _) = raw.as_chunks::<4>();
-    for &chunk in chunks {
-        with alloc = alloc { words.push(u32::from_le_bytes(chunk)); }
+    for chunk in raw.chunks_exact(4) {
+        let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        with alloc = alloc { words.push(word); }
     }
     verify_aarch64_blob(words.as_slice(), SfiVerifyPolicy::Basic).map_err(classify_sfi_error)?;
     Ok(VerifiedSfiWords { words })

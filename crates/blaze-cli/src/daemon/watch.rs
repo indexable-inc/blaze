@@ -108,7 +108,7 @@ impl DirtyWatchSet {
 
     fn invalidate(&mut self, root: Option<&Path>, reason: &RescanReason) {
         for (name, watch) in &mut self.roots {
-            if root.is_none_or(|r| r == name.as_path()) {
+            if root.map_or(true, |r| r == name.as_path()) {
                 watch.invalidate(reason.clone());
             }
         }

@@ -121,7 +121,8 @@ impl<'a> FrozenCrateBitset<'a> {
     /// 512 frozen crates store all bits inline with zero allocation; larger graphs allocate in
     /// `alloc`.
     pub(crate) fn new(count: u32, alloc: blaze_own::Alloc<'a>) -> Self {
-        let words_needed = usize::try_from(count).unwrap_or(usize::MAX).div_ceil(64);
+        let bits = usize::try_from(count).unwrap_or(usize::MAX);
+        let words_needed = bits / 64 + usize::from(bits % 64 != 0);
         let words = if words_needed <= INLINE_FROZEN_WORDS {
             FrozenWords::Inline([const { core::cell::Cell::new(0) }; INLINE_FROZEN_WORDS])
         } else {
@@ -565,9 +566,10 @@ impl<'a> ReadGrains<'a> {
             // `!is_member`, `!cells`, `NAMES_STAND`, `!refused`, `script.is_none()`,
             // `!proc_macro`, toolchain shelf tree or locked registry archive, and all transitive
             // deps + sysroot settled).
-            let frozen_target = settled_cell.and_then(|cell| {
-                let key16 = key.0.0.first_chunk::<16>().copied()?;
-                Some((key16, CellId { of: graph.of, cell }, tables_stand))
+            let frozen_target = settled_cell.map(|cell| {
+                let mut key16 = [0; 16];
+                key16.copy_from_slice(&key.0.0[..16]);
+                (key16, CellId { of: graph.of, cell }, tables_stand)
             });
             frozen_targets.push(frozen_target);
         }
@@ -658,14 +660,14 @@ impl<'a> ReadGrains<'a> {
             by_name.insert(tables, if tables_frozen { grain } else { ReadGrain::Record });
             let prefix_u64 = u64::from_ne_bytes(key.prefix());
             by_prefix.insert(prefix_u64, graph_cell);
-            if let Some(key16) = key.0.0.first_chunk::<16>().copied() {
-                let index = frozen_count;
-                frozen_count = frozen_count.saturating_add(1);
-                frozen_by_prefix.insert(
-                    prefix_u64,
-                    FrozenCrate { index, key16, graph_cell, tables_frozen },
-                );
-            }
+            let mut key16 = [0; 16];
+            key16.copy_from_slice(&key.0.0[..16]);
+            let index = frozen_count;
+            frozen_count = frozen_count.saturating_add(1);
+            frozen_by_prefix.insert(
+                prefix_u64,
+                FrozenCrate { index, key16, graph_cell, tables_frozen },
+            );
         }
         Self { by_name, by_prefix, frozen_by_prefix, frozen_count, graph }
     }
@@ -677,12 +679,12 @@ impl<'a> ReadGrains<'a> {
         if id.of.kind != blaze_drive::Kind::Signature || self.by_prefix.is_empty() {
             return None;
         }
-        let tail = id.of.subject.0.last_chunk::<16>()?;
-        if *tail != [0u8; 16] {
+        if id.of.subject.0[16..] != [0u8; 16] {
             return None;
         }
-        let head = id.of.subject.0.first_chunk::<8>()?;
-        let prefix = u64::from_ne_bytes(*head);
+        let mut head = [0; 8];
+        head.copy_from_slice(&id.of.subject.0[..8]);
+        let prefix = u64::from_ne_bytes(head);
         self.by_prefix.get(&prefix).copied()
     }
 

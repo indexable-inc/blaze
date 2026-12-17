@@ -73,7 +73,8 @@ impl Schedule for Static {
 
     fn plan<A: Allocator>(len: usize, _workers: usize, buffers: usize, starts: &mut Vec<usize, A>) {
         starts.clear();
-        let per = len.div_ceil(buffers.max(1)).max(1);
+        let parts = buffers.max(1);
+        let per = (len / parts + usize::from(len % parts != 0)).max(1);
         let mut at = 0;
         while at < len {
             starts.push(at);
@@ -102,7 +103,8 @@ impl Schedule for Guided {
         let mut at = 0;
         while at < len {
             starts.push(at);
-            at += (len - at).div_ceil(parts).max(1);
+            let left = len - at;
+            at += left / parts + usize::from(left % parts != 0);
         }
         starts.push(len);
     }
@@ -275,7 +277,8 @@ impl Balance {
         self.workers = self.workers.max(phase.workers);
         self.wall_ns = self.wall_ns.saturating_add(phase.wall_ns);
         self.busy_ns = self.busy_ns.saturating_add(phase.busy_ns);
-        self.floor_ns = self.floor_ns.saturating_add(phase.busy_ns.div_ceil(workers).max(phase.longest_ns));
+        let per_worker = phase.busy_ns / workers + u64::from(phase.busy_ns % workers != 0);
+        self.floor_ns = self.floor_ns.saturating_add(per_worker.max(phase.longest_ns));
         self.idle_ns = self.idle_ns.saturating_add(workers.saturating_mul(phase.wall_ns).saturating_sub(phase.busy_ns));
         self.tail_ns = self.tail_ns.saturating_add(phase.wall_ns.saturating_sub(phase.first_out_ns));
         self.longest_ns = self.longest_ns.max(phase.longest_ns);

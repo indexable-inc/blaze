@@ -263,9 +263,9 @@ fn list_owed_files<'n, 'a>(
                 base
             }
         }?;
-        let base_start = base.as_ptr().addr();
+        let base_start = base.as_ptr() as usize;
         let base_end = base_start.checked_add(base.len())?;
-        let text_start = text.as_ptr().addr();
+        let text_start = text.as_ptr() as usize;
         let text_end = text_start.checked_add(text.len())?;
         if text_start >= base_start && text_end <= base_end {
             u32::try_from(text_start - base_start).ok()
@@ -1330,7 +1330,7 @@ impl<'p, 'i> LocalBodyMem<'p, 'i> {
         let end = self.largest.iter().position(|slot| slot.name == Some(name)).unwrap_or(LARGEST_BODIES - 1);
         let Some(prefix) = self.largest.get_mut(..=end) else { return };
         if let Some(at) = prefix.iter().position(|slot| {
-            slot.name.is_none_or(|old| largest_better(mem, name, &slot.mem, old))
+            slot.name.map_or(true, |old| largest_better(mem, name, &slot.mem, old))
         }) {
             if let Some(window) = prefix.get_mut(at..) {
                 window.rotate_right(1);
@@ -1428,7 +1428,7 @@ impl BodyMemLive {
         let end = slots.iter().position(|slot| slot.name == Some(name)).unwrap_or(LARGEST_BODIES - 1);
         let Some(prefix) = slots.get_mut(..=end) else { return };
         if let Some(at) = prefix.iter().position(|slot| {
-            slot.name.is_none_or(|old| largest_better(mem, name, &slot.mem, old))
+            slot.name.map_or(true, |old| largest_better(mem, name, &slot.mem, old))
         }) {
             if let Some(window) = prefix.get_mut(at..) {
                 window.rotate_right(1);
@@ -3993,7 +3993,7 @@ fn groups_stage1_collect<'f, 'r, 'h, 'o, 'snap, O: OpenWorld, S: SetupInputs>(
     let pipelined_filter = ctx.pipelined_partial && ctx.plan_reach.is_some();
     let mut first_turn = (0..CrateGraph::len(ctx.list)).filter(|&at| {
         ctx.list.member(at)
-            && ctx.handles.scoped.is_none_or(|s| s.allows(at))
+            && ctx.handles.scoped.map_or(true, |s| s.allows(at))
             && (!pipelined_filter
                 || ctx.needed_units
                     .binary_search(&blaze_drive::key::crate_scope_name(&ctx.list.key(at)))
@@ -4020,7 +4020,7 @@ fn groups_stage1_collect<'f, 'r, 'h, 'o, 'snap, O: OpenWorld, S: SetupInputs>(
                 below_at += 1;
                 let kept = ctx.stood_view.and_then(|view| view.member(u32::try_from(member).unwrap_or(u32::MAX)));
                 let rank = ctx.plan_reach.and_then(|reach| reach.rank_of(state.units[unit as usize].name));
-                let visit = ctx.deferral != Deferral::NeverVisited && kept.is_none_or(|kept| own_row_entered(kept, ctx.rows_index, rank));
+                let visit = ctx.deferral != Deferral::NeverVisited && kept.map_or(true, |kept| own_row_entered(kept, ctx.rows_index, rank));
                 if !visit {
                     state.tally.members_stood = state.tally.members_stood.saturating_add(1);
                     state.tally.members_below = state.tally.members_below.saturating_add(1);
@@ -5849,7 +5849,7 @@ impl DependencyFiles {
             && cached.index == index
             && cached.edition == ed
             && cached.text_len == text_len
-            && digest.is_none_or(|d| cached.text_digest == d)
+            && digest.map_or(true, |d| cached.text_digest == d)
     }
 
     fn find_in<'n>(
@@ -7516,7 +7516,7 @@ impl<'f> BodiesStage<'f> {
         // body-only edits where every moved held file is already in `outlined` with matching
         // `entries_of`) reuse their recorded reach, held file map, and listing row key in
         // `groups` (`kept_below`), so none of their untouched submodules are fetched from CAS.
-        for member in (0..CrateGraph::len(&list)).filter(|at| list.member(*at) && scoped.is_none_or(|s| s.allows(*at))) {
+        for member in (0..CrateGraph::len(&list)).filter(|at| list.member(*at) && scoped.map_or(true, |s| s.allows(*at))) {
             let own_name = blaze_drive::key::crate_scope_name(&list.key(member));
             let unit = crate::engine_body_plan::Unit { name: own_name, prefix: list.key(member).prefix(), test: is_test(own_name) };
             let place = u32::try_from(member).unwrap_or(u32::MAX);
@@ -8990,7 +8990,7 @@ impl<'f> BodiesStage<'f> {
         }
         let mut cache_slot = self.standing_views.borrow_mut();
         let entry = if let Some(cache) = cache_slot.as_mut() {
-            let tag = (outlined.as_ptr().addr(), outlined.len());
+            let tag = (outlined.as_ptr() as usize, outlined.len());
             if cache.outlined_tag != tag {
                 cache.files.clear();
                 cache.outlined_tag = tag;
@@ -9757,7 +9757,8 @@ impl<'a> FrozenScope<'a> {
             if subjects.get(at).map_or(false, |row| row.prefix == prefix) {
                 continue;
             }
-            let key16 = *key.0.0.first_chunk::<16>().ok_or("crate key lacks a 16-byte prefix")?;
+            let mut key16 = [0u8; 16];
+            key16.copy_from_slice(&key.0.0[..16]);
             let signature = CellId { of: blaze_ladder::front2::tables::head::signature_name(key16), cell: WHOLE };
             let Some(id) = grains.place_signature(&signature) else { continue };
             let (names, tables) = if let Some(frozen) = grains.frozen_by_prefix(prefix) {
@@ -9816,13 +9817,19 @@ impl<'a> FrozenScope<'a> {
                 if fine_buckets || krate == [0u8; 16] {
                     return None;
                 }
-                let entry = lookup(*krate.first_chunk::<8>()?)?;
+                let mut prefix = [0u8; 8];
+                prefix.copy_from_slice(&krate[..8]);
+                let entry = lookup(prefix)?;
                 if entry.key16 != krate {
                     return None;
                 }
                 entry.tables?
             }
-            TableRead::Head { item, .. } => lookup(*item.first_chunk::<8>()?)?.names,
+            TableRead::Head { item, .. } => {
+                let mut prefix = [0u8; 8];
+                prefix.copy_from_slice(&item[..8]);
+                lookup(prefix)?.names
+            }
             TableRead::Signature { key } | TableRead::Text { key } => lookup(key.crate_prefix())?.names,
             TableRead::File { krate, .. } => lookup(krate)?.names,
         };
@@ -12094,7 +12101,7 @@ where
                         // body (K1h): placed like a head's, or the body is refused by name.
                         mem.allocating = "the constant text cell list";
                         if let Err(unplaced) = crate::engine_head_consts::eval_reads(opened.records, shared.heads, &body.const_texts, &mut |cell| {
-                            if entry_shared.as_mut().is_none_or(|seen| seen.insert(cell)) {
+                            if entry_shared.as_mut().map_or(true, |seen| seen.insert(cell)) {
                                 with alloc = w { reads.push(cell); }
                             }
                         }) {
@@ -12125,7 +12132,7 @@ where
                                     if direct_impl_widen && id.of.kind == Kind::ImplBucket && id.of.subject != ABSENT {
                                         impl_widener.borrow_mut().observe_placed(id.of, id.cell.0);
                                     } else if (id.of.kind != Kind::UnitGraph && id.cell != WHOLE)
-                                        || entry_shared.as_mut().is_none_or(|seen| seen.insert(id))
+                                        || entry_shared.as_mut().map_or(true, |seen| seen.insert(id))
                                     {
                                         with alloc = w { reads.push(id); }
                                     }
@@ -12807,7 +12814,7 @@ where
         if result.checked {
             run_out.items += one.items.len() as u64;
             // A slice is counted as its entry's task once, at its first slice.
-            run_out.item_tasks += u64::from(!one.items.is_empty() && one.part.is_none_or(|part| part.from == 0));
+            run_out.item_tasks += u64::from(!one.items.is_empty() && one.part.map_or(true, |part| part.from == 0));
         }
         for finding in &result.found {
             run_out.messages.extend_from_slice(finding.message);
@@ -13343,8 +13350,8 @@ fn widen<'w, 'n, 's: 'n, S: crate::engine_scope_reads::ScopeReads, R: ?Sized + C
         if shared.plants.all_dependencies_settled && match id.of.kind {
             Kind::CrateScope => id.of != group.own,
             Kind::ImplBucket => id.of.subject != ABSENT && own_tables != Some(id.of),
-            Kind::Signature => own_key.is_none_or(|k| id.of.subject.0[..8] != k.prefix()),
-            Kind::FileItems => own_key.is_none_or(|k| {
+            Kind::Signature => own_key.map_or(true, |k| id.of.subject.0[..8] != k.prefix()),
+            Kind::FileItems => own_key.map_or(true, |k| {
                 let prefix = k.prefix();
                 let from = shared.heads.partition_point(|subject| subject.prefix < prefix);
                 !shared.heads[from..].iter().take_while(|subject| subject.prefix == prefix).any(|subject| subject.slot == id.of)
@@ -13366,7 +13373,7 @@ fn widen<'w, 'n, 's: 'n, S: crate::engine_scope_reads::ScopeReads, R: ?Sized + C
                 Some(crate::engine_heads::HeadAt::Cell { cell, .. }) => {
                     // Earliest failed cell in canonical order, independent of recording order.
                     let at = (cell.of, cell.cell);
-                    if unfrozen.is_none_or(|first| at < first) && (shared.reads.row_failed(cell.of) == Some(true) || shared.stage.heads_failed.has(cell.of, cell.cell)) {
+                    if unfrozen.map_or(true, |first| at < first) && (shared.reads.row_failed(cell.of) == Some(true) || shared.stage.heads_failed.has(cell.of, cell.cell)) {
                         unfrozen = Some(at);
                     }
                     cell
@@ -15300,7 +15307,9 @@ mod worker_frame_caps_tests {
     }
 
     fn krate16(crate_key: blaze_id::CrateItemKey) -> [u8; 16] {
-        crate_key.0.0.first_chunk::<16>().copied().unwrap_or([0u8; 16])
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(&crate_key.0.0[..16]);
+        bytes
     }
 
     fn bucket16(seq: u32) -> [u8; 16] {

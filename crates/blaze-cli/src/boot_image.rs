@@ -765,7 +765,8 @@ fn image_rows<'a, T: Copy + Send>(
 ) -> Result<Scratch<'a, T>, BootImageError> {
     let mut rows = with alloc = alloc { Scratch::with_capacity(count) };
     if let Some((par, heap)) = workers {
-        let grain = count.div_ceil(par.workers() * 4).max(1);
+        let target = par.workers().saturating_mul(4);
+        let grain = (count / target + usize::from(count % target != 0)).max(1);
         let chunks = par.map_range(count, grain, alloc, |lo, hi| {
             let mut scratch = with alloc = heap.local() { Scratch::new() };
             // Only the shared allocator may cross the worker boundary.
@@ -1480,7 +1481,7 @@ fn build_image_with_cx(
         out.extend_from_slice(&[0; HEADER_LEN - TABLE_START]);
 
         let pad8 = |buf: &mut CapVec<u8>, base: usize| {
-            while !(buf.len() - base).is_multiple_of(8) {
+            while (buf.len() - base) % 8 != 0 {
                 with alloc = alloc { buf.push(0); }
             }
         };
@@ -1603,9 +1604,10 @@ impl<'a> SlabCursor<'a> {
         }
         let off = usize::try_from(off).map_err(|_| BootImageError::Overflow { what: "slab offset" })?;
         let gap = off.checked_sub(self.offset).ok_or_else(|| BootImageError::BadSection { what: "overlapping slab rows" })?;
-        let (row, rest) = core::mem::take(&mut self.rest).get_mut(gap..)
-            .and_then(|tail| tail.split_at_mut_checked(len))
+        let tail = core::mem::take(&mut self.rest).get_mut(gap..)
+            .filter(|tail| len <= tail.len())
             .ok_or_else(|| BootImageError::BadSection { what: "slab row out of range" })?;
+        let (row, rest) = tail.split_at_mut(len);
         self.offset = off + len;
         self.rest = rest;
         Ok(row)
@@ -1630,8 +1632,9 @@ fn place_rows<T: Send>(
     let Some((par, heap)) = workers else {
         return run(0, rows, alloc);
     };
-    let grain = rows.len().div_ceil(par.workers()).max(1);
-    let count = rows.len().div_ceil(grain);
+    let width = par.workers();
+    let grain = (rows.len() / width + usize::from(rows.len() % width != 0)).max(1);
+    let count = rows.len() / grain + usize::from(rows.len() % grain != 0);
     let mut results = with alloc = alloc { Scratch::with_capacity(count) };
     for _ in 0..count {
         with alloc = alloc { results.push(None); }

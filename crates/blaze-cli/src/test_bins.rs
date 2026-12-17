@@ -2345,7 +2345,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                         burst_progress = true;
                     }
                 }
-                let is_dead = self.proto.conn(idx).is_none_or(|c| c.dead);
+                let is_dead = self.proto.conn(idx).map_or(true, |c| c.dead);
                 if !is_dead && (found.contains(PollEvents::IN) || found.contains(PollEvents::HUP)) {
                     for _ in 0..4 {
                         let Some(fd) = self.proto.conn(idx).filter(|c| !c.dead).map(|c| c.transport.fd()) else {
@@ -3960,8 +3960,8 @@ mod dst_tests {
         macho[sig_cmd + 12..sig_cmd + 16].copy_from_slice(&(init_sig_len as u32).to_le_bytes());
         macho[linkedit_cmd + 48..linkedit_cmd + 56].copy_from_slice(&(init_sig_len as u64).to_le_bytes());
         macho[linkedit_cmd + 32..linkedit_cmd + 40]
-            .copy_from_slice(&(init_sig_len as u64).next_multiple_of(16 * 1024).to_le_bytes());
-        with alloc = alloc { blaze_export::sign::sign(&mut macho, "blaze-launcher", text_len as u64, true); }
+            .copy_from_slice(&blaze_mem::align::align_up_u64(init_sig_len as u64, 16 * 1024).to_le_bytes());
+        with alloc = alloc { assert!(blaze_export::sign::sign(&mut macho, "blaze-launcher", text_len as u64, true)); }
 
         let verify_all_pages = |buf: &[u8]| {
             let sig_sz = usize::try_from(read_le32(buf, sig_cmd + 12).expect("sig_sz")).expect("usize");
@@ -3973,7 +3973,7 @@ mod dst_tests {
             let hash_off = usize::try_from(read_be32(buf, cd + 16).expect("hash_off")).expect("usize");
             let n_slots = usize::try_from(read_be32(buf, cd + 28).expect("n_slots")).expect("usize");
             let page = blaze_export::sign::PAGE;
-            assert_eq!(n_slots, sig_off.div_ceil(page));
+            assert_eq!(n_slots, sig_off / page + usize::from(sig_off % page != 0));
             for p in 0..n_slots {
                 let expected = blaze_export::sign::page_digest(&buf[p * page..((p + 1) * page).min(sig_off)]);
                 let stored = &buf[cd + hash_off + p * 32..cd + hash_off + (p + 1) * 32];
@@ -3995,7 +3995,7 @@ mod dst_tests {
         macho[sig_cmd + 12..sig_cmd + 16].copy_from_slice(&(cms_sig_len as u32).to_le_bytes());
         macho[linkedit_cmd + 48..linkedit_cmd + 56].copy_from_slice(&(cms_sig_len as u64).to_le_bytes());
         macho[linkedit_cmd + 32..linkedit_cmd + 40]
-            .copy_from_slice(&(cms_sig_len as u64).next_multiple_of(16 * 1024).to_le_bytes());
+            .copy_from_slice(&blaze_mem::align::align_up_u64(cms_sig_len as u64, 16 * 1024).to_le_bytes());
         patch_stub_slot(macho.as_mut_slice(), slot_off, b"mode=run\nowner=9:11\n").expect("patch general");
         with alloc = alloc { resign_macho_after_patch(&mut macho, slot_off, STUB_SLOT_SIZE) }.expect("general resign");
         verify_all_pages(macho.as_slice());
@@ -4341,8 +4341,8 @@ mod dst_tests {
         macho[sig_cmd + 12..sig_cmd + 16].copy_from_slice(&(init_sig_len as u32).to_le_bytes());
         macho[linkedit_cmd + 48..linkedit_cmd + 56].copy_from_slice(&(init_sig_len as u64).to_le_bytes());
         macho[linkedit_cmd + 32..linkedit_cmd + 40]
-            .copy_from_slice(&(init_sig_len as u64).next_multiple_of(16 * 1024).to_le_bytes());
-        with alloc = alloc { blaze_export::sign::sign(&mut macho, "blaze-launcher", text_len as u64, true); }
+            .copy_from_slice(&blaze_mem::align::align_up_u64(init_sig_len as u64, 16 * 1024).to_le_bytes());
+        with alloc = alloc { assert!(blaze_export::sign::sign(&mut macho, "blaze-launcher", text_len as u64, true)); }
 
         let mut nonce_bytes = [0u8; 8];
         bstd::test::expect_ok(blaze_sys::posix::io::getentropy(&mut nonce_bytes));

@@ -805,12 +805,16 @@ pub(crate) mod tests {
         n1[0] = 3;
         n1[1] = 1;
         raw.extend_from_slice(&n1);
-        raw.resize(raw.len().next_multiple_of(COL_ALIGN), 0);
+        while raw.len() % COL_ALIGN != 0 {
+            raw.push(0);
+        }
         // ExprTy rows
         for i in 0..expr_count {
             raw.extend_from_slice(&(i & 1).to_le_bytes());
         }
-        raw.resize(raw.len().next_multiple_of(COL_ALIGN), 0);
+        while raw.len() % COL_ALIGN != 0 {
+            raw.push(0);
+        }
         // Validate round-trip through `decode` -> `encode`.
         let checked = blaze_typeck::checked_record::decode(raw.as_slice(), alloc).expect("sample checked decodes");
         let reencoded = blaze_typeck::checked_record::encode(&checked, alloc).expect("sample checked re-encodes");

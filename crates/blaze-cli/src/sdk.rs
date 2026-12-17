@@ -478,7 +478,7 @@ impl Listed {
     fn saw(&mut self, read: Read, stat: Option<Stat>) {
         if let Some(stat) = stat {
             let ns = stat.mtime_ns.max(stat.ctime_ns);
-            if self.newest.is_none_or(|(newest, _)| ns > newest) {
+            if self.newest.map_or(true, |(newest, _)| ns > newest) {
                 self.newest = Some((ns, read));
             }
         }

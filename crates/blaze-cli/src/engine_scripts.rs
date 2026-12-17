@@ -669,7 +669,7 @@ pub(crate) fn wait_finished(
                 if ready() {
                     return Ok(());
                 }
-                if overall.is_none_or(|limit| !limit.passed(blaze_core::wait::Clock::now(&wait_clock))) {
+                if overall.map_or(true, |limit| !limit.passed(blaze_core::wait::Clock::now(&wait_clock))) {
                     continue;
                 }
                 bstd::task::TaskWhy::Unended {
@@ -1435,7 +1435,7 @@ pub(crate) fn plan_dep_probe_tags_at<'f>(
         None => has_unscoped_proc_macros(world.list(), elided_macros),
     };
     let has_scripts = world.script_module_subjects().any(|s| {
-        scoped_sets.as_ref().is_none_or(|sets| sets.script_modules.binary_search(&s).is_ok())
+        scoped_sets.as_ref().map_or(true, |sets| sets.script_modules.binary_search(&s).is_ok())
     });
     if !has_proc_macros && !has_scripts {
         return Ok(planned);
@@ -1604,7 +1604,7 @@ pub(crate) fn ready_dep_probe_mismatch(
         };
         let today_source = script_module_task_source(closure_source, *subject, planned.script_modules.as_slice());
         let header = stored.header(name).map_err(crate::engine_answer::page_error)?;
-        if header.is_none_or(|h| h.facts.source != today_source) {
+        if header.map_or(true, |h| h.facts.source != today_source) {
             return Ok(Some(name));
         }
     }
@@ -2373,7 +2373,7 @@ impl<'f> ScriptsStage<'f> {
         // A worker waiting for its native child occupies a pool slot and takes no FIFO token.
         // Allow up to half the command's width (at least 4, capped by width) so independent
         // workspace build scripts run concurrently in one wave instead of serializing past 3.
-        let max_native_roots = queue.width.div_ceil(2).max(4).min(queue.width);
+        let max_native_roots = (queue.width / 2 + queue.width % 2).max(4).min(queue.width);
 
         // 1. Classify ALL queued `Kind::Given` and `Kind::MacroModule` tasks independent of
         //    `PoolSlots` fullness and independent of any `Kind::Script` queued ahead of them:

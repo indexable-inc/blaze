@@ -601,7 +601,8 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
         if items.len() >= 32 && par.workers() > 1 {
             let mut crcs: blaze_own::Vec<u32, StoreAlloc> = blaze_own::Vec::with_capacity_in(items.len(), *lent.alloc());
             crcs.resize(items.len(), 0);
-            let grain = items.len().div_ceil(par.workers().saturating_mul(2)).max(8);
+            let partitions = par.workers().saturating_mul(2);
+            let grain = (1 + (items.len() - 1) / partitions).max(8);
             par.for_each_mut_chunks(crcs.as_mut_slice(), grain, |start, chunk| {
                 for (offset, dst) in chunk.iter_mut().enumerate() {
                     if let Some(&(key, bytes)) = items.get(start.saturating_add(offset)) {

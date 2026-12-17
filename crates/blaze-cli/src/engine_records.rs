@@ -322,7 +322,7 @@ impl<'r> EngineRecords<'r> {
             .ok_or_else(|| LoadError::NotInStore { name: input.name, at: input.at })?;
         let record = Aligned16::new(bytes).map_err(|why| ReadError::NotInPlace { name: input.name, why: blaze_cas::plain::NotInPlace::Misaligned(why) })?;
         let (payload, parts) = payload_of(input.name, record)?;
-        let offset = parts.exports.as_ptr().addr().saturating_sub(bytes.as_ptr().addr());
+        let offset = (parts.exports.as_ptr() as usize).saturating_sub(bytes.as_ptr() as usize);
         let len = parts.exports.len();
         self.counts.records += 1;
         self.counts.bytes += u64::try_from(record.len()).unwrap_or(u64::MAX);

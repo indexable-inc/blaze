@@ -1334,7 +1334,7 @@ impl<'a> Index<'a> {
     /// index sound alone).
     pub(crate) fn of(files: impl Iterator<Item = &'a str>, lost: impl Iterator<Item = (&'a str, Lost)>, skip_own: Option<OwnFolders>, plant: JournalPlant, frame: &'a Frame) -> Option<Index<'a>> {
         let mut index = Index { files: Vec::new_in(frame), children: Vec::new_in(frame) };
-        let kept = |path: &str| skip_own.is_none_or(|folders| !own(path, folders.target_tagged));
+        let kept = |path: &str| skip_own.map_or(true, |folders| !own(path, folders.target_tagged));
         for file in files.filter(|it| kept(it)) {
             index.files.push(file);
             let (folder, last) = file.rsplit_once('/').unwrap_or(("", file));

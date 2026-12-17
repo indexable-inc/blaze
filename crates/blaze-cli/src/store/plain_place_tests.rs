@@ -587,7 +587,8 @@ fn flush_history(tape: &Tape, plant: PlacePlant, end: FlushEnd) -> Result<(), Br
             require(lent.leases_len() == 0, FlushBroken::IntermediateDurability)?;
             // The put that triggered this flush is the only one still in an arena.
             require(lent.uncommitted_bytes() == PAYLOAD_BYTES as u64, FlushBroken::ArenaRetained)?;
-            require(lent.counts().held_bytes == PAYLOAD_BYTES.next_multiple_of(16) as u64, FlushBroken::ArenaRetained)?;
+            const ALIGNED_BYTES: u64 = (PAYLOAD_BYTES as u64 + 15) & !15;
+            require(lent.counts().held_bytes == ALIGNED_BYTES, FlushBroken::ArenaRetained)?;
         }
     }
     assert!(place.commits() >= 2, "each history must cross the watermark repeatedly");

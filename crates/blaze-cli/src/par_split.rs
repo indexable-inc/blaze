@@ -352,7 +352,8 @@ where
 pub fn balanced_grain(len: usize, workers: NonZeroU32, min_grain: usize) -> usize {
     let w = usize::try_from(workers.get()).unwrap_or(1).max(1);
     let target_leaves = w.saturating_mul(4).min(512).max(1);
-    len.div_ceil(target_leaves).max(min_grain.max(1))
+    let grain = len / target_leaves + usize::from(len % target_leaves != 0);
+    grain.max(min_grain.max(1))
 }
 
 #[cfg(test)]

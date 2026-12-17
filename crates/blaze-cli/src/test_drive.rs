@@ -1625,7 +1625,7 @@ impl<'b, R: RunOne, C: Fn() -> Nanos> OneEach<'b, R, C> {
             current.parked_now = is_parked;
             current.parked = current.parked.max(Nanos(self.signals.parked.get()));
             let row = current.row;
-            if self.longest.is_none_or(|longest| nanos > longest.nanos) {
+            if self.longest.map_or(true, |longest| nanos > longest.nanos) {
                 self.longest = Some(Turn { row, nanos, doing });
             }
             if stall > 0 {
@@ -1740,7 +1740,15 @@ impl<R: RunOne, C: Fn() -> Nanos> Zygotes for OneEach<'_, R, C> {
             }
             return Err(RunError::Seam { call: "waiting on an empty test pool", errno: 0, suite: Some(self.suite) });
         }
-        let mut context = Context::from_waker(Waker::noop());
+        // The sweep below drives progress directly. Share one inert waker across all waits.
+        struct SweepWake;
+        impl std::task::Wake for SweepWake {
+            fn wake(self: std::sync::Arc<Self>) {}
+            fn wake_by_ref(self: &std::sync::Arc<Self>) {}
+        }
+        static WAKER: std::sync::OnceLock<Waker> = std::sync::OnceLock::new();
+        let waker = WAKER.get_or_init(|| Waker::from(std::sync::Arc::new(SweepWake)));
+        let mut context = Context::from_waker(waker);
         let mut interval = Duration::ZERO;
         let mut swept = false;
         let mut crossed_until = false;

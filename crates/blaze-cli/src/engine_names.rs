@@ -1045,7 +1045,7 @@ impl<'f> NamesStage<'f> {
             .map_err(|_| CliError::Text { what: "the names planner's scratch frame could not be reserved" })?;
         let dag = build_names_dag(
             count,
-            |at| scoped.is_none_or(|s| s.allows(at)),
+            |at| scoped.map_or(true, |s| s.allows(at)),
             |at| edges_listed(list, at),
             |at| blaze_world::crate_list::CrateGraph::proc_macro(list, at),
             &scratch,
@@ -1198,7 +1198,7 @@ impl<'f> NamesStage<'f> {
                         clock.names_entered(name, crates[at].input.name);
                         clock.names_admitted(name, crates[at].input.name)
                     });
-                    let runner = if dag.is_none_or(|dag| dag.uses_proc_macro(at)) {
+                    let runner = if dag.map_or(true, |dag| dag.uses_proc_macro(at)) {
                         *runner_cache.get_or_insert_with(|| Self::runner(&cx, names, made, handles, frame))
                     } else {
                         Ok(None)
@@ -2524,7 +2524,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
         #[expect(unsafe_code, reason = "the queue holds the reader through worker joins")]
         let world = unsafe { made.world_for_queue(&mut self.reader) };
         let at = names.crate_at(name.subject).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::WorldCrates, key: name })?;
-        let runner = if stage.dag().is_none_or(|dag| dag.uses_proc_macro(at)) {
+        let runner = if stage.dag().map_or(true, |dag| dag.uses_proc_macro(at)) {
             NamesStage::runner(cx, names, made, handles, frame)
         } else {
             Ok(None)
@@ -2604,7 +2604,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
                         }
                         Mapped::Failed => {}
                         Mapped::Unreadable(why) => {
-                            if unreadable.is_none_or(|(first, _)| g < first) {
+                            if unreadable.map_or(true, |(first, _)| g < first) {
                                 unreadable = Some((g, why));
                             }
                         }
@@ -2617,7 +2617,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
                             needs_uncommitted_snap = true;
                         }
                         UncommittedMapped::Unreadable(why) => {
-                            if unreadable.is_none_or(|(first, _)| g < first) {
+                            if unreadable.map_or(true, |(first, _)| g < first) {
                                 unreadable = Some((g, why));
                             }
                         }
@@ -2685,7 +2685,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
                                         if let Some(slot) = self.uncommitted_mapped.get_mut(g) {
                                             *slot = Some((input, UncommittedMapped::Unreadable(why)));
                                         }
-                                        if unreadable.is_none_or(|(first, _)| g < first) {
+                                        if unreadable.map_or(true, |(first, _)| g < first) {
                                             unreadable = Some((g, why));
                                         }
                                     }
@@ -2709,7 +2709,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
                                         if let Some(slot) = self.mapped.get_mut(g) {
                                             *slot = Some((input, Mapped::Unreadable(why)));
                                         }
-                                        if unreadable.is_none_or(|(first, _)| g < first) {
+                                        if unreadable.map_or(true, |(first, _)| g < first) {
                                             unreadable = Some((g, why));
                                         }
                                     }
@@ -2723,7 +2723,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
                             if let Some(slot) = self.mapped.get_mut(g) {
                                 *slot = Some((input, Mapped::Unreadable(why)));
                             }
-                            if unreadable.is_none_or(|(first, _)| g < first) {
+                            if unreadable.map_or(true, |(first, _)| g < first) {
                                 unreadable = Some((g, why));
                             }
                         }
@@ -4533,7 +4533,7 @@ fn record_shadowed_definition_reads<A: core::alloc::Allocator>(
                             | blaze_surface::ItemDetail::Const { body_holds_items: true }
                             | blaze_surface::ItemDetail::Static { body_holds_items: true }
                     )
-                    && expr_outlines.is_none_or(|allowed| entry_in_shadowed_outlines(view, item_idx, allowed));
+                    && expr_outlines.map_or(true, |allowed| entry_in_shadowed_outlines(view, item_idx, allowed));
                 if want_test || want_expr {
                     let entry_name = sig_file.entry_from_chain(crate::signature::stored_chain(view, item_idx));
                     matched.push((entry_name, entry.item.hash));

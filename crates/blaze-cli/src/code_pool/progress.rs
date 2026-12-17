@@ -98,7 +98,7 @@ impl ActiveWorkerSlots {
             let started = slot.started_ms.load(Ordering::Relaxed);
             let elapsed = now_ms.saturating_sub(started);
             active = active.saturating_add(1);
-            if let Some(at) = top.iter().position(|existing| existing.is_none_or(|(_, e)| elapsed > e)) {
+            if let Some(at) = top.iter().position(|existing| existing.map_or(true, |(_, e)| elapsed > e)) {
                 top.copy_within(at..MAX_GROUP_ITEMS - 1, at + 1);
                 if let Some(cell) = top.get_mut(at) {
                     *cell = Some((row, elapsed));

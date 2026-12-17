@@ -1209,7 +1209,7 @@ impl<J, K, D> Drop for WorkerInbox<'_, J, K, D> {
             |err| err.message.as_str(),
         );
         let reject = |key| self.publish((self.reject)(key, why));
-        let mut listening = active.is_none_or(reject);
+        let mut listening = active.map_or(true, reject);
         // A worker can exit with an active retry and a partially consumed
         // batch. Each buffered job still owns a reserved completion slot.
         for job in self.batch.as_slice().iter().rev() {

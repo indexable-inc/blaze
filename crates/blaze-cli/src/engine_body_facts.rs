@@ -383,7 +383,7 @@ pub(crate) fn read(bytes: &[u8]) -> Result<BodyFacts<'_>, BodyFactsError> {
         [] | [NO_SEMANTIC_DEPS | SEMANTIC_DEPS_AT, ..] => return Err(size),
         [mark, ..] => return Err(BodyFactsError::SemanticDepsMark { mark: *mark }),
     };
-    let (covers, _) = keys.as_chunks::<KEY>();
+    let covers = blaze_own::pod::cast_slice::<u8, [u8; KEY]>(keys).map_err(|_| size)?;
     if let Some(at) = (1..covers.len()).find(|&at| covers[at - 1] >= covers[at]) {
         return Err(BodyFactsError::Unsorted { at });
     }

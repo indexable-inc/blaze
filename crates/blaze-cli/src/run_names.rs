@@ -331,7 +331,7 @@ impl<'b> TestsDeltaCache<'b> {
     /// strict `(scope_at, crate_key)` ordering, and 16-byte-aligned entry slices). Returns `None`
     /// on any mismatch so callers cleanly rebuild from `CrateScope` records.
     pub(crate) fn open(bytes: &'b [u8]) -> Option<Self> {
-        if !bytes.as_ptr().addr().is_multiple_of(TEST_INVENTORY_ALIGN) {
+        if (bytes.as_ptr() as usize) % TEST_INVENTORY_ALIGN != 0 {
             return None;
         }
         if bytes.len() < TEST_INVENTORY_HEADER {
@@ -367,7 +367,7 @@ impl<'b> TestsDeltaCache<'b> {
                 return None;
             }
             prev_key = Some((scope_at, crate_key));
-            if offset < dir_end || !offset.is_multiple_of(TEST_INVENTORY_ALIGN) {
+            if offset < dir_end || offset % TEST_INVENTORY_ALIGN != 0 {
                 return None;
             }
             if offset.checked_add(len)? > bytes.len() {

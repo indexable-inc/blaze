@@ -342,7 +342,7 @@ impl<'w> Writer<'w> {
     }
 
     fn write_member(&mut self, m: &Member<'_>) using alloc: Alloc<'_> {
-        debug_assert!(self.last.is_none_or(|last| last < m.at), "members are written in the crate list's order");
+        debug_assert!(self.last.map_or(true, |last| last < m.at), "members are written in the crate list's order");
         self.last = Some(m.at);
         let rel_start = self.payloads.len();
         fn count(into: &mut Vec<u8>, n: usize) using alloc: Alloc<'_> {
