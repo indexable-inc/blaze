@@ -1,8 +1,8 @@
 {
   "crate": "blaze-p2p",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3959,
+  "wave": 5,
+  "last_pr": 4027,
   "fixed": [
     {
       "pr": 3938,
@@ -15,6 +15,20 @@
         "crates/blaze-p2p/src/fec.rs",
         "crates/blaze-p2p/src/mesh.rs",
         "crates/blaze-p2p/src/tests.rs",
+        "crates/blaze-p2p/src/trust.rs",
+        "crates/blaze-p2p/src/wire.rs"
+      ]
+    },
+    {
+      "pr": 4027,
+      "lane": "H171",
+      "severity": "P1",
+      "summary": "Eliminate reachable production panics on untrusted UDP/wire/FEC/Bloom/mesh/trust inputs and confirm Stage-0 hygiene",
+      "mechanism": "Removed fragment-count, queue, and signing-message expect calls in bloom.rs, mesh.rs, and trust.rs; replaced parity/partial-slice indexing with bounded iterators in fec.rs; used fixed-size chunks, fallible conversions, and checked header arithmetic in wire.rs; confirmed #![forbid(unsafe_code)], zero production unwrap/todo/unimplemented/unreachable, zero Stage-0 traps, and zero finite-enum wildcards.",
+      "files": [
+        "crates/blaze-p2p/src/bloom.rs",
+        "crates/blaze-p2p/src/fec.rs",
+        "crates/blaze-p2p/src/mesh.rs",
         "crates/blaze-p2p/src/trust.rs",
         "crates/blaze-p2p/src/wire.rs"
       ]
@@ -37,6 +51,7 @@
   },
   "conclusions": [
     "Wave-2 hardening closed transfer metadata pinning, immutable slice and canonical zero-padding checks, peer eviction safety, FEC/wire geometry validation, and linear trust/mesh selection (#3938).",
-    "H102 cross-crate seam audit across (blaze-p2p, blaze-fetch, blaze-remote) confirmed consistent trust, digest, and wire framing contracts with zero open P0/P1 findings (#3959)."
+    "H102 cross-crate seam audit across (blaze-p2p, blaze-fetch, blaze-remote) confirmed consistent trust, digest, and wire framing contracts with zero open P0/P1 findings (#3959).",
+    "H171 production panic-free untrusted-input sweep hardened all 5 production source modules and confirmed #![forbid(unsafe_code)], zero Stage-0 traps, and zero finite-enum wildcards (#4027)."
   ]
 }
