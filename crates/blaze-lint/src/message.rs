@@ -435,7 +435,8 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
         | Template::UncheckedSymbolUnderscoreStrip | Template::TransmuteLifetimeExtend | Template::UncheckedNanPartialCmpSort
         | Template::UnboundedWithCapacity | Template::Stage0UnsupportedStd | Template::UnorderedMapIterInCodegen
         | Template::UnwrapExpectInProd | Template::UncheckedIndexInProd | Template::ForbidUnsafeByDefault
-        | Template::ProcMacroFnLike | Template::NoMacrosInBlazeEdition | Template::IgnoredFallibleResult | Template::UnusedNonUnitReturn => match crate::rules::by_template(finding.template) {
+        | Template::ProcMacroFnLike | Template::NoMacrosInBlazeEdition | Template::IgnoredFallibleResult
+        | Template::UnusedNonUnitReturn | Template::LegacyVecInBlazeEdition => match crate::rules::by_template(finding.template) {
             Some(module) => crate::rules::show(module, range, args, out),
             None => {
                 out.str("`").str(range).str("`");

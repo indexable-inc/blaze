@@ -467,7 +467,7 @@ impl TypeGroupCollector {
             return;
         }
         let hash = hash_normalized_type(view, from, to);
-        self.entries[self.len] = TypeSlice { from: from as u32, to: to as u32, hash };
+        self.entries[self.len] = TypeSlice { from: crate::low_u32(from), to: crate::low_u32(to), hash };
         self.len += 1;
     }
 
@@ -493,8 +493,8 @@ impl TypeGroupCollector {
                 if a.hash == b.hash
                     && normalized_types_eq(
                         view,
-                        (a.from as usize, a.to as usize),
-                        (b.from as usize, b.to as usize),
+                        (crate::index(a.from), crate::index(a.to)),
+                        (crate::index(b.from), crate::index(b.to)),
                     )
                 {
                     visited |= 1u64 << j;

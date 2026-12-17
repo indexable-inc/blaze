@@ -225,8 +225,8 @@ fn item_start(view: &View<'_, '_>, at: usize) -> usize {
 /// The text between token `at` and the token before it (or the unit's start): where a doc
 /// comment of the item at `at` is.
 fn doc_before<'u>(view: &View<'u, '_>, at: usize) -> &'u str {
-    let to = view.tok(at).map_or(view.text.len(), |t| t.start as usize);
-    let from = at.checked_sub(1).and_then(|before| view.tok(before)).map_or(0, |t| t.end as usize);
+    let to = view.tok(at).map_or(view.text.len(), |t| crate::index(t.start));
+    let from = at.checked_sub(1).and_then(|before| view.tok(before)).map_or(0, |t| crate::index(t.end));
     view.text.get(from..to).unwrap_or("")
 }
 

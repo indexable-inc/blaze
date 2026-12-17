@@ -69,8 +69,8 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
     let lint = lint("blaze::const_impure").expect("blaze's lint");
     assert_eq!(lint.default_level, Level::Warn);
     // Pin the registered tool lint count independently of the generated index.
-    assert_eq!(blaze_lints().len(), 359);
-    assert_eq!(index::LINT_COUNT, 1472);
+    assert_eq!(blaze_lints().len(), 360);
+    assert_eq!(index::LINT_COUNT, 1473);
     assert_eq!(core::mem::size_of::<LintSet>(), 24 * 8);
     assert_eq!(blaze_phf::slots(index::LINT_COUNT), 4096);
     assert_eq!(blaze_phf::buckets(index::LINT_COUNT), 369);
@@ -132,6 +132,7 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
         ("blaze::forbid_unsafe_by_default", false),
         ("blaze::no_macros_in_blaze_edition", false),
         ("blaze::unused_non_unit_return", false),
+        ("blaze::legacy_vec_in_blaze_edition", false),
         ("blaze::redundant_auto_derive", true),
     ];
     assert_eq!(edition.lints.len(), warns.len());
@@ -150,6 +151,7 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
         "blaze::lossy_map_err",
         "blaze::ignored_fallible_result",
         "blaze::unused_non_unit_return",
+        "blaze::legacy_vec_in_blaze_edition",
         "blaze::checkfree",
         "blaze::nopanic",
         "blaze::noalloc",
@@ -1239,7 +1241,7 @@ fn high_perf_warn_by_default_lints_are_registered_in_general() {
 
 #[test]
 fn correctness_lint_ids_round_trip_through_the_store() {
-    const IDS: [LintId; 21] = [
+    const IDS: [LintId; 22] = [
         LintId::named("blaze::fail_open_budget_break"),
         LintId::named("blaze::bool_state_across_try"),
         LintId::named("blaze::lossy_io_in_digest"),
@@ -1261,6 +1263,7 @@ fn correctness_lint_ids_round_trip_through_the_store() {
         LintId::named("blaze::lossy_map_err"),
         LintId::named("blaze::ignored_fallible_result"),
         LintId::named("blaze::unused_non_unit_return"),
+        LintId::named("blaze::legacy_vec_in_blaze_edition"),
     ];
     let store = Store::default();
     for id in IDS {

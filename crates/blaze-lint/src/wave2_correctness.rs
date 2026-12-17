@@ -444,8 +444,8 @@ fn unportable_discriminant(v: Tokens<'_>, i: usize, repr: Repr) -> Option<Span> 
     let magnitude = small_uint(v, value)?;
     let portable = match repr {
         Repr::Isize if negative => magnitude <= 1u128 << 31,
-        Repr::Isize => magnitude <= i32::MAX as u128,
-        Repr::Usize if !negative => magnitude <= u32::MAX as u128,
+        Repr::Isize => magnitude < (1u128 << 31),
+        Repr::Usize if !negative => magnitude <= u128::from(u32::MAX),
         Repr::Usize | Repr::Fixed => true,
     };
     (!portable).then(|| v.span(variant, value))
@@ -600,8 +600,8 @@ fn invisible_characters(v: Tokens<'_>, i: usize) -> Option<Span> {
     }
     let offset = text.find(['\u{00ad}', '\u{200b}', '\u{2060}', '\u{feff}'])?;
     let mut span = v.span(i, i);
-    span.start += offset as u32;
-    span.end = span.start + text[offset..].chars().next()?.len_utf8() as u32;
+    span.start += crate::low_u32(offset);
+    span.end = span.start + crate::low_u32(text[offset..].chars().next()?.len_utf8());
     Some(span)
 }
 
@@ -620,7 +620,7 @@ fn opens(v: Tokens<'_>, i: usize, delim: &str) -> Option<usize> {
 
 fn open_of(v: Tokens<'_>, close: usize) -> Option<usize> {
     let open = *v.links.get(close)?;
-    (open != NO_MATCH_POS && (open as usize) < close).then_some(open as usize)
+    (open != NO_MATCH_POS && crate::index(open) < close).then_some(crate::index(open))
 }
 
 // An absolute ::core/::std prefix excludes paths through arbitrary local modules.
@@ -836,8 +836,8 @@ fn possible_missing_comma(v: Tokens<'_>, i: usize) -> Option<Span> {
     {
         return None;
     }
-    let opening_gap = v.text.get(v.toks[i].end as usize..v.toks[i + 1].start as usize)?;
-    let binary_gap = v.text.get(v.toks[i + 1].end as usize..v.toks[i + 2].start as usize)?;
+    let opening_gap = v.text.get(crate::index(v.toks[i].end)..crate::index(v.toks[i + 1].start))?;
+    let binary_gap = v.text.get(crate::index(v.toks[i + 1].end)..crate::index(v.toks[i + 2].start))?;
     // Equal short, newline-prefixed indent gaps prove the operator appears at
     // the same column as the preceding element.
     (opening_gap.len() <= 17 && opening_gap.starts_with('\n')

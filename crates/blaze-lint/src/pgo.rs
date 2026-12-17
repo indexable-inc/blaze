@@ -341,7 +341,7 @@ pub fn rank_findings(
             continue;
         }
         out.push(RankedFinding {
-            finding_index: idx as u32,
+            finding_index: crate::low_u32(idx),
             rule,
             range: f.range,
             heat,
@@ -764,7 +764,7 @@ pub fn suggest_from_pgo(
                 prev_was_cache_padded = false;
             }
             TokenKind::Ident | TokenKind::RawIdent => {
-                let spelling = &text[start as usize..end as usize];
+                let spelling = &text[crate::index(start)..crate::index(end)];
                 let word = spelling.strip_prefix("r#").unwrap_or(spelling);
                 word_start = start;
                 if matches!(spelling, "for" | "while" | "loop") {

@@ -26,7 +26,7 @@ use crate::engine::{ZirTokens, run_with_zir};
 pub const HOLE_MARK: &str = "{}";
 
 /// [`HOLE_MARK`]'s length.
-pub const HOLE_MARK_LEN: u32 = HOLE_MARK.len() as u32;
+pub const HOLE_MARK_LEN: u32 = crate::low_u32(HOLE_MARK.len());
 
 /// One unit's own text ([`Units::own`]): its bytes, each child's replaced by [`HOLE_MARK`], and
 /// the marks' places in it (own-relative, in order). What its key hashes and its pass reads.
@@ -232,19 +232,19 @@ impl<'a> Units<'a> {
     /// establishes the private topology. Each direct child contributes one hole.
     pub fn plan_zir(view: ZirView<'_>, alloc: Alloc<'a>) -> Result<Self, LintError> {
         let tree = view.item_bp_tree();
-        let len = tree.len() as usize;
+        let len = crate::index(tree.len());
         with alloc = alloc {
             let mut units = Self::with_capacity(len);
             for unit in 0..=len {
                 let range = zir_unit_span(view, unit)?;
                 let mut child = match unit.checked_sub(1) {
                     None => (!tree.is_empty()).then_some(0),
-                    Some(item) => tree.first_child(item as u32),
+                    Some(item) => tree.first_child(count(item)?),
                 };
                 let from = count(units.holes.len())?;
                 let mut previous_end = range.start;
                 while let Some(item) = child {
-                    let child_unit = item as usize + 1;
+                    let child_unit = crate::index(item) + 1;
                     let hole = zir_unit_span(view, child_unit)?;
                     if hole.start < previous_end || hole.end > range.end {
                         return Err(LintError::BadHole { index: child_unit, hole });
@@ -276,7 +276,7 @@ impl<'a> Units<'a> {
         let bad = LintError::BadZirUnit { unit: at };
         let plan = self.list.get(at).ok_or(bad)?;
         Ok(Unit {
-            text: text.get(plan.base as usize..plan.end as usize).ok_or(bad)?,
+            text: text.get(crate::index(plan.base)..crate::index(plan.end)).ok_or(bad)?,
             holes: self.holes.get(plan.children.range()).ok_or(bad)?,
             scope,
         })
@@ -315,7 +315,7 @@ fn zir_unit_span(view: ZirView<'_>, unit: usize) -> Result<Span, LintError> {
     if range.start >= range.end {
         return Err(bad);
     }
-    let end = view.token_ranges.get(range.end as usize - 1).ok_or(bad)?.end;
+    let end = view.token_ranges.get(crate::index(range.end) - 1).ok_or(bad)?.end;
     if start > end || end > view.source_len {
         return Err(bad);
     }
@@ -331,15 +331,15 @@ pub fn holes_in<'h>(plan: UnitPlan, holes: &'h [Span]) -> &'h [Span] {
 /// The own text ([`OwnUnit`]) of the unit `plan` of `text` with children `holes`
 /// ([`holes_in`]), in `alloc`: [`Units::own`] from the columns alone.
 pub fn own_text<'b>(plan: UnitPlan, holes: &[Span], text: &str, alloc: Alloc<'b>) -> Result<OwnUnit<'b>, LintError> {
-    let whole = text.get(plan.base as usize..plan.end as usize).ok_or(LintError::BadHole { index: 0, hole: Span::new(plan.base, plan.end) })?;
+    let whole = text.get(crate::index(plan.base)..crate::index(plan.end)).ok_or(LintError::BadHole { index: 0, hole: Span::new(plan.base, plan.end) })?;
     // Validate before reserving. Disjoint holes cut at most whole.len() bytes.
     let mut cut = 0usize;
     let mut previous = 0;
     for (index, &hole) in holes.iter().enumerate() {
-        if hole.start < previous || whole.get(hole.start as usize..hole.end as usize).is_none() {
+        if hole.start < previous || whole.get(crate::index(hole.start)..crate::index(hole.end)).is_none() {
             return Err(LintError::BadHole { index, hole });
         }
-        cut += (hole.end - hole.start) as usize;
+        cut += crate::index(hole.end - hole.start);
         previous = hole.end;
     }
     let size = holes.len().checked_mul(HOLE_MARK.len())
@@ -353,12 +353,12 @@ pub fn own_text<'b>(plan: UnitPlan, holes: &[Span], text: &str, alloc: Alloc<'b>
         marks.reserve(holes.len());
         let mut from = 0usize;
         for (index, hole) in holes.iter().enumerate() {
-            let piece = whole.get(from..hole.start as usize).ok_or(LintError::BadHole { index, hole: *hole })?;
+            let piece = whole.get(from..crate::index(hole.start)).ok_or(LintError::BadHole { index, hole: *hole })?;
             own.push_str(piece);
             let start = count(own.len())?;
             own.push_str(HOLE_MARK);
             marks.push(Span::new(start, count(own.len())?));
-            from = hole.end as usize;
+            from = crate::index(hole.end);
         }
         let rest = whole.get(from..).ok_or(LintError::BadHole { index: holes.len(), hole: Span::new(count(from)?, count(whole.len())?) })?;
         own.push_str(rest);
@@ -399,7 +399,7 @@ impl<'a> Units<'a> {
         each: impl FnMut(UnitLinted),
     ) -> Result<(), LintError> {
         let bad = LintError::BadZirUnit { unit: 0 };
-        let bytes = view.strings.get(..view.source_len as usize).ok_or(bad)?;
+        let bytes = view.strings.get(..crate::index(view.source_len)).ok_or(bad)?;
         let text = core::str::from_utf8(bytes).map_err(|_| bad)?;
         let items = view.item_tokens.len();
         if self.list.len() != items + 1 || view.item_parent.len() != items
@@ -423,7 +423,7 @@ impl<'a> Units<'a> {
         view: Option<ZirView<'_>>,
     ) -> Result<(), LintError> {
         let root = self.list.first().ok_or(LintError::BadZirUnit { unit: 0 })?;
-        if root.base != 0 || root.end as usize != text.len() {
+        if root.base != 0 || crate::index(root.end) != text.len() {
             return Err(LintError::BadZirUnit { unit: 0 });
         }
         with alloc = alloc {
@@ -447,7 +447,7 @@ impl<'a> Units<'a> {
                 }
                 if rules.reads_module_bindings()
                     && unit.scope.test == TestBits::NONE
-                    && (at == 0 || view.item_kind.get(at - 1) == Some(&(ItemKind::Mod as u8)))
+                    && (at == 0 || view.item_kind.get(at - 1) == Some(&ItemKind::Mod.byte()))
                 {
                     let bound = crate::module_bindings_zir(view, at);
                     unit.scope = unit.scope.with_module_bindings(bound, at != 0);
@@ -468,7 +468,7 @@ impl<'a> Units<'a> {
                 return Err(bad);
             }
             for (&child, &given) in children.iter().zip(pass_scratch.children()) {
-                *scratch.as_mut_slice().get_mut(child as usize).ok_or(bad)? = given;
+                *scratch.as_mut_slice().get_mut(crate::index(child)).ok_or(bad)? = given;
             }
             each(UnitLinted { unit: at, scope: unit.scope, findings: done.findings, test_at_end: done.test_at_end });
         }

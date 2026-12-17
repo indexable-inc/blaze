@@ -3,6 +3,7 @@
 use blaze_lint_defs::{LintId, Level};
 use blaze_own::{Alloc, cap::Vec};
 
+use crate::sequences::{byte_index, word_index};
 use crate::wave1::{Tokens, SyntaxFinding, FLOAT_CLASS, INT_CLASS, LIT_CLASS, LIFE_CLASS,
     OTHER_CLASS, OTHER_WORD, WORD_BASE};
 
@@ -63,8 +64,8 @@ const fn class_masks(anchors: &[Anchor]) -> [u128; OTHER_CLASS + 1] {
     while i < anchors.len() {
         let bits = 1u128 << i;
         match anchors[i] {
-            Anchor::Punct(p) => masks[p as usize] |= bits,
-            Anchor::Word(w) => masks[WORD_BASE + crate::sequences::word(w) as usize] |= bits,
+            Anchor::Punct(p) => masks[byte_index(p)] |= bits,
+            Anchor::Word(w) => masks[WORD_BASE + word_index(w)] |= bits,
             Anchor::Int => masks[INT_CLASS] |= bits,
             Anchor::Float => masks[FLOAT_CLASS] |= bits,
             Anchor::Lit => masks[LIT_CLASS] |= bits,
@@ -96,7 +97,7 @@ const MASKS: [u128; OTHER_CLASS + 1] = {
 };
 
 pub(super) const IDS: [LintId; COUNT] = {
-    assert!(COUNT < u128::BITS as usize);
+    assert!(COUNT < crate::index(u128::BITS));
     let mut ids = [LintId::named("while_true"); COUNT];
     let mut group = 0;
     let mut at = 0;
@@ -135,7 +136,7 @@ pub(super) fn token(
 ) using alloc: Alloc<'_> {
     let mut checks = MASKS[class] & active;
     while checks != 0 {
-        let at = checks.trailing_zeros() as usize;
+        let at = crate::index(checks.trailing_zeros());
         checks &= checks - 1;
         let finding = if at < ATTR {
             correctness::finding(at, v, i, in_use, function_end)

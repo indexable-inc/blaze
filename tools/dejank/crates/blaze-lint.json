@@ -178,6 +178,40 @@
         "crates/blaze-lint/src/rules/unused_non_unit_return.rs",
         "crates/blaze-lint/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H400",
+      "severity": "P0",
+      "summary": "Pack 4 uses denies_macros() for Rule 134 and denies 17 legacy container names outside blaze-own in Blaze editions.",
+      "mechanism": "Rule 134 follows macro policy independently of general safety defaults. Rules 107 and 138 skip union declarations and import aliases. Rule 138 takes precedence at overlapping sites when active and unsuppressed. An inherited allow or expect for Rule 138 leaves Rule 107 active where enabled. RuleSet cache v11 covers 138 rules, 75 modules, 44 streaming templates and 67 Step::EDITION rules.",
+      "files": [
+        "crates/blaze-lint/src/dup.rs",
+        "crates/blaze-lint/src/fix.rs",
+        "crates/blaze-lint/src/lib.rs",
+        "crates/blaze-lint/src/marks.rs",
+        "crates/blaze-lint/src/message.rs",
+        "crates/blaze-lint/src/pgo.rs",
+        "crates/blaze-lint/src/redundant_auto_derive.rs",
+        "crates/blaze-lint/src/rules.rs",
+        "crates/blaze-lint/src/rules/duplicate_container.rs",
+        "crates/blaze-lint/src/rules/freestanding_bound.rs",
+        "crates/blaze-lint/src/rules/indexed_slice_loop.rs",
+        "crates/blaze-lint/src/rules/legacy_vec_in_blaze_edition.rs",
+        "crates/blaze-lint/src/rules/nested_linear_scan.rs",
+        "crates/blaze-lint/src/rules/parallel_maps.rs",
+        "crates/blaze-lint/src/rules/prefer_bstd_battery.rs",
+        "crates/blaze-lint/src/rules/unchecked_slice_copy_cast.rs",
+        "crates/blaze-lint/src/sequences.rs",
+        "crates/blaze-lint/src/tests.rs",
+        "crates/blaze-lint/src/units.rs",
+        "crates/blaze-lint/src/variants.rs",
+        "crates/blaze-lint/src/wave1.rs",
+        "crates/blaze-lint/src/wave2.rs",
+        "crates/blaze-lint/src/wave2_attr.rs",
+        "crates/blaze-lint/src/wave2_correctness.rs",
+        "crates/blaze-lint/src/wave2_expr.rs",
+        "crates/blaze-lint/tests/prevention.rs"
+      ]
     }
   ],
   "open": [],
@@ -193,6 +227,7 @@
     "H222 completes the production panic-free & Stage-0 sweep (removing 4 first_chunk calls, recursive attribute traversal, and inactive cfg_attr suppression), hardens Rules 122-126 (v2), and adds Rule 127 unchecked_nan_partial_cmp_sort (127 dense Rule IDs consuming final u128 bit, 33 streaming templates, 57 edition rules, RuleSet cache v7) (#4110).",
     "H280 completed rules 128 blaze::unbounded_with_capacity, 129 blaze::stage0_unsupported_std, 130 blaze::unordered_map_iter_in_codegen. The [u64; 4] mask has 256 positions with bit zero reserved. RuleSet cache v8 covers 130 item rules, 67 module rules, 170 templates, 36 streaming templates and 60 Step::EDITION rules. The registry has 353 Blaze definitions, 129 blaze::general members and 1,466 total lints in 23 words (1,472 bits).",
     "H328 Pack 2 raises the RuleSet cache version to v9 with 133 dense rule IDs, 70 module rules, 173 templates, 39 streaming templates and 63 Step::EDITION rules. The 256-bit RuleMask retains bit zero as reserved.",
-    "H362 Pack 3 adds suppression, edition, production and partition fixtures. Verification was static only. Rule 137 limits calls to known standard-library paths because the token pass cannot infer arbitrary return types."
+    "H362 Pack 3 adds suppression, edition, production and partition fixtures. Verification was static only. Rule 137 limits calls to known standard-library paths because the token pass cannot infer arbitrary return types.",
+    "H400 Pack 4 adds edition, exemption and suppression fixtures and removes production casts where conversions preserve semantics. Rust verification was static only."
   ]
 }

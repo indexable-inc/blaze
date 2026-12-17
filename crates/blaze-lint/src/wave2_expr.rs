@@ -312,8 +312,8 @@ pub(super) fn check(
 }
 
 fn gap<'t>(v: Tokens<'t>, left: usize, right: usize) -> Option<&'t str> {
-    let start = v.toks.get(left)?.end as usize;
-    let end = v.toks.get(right)?.start as usize;
+    let start = crate::index(v.toks.get(left)?.end);
+    let end = crate::index(v.toks.get(right)?.start);
     // Formatting only uses short trivia. Long gaps and comments cannot trigger the rules.
     if end.checked_sub(start)? > 64 {
         return None;

@@ -87,6 +87,7 @@ mod unchecked_index_in_prod;
 mod forbid_unsafe_by_default;
 mod ignored_fallible_result;
 mod unused_non_unit_return;
+mod legacy_vec_in_blaze_edition;
 pub(crate) mod no_expect_many_args;
 pub(crate) mod non_linear_transfer;
 pub(crate) mod parallel_buckets;
@@ -189,6 +190,7 @@ pub(crate) const MODULES: &[&Module] = &[
     &lossy_map_err::RULE,
     &ignored_fallible_result::RULE,
     &unused_non_unit_return::RULE,
+    &legacy_vec_in_blaze_edition::RULE,
 ];
 
 /// Precomputed bitmask of every module rule in [`RuleSet::enabled`].
@@ -304,7 +306,9 @@ pub(crate) const INHERITED_LOCAL_TRUST: FileMarks = FileMarks(1 << 15);
 
 // Suppressions on a parent item must survive when a nested item becomes its own
 // unit. FileMarks already participates in the child's ScopeKey.
-const SAFETY_SUPPRESSIONS: [Rule; 10] = [
+// Prepend new rows to preserve existing bit positions below the trust bit.
+const SAFETY_SUPPRESSIONS: [Rule; 11] = [
+    Rule::LegacyVecInBlazeEdition,
     Rule::BlazeEditionAsCast,
     Rule::UnwrapExpectInProd,
     Rule::UncheckedIndexInProd,
@@ -658,7 +662,7 @@ pub(crate) fn path_end(view: &View<'_, '_>, mut at: usize) -> Option<(usize, usi
     }
 }
 
-const STREAM_TEMPLATES: [Template; 43] = [
+const STREAM_TEMPLATES: [Template; 44] = [
     Template::QueryOption,
     Template::RawKeyBytes,
     Template::FreestandingBound,
@@ -702,6 +706,7 @@ const STREAM_TEMPLATES: [Template; 43] = [
     Template::NoMacrosInBlazeEdition,
     Template::IgnoredFallibleResult,
     Template::UnusedNonUnitReturn,
+    Template::LegacyVecInBlazeEdition,
 ];
 
 pub(crate) const STREAM_MASK: RuleMask = {
@@ -989,8 +994,21 @@ impl<'u> Stream<'u> {
         if rules.runs(Rule::VerifiedByConstruction) {
             self.verification.token(view, &mut self.findings.sink(Template::VerifiedByConstruction, alloc), i);
         }
-        if matches!(tok.k, K::Ident | K::Raw) && rules.runs(Rule::DuplicateContainer) {
-            duplicate_container::check_at(view, &mut self.findings.sink(Template::DuplicateContainer, alloc), i);
+        // The lexer marks every name after `as`. Only imports introduce an alias there.
+        if matches!(tok.k, K::Ident | K::Raw) && !tok.after_dot()
+            && (!tok.is_decl_name() || (!in_use && i > 0 && view.is_ident(i - 1, "as")))
+        {
+            // The edition diagnostic owns matching uses when both rules run.
+            if safety && rules.runs(Rule::LegacyVecInBlazeEdition) && BlazeEdition::LATEST.is_blaze_safe_by_default()
+                && i >= self.quoted_until && !tok.in_attr()
+                && view.scope.statics & crate::allowed::BLAZE_OWN == 0
+                && legacy_vec_in_blaze_edition::is_site(view, i)
+                && !view.safety_allowed(i, Rule::LegacyVecInBlazeEdition)
+            {
+                self.findings.sink(Template::LegacyVecInBlazeEdition, alloc).report(view.span(i, i), 0);
+            } else if rules.runs(Rule::DuplicateContainer) {
+                duplicate_container::check_at(view, &mut self.findings.sink(Template::DuplicateContainer, alloc), i);
+            }
         }
         if tok.k == K::Ident && word == W_IF && rules.runs(Rule::ChainedStrMatch) {
             chained_str_match::check_at(view, &mut self.findings.sink(Template::ChainedStrMatch, alloc), i);

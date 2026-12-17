@@ -174,8 +174,8 @@ pub(crate) fn check_at(
             });
         } else {
             let Some(paren_open_tok) = view.tok(paren_open) else { continue };
-            let prefix_end = usize::try_from(paren_open_tok.end).unwrap_or(0);
-            let prefix_start = usize::try_from(attr_span.start).unwrap_or(0);
+            let prefix_end = crate::index(paren_open_tok.end);
+            let prefix_start = crate::index(attr_span.start);
             let Some(prefix) = view.text.get(prefix_start..prefix_end) else { continue };
             let Ok(from) = u32::try_from(fix_buf.len()) else { continue };
             fix_buf.extend_from_slice(prefix.as_bytes());
@@ -183,8 +183,8 @@ pub(crate) fn check_at(
                 if idx > 0 {
                     fix_buf.extend_from_slice(b", ");
                 }
-                let s = usize::try_from(sp.start).unwrap_or(0);
-                let e = usize::try_from(sp.end).unwrap_or(0);
+                let s = crate::index(sp.start);
+                let e = crate::index(sp.end);
                 if let Some(piece) = view.text.get(s..e) {
                     fix_buf.extend_from_slice(piece.as_bytes());
                 }
@@ -485,8 +485,8 @@ fn auto_trait_bit(name: &str) -> u8 {
 ///   attribute or `pub struct`), deletes the attribute plus those trailing spaces/tabs.
 fn full_attr_delete_span(text: &str, attr_span: Span) -> Option<Span> {
     let bytes = text.as_bytes();
-    let start = attr_span.start as usize;
-    let end = attr_span.end as usize;
+    let start = crate::index(attr_span.start);
+    let end = crate::index(attr_span.end);
     text.get(start..end)?;
 
     // Scan backward to the beginning of the line to check if only horizontal whitespace precedes `#`.
@@ -504,13 +504,13 @@ fn full_attr_delete_span(text: &str, attr_span: Span) -> Option<Span> {
 
     if only_ws_before {
         if after < bytes.len() && bytes[after] == b'\n' {
-            return Some(Span::new(line_start as u32, (after + 1) as u32));
+            return Some(Span::new(crate::low_u32(line_start), crate::low_u32(after + 1)));
         }
         if after + 1 < bytes.len() && bytes[after] == b'\r' && bytes[after + 1] == b'\n' {
-            return Some(Span::new(line_start as u32, (after + 2) as u32));
+            return Some(Span::new(crate::low_u32(line_start), crate::low_u32(after + 2)));
         }
     }
-    Some(Span::new(attr_span.start, after as u32))
+    Some(Span::new(attr_span.start, crate::low_u32(after)))
 }
 
 #[cfg(test)]

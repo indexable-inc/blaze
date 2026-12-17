@@ -788,4 +788,6 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::unused_non_unit_return", Deny, "detects discarded non-unit return values in Blaze production code")
         .externally_loaded(),
+    l("blaze::legacy_vec_in_blaze_edition", Deny, "denies legacy container names outside `blaze-own` in Blaze editions")
+        .externally_loaded(),
 ];

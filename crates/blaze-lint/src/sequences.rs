@@ -134,8 +134,19 @@ pub(crate) const WORDS: &[&str] = &[
     "map_err", "ignored", "Source",
 ];
 
+pub(crate) const fn byte_index(byte: u8) -> usize {
+    usize::from_le_bytes(crate::zero_extend([byte]))
+}
+
+// WORDS is bounded by the 10-bit sentinel below.
+const fn word_id(index: usize) -> u16 {
+    let [lo, hi, ..] = index.to_le_bytes();
+    u16::from_le_bytes([lo, hi])
+}
+
 const _: () = {
-    assert!(WORDS.len() < NO_WORD as usize, "word numbers fit in 10 bits below NO_WORD");
+    let limit = usize::from_le_bytes(crate::zero_extend(NO_WORD.to_le_bytes()));
+    assert!(WORDS.len() < limit, "word numbers fit in 10 bits below NO_WORD");
     assert!(bytes_eq(WORDS[SEQ_WORD_COUNT - 1].as_bytes(), b"transmute_copy"), "SEQ_WORD_COUNT matches last SEQ word");
     assert!(bytes_eq(WORDS[SEQ_WORD_COUNT].as_bytes(), b"use"), "SEQ_WORD_COUNT matches first EXTRA word");
 };
@@ -182,14 +193,10 @@ const fn window_short(bytes: &[u8]) -> u64 {
 
 #[inline(always)]
 const fn read_u64_le_const(bytes: &[u8], at: usize) -> u64 {
-    (bytes[at] as u64)
-        | ((bytes[at + 1] as u64) << 8)
-        | ((bytes[at + 2] as u64) << 16)
-        | ((bytes[at + 3] as u64) << 24)
-        | ((bytes[at + 4] as u64) << 32)
-        | ((bytes[at + 5] as u64) << 40)
-        | ((bytes[at + 6] as u64) << 48)
-        | ((bytes[at + 7] as u64) << 56)
+    u64::from_le_bytes([
+        bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3],
+        bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7],
+    ])
 }
 
 #[inline(always)]
@@ -219,8 +226,8 @@ const SHORT_COUNT: usize = {
 const LONG_COUNT: usize = WORDS.len() - SHORT_COUNT;
 
 const _: () = {
-    assert!(SHORT_COUNT < u8::MAX as usize, "short words fit in u8 slot index");
-    assert!(LONG_COUNT < u8::MAX as usize, "long words fit in u8 slot index");
+    assert!(SHORT_COUNT < byte_index(u8::MAX), "short words fit in u8 slot index");
+    assert!(LONG_COUNT < byte_index(u8::MAX), "long words fit in u8 slot index");
 };
 
 const EMPTY_SLOT: u8 = u8::MAX;
@@ -254,7 +261,7 @@ static SHORT_ID: [u16; SHORT_COUNT] = {
     let mut s = 0usize;
     while i < WORDS.len() {
         if WORDS[i].len() <= 8 {
-            out[s] = i as u16;
+            out[s] = word_id(i);
             s += 1;
         }
         i += 1;
@@ -314,7 +321,7 @@ static SHORT_SLOTS: [u8; SHORT_SLOTS_LEN] = {
     let mut slots = [EMPTY_SLOT; SHORT_SLOTS_LEN];
     let mut s = 0usize;
     while s < SHORT_COUNT {
-        slots[short_slot(SHORT_W0_CONST[s], SHORT_MULTIPLIER)] = s as u8;
+        slots[short_slot(SHORT_W0_CONST[s], SHORT_MULTIPLIER)] = s.to_le_bytes()[0];
         s += 1;
     }
     slots
@@ -347,7 +354,7 @@ const LONG_ENTRIES_CONST: [LongEntry; LONG_COUNT] = {
         let bytes = WORDS[i].as_bytes();
         if bytes.len() > 8 {
             let (w0, w1, w2) = long_windows_const(bytes);
-            out[s] = LongEntry { w0, w1, w2, id: i as u16, len: bytes.len() as u8, _pad: [0; 5] };
+            out[s] = LongEntry { w0, w1, w2, id: word_id(i), len: bytes.len().to_le_bytes()[0], _pad: [0; 5] };
             s += 1;
         }
         i += 1;
@@ -371,7 +378,7 @@ const LONG_MULTIPLIER: u64 = {
         let mut ok = true;
         while s < LONG_COUNT {
             let e = LONG_ENTRIES_CONST[s];
-            let slot = long_slot(e.w0, e.w1, e.len as usize, multiplier);
+            let slot = long_slot(e.w0, e.w1, byte_index(e.len), multiplier);
             let bit = 1u64 << (slot & 63);
             if (taken[slot >> 6] & bit) != 0 {
                 ok = false;
@@ -396,7 +403,7 @@ static LONG_SLOTS: [u8; LONG_SLOTS_LEN] = {
     let mut s = 0usize;
     while s < LONG_COUNT {
         let e = LONG_ENTRIES_CONST[s];
-        slots[long_slot(e.w0, e.w1, e.len as usize, LONG_MULTIPLIER)] = s as u8;
+        slots[long_slot(e.w0, e.w1, byte_index(e.len), LONG_MULTIPLIER)] = s.to_le_bytes()[0];
         s += 1;
     }
     slots
@@ -427,7 +434,7 @@ pub(crate) fn lookup_word_in(bytes: &[u8], start: usize, len: usize) -> u16 {
         if slot == EMPTY_SLOT {
             return NO_WORD;
         }
-        let s = slot as usize;
+        let s = usize::from(slot);
         if SHORT_W0[s] == w0 {
             return SHORT_ID[s];
         }
@@ -443,8 +450,8 @@ pub(crate) fn lookup_word_in(bytes: &[u8], start: usize, len: usize) -> u16 {
     if slot == EMPTY_SLOT {
         return NO_WORD;
     }
-    let entry = LONG_ENTRIES[slot as usize];
-    if ((entry.w0 ^ w0) | (entry.w1 ^ w1) | ((entry.len as u64) ^ (len as u64))) == 0 {
+    let entry = LONG_ENTRIES[usize::from(slot)];
+    if (entry.w0 == w0) & (entry.w1 == w1) & (usize::from(entry.len) == len) {
         if len <= 16 {
             return entry.id;
         }
@@ -456,16 +463,20 @@ pub(crate) fn lookup_word_in(bytes: &[u8], start: usize, len: usize) -> u16 {
 }
 
 /// The number of `word` in [`WORDS`]. Panics, a compile error in a `const`, when it is not there.
-pub(crate) const fn word(word: &str) -> u16 {
+pub(crate) const fn word_index(word: &str) -> usize {
     let mut at = 0;
     // Bounded: one turn per word of the table.
     while at < WORDS.len() {
         if bytes_eq(WORDS[at].as_bytes(), word.as_bytes()) {
-            return at as u16;
+            return at;
         }
         at += 1;
     }
     panic!("a word the rules compare is missing from WORDS")
+}
+
+pub(crate) const fn word(name: &str) -> u16 {
+    word_id(word_index(name))
 }
 
 /// Bitmask classes for O(1) dispatch in `Pass::on_word` (`WORD_CLASS[t.word() as usize]`).
@@ -668,7 +679,7 @@ const fn mark_all(table: &mut [u64; WORDS.len()], words: &[&str], bit: u64) {
     let mut at = 0;
     // Bounded: one turn per word given.
     while at < words.len() {
-        table[word(words[at]) as usize] |= bit;
+        table[word_index(words[at])] |= bit;
         at += 1;
     }
 }
@@ -737,7 +748,7 @@ pub(crate) const WORD_CLASS: [u64; WORDS.len()] = {
     mark_all(&mut table, &["ok", "_", "Err", "ignored"], WC_MOD_STORE_DROP);
     let mut at = 0;
     while at < RENAMES.len() {
-        table[word(RENAMES[at].old) as usize] |= WC_RENAME;
+        table[word_index(RENAMES[at].old)] |= WC_RENAME;
         at += 1;
     }
     table
@@ -809,7 +820,7 @@ pub(crate) const WORD_TRIGGERS: [u64; WORDS.len()] = {
     let mut k = 0;
     while k < SEQS.len() {
         if let E::W(name) = SEQS[k].elems[0] {
-            table[word(name) as usize] |= SAW_SEQ;
+            table[word_index(name)] |= SAW_SEQ;
         }
         k += 1;
     }
@@ -829,7 +840,7 @@ const fn all_in(words: &[&str]) -> bool {
 
 const _: () = assert!(all_in(&crate::engine::FORMAT_MACROS));
 
-const W: u8 = SEQ_WORD_COUNT as u8;
+const W: u8 = SEQ_WORD_COUNT.to_le_bytes()[0];
 /// `::`.
 pub(crate) const SEP: u8 = W;
 /// `.`, not part of `..`.
@@ -849,9 +860,9 @@ pub(crate) const LT: u8 = W + 9;
 /// Any other token, a word no rule reads, and a hole: no sequence has it, so it ends every match.
 pub(crate) const OTHER: u8 = W + 10;
 /// The size of the compact `SEQ_DFA` alphabet (`SEQ_WORD_COUNT + 11 <= 255`).
-pub(crate) const SYMS: usize = OTHER as usize + 1;
+pub(crate) const SYMS: usize = byte_index(OTHER) + 1;
 
-const _: () = assert!(SEQ_WORD_COUNT + 11 <= u8::MAX as usize, "SEQ_DFA symbols fit in a u8");
+const _: () = assert!(SEQ_WORD_COUNT + 11 <= byte_index(u8::MAX), "SEQ_DFA symbols fit in a u8");
 
 /// One element of a sequence as it is written in the table.
 #[derive(Clone, Copy, Debug)]
@@ -1092,9 +1103,9 @@ const fn pattern(seq: &Seq) -> TokenPattern {
     while at < seq.elems.len() {
         out.syms[at] = match seq.elems[at] {
             E::W(name) => {
-                let w = word(name);
-                assert!((w as usize) < SEQ_WORD_COUNT, "sequence word must reside in SEQ_WORDS");
-                w as u8
+                let w = word_index(name);
+                assert!(w < SEQ_WORD_COUNT, "sequence word must reside in SEQ_WORDS");
+                w.to_le_bytes()[0]
             }
             E::P(sym) => {
                 assert!(sym >= SEP && sym < OTHER, "a punctuation symbol");
@@ -1103,7 +1114,7 @@ const fn pattern(seq: &Seq) -> TokenPattern {
         };
         at += 1;
     }
-    out.len = seq.elems.len() as u8;
+    out.len = seq.elems.len().to_le_bytes()[0];
     out
 }
 

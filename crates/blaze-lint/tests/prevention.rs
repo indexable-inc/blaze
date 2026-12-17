@@ -1,9 +1,9 @@
-//! Exercise the first three rules in the third mask word through the public item pass.
+//! Exercise prevention rules in the third mask word through the public item pass.
 
 #![no_std]
 #![forbid(unsafe_code)]
 
-use blaze_lint::{Findings, Rule, RuleSet, Scope, Span, TestBits, Unit, lint};
+use blaze_lint::{Findings, RootMarks, Rule, RuleSet, Scope, Span, Step, TestBits, Unit, lint};
 
 const CAPACITY: Rule = Rule::UnboundedWithCapacity;
 const STAGE0: Rule = Rule::Stage0UnsupportedStd;
@@ -18,6 +18,29 @@ fn expect(rule: Rule, text: &str, count: usize) {
     lint(&RuleSet::only(&[rule]), &unit, alloc, &mut out).expect("lint fixture");
     assert_eq!(out.list.len(), count, "{rule:?} in {text}");
     assert!(out.list.iter().all(|f| f.rule() == rule && !f.range.of(text).is_empty()));
+}
+
+#[test]
+fn legacy_vec_default_reaches_imports_types_and_constructors() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let text = "use legacy::UnmanagedVec;
+        struct Data { rows: FrameVec<u8> }
+        fn make() { let x: AVec<u8> = UnmanagedVec::new(); let y = FrameVec::<u8>::new(); }";
+    let expected = ["UnmanagedVec", "FrameVec", "AVec", "UnmanagedVec", "FrameVec"];
+    for written in ["2015", "2018", "2021", "2024", "blaze-2026.11", "blaze-2027"] {
+        let package = edition::PackageEdition::of_manifest(written).unwrap();
+        let marks = RootMarks::NONE.with_blaze_edition(package.is_blaze());
+        let mut out = Findings::new_in(alloc);
+        let unit = Unit { text, holes: &[], scope: marks.scope(FILE) };
+        lint(&marks.rules(Step::Rust.rules()), &unit, alloc, &mut out).expect("lint fixture");
+        let hits = out.list.iter().filter(|f| f.rule() == Rule::LegacyVecInBlazeEdition);
+        let spans = hits.map(|f| f.range.of(text));
+        if package.is_blaze() {
+            assert!(spans.eq(expected), "{written}");
+        } else {
+            assert_eq!(spans.count(), 0, "{written}");
+        }
+    }
 }
 
 #[test]
