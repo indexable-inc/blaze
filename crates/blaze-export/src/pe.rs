@@ -5616,10 +5616,8 @@ mod tests {
         let x64_rec_bytes = encoded(&x64_sealed, alloc);
 
         let mut a64_e = Emitted::new_in(alloc);
-        with alloc = alloc {
-            a64_e.code.extend_from_slice(&0x5280_0540u32.to_le_bytes()); // mov w0, #42
-            a64_e.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes()); // ret
-        }
+        with alloc = alloc { a64_e.code.extend_from_slice(&arm64_framed_main()); }
+        a64_e.unwind_frame = Some(blaze_code::unwind::Frame::PLAIN);
         let a64_sealed = ok(seal(a64_e), "seal a64 main");
         let a64_rec_bytes = encoded(&a64_sealed, alloc);
 
