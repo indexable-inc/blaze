@@ -56,6 +56,7 @@ How blaze is now. Kept true: CI checks their links, paths and settings against t
 
 Designs not (fully) built, newest first.
 
+- [plan/design/pl-discuss.md](plan/design/pl-discuss.md) [unstarted] (2026-12-17): Five post-compile-loop PL proposals for the 2040 frontier require human sign-off before implementation.
 - [full-send-speed-playbook.md](full-send-speed-playbook.md) [partial] (2026-12-17): Operational 4-stage full-send speed playbook once HC13 turns green: fn/crate perfladder curriculum, leaf-first 245-crate convergence, Stage-0..4 self-host budgets (<100 ms 1-edit, 10-60 s cold), top-500 corpus ratchet, .blaze/profile.txt decision tree, and paired AB/BA zero-regression gating.
 - [edition-force-good-way.md](edition-force-good-way.md) [partial] (2026-12-17): Force the good way in blaze-2026.11+ by construction across 8 tracks: automatic DropWith, one Vec prelude, comptime fn -> type, native main/test and macro burn, blaze-cli split, sysroot dedup, explicit effects, and first-principles LLM edition rules & reversals.
 - [plan/design/two-ir.md](plan/design/two-ir.md) [partial] (2026-12-07): Blaze's 2-Flat-SoA-IR Architecture (untyped per-file flat SoA ZIR + unified two-stage typed SSA flat SoA SIL/AIR) plus an in-memory source overlay using LtHash for < 1 ms live edits, a 3-phase strangler/whole-port execution plan with net-negative LOC deletion targets, and a differential blaze-sim DST oracle + bottom-up real-crate graduation ladder.
