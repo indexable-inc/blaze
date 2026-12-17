@@ -15,8 +15,26 @@
 //!   own [`Why`] enum and records one event on the profile ring (blaze-trace, target
 //!   [`TARGET`], fields `why`, `file`, `line`), so every ignored error is in the run's profile
 //!   by reason and place, and `rg 'ignored\('` lists every one in the tree.
+//!
+//! Use [`TrailResultExt::with_trail`] to record context only on failure.
+//! [`Traced::into_domain`] keeps the typed cause through translation. Render
+//! the boundary error and its ID with [`render_agent`] or [`render_human`].
 
 use core::panic::Location;
+
+mod collect;
+mod meta;
+mod render;
+mod trail;
+
+pub use collect::{ErrorBag, Traced, TrailResultExt, collect_all};
+pub use meta::{ErasedError, ErrorFix, ErrorMeta, Fault, FieldValue, FieldVisitor, Retry, TrailField};
+pub use render::{render_agent, render_human};
+pub use trail::{ErrorTrail, TrailCheckpoint, TrailError, TrailFrame, TrailId};
+
+#[cfg(test)]
+#[path = "error/tests.rs"]
+mod trail_tests;
 
 /// The profile ring's target an ignored error is recorded under.
 pub const TARGET: &str = "blaze::ignored";
@@ -76,7 +94,7 @@ impl<#[blaze::linear] T, #[blaze::linear] E> Absent<T, E> for Result<T, E> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Absent, Why, ignored};
 
     #[derive(Debug, PartialEq, Eq)]
     enum Probe {
