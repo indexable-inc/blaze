@@ -521,9 +521,10 @@ impl<T, A: Allocator> RawTable<T, A> {
             Err(failure) => fail(failure),
         };
         if groups < self.groups {
+            let mut context = ();
             if let Err(failure) = self.resize(
                 min.max(self.items),
-                &mut (),
+                &mut context,
                 |_, value| hasher(value),
                 |_, _| Ok(()),
             ) {

@@ -519,9 +519,10 @@ pub fn verify_workspace_scopes<'a>(
     const MAX_REPORTED: usize = 32;
 
     let overflow = || BootstrapError::Scope(fmt_msg(format_args!("scope summary count overflow"), alloc));
-    for (k, (c, input)) in names.crates().iter().zip(crates.crates.iter()).enumerate() {
-        modules = modules.checked_add(names.modules(k).count()).ok_or_else(overflow)?;
-        items = items.checked_add(names.items(k).count()).ok_or_else(overflow)?;
+    for (c, input) in names.crates().iter().zip(crates.crates.iter()) {
+        // Counting the source tables avoids sorting every crate's keys just for the summary.
+        modules = modules.checked_add(c.tree.modules.len()).and_then(|n| n.checked_add(c.made.len())).ok_or_else(overflow)?;
+        items = items.checked_add(c.tables.texts.len()).ok_or_else(overflow)?;
 
         // The leading toolchain count excludes the proc-macro target's own sysroot.
         if matches!(input.origin, Origin::Toolchain { .. }) {

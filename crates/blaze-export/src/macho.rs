@@ -1721,7 +1721,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
             }
             let mut done = LinearGuard::new(CapVec::try_from_elem(None, splits.len()).map_err(|cause| ExportError::Allocation { what: "Mach-O worker results", cause })?, move |v| v.drop_with(alloc));
             splits.push(nlist_bytes);
-            runner.try_map_splits_mut(nlist_region, splits.as_slice(), done.as_mut_slice(), |part, chunk| {
+            runner.try_map_splits_mut(nlist_region, splits.as_slice(), done.as_mut_slice(), |part, chunk| -> bool {
                 for (i, slot) in chunk.chunks_exact_mut(16).enumerate() {
                     let Some(idx) = part.checked_mul(512).and_then(|n| n.checked_add(i)) else { return false };
                     if idx < n_local {
