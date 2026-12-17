@@ -19,7 +19,7 @@ fn values(tape: &Tape) -> Vec<u64> {
     tape.vec(0..=40, "values", |t| match t.below(4, "kind") {
         0 | 1 => 0,
         2 => t.below(4, "small"),
-        _ => t.int::<u64>("any"),
+        3.. => t.int::<u64>("any"),
     })
 }
 
@@ -68,12 +68,15 @@ fn refused(text: &str) -> (usize, Problem) {
 #[test]
 fn each_problem_is_refused_where_it_starts() {
     assert_eq!(refused("1 x 2"), (2, Problem::NotANumber));
+    assert_eq!(refused("0*3 é"), (4, Problem::NotANumber));
     assert_eq!(refused("1 +2"), (2, Problem::NotANumber));
     assert_eq!(refused("-1"), (0, Problem::NotANumber));
     assert_eq!(refused("18446744073709551616"), (0, Problem::TooLarge));
     assert_eq!(refused("4 18446744073709551616"), (2, Problem::TooLarge));
     assert_eq!(refused("0*1"), (0, Problem::BadRun));
     assert_eq!(refused("3 5*2"), (2, Problem::BadRun));
+    assert_eq!(refused("1 0*2*3"), (2, Problem::BadRun));
+    assert_eq!(refused("0*2 12*3"), (4, Problem::BadRun));
     assert_eq!(refused("0*"), (0, Problem::BadRun));
     assert_eq!(refused("1 0*x"), (2, Problem::BadRun));
     assert_eq!(refused(" 1"), (0, Problem::ExtraSpace));

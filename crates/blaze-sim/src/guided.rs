@@ -356,7 +356,7 @@ impl Mutation {
             2 | 3 => Mutation::Cut,
             4 => Mutation::Splice,
             5 => Mutation::Raise,
-            _ => Mutation::Lower,
+            6.. => Mutation::Lower,
         }
     }
 }
@@ -545,12 +545,14 @@ impl<'m> Guided<'m> {
             return Err(GuidedError::NotProposed);
         }
         let prefix = self.scratch.get(..self.len).ok_or(GuidedError::NotProposed)?;
-        if let Err(message) = ended.check_record(record, self.config.most_choices)
-            .and_then(|()| match &self.tail {
+        let checked = match ended.check_record(record, self.config.most_choices) {
+            Err(message) => Err(message),
+            Ok(()) => match &self.tail {
                 Tail::Calm => record.check_replay(prefix),
                 Tail::Seeded(_) => record.check_prefix(prefix),
-            })
-        {
+            },
+        };
+        if let Err(message) = checked {
             self.fail(message);
             return Ok(());
         }
@@ -558,9 +560,19 @@ impl<'m> Guided<'m> {
         // advancing the corpus. A truncated prefix can reach different code.
         let cap = self.config.tape_choices;
         if record.choices.len() > words(cap) && !matches!(&ended, Ended::Failed(_)) {
-            let novel = coverage.iter().zip(self.seen.iter()).any(|(&bits, &seen)| bits & !seen != 0);
+            let mut novel = false;
+            let mut i = 0usize;
+            for &bits in coverage {
+                if let Some(&seen) = self.seen.get(i) {
+                    if bits & !seen != 0 {
+                        novel = true;
+                        break;
+                    }
+                }
+                i = i.saturating_add(1);
+            }
             if novel || matches!(self.stage, Stage::Replay { .. }) {
-                let len = record.choices.iter().rposition(|c| c.value != 0).map_or(0, |i| i + 1);
+                let len = record.significant_choices().len();
                 if len > words(cap) {
                     let tape = match self.stage {
                         Stage::Replay { index } => index,
@@ -728,7 +740,8 @@ impl<'m> Guided<'m> {
             }
             Stage::Shrink(_) | Stage::Done(_) => {}
         }
-        self.scratch.get(..self.len).map(|_| ())
+        self.scratch.get(..self.len)?;
+        Some(())
     }
 
     /// A mutation of a corpus tape into the scratch words, on a seeded tail.
@@ -743,7 +756,7 @@ impl<'m> Guided<'m> {
             self.tail = Tail::Seeded(SplitMix64::new(self.rng.next_u64()));
             return Some(());
         }
-        let at = if self.rng.coin() { len - 1 } else { self.rng.index(len) };
+        let at = if self.rng.coin() { len - 1 } else { rng_index(&mut self.rng, len) };
         let value = *self.scratch.get(at)?;
         let most = *self.corpus.get(base + 2 + 2 * at)?;
         let mut new_len = len;
@@ -781,9 +794,13 @@ impl<'m> Guided<'m> {
     /// Adds `coverage` to what was seen; whether it set a bit no case set before.
     fn see(&mut self, coverage: &[u64]) -> bool {
         let mut new = false;
-        for (seen, &bits) in self.seen.iter_mut().zip(coverage) {
-            new |= bits & !*seen != 0;
-            *seen |= bits;
+        let mut i = 0usize;
+        for &bits in coverage {
+            if let Some(seen) = self.seen.get_mut(i) {
+                new |= bits & !*seen != 0;
+                *seen |= bits;
+            }
+            i = i.saturating_add(1);
         }
         new
     }
@@ -802,20 +819,23 @@ impl<'m> Guided<'m> {
 
     /// Store only the non-calm prefix. Its length was checked before committing the case.
     fn write_tape(&mut self, base: usize, record: &Record) -> Result<(), &'static str> {
-        let len = record.choices.iter().rposition(|c| c.value != 0).map_or(0, |i| i + 1);
-        let Some((header, pairs)) = self.corpus.get_mut(base..base + self.layout.slot_words)
-            .and_then(|slot| slot.split_first_mut()) else {
+        let choices = record.significant_choices();
+        let len = choices.len();
+        let Some([header, pairs @ ..]) = self.corpus.get_mut(base..base + self.layout.slot_words) else {
             return Err("blaze-sim: missing guided tape slot");
         };
         if len > pairs.len() / 2 {
             return Err("blaze-sim: guided tape exceeds its slot");
         }
         *header = count_of(len);
-        for (pair, drawn) in pairs.chunks_exact_mut(2).zip(record.choices.iter().take(len)) {
-            if let [value, bound] = pair {
-                *value = drawn.value;
-                *bound = drawn.most;
-            }
+        let mut remaining = pairs;
+        for drawn in choices {
+            let [value, bound, rest @ ..] = remaining else {
+                return Err("blaze-sim: guided tape exceeds its slot");
+            };
+            *value = drawn.value;
+            *bound = drawn.most;
+            remaining = rest;
         }
         Ok(())
     }
@@ -824,8 +844,9 @@ impl<'m> Guided<'m> {
     fn copy_to_scratch(&mut self, base: usize) -> Option<usize> {
         let len = self.len_at(base);
         let pairs = self.corpus.get(base + 1..base + 1 + 2 * len)?;
-        for (word, value) in self.scratch.get_mut(..len)?.iter_mut().zip(pairs.iter().step_by(2)) {
-            *word = *value;
+        let scratch = self.scratch.get_mut(..len)?;
+        for i in 0..len {
+            *scratch.get_mut(i)? = *pairs.get(2 * i)?;
         }
         Some(len)
     }
@@ -840,7 +861,10 @@ impl<'m> Guided<'m> {
     /// The length the slot at `base` holds, which this phase wrote, at most `tape_choices`.
     fn len_at(&self, base: usize) -> usize {
         let cap = words(self.config.tape_choices);
-        self.corpus.get(base).copied().map_or(0, |len| usize::try_from(len).unwrap_or(cap).min(cap))
+        match self.corpus.get(base) {
+            Some(&len) => usize::try_from(len).unwrap_or(cap).min(cap),
+            None => 0,
+        }
     }
 
     fn fail(&mut self, message: &'static str) {
@@ -897,6 +921,11 @@ fn put(out: &mut [u8], at: &mut usize, word: u64) -> Result<(), CorpusError> {
     bytes.copy_from_slice(&word.to_le_bytes());
     *at = needs;
     Ok(())
+}
+
+#[blaze::nonblocking(trusted = "SplitMix64::index computes a bounded uniform index in memory without blocking")]
+fn rng_index(rng: &mut SplitMix64, bound: usize) -> usize {
+    rng.index(bound)
 }
 
 /// Below `n`, drawn from `rng`.

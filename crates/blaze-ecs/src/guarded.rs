@@ -48,10 +48,7 @@ pub fn guard_in<'a, T: DropWith<Alloc<'a>>>(
     #[blaze::consumes] value: T,
     alloc: Alloc<'a>,
 ) -> GuardedIn<'a, T> {
-    fn release<'a, T: DropWith<Alloc<'a>>>(#[blaze::consumes] (value, alloc): (T, Alloc<'a>)) {
-        value.drop_with(alloc);
-    }
-    let release_fn: fn((T, Alloc<'a>)) = release::<'a, T>;
+    let release_fn: fn((T, Alloc<'a>)) = |(value, alloc)| value.drop_with(alloc);
     LinearGuard::new((value, alloc), release_fn)
 }
 
@@ -69,12 +66,7 @@ pub fn guard_vec_linear<'a, T: DropWith<Alloc<'a>>>(
     #[blaze::consumes] value: cap::Vec<T>,
     alloc: Alloc<'a>,
 ) -> GuardedIn<'a, cap::Vec<T>> {
-    fn release<'a, T: DropWith<Alloc<'a>>>(
-        #[blaze::consumes] (value, alloc): (cap::Vec<T>, Alloc<'a>),
-    ) {
-        alloc.elements(value);
-    }
-    let release_fn: fn((cap::Vec<T>, Alloc<'a>)) = release::<'a, T>;
+    let release_fn: fn((cap::Vec<T>, Alloc<'a>)) = |(value, alloc)| alloc.elements(value);
     LinearGuard::new((value, alloc), release_fn)
 }
 
@@ -85,12 +77,7 @@ pub(crate) fn guard_flatmap_linear_key<'a, K: DropWith<Alloc<'a>>, V>(
     #[blaze::consumes] value: CapFlatMap<K, V>,
     alloc: Alloc<'a>,
 ) -> GuardedIn<'a, CapFlatMap<K, V>> {
-    fn release<'a, K: DropWith<Alloc<'a>>, V>(
-        #[blaze::consumes] (value, alloc): (CapFlatMap<K, V>, Alloc<'a>),
-    ) {
-        alloc.keys(value);
-    }
-    let release_fn: fn((CapFlatMap<K, V>, Alloc<'a>)) = release::<'a, K, V>;
+    let release_fn: fn((CapFlatMap<K, V>, Alloc<'a>)) = |(value, alloc)| alloc.keys(value);
     LinearGuard::new((value, alloc), release_fn)
 }
 

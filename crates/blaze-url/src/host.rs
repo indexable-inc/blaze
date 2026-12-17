@@ -2,7 +2,7 @@
 //! ([`refused`]) so bstd's `host!` runs it as the crate compiles ([`check_literal`]).
 
 use core::cmp::Ordering;
-use core::fmt::{self, Write};
+use core::fmt;
 use core::net::SocketAddr;
 
 use blaze_own::FixedString;
@@ -63,8 +63,19 @@ fn given_host_port(host: &str, port: u16) -> FixedString<GIVEN_MOST> {
     let mut given = given_str(host);
     // Attempt both writes even after refusal so needed() counts the entire suffix.
     let colon = given.try_push_str(":");
-    let digits = write!(given, "{port}");
-    debug_assert_eq!(colon.is_err() || digits.is_err(), given.is_refused());
+    let mut buf = [0u8; 5];
+    let mut start = buf.len();
+    let mut value = port;
+    for slot in buf.iter_mut().rev() {
+        *slot = b"0123456789"[usize::from(value % 10)];
+        start -= 1;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    let written = core::str::from_utf8(&buf[start..]).is_ok_and(|digits| given.try_push_str(digits).is_ok());
+    debug_assert_eq!(colon.is_err() || !written, given.is_refused());
     given
 }
 
@@ -301,7 +312,7 @@ const fn split(raw: &str) -> Result<usize, HostPortWhy> {
                 return Ok(prefix.len());
             }
             b']' => return Err(HostPortWhy::NoPort),
-            _ => bytes = prefix,
+            _host_byte => bytes = prefix,
         }
     }
     Err(HostPortWhy::NoPort)

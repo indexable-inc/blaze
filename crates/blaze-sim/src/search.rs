@@ -275,7 +275,7 @@ pub enum Ended {
 
 impl Ended {
     pub(crate) fn check_record(&self, record: &Record, most: u32) -> Result<(), &'static str> {
-        if !u32::try_from(record.choices.len()).is_ok_and(|len| len <= most) {
+        if !matches!(u32::try_from(record.choices.len()), Ok(len) if len <= most) {
             return Err("blaze-sim: record exceeds the configured choice bound");
         }
         if record.overran && !matches!(self, Ended::Failed(_)) {
@@ -676,6 +676,7 @@ impl Search {
         search
     }
 
+    #[blaze::nonblocking(trusted = "The usize RawParts trace is cleared and copied in memory using the test root")]
     fn expect_trace(&mut self, record: &Record) {
         self.expected.clear();
         with alloc = crate::root_alloc() {
@@ -705,7 +706,14 @@ impl Search {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn reached(&self) -> &[&'static str] {
-        &self.reached
+        crate::cap_slice(&self.reached)
+    }
+
+    #[blaze::nonblocking(trusted = "Appending a static path uses usize RawParts and the test root for growth")]
+    fn push_reached(&mut self, point: &'static str) {
+        with alloc = crate::root_alloc() {
+            self.reached.push(point);
+        }
     }
 
     /// Whether some passing case of the run reached the typed point `point`.
@@ -722,7 +730,7 @@ impl Search {
         &self,
         point: P,
     ) -> bool {
-        has_str(self.reached.as_slice(), point.id().path())
+        has_str(self.reached(), point.id().path())
     }
 
     /// The most cases this search proposes: its cases, its shrink runs and the final run.
@@ -930,10 +938,8 @@ impl Search {
             Ended::Passed => {
                 self.passed += 1;
                 for &point in &record.reached {
-                    if !has_str(self.reached.as_slice(), point) {
-                        with alloc = crate::root_alloc() {
-                            self.reached.push(point);
-                        }
+                    if !has_str(self.reached(), point) {
+                        self.push_reached(point);
                     }
                 }
                 self.tally.case(record);
@@ -977,7 +983,7 @@ impl Search {
         let shrink_runs = shrinker.runs();
         let exact = record.unused == 0
             && record.clamped == 0
-            && record.choices.as_slice() == self.expected.as_slice();
+            && record.choices.as_slice() == crate::cap_slice(&self.expected);
         let verdict = match ended {
             Ended::Failed(failure) if exact && failure == found.failure => {
                 #[cfg(test)]
@@ -1047,13 +1053,13 @@ impl Search {
         match reach {
             Reach::Asked => {
                 for &point in self.config.must_reach {
-                    if !has_str(self.reached.as_slice(), point) && !has_str(&missing, point) {
+                    if !has_str(self.reached(), point) && !has_str(&missing, point) {
                         missing.push(point);
                     }
                 }
                 for point in self.config.must_reach_points {
                     let path = point.path();
-                    if !has_str(self.reached.as_slice(), path) && !has_str(&missing, path) {
+                    if !has_str(self.reached(), path) && !has_str(&missing, path) {
                         missing.push(path);
                     }
                 }

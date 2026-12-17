@@ -584,8 +584,12 @@ impl<'b> GivenTape<'b> {
             value: u64_of(len),
             bound,
         })?;
-        for (slot, value) in into.iter_mut().zip(self.values()) {
-            *slot = value;
+        let mut index = 0usize;
+        for &word in self.values.as_chunks::<8>().0 {
+            if let Some(slot) = into.get_mut(index) {
+                *slot = u64::from_le_bytes(word);
+            }
+            index = index.saturating_add(1);
         }
         Ok(into)
     }

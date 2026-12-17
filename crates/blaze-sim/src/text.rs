@@ -39,6 +39,14 @@ pub(crate) fn write_tape_in<A: Allocator>(out: &mut blaze_own::String<A>, values
     push_runs(values, LEAST_RUN, |ch| out.push(ch));
 }
 
+fn leading_zeros(values: &[u64]) -> usize {
+    let mut zeros = 0;
+    while let Some(&0) = values.get(zeros) {
+        zeros += 1;
+    }
+    zeros
+}
+
 fn push_runs(mut values: &[u64], least_run: usize, mut push: impl FnMut(char)) {
     while let Some((&0, rest)) = values.split_last() {
         values = rest;
@@ -49,7 +57,7 @@ fn push_runs(mut values: &[u64], least_run: usize, mut push: impl FnMut(char)) {
             push(' ');
         }
         first = false;
-        let zeros = values.iter().take_while(|&&v| v == 0).count();
+        let zeros = leading_zeros(values);
         if zeros > 0 && zeros >= least_run {
             push('0');
             push('*');
@@ -89,7 +97,7 @@ const fn digit_char_u64(d: u64) -> char {
         6 => '6',
         7 => '7',
         8 => '8',
-        _ => '9',
+        9.. => '9',
     }
 }
 
@@ -113,7 +121,7 @@ fn write_runs(out: &mut impl fmt::Write, mut values: &[u64], least_run: usize) -
             out.write_char(' ')?;
         }
         first = false;
-        let zeros = values.iter().take_while(|&&v| v == 0).count();
+        let zeros = leading_zeros(values);
         if zeros > 0 && zeros >= least_run {
             write!(out, "{RUN_OF}*{zeros}")?;
             values = values.get(zeros..).ok_or(fmt::Error)?;
@@ -155,26 +163,37 @@ fn parse_runs(text: &str, mut emit: impl FnMut(usize, u64)) -> Result<(), TextEr
     }
     let mut len = 0;
     let mut at = 0;
-    for token in text.split(' ') {
-        if token.is_empty() {
+    let bytes = text.as_bytes();
+    loop {
+        let mut end = at;
+        while let Some(&byte) = bytes.get(end) {
+            if byte == b' ' {
+                break;
+            }
+            end += 1;
+        }
+        if end == at {
             // The space that should not be there: the one at `at`, or for a trailing space, the
             // last byte.
             let space = if at < text.len() { at } else { at - 1 };
             return Err(TextError { at: space, problem: Problem::ExtraSpace });
         }
+        let token = bytes.get(at..end).ok_or(TextError { at, problem: Problem::NotANumber })?;
         let (count, value) = take_token(token).map_err(|problem| TextError { at, problem })?;
         if count > MOST - len {
             return Err(TextError { at, problem: Problem::TooLong });
         }
         len += count;
         emit(len, value);
-        at += token.len() + 1;
+        if end == bytes.len() {
+            return Ok(());
+        }
+        at = end + 1;
     }
-    Ok(())
 }
 
-fn all_ascii_digits(text: &str) -> bool {
-    for &b in text.as_bytes() {
+fn all_ascii_digits(bytes: &[u8]) -> bool {
+    for &b in bytes {
         if !b.is_ascii_digit() {
             return false;
         }
@@ -182,26 +201,26 @@ fn all_ascii_digits(text: &str) -> bool {
     true
 }
 
-fn parse_u64_digits(text: &str) -> Option<u64> {
+fn parse_u64_digits(bytes: &[u8]) -> Option<u64> {
     let mut out = 0u64;
-    for &b in text.as_bytes() {
+    for &b in bytes {
         out = out.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
     }
     Some(out)
 }
 
-fn parse_usize_digits(text: &str) -> Option<usize> {
+fn parse_usize_digits(bytes: &[u8]) -> Option<usize> {
     let mut out = 0usize;
-    for &b in text.as_bytes() {
+    for &b in bytes {
         out = out.checked_mul(10)?.checked_add(usize::from(b - b'0'))?;
     }
     Some(out)
 }
 
 /// Decode one nonempty token as (repeat count, value).
-fn take_token(token: &str) -> Result<(usize, u64), Problem> {
-    if let Some((zero, count)) = token.split_once('*') {
-        if zero != RUN_OF || count.is_empty() || !all_ascii_digits(count) {
+fn take_token(token: &[u8]) -> Result<(usize, u64), Problem> {
+    if let [b'0', b'*', count @ ..] = token {
+        if count.is_empty() || !all_ascii_digits(count) {
             return Err(Problem::BadRun);
         }
         let count = parse_usize_digits(count).ok_or(Problem::TooLong)?;
@@ -211,7 +230,7 @@ fn take_token(token: &str) -> Result<(usize, u64), Problem> {
         return Ok((count, 0));
     }
     if !all_ascii_digits(token) {
-        return Err(Problem::NotANumber);
+        return Err(if token.contains(&b'*') { Problem::BadRun } else { Problem::NotANumber });
     }
     Ok((1, parse_u64_digits(token).ok_or(Problem::TooLarge)?))
 }

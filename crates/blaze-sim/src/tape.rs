@@ -121,8 +121,12 @@ impl<A: Allocator> RecordIn<A> {
     /// can have a seeded tail and validate just the prefix instead.
     pub(crate) fn check_replay(&self, prefix: &[u64]) -> Result<(), &'static str> {
         self.check_prefix(prefix)?;
-        if self.choices.iter().skip(prefix.len()).any(|choice| choice.value != 0) {
-            return Err("blaze-sim: nonzero choice past the end of a calm replay");
+        if let Some(tail) = self.choices.as_slice().get(prefix.len()..) {
+            for choice in tail {
+                if choice.value != 0 {
+                    return Err("blaze-sim: nonzero choice past the end of a calm replay");
+                }
+            }
         }
         Ok(())
     }
@@ -131,7 +135,10 @@ impl<A: Allocator> RecordIn<A> {
     /// exact number of lowered and unused values when a mutation changes shape.
     pub(crate) fn check_prefix(&self, prefix: &[u64]) -> Result<(), &'static str> {
         let mut lowered = 0usize;
-        for (choice, &value) in self.choices.iter().zip(prefix) {
+        let mut remaining = prefix;
+        for choice in self.choices.as_slice() {
+            let Some((&value, rest)) = remaining.split_first() else { break };
+            remaining = rest;
             lowered += usize::from(value > choice.most);
             if choice.value != value.min(choice.most) {
                 return Err("blaze-sim: replay value changed");
@@ -140,13 +147,13 @@ impl<A: Allocator> RecordIn<A> {
         if self.clamped != count(lowered) {
             return Err("blaze-sim: incorrect clamped count");
         }
-        if self.unused != count(prefix.len().saturating_sub(self.choices.len())) {
+        if self.unused != count(remaining.len()) {
             return Err("blaze-sim: incorrect unused count");
         }
         Ok(())
     }
 
-    fn significant_choices(&self) -> &[Choice] {
+    pub(crate) fn significant_choices(&self) -> &[Choice] {
         let mut choices = self.choices.as_slice();
         while let Some((last, rest)) = choices.split_last() {
             if last.value != 0 {
@@ -167,9 +174,14 @@ impl<A: Allocator> RecordIn<A> {
         }
     }
 
+    #[blaze::nonblocking(trusted = "Clearing and refilling the usize RawParts buffer only copies recorded values using the supplied allocator")]
     pub(crate) fn values_cap(&self, out: &mut CapVec<u64>) using alloc: Alloc<'_> {
         out.clear();
-        out.extend_from_iter(self.significant_choices().iter().map(|choice| choice.value));
+        let choices = self.significant_choices();
+        out.reserve(choices.len());
+        for choice in choices {
+            out.push(choice.value);
+        }
     }
 
     /// [`values_in`](RecordIn::values_in) into std's `Vec`: the old form, kept while its one
@@ -304,6 +316,7 @@ impl State {
         count(self.choices.len())
     }
 
+    #[blaze::nonblocking(trusted = "The usize RawParts buffers reset in memory and only the prefix grows in the test root")]
     fn start(&mut self, prefix: &[u64], tail: Tail) {
         // Only equality across a live span matters, never the ordering of epochs.
         self.span_epoch = self.span_epoch.wrapping_add(1);

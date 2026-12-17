@@ -401,14 +401,6 @@ impl<P: Prefab> PrefabParent for P {
     }
 }
 
-fn insert_prefab_components<'w, P: Prefab>(
-    world: &mut World<'w>,
-    entity: Entity,
-    alloc: Alloc<'w>,
-) -> Result<(), EcsError> {
-    with alloc = alloc { P::components().insert_copy_into(world, entity) }
-}
-
 /// Build the non-recursive [`PrefabInit`] descriptor for prefab `P`.
 #[inline]
 pub(crate) fn prefab_init_for<P: Prefab>() -> PrefabInit {
@@ -416,7 +408,9 @@ pub(crate) fn prefab_init_for<P: Prefab>() -> PrefabInit {
         type_id: TypeId::of::<P>(),
         short_name: short_type_name::<P>(),
         full_name: core::any::type_name::<P>(),
-        insert: insert_prefab_components::<P>,
+        insert: |world, entity, alloc| {
+            with alloc = alloc { P::components().insert_copy_into(world, entity) }
+        },
         parent: P::Parent::parent_init(),
     }
 }

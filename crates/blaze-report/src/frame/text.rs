@@ -400,10 +400,10 @@ impl<'a> Output<'a> for Buffer<'a> {
     }
 
     fn trim_space(&mut self) -> bool {
-        if !self.ends_with(' ') {
+        if !self.as_str().ends_with(' ') {
             return false;
         }
-        let end = self.len() - 1;
+        let end = self.as_str().len() - 1;
         self.inner.0.truncate(end);
         true
     }
@@ -416,6 +416,12 @@ pub(crate) struct Pen<'o, 'a> {
     pub(crate) caps: Caps,
     pub(crate) cols: u32,
     now: Style,
+}
+
+#[derive(Clone, Copy)]
+enum SpanWrite {
+    Safe,
+    Decorated,
 }
 
 impl<'o, 'a> Pen<'o, 'a> {
@@ -518,10 +524,14 @@ impl<'o, 'a> Pen<'o, 'a> {
     /// code span is drawn in `code` style; without colour, backticks are preserved verbatim.
     /// An unpaired trailing backtick is always drawn literally in `plain` style.
     pub(crate) fn inline_rich(&mut self, text: &str, plain: Style, code: Style) {
-        self.spans(text, plain, code, Self::safe);
+        self.spans(text, plain, code, SpanWrite::Safe);
     }
 
-    fn spans(&mut self, mut text: &str, plain: Style, code: Style, write: fn(&mut Self, Style, &str)) {
+    fn spans(&mut self, mut text: &str, plain: Style, code: Style, mode: SpanWrite) {
+        let write = |pen: &mut Self, style: Style, span: &str| match mode {
+            SpanWrite::Safe => pen.safe(style, span),
+            SpanWrite::Decorated => pen.decorated(style, span),
+        };
         while self.colour() {
             let Some((before, after)) = text.split_once('`') else { break };
             let Some((token, rest)) = after.split_once('`') else { break };
@@ -577,7 +587,7 @@ impl<'o, 'a> Pen<'o, 'a> {
     /// controls. Reset after the field so its style cannot reach the border or the next field.
     pub(crate) fn field(&mut self, text: &str, style: Style, code: Option<Style>) {
         if let Some(code) = code {
-            self.spans(text, style, code, Self::decorated);
+            self.spans(text, style, code, SpanWrite::Decorated);
         } else {
             self.decorated(style, text);
         }
@@ -648,10 +658,14 @@ pub(crate) fn chunks(mut text: &str) -> impl Iterator<Item = &str> {
             params.find(|c: char| ('@'..='~').contains(&c)).map_or(text.len(), |at| at + 3)
         } else if let Some(osc) = text.strip_prefix("\x1b]") {
             osc.char_indices()
-                .find_map(|(at, c)| match c {
-                    '\x07' => Some(at + 3),
-                    '\x1b' if osc.get(at..)?.starts_with("\x1b\\") => Some(at + 4),
-                    _ => None,
+                .find_map(|(at, c)| {
+                    if c == '\x07' {
+                        Some(at + 3)
+                    } else if c == '\x1b' && osc.get(at..)?.starts_with("\x1b\\") {
+                        Some(at + 4)
+                    } else {
+                        None
+                    }
                 })
                 .unwrap_or(text.len())
         } else if text.starts_with('\x1b') {
@@ -873,13 +887,13 @@ fn wrapping_bounds_control_replay_and_honours_a_full_prefix() {
     text.push_str(&"a".repeat(5000));
     text.push_str("\x07xy");
     with alloc = blaze_own::testing::heap().alloc() {
-        let mut row = 0;
+        let mut row = 0usize;
         styled_rows(&text, 0, 1, |line, cols| {
             match row {
                 0 => assert_eq!((line, cols), ("", 0)),
                 1 => assert!(line.ends_with("x\x1b[0m\x1b]8;;\x1b\\")),
                 2 => assert_eq!((line, cols), ("y", 1)),
-                _ => panic!("extra row"),
+                3.. => panic!("extra row"),
             }
             row += 1;
         });

@@ -265,18 +265,20 @@ impl Tally {
     /// The entry of `label`, made when there is room; `None` past [`LABELS`] labels.
     fn slot(&mut self, label: &'static str) -> Option<&mut Entry> {
         let active = self.entries.get(..self.len)?;
-        if active.get(self.last_hit).is_some_and(|entry| entry.label == label) {
+        if matches!(active.get(self.last_hit), Some(entry) if entry.label == label) {
             return self.entries.get_mut(self.last_hit);
         }
-        let at = match active.iter().position(|entry| entry.label == label) {
-            Some(at) => at,
-            None => {
-                let at = self.len;
-                *self.entries.get_mut(at)? = Entry { label, ..Entry::EMPTY };
-                self.len += 1;
-                at
+        let mut at = 0usize;
+        for entry in active {
+            if entry.label == label {
+                break;
             }
-        };
+            at = at.saturating_add(1);
+        }
+        if at == self.len {
+            *self.entries.get_mut(at)? = Entry { label, ..Entry::EMPTY };
+            self.len += 1;
+        }
         self.last_hit = at;
         self.entries.get_mut(at)
     }

@@ -276,9 +276,35 @@ pub struct ResponseHead<'h> {
     pub fields: &'h [Field<'h>],
 }
 
+#[blaze::pure]
+fn eq_ignore_ascii_case_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if !a[i].eq_ignore_ascii_case(&b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[blaze::pure]
+fn strip_prefix_bytes(bytes: &[u8], prefix: u8) -> Option<&[u8]> {
+    let [first, rest @ ..] = bytes else { return None };
+    (*first == prefix).then_some(rest)
+}
+
+#[blaze::pure]
+fn contains_byte(bytes: &[u8], byte: u8) -> bool {
+    bytes.iter().any(|&candidate| candidate == byte)
+}
+
 /// Whether `byte` is a token character (RFC 9110 section 5.6.2).
 fn is_tchar(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+    byte.is_ascii_alphanumeric() || contains_byte(b"!#$%&'*+-.^_`|~", byte)
 }
 
 /// The checks of section 8.2.1 on a regular field's name, and section 8.2.2's refusals.
@@ -311,7 +337,7 @@ pub fn check_regular(name: &[u8], value: &[u8]) -> Result<(), HeadWhy> {
             }
             Ok(())
         }
-        _ => Ok(()),
+        _regular_name => Ok(()),
     }
 }
 
@@ -368,7 +394,7 @@ impl Method {
         match method {
             b"HEAD" => Self::Head,
             b"CONNECT" => Self::Connect,
-            _ => Self::Other,
+            _other_method => Self::Other,
         }
     }
 }
@@ -403,7 +429,7 @@ impl Authority<'_> {
             return false;
         }
         match (self.host, other.host) {
-            (Host::Name(a), Host::Name(b)) => a.eq_ignore_ascii_case(b),
+            (Host::Name(a), Host::Name(b)) => eq_ignore_ascii_case_bytes(a, b),
             (Host::V6(a), Host::V6(b)) => a == b,
             (Host::Name(_), Host::V6(_)) | (Host::V6(_), Host::Name(_)) => false,
         }
@@ -414,16 +440,16 @@ impl Authority<'_> {
 fn check_authority(authority: &[u8], connect: bool) -> Result<Authority<'_>, HeadWhy> {
     check_value(authority)?;
     let invalid = HeadWhy::AuthorityHost;
-    let (host, suffix) = if let Some(rest) = authority.strip_prefix(b"[") {
+    let (host, suffix) = if let Some(rest) = strip_prefix_bytes(authority, b'[') {
         let end = rest.iter().position(|&b| b == b']').ok_or(invalid)?;
         let literal = core::str::from_utf8(rest.get(..end).ok_or(invalid)?).map_err(HeadWhy::AuthorityEncoding)?;
         let Ok(addr) = literal.parse::<core::net::Ipv6Addr>() else { return Err(HeadWhy::InvalidIpv6) };
-        let suffix = rest.get(end..).and_then(|tail| tail.strip_prefix(b"]")).ok_or(invalid)?;
+        let suffix = strip_prefix_bytes(rest.get(end..).ok_or(invalid)?, b']').ok_or(invalid)?;
         (Host::V6(addr), suffix)
     } else {
         let end = authority.iter().position(|&b| b == b':').unwrap_or(authority.len());
         let name = authority.get(..end).ok_or(invalid)?;
-        if name.is_empty() || !name.iter().all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(b)) {
+        if name.is_empty() || !name.iter().all(|&b| b.is_ascii_alphanumeric() || contains_byte(b"-._~", b)) {
             return Err(invalid);
         }
         (Host::Name(name), authority.get(end..).ok_or(invalid)?)
@@ -431,7 +457,7 @@ fn check_authority(authority: &[u8], connect: bool) -> Result<Authority<'_>, Hea
     if suffix.is_empty() && !connect {
         return Ok(Authority { host, port: None });
     }
-    let port = suffix.strip_prefix(b":").ok_or(invalid)?;
+    let port = strip_prefix_bytes(suffix, b':').ok_or(invalid)?;
     let port = parse_length(port).ok_or(invalid)?;
     let Ok(number) = u16::try_from(port) else { return Err(HeadWhy::PortOverflow { port }) };
     if connect && number == 0 {
@@ -449,7 +475,7 @@ fn valid_path(bytes: &[u8]) -> bool {
             if !iter.next().is_some_and(u8::is_ascii_hexdigit) || !iter.next().is_some_and(u8::is_ascii_hexdigit) {
                 return false;
             }
-        } else if !byte.is_ascii_alphanumeric() && !b"-._~!$&'()*+,;=:@/?".contains(&byte) {
+        } else if !byte.is_ascii_alphanumeric() && !contains_byte(b"-._~!$&'()*+,;=:@/?", byte) {
             return false;
         }
     }
@@ -477,7 +503,7 @@ fn check_target<'a>(
     let scheme = scheme.ok_or(HeadWhy::PseudoMissing { which: Pseudo::Scheme })?;
     check_value(scheme)?;
     if !scheme.first().is_some_and(u8::is_ascii_alphabetic)
-        || !scheme.iter().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(b))
+        || !scheme.iter().all(|&b| b.is_ascii_alphanumeric() || contains_byte(b"+-.", b))
     {
         return Err(HeadWhy::PseudoUnknown);
     }
@@ -485,9 +511,9 @@ fn check_target<'a>(
     check_value(path)?;
     // RFC 9113 section 8.3.1 permits other schemes, including URIs without
     // an authority and with a rootless path (for example urn:example:thing).
-    let default_port = if scheme.eq_ignore_ascii_case(b"http") {
+    let default_port = if eq_ignore_ascii_case_bytes(scheme, b"http") {
         Some(80)
-    } else if scheme.eq_ignore_ascii_case(b"https") {
+    } else if eq_ignore_ascii_case_bytes(scheme, b"https") {
         Some(443)
     } else {
         None
@@ -505,11 +531,11 @@ fn check_target<'a>(
     if path == b"*" {
         return if method == b"OPTIONS" { Ok(section) } else { Err(HeadWhy::PseudoUnknown) };
     }
-    if !http && authority.is_none() && path.starts_with(b"//") {
+    if !http && authority.is_none() && matches!(path, [b'/', b'/', ..]) {
         return Err(HeadWhy::PseudoUnknown);
     }
-    let needs_slash = http || (authority.is_some() && !path.is_empty() && !path.starts_with(b"?"));
-    if (needs_slash && !path.starts_with(b"/")) || !valid_path(path) {
+    let needs_slash = http || (authority.is_some() && !path.is_empty() && path.first() != Some(&b'?'));
+    if (needs_slash && path.first() != Some(&b'/')) || !valid_path(path) {
         return Err(HeadWhy::PseudoUnknown);
     }
     Ok(section)
@@ -590,7 +616,7 @@ fn check_regulars<'a, E>(
                 }
                 length = Some(n);
             }
-            _ => {}
+            _other_field => {}
         }
     }
     if matches!(section, Section::Request { authority: None, default_port: Some(_) }) && host.is_none() {
@@ -609,7 +635,7 @@ pub fn check_request(fields: &Fields<'_>) -> Result<Checked, HeadWhy> {
             b":scheme" => (&mut scheme, Pseudo::Scheme),
             b":authority" => (&mut authority, Pseudo::Authority),
             b":path" => (&mut path, Pseudo::Path),
-            _ => return Err(HeadWhy::PseudoUnknown),
+            _unknown_pseudo => return Err(HeadWhy::PseudoUnknown),
         };
         if slot.replace(field.value).is_some() {
             return Err(HeadWhy::PseudoTwice { which });

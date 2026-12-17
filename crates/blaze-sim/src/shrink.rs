@@ -14,10 +14,10 @@
 use core::alloc::Allocator;
 use core::ops::Range;
 
-use blaze_own::{DropWith, Erased, cap::Vec, replace_linear, swap_linear};
+use blaze_own::{Alloc, DropWith, Erased, cap::Vec, replace_linear, swap_linear};
 use blaze_rng::{GAMMA, mix};
 
-use crate::Root;
+use crate::{Root, cap_slice};
 use crate::board::u64_of;
 use crate::tape::{Record, RecordIn, Span};
 
@@ -203,9 +203,26 @@ pub struct ShrinkerIn<A: Allocator> {
     plant: Plant,
 }
 
+#[blaze::nonblocking(trusted = "Erased::handle uses Alloc::of to borrow the allocator header without invoking A")]
+fn handle<A: Allocator>(owner: &Erased<A>) -> Alloc<'_> {
+    owner.handle()
+}
+
+#[blaze::nonblocking(trusted = "The usize RawParts candidate buffer is reset and filled by copying words with the supplied allocator")]
+fn rebuild<'a>(
+    out: &'a mut Vec<u64>,
+    left: &[u64],
+    right: &[u64],
+) -> &'a mut [u64] using alloc: Alloc<'_> {
+    out.clear();
+    out.extend_from_slice(left);
+    out.extend_from_slice(right);
+    out.as_mut_slice()
+}
+
 impl<A: Allocator> Drop for ShrinkerIn<A> {
     fn drop(&mut self) {
-        let alloc = self.alloc.handle();
+        let alloc = handle(&self.alloc);
         replace_linear(&mut self.best, Vec::new()).drop_with(alloc);
         replace_linear(&mut self.spans, Vec::new()).drop_with(alloc);
         replace_linear(&mut self.candidate, Vec::new()).drop_with(alloc);
@@ -251,11 +268,11 @@ impl<A: Allocator + Clone> ShrinkerIn<A> {
             #[cfg(test)]
             plant: Plant::None,
         };
-        with alloc = shrinker.alloc.handle() {
+        with alloc = handle(&shrinker.alloc) {
             record.values_cap(&mut shrinker.best);
         }
         shrinker.take_spans(record);
-        let first = fingerprint(&shrinker.best);
+        let first = fingerprint(shrinker.best());
         shrinker.remember(first);
         shrinker
     }
@@ -267,7 +284,7 @@ impl<A: Allocator> ShrinkerIn<A> {
     /// Called again before `ran`, it gives the same candidate.
     #[blaze::nonblocking]
     pub fn next(&mut self) -> Option<&[u64]> {
-        if self.step() { Some(&self.candidate) } else { None }
+        if self.step() { Some(self.candidate()) } else { None }
     }
 
     /// The candidate's run. It becomes the best when `same` and its recorded values are simpler
@@ -299,14 +316,14 @@ impl<A: Allocator> ShrinkerIn<A> {
         #[cfg(test)]
         match self.plant {
             // This control deliberately runs the candidate on a seeded tail.
-            Plant::KeepsNotSimpler => record.check_prefix(&self.candidate)?,
-            Plant::None | Plant::KeepsPassing => record.check_replay(&self.candidate)?,
+            Plant::KeepsNotSimpler => record.check_prefix(self.candidate())?,
+            Plant::None | Plant::KeepsPassing => record.check_replay(self.candidate())?,
         }
         #[cfg(not(test))]
-        record.check_replay(&self.candidate)?;
+        record.check_replay(self.candidate())?;
         self.waiting = false;
         self.runs += 1;
-        with alloc = self.alloc.handle() {
+        with alloc = handle(&self.alloc) {
             record.values_cap(&mut self.values);
         }
         let fate = self.keeps(fails);
@@ -314,7 +331,7 @@ impl<A: Allocator> ShrinkerIn<A> {
             swap_linear(&mut self.best, &mut self.values);
             self.take_spans(record);
             self.kept_in_round = true;
-            let best = fingerprint(&self.best);
+            let best = fingerprint(self.best());
             self.remember(best);
         }
         self.move_on(fate);
@@ -326,7 +343,7 @@ impl<A: Allocator> ShrinkerIn<A> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn best(&self) -> &[u64] {
-        &self.best
+        cap_slice(&self.best)
     }
 
     /// The runs spent.
@@ -342,7 +359,7 @@ impl<A: Allocator> ShrinkerIn<A> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub(crate) fn candidate(&self) -> &[u64] {
-        &self.candidate
+        cap_slice(&self.candidate)
     }
 
     /// Makes the next candidate ready in `candidate`; false when the shrinker is done. Bounded:
@@ -398,16 +415,21 @@ impl<A: Allocator> ShrinkerIn<A> {
         Turn::Again
     }
 
+    #[blaze::nonblocking(trusted = "Truncating usize RawParts for u64 only shortens the initialized prefix")]
+    fn trim_candidate(&mut self) {
+        let kept = trimmed(self.candidate()).len();
+        self.candidate.truncate(kept);
+    }
+
     /// Proposes the built candidate, trailing zeros cut, when it is simpler than the best and
     /// was not proposed before; else drops it and moves on.
     fn offer(&mut self) -> Turn {
-        let kept = trimmed(&self.candidate).len();
-        self.candidate.truncate(kept);
+        self.trim_candidate();
         if !self.proposes() {
             self.move_on(Fate::Dropped);
             return Turn::Again;
         }
-        let print = fingerprint(&self.candidate);
+        let print = fingerprint(self.candidate());
         if !self.remember(print) {
             // Proposed before, and not kept then: it does not fail the same way.
             self.move_on(Fate::Dropped);
@@ -419,12 +441,12 @@ impl<A: Allocator> ShrinkerIn<A> {
 
     /// Whether the candidate may be proposed: it is simpler than the best.
     fn proposes(&self) -> bool {
-        simpler(&self.candidate, &self.best)
+        simpler(self.candidate(), self.best())
     }
 
     /// Whether the run in `values` is kept: it failed the same way and is simpler than the best.
     fn keeps(&self, fails: Fails) -> Fate {
-        let simpler = simpler(&self.values, &self.best);
+        let simpler = simpler(cap_slice(&self.values), self.best());
         #[cfg(test)]
         let (fails, simpler) = match self.plant {
             Plant::KeepsPassing => (Fails::TheSameWay, simpler),
@@ -438,9 +460,10 @@ impl<A: Allocator> ShrinkerIn<A> {
     }
 
     /// Adds a fingerprint; false when it was there already.
+    #[blaze::nonblocking(trusted = "Inserting a fingerprint shifts u128 words in usize RawParts using the shrinker's allocator for growth")]
     fn remember(&mut self, print: u128) -> bool {
-        let Err(at) = self.seen.as_slice().binary_search(&print) else { return false };
-        with alloc = self.alloc.handle() {
+        let Err(at) = cap_slice(&self.seen).binary_search(&print) else { return false };
+        with alloc = handle(&self.alloc) {
             self.seen.insert_shift(at, print);
         }
         true
@@ -450,7 +473,7 @@ impl<A: Allocator> ShrinkerIn<A> {
     #[blaze::pure(trusted = "slice::sort_unstable_by on Span with a pure comparator never blocks, suspends, or mutates ambient state")]
     fn take_spans<B: Allocator>(&mut self, record: &RecordIn<B>) {
         self.spans.clear();
-        with alloc = self.alloc.handle() {
+        with alloc = handle(&self.alloc) {
             self.spans.extend_from_slice(&record.spans);
         }
         self.spans.sort_unstable_by(|a, b| {
@@ -478,20 +501,15 @@ impl<A: Allocator> ShrinkerIn<A> {
         let keep = match at {
             0 => len / 2,
             1 => len.saturating_sub(1),
-            _ => return Built::PassOver,
+            2.. => return Built::PassOver,
         };
-        self.candidate.clear();
-        let Some(prefix) = self.best.get(..keep) else { return Built::PassOver };
-        with alloc = self.alloc.handle() {
-            self.candidate.extend_from_slice(prefix);
-        }
-        Built::Candidate
+        self.remove(keep..len)
     }
 
     /// [`Pass::DeleteSpans`]: the best with span `at` removed, cut to the best's length.
     fn build_delete_span(&mut self, at: usize) -> Built {
         let len = self.best.len();
-        let Some(span) = self.spans.get(at) else { return Built::PassOver };
+        let Some(span) = cap_slice(&self.spans).get(at) else { return Built::PassOver };
         let covered = span.range();
         let (start, end) = (covered.start.min(len), covered.end.min(len));
         if start >= end {
@@ -514,10 +532,9 @@ impl<A: Allocator> ShrinkerIn<A> {
         self.remove(start..end)
     }
 
-    fn copy_best(&mut self) {
-        self.candidate.clear();
-        with alloc = self.alloc.handle() {
-            self.candidate.extend_from_slice(&self.best);
+    fn copy_best(&mut self) -> &mut [u64] {
+        with alloc = handle(&self.alloc) {
+            rebuild(&mut self.candidate, cap_slice(&self.best), &[])
         }
     }
 
@@ -530,20 +547,26 @@ impl<A: Allocator> ShrinkerIn<A> {
         }
         let Some(&width) = BLOCKS.get(size) else { return Built::PassOver };
         let end = at.saturating_add(width).min(len);
-        let Some(block) = self.best.get(at..end) else { return Built::PassOver };
-        if block.iter().all(|&value| value == 0) {
+        let Some(block) = self.best().get(at..end) else { return Built::PassOver };
+        let mut all_zero = true;
+        for &value in block {
+            if value != 0 {
+                all_zero = false;
+                break;
+            }
+        }
+        if all_zero {
             self.move_on(Fate::Dropped);
             return Built::Moved;
         }
-        self.copy_best();
-        let Some(block) = self.candidate.get_mut(at..end) else { return Built::PassOver };
+        let Some(block) = self.copy_best().get_mut(at..end) else { return Built::PassOver };
         block.fill(0);
         Built::Candidate
     }
 
     /// [`Pass::Lower`]: the best with its value at `at` lowered as `lowering` says.
     fn build_lower(&mut self, at: usize, lowering: Lowering) -> Built {
-        let Some(&value) = self.best.get(at) else { return Built::PassOver };
+        let Some(&value) = self.best().get(at) else { return Built::PassOver };
         if value == 0 {
             self.cursor.at += 1;
             self.cursor.lowering = Lowering::Zero;
@@ -560,35 +583,32 @@ impl<A: Allocator> ShrinkerIn<A> {
             }
             Lowering::MinusOne => value - 1,
         };
-        self.copy_best();
-        let Some(slot) = self.candidate.get_mut(at) else { return Built::PassOver };
+        let Some(slot) = self.copy_best().get_mut(at) else { return Built::PassOver };
         *slot = to;
         Built::Candidate
     }
 
     /// [`Pass::Sort`]: the best with the pair at `at` swapped, when its larger value is first.
     fn build_sort(&mut self, at: usize) -> Built {
-        let (Some(&left), Some(&right)) = (self.best.get(at), self.best.get(at + 1)) else {
+        let (Some(&left), Some(&right)) = (self.best().get(at), self.best().get(at + 1)) else {
             return Built::PassOver;
         };
         if left <= right {
             self.move_on(Fate::Dropped);
             return Built::Moved;
         }
-        self.copy_best();
-        self.candidate.swap(at, at + 1);
+        self.copy_best().swap(at, at + 1);
         Built::Candidate
     }
 
     /// The best with `cut` removed, into `candidate`.
     fn remove(&mut self, cut: Range<usize>) -> Built {
-        let (Some(left), Some(right)) = (self.best.get(..cut.start), self.best.get(cut.end..)) else {
+        let best = cap_slice(&self.best);
+        let (Some(left), Some(right)) = (best.get(..cut.start), best.get(cut.end..)) else {
             return Built::PassOver;
         };
-        self.candidate.clear();
-        with alloc = self.alloc.handle() {
-            self.candidate.extend_from_slice(left);
-            self.candidate.extend_from_slice(right);
+        with alloc = handle(&self.alloc) {
+            rebuild(&mut self.candidate, left, right);
         }
         Built::Candidate
     }
@@ -622,7 +642,7 @@ impl<A: Allocator> ShrinkerIn<A> {
         let next = match self.cursor.lowering {
             Lowering::Zero => match fate {
                 Fate::Kept => None,
-                Fate::Dropped => match self.best.get(at) {
+                Fate::Dropped => match self.best().get(at) {
                     Some(&value) if has_room(0..value) => {
                         Some(Lowering::Between { lo: 0, hi: value })
                     }
@@ -632,7 +652,7 @@ impl<A: Allocator> ShrinkerIn<A> {
             Lowering::Between { lo, hi } => {
                 let (lo, hi) = match fate {
                     // The best now holds what the run recorded there, at most the try.
-                    Fate::Kept => (lo, self.best.get(at).copied().unwrap_or(0)),
+                    Fate::Kept => (lo, self.best().get(at).copied().unwrap_or(0)),
                     Fate::Dropped => (lo + (hi - lo) / 2, hi),
                 };
                 match has_room(lo..hi) {
