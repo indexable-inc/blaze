@@ -45,10 +45,12 @@ pub enum Visit<'v, A: Allocator> {
 }
 
 enum Frame<'v, A: Allocator> {
-    List { items: &'v [Value<A>], next: usize },
-    /// Start of this map's indices in the shared length-first permutation stack.
-    Map { map: &'v Map<A>, next: usize, perm: usize },
+    List { items: &'v Vec<Value<A>, A>, next: usize },
+    Map { map: &'v Map<A>, next: usize },
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Frame<'static, blaze_own::Alloc<'static>>>() == 24);
 
 /// A value visited depth first; see the module documentation.
 pub struct Walk<'v, A: Allocator, S: Allocator + Clone> {
@@ -85,14 +87,19 @@ impl<'v, A: Allocator, S: Allocator + Clone> Walk<'v, A, S> {
     /// [`path_into`](Self::path_into) after a prefix: `before` says whether one was written,
     /// so the first key gets its `.`.
     pub fn path_after<W: fmt::Write + ?Sized>(&self, out: &mut W, mut before: bool) -> fmt::Result {
+        // In length-first order the permutation stack concatenates the open maps in path order.
+        let mut perm = 0usize;
         for frame in self.stack.as_slice() {
             let step = match frame {
                 Frame::List { next: 0, .. } | Frame::Map { next: 0, .. } => continue,
                 Frame::List { next, .. } => Step::Index(*next - 1),
-                Frame::Map { map, next, perm } => match self.entry(*map, *perm, *next - 1) {
-                    Some((key, _)) => Step::Key(key),
-                    None => return Err(fmt::Error),
-                },
+                Frame::Map { map, next } => {
+                    let (key, _) = self.entry(*map, perm, *next - 1).ok_or(fmt::Error)?;
+                    if self.order == Order::LengthFirst {
+                        perm += map.len();
+                    }
+                    Step::Key(key)
+                }
             };
             before = write_step(out, step, before)?;
         }
@@ -112,7 +119,7 @@ impl<'v, A: Allocator, S: Allocator + Clone> Walk<'v, A, S> {
         match value {
             Value::List(list) => {
                 with alloc = storage.handle() {
-                    self.stack.push(Frame::List { items: list.as_slice(), next: 0 });
+                    self.stack.push(Frame::List { items: list, next: 0 });
                 }
                 Visit::StartList(list.as_slice())
             }
@@ -128,7 +135,7 @@ impl<'v, A: Allocator, S: Allocator + Clone> Walk<'v, A, S> {
                         let (_, indices) = self.indices.as_mut_slice().split_at_mut(perm);
                         indices.sort_unstable_by_key(|&i| map.entry_at(i).map(|(key, _)| (key.len(), key)));
                     }
-                    self.stack.push(Frame::Map { map, next: 0, perm });
+                    self.stack.push(Frame::Map { map, next: 0 });
                 }
                 Visit::StartMap(map)
             }
@@ -148,7 +155,7 @@ impl<'v, A: Allocator, S: Allocator + Clone> Iterator for Walk<'v, A, S> {
         let order = self.order;
         let (visit, pending) = match self.stack.as_mut_slice().last_mut()? {
             Frame::List { items, next } => {
-                let items: &'v [Value<A>] = *items;
+                let items: &'v Vec<Value<A>, A> = *items;
                 match items.get(*next) {
                     Some(item) => {
                         *next += 1;
@@ -157,14 +164,15 @@ impl<'v, A: Allocator, S: Allocator + Clone> Iterator for Walk<'v, A, S> {
                     None => (Visit::EndList(items.len()), None),
                 }
             }
-            Frame::Map { map, next, perm } => {
+            Frame::Map { map, next } => {
                 let map: &'v Map<A> = *map;
                 let entry = match order {
                     Order::Insertion => map.entry_at(*next),
                     Order::Sorted => map.sorted_at(*next),
-                    Order::LengthFirst => perm.checked_add(*next)
-                        .and_then(|i| self.indices.as_slice().get(i))
-                        .and_then(|&i| map.entry_at(i)),
+                    Order::LengthFirst => {
+                        let perm = self.indices.len() - map.len();
+                        self.indices.as_slice().get(perm + *next).and_then(|&i| map.entry_at(i))
+                    }
                 };
                 match entry {
                     Some((key, value)) => {
@@ -178,8 +186,10 @@ impl<'v, A: Allocator, S: Allocator + Clone> Iterator for Walk<'v, A, S> {
         match pending {
             Some(value) => self.pending = Some(value),
             None => {
-                if let Some(Frame::Map { perm, .. }) = self.stack.pop() {
-                    self.indices.truncate(perm);
+                if let Some(Frame::Map { map, .. }) = self.stack.pop() {
+                    if order == Order::LengthFirst {
+                        self.indices.truncate(self.indices.len() - map.len());
+                    }
                 }
             }
         }

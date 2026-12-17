@@ -306,20 +306,36 @@ pub(crate) enum TokKind {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Tok<'a> {
-    pub kind: TokKind,
     pub text: &'a str,
-    pub start: usize,
+    pub kind: TokKind,
 }
+
+impl Tok<'_> {
+    /// TokenIter borrows every token verbatim from the scanned source.
+    pub(crate) fn start_in(self, src: &str) -> usize {
+        self.text.as_ptr().addr() - src.as_ptr().addr()
+    }
+}
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Tok<'_>>() == 24);
 
 pub(crate) struct TokenIter<'a> {
     src: &'a str,
+    // One past EOF denotes an unterminated literal or block comment.
     pos: usize,
-    pub(crate) unterminated: bool,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<TokenIter<'_>>() == 24);
 
 impl<'a> TokenIter<'a> {
     pub(crate) const fn new(src: &'a str) -> Self {
-        Self { src, pos: 0, unterminated: false }
+        Self { src, pos: 0 }
+    }
+
+    pub(crate) fn unterminated(&self) -> bool {
+        self.pos > self.src.len()
     }
 
     fn bytes(&self) -> &'a [u8] {
@@ -354,8 +370,7 @@ impl<'a> TokenIter<'a> {
                     }
                 }
                 if depth > 0 {
-                    self.pos = b.len();
-                    self.unterminated = true;
+                    self.pos = b.len() + 1;
                 }
                 continue;
             }
@@ -363,7 +378,7 @@ impl<'a> TokenIter<'a> {
         }
     }
 
-    fn scan_quoted_string(&mut self, quote: u8) {
+    fn scan_quoted_string(&mut self, quote: u8) -> usize {
         let b = self.bytes();
         while let Some(&byte) = b.get(self.pos) {
             if byte == b'\\' {
@@ -372,11 +387,12 @@ impl<'a> TokenIter<'a> {
             }
             if byte == quote {
                 self.pos += 1;
-                return;
+                return self.pos;
             }
             self.pos += 1;
         }
-        self.unterminated = true;
+        self.pos = b.len() + 1;
+        b.len()
     }
 
     fn try_scan_raw_string(&mut self, start: usize) -> Option<Tok<'a>> {
@@ -411,15 +427,13 @@ impl<'a> TokenIter<'a> {
                     return Some(Tok {
                         kind: TokKind::Literal,
                         text: self.src.get(start..q)?,
-                        start,
                     });
                 }
             }
             p += 1;
         }
-        self.pos = b.len();
-        self.unterminated = true;
-        Some(Tok { kind: TokKind::Literal, text: self.src.get(start..b.len())?, start })
+        self.pos = b.len() + 1;
+        Some(Tok { kind: TokKind::Literal, text: self.src.get(start..b.len())? })
     }
 }
 
@@ -438,20 +452,18 @@ impl<'a> Iterator for TokenIter<'a> {
             }
             if (ch == b'b' || ch == b'c') && b.get(start + 1) == Some(&b'"') {
                 self.pos = start + 2;
-                self.scan_quoted_string(b'"');
+                let end = self.scan_quoted_string(b'"');
                 return Some(Tok {
                     kind: TokKind::Literal,
-                    text: self.src.get(start..self.pos)?,
-                    start,
+                    text: self.src.get(start..end)?,
                 });
             }
             if ch == b'b' && b.get(start + 1) == Some(&b'\'') {
                 self.pos = start + 2;
-                self.scan_quoted_string(b'\'');
+                let end = self.scan_quoted_string(b'\'');
                 return Some(Tok {
                     kind: TokKind::Literal,
-                    text: self.src.get(start..self.pos)?,
-                    start,
+                    text: self.src.get(start..end)?,
                 });
             }
             if ch == b'r'
@@ -465,18 +477,16 @@ impl<'a> Iterator for TokenIter<'a> {
                 return Some(Tok {
                     kind: TokKind::Ident,
                     text: self.src.get(start..self.pos)?,
-                    start,
                 });
             }
         }
 
         if ch == b'"' {
             self.pos = start + 1;
-            self.scan_quoted_string(b'"');
+            let end = self.scan_quoted_string(b'"');
             return Some(Tok {
                 kind: TokKind::Literal,
-                text: self.src.get(start..self.pos)?,
-                start,
+                text: self.src.get(start..end)?,
             });
         }
 
@@ -485,11 +495,10 @@ impl<'a> Iterator for TokenIter<'a> {
             // cannot start a lifetime. Keep non-ASCII lifetime names possible.
             if !b.get(start + 1).is_some_and(|&c| is_ident_start(c) || !c.is_ascii()) {
                 self.pos = start + 1;
-                self.scan_quoted_string(b'\'');
+                let end = self.scan_quoted_string(b'\'');
                 return Some(Tok {
                     kind: TokKind::Literal,
-                    text: self.src.get(start..self.pos)?,
-                    start,
+                    text: self.src.get(start..end)?,
                 });
             }
             let rest = self.src.get(start + 1..)?;
@@ -500,7 +509,6 @@ impl<'a> Iterator for TokenIter<'a> {
                     return Some(Tok {
                         kind: TokKind::Literal,
                         text: self.src.get(start..self.pos)?,
-                        start,
                     });
                 }
             }
@@ -511,7 +519,6 @@ impl<'a> Iterator for TokenIter<'a> {
             return Some(Tok {
                 kind: TokKind::Punct,
                 text: self.src.get(start..self.pos)?,
-                start,
             });
         }
 
@@ -523,7 +530,6 @@ impl<'a> Iterator for TokenIter<'a> {
             return Some(Tok {
                 kind: TokKind::Ident,
                 text: self.src.get(start..self.pos)?,
-                start,
             });
         }
 
@@ -556,7 +562,6 @@ impl<'a> Iterator for TokenIter<'a> {
             return Some(Tok {
                 kind: TokKind::Literal,
                 text: self.src.get(start..self.pos)?,
-                start,
             });
         }
 
@@ -565,7 +570,6 @@ impl<'a> Iterator for TokenIter<'a> {
             return Some(Tok {
                 kind: TokKind::OpenDelim,
                 text: self.src.get(start..self.pos)?,
-                start,
             });
         }
         if matches!(ch, b')' | b']' | b'}') {
@@ -573,7 +577,6 @@ impl<'a> Iterator for TokenIter<'a> {
             return Some(Tok {
                 kind: TokKind::CloseDelim,
                 text: self.src.get(start..self.pos)?,
-                start,
             });
         }
 
@@ -610,7 +613,7 @@ impl<'a> Iterator for TokenIter<'a> {
             self.src.get(start..)?.chars().next()?.len_utf8()
         };
         self.pos = start + len;
-        Some(Tok { kind: TokKind::Punct, text: self.src.get(start..self.pos)?, start })
+        Some(Tok { kind: TokKind::Punct, text: self.src.get(start..self.pos)? })
     }
 }
 
@@ -695,7 +698,7 @@ pub fn needs_continuation(raw: &str) -> bool {
         }
         (previous, last) = (last, token.text);
     }
-    tokens.unterminated || depth != 0 || comptime_header || last == "|>"
+    tokens.unterminated() || depth != 0 || comptime_header || last == "|>"
         || (last == "match" && matches!(previous, "." | "|>"))
 }
 
@@ -770,7 +773,7 @@ pub fn split_snippet_units(raw: &str) -> CompactVec<CompactString> using alloc: 
                 if depth == 0 && tok.text == "}" && item_head.is_some_and(|head| head <= idx) {
                     let next_is_semi = toks.get(idx + 1).is_some_and(|t| t.text == ";");
                     if !next_is_semi {
-                        let end_byte = tok.start + tok.text.len();
+                        let end_byte = tok.start_in(trimmed) + tok.text.len();
                         let piece = trimmed.get(unit_start_byte..end_byte).unwrap_or_default().trim();
                         if !piece.is_empty() {
                             out.push(CompactString::from_str(piece));
@@ -781,7 +784,7 @@ pub fn split_snippet_units(raw: &str) -> CompactVec<CompactString> using alloc: 
                 }
             }
             TokKind::Punct if depth == 0 && tok.text == ";" => {
-                let end_byte = tok.start + tok.text.len();
+                let end_byte = tok.start_in(trimmed) + tok.text.len();
                 let piece = trimmed.get(unit_start_byte..end_byte).unwrap_or_default().trim();
                 if !piece.is_empty() {
                     out.push(CompactString::from_str(piece));
@@ -996,21 +999,21 @@ fn try_classify_item(
 
     let name = match kind {
         ItemKind::Use => {
-            let body_start = toks.get(idx + 1)?.start;
+            let body_start = toks.get(idx + 1)?.start_in(src);
             let body_end = if toks.last().is_some_and(|t| t.text == ";") {
-                toks.last()?.start
+                toks.last()?.start_in(src)
             } else {
                 src.len()
             };
             canonical_token_text(src.get(body_start..body_end)?)
         }
         ItemKind::Impl => {
-            let header_start = toks.get(idx + 1)?.start;
+            let header_start = toks.get(idx + 1)?.start_in(src);
             let mut depth = 0usize;
             let mut header_end = src.len();
             for tok in toks.get(idx + 1..)? {
                 if tok.text == "{" && depth == 0 {
-                    header_end = tok.start;
+                    header_end = tok.start_in(src);
                     break;
                 }
                 match tok.kind {
@@ -1107,7 +1110,7 @@ fn try_parse_simple_binding(
 
     let mut ty_slice: Option<&str> = None;
     if toks.get(i).is_some_and(|t| t.text == ":") {
-        let ty_start = toks.get(i + 1)?.start;
+        let ty_start = toks.get(i + 1)?.start_in(src);
         let mut depth = 0usize;
         let mut angle_depth = 0usize;
         let mut eq_idx = None;
@@ -1127,7 +1130,7 @@ fn try_parse_simple_binding(
             }
         }
         let eq_i = eq_idx?;
-        let ty_end = toks.get(eq_i)?.start;
+        let ty_end = toks.get(eq_i)?.start_in(src);
         ty_slice = Some(src.get(ty_start..ty_end)?.trim());
         i = eq_i;
     }
@@ -1135,9 +1138,9 @@ fn try_parse_simple_binding(
     if !toks.get(i).is_some_and(|t| t.text == "=") {
         return None;
     }
-    let rhs_start = toks.get(i + 1)?.start;
+    let rhs_start = toks.get(i + 1)?.start_in(src);
     let rhs_end = if toks.last().is_some_and(|t| t.text == ";") {
-        toks.last()?.start
+        toks.last()?.start_in(src)
     } else {
         src.len()
     };

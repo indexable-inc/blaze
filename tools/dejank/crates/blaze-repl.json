@@ -6,6 +6,19 @@
   "last_pr": 3989,
   "fixed": [
     {
+      "pr": null,
+      "lane": "H546",
+      "severity": "P2",
+      "summary": "Shrink REPL tokens, parser state, action records, graph nodes and profile spans.",
+      "mechanism": "Derive token offsets from source slices, consume the remaining token slice and encode unterminated input past EOF. Derive success and dispatch counts from the action log. Store action and span labels as tags, bound counts and graph indices, and mark finished nodes in the discovery index. Store the glob resume position after the star.",
+      "files": [
+        "crates/blaze-repl/src/pipeline.rs",
+        "crates/blaze-repl/src/pipeline_data.rs",
+        "crates/blaze-repl/src/runs.rs",
+        "crates/blaze-repl/src/syntax.rs"
+      ]
+    },
+    {
       "pr": 3898,
       "lane": "H40",
       "severity": "P0",
@@ -239,6 +252,7 @@
     "notes": "Session staging, persistent bindings, wire codecs and pipeline evaluation share the sans-IO REPL core."
   },
   "conclusions": [
+    "H546 static review only. On 64-bit targets Tok goes from 32 to 24 bytes, TokenIter 32 to 24, Parser 40 to 32, ActionLogRow 88 to 56, EvalCtx 88 to 64, Tarjan Node 12 to 4 and ParsedSpan 64 to 40. The optional glob resume offset goes from 16 to 8 bytes. Public and persisted types are unchanged. No targeted macros found. No builds or tests ran.",
     "H40 static review confirmed that bare evaluation responses and wrapped session replies share bounded frame decoding (#3898).",
     "Regression cases cover rejected staging, failed rebinding, mixed slot access, stale crate sets and join amplification (#3898).",
     "H108 cross-crate seam audit verified REPL <-> API <-> MCP session-wire, UTF-8, TAB, and telemetry contracts, and confirmed blaze-query is clean with no direct REPL filter dependency (#3989).",

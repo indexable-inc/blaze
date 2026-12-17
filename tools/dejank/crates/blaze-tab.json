@@ -6,6 +6,18 @@
   "last_pr": 4066,
   "fixed": [
     {
+      "pr": null,
+      "lane": "H546",
+      "severity": "P2",
+      "summary": "Shrink both explicit traversal stacks and the parser in blaze-tab.",
+      "mechanism": "Use a distinct map-value frame, infer separators from bounded cursors and completion from stack exhaustion, and recover table boundaries from the header tail. Borrow the builder's allocator and retain only active limits. Narrow writer row and column cursors under the same table bounds. Pin all three layouts and cover nested header restoration and error paths.",
+      "files": [
+        "crates/blaze-tab/src/read.rs",
+        "crates/blaze-tab/src/tests.rs",
+        "crates/blaze-tab/src/write.rs"
+      ]
+    },
+    {
       "pr": 3925,
       "lane": "H43",
       "severity": "P1",
@@ -135,6 +147,7 @@
     "notes": "Self-contained #![no_std] tabular text codec; Wave-2 hardening complete across H43 (#3925) and H92 (#3947) with zero remaining P0/P1 issues."
   },
   "conclusions": [
+    "H546 static review only on 64-bit targets. Frame shrinks from 40 to 24 bytes, Parser from 264 to 240 and WriteFrame with Alloc from 96 to 80. Public APIs and tab encoding are unchanged. No internal data macro invocations found. No builds or tests ran.",
     "H480 source review only. What::TooMany has no exhaustive workspace consumer. WriteWhat remains unchanged for blaze-cli. Writer output is still subject to read-side byte and value limits on reparse. No builds or tests run.",
     "H447 static review found no #4279 caller mismatches. blaze-state supplies alloc and a guarded cap::String to write_into and reads WriteError::path(). Only local code calls write_typed_pretty and write_typed_with, with guarded or explicitly released output. Already on blaze-2026.11.",
     "Copied column-key expansion is bounded by 16x input (clamped 64 KiB..=256 MiB) and the writer falls back to ordinary maps so valid written output always round-trips within reader limits (#3947, H92).",

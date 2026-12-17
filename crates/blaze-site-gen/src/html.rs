@@ -106,6 +106,9 @@ pub struct HtmlDoc<'a> {
     pub buf: RenderBuffer<'a>,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<HtmlDoc<'static>>() == 40);
+
 impl<'a> HtmlDoc<'a> {
     pub fn new_in(cap: usize, alloc: Alloc<'a>) -> Self {
         let mut buf = RenderBuffer::new_in(cap, alloc);
@@ -187,12 +190,20 @@ impl<'a> HtmlDoc<'a> {
     }
 }
 
+type CitationSlot<'a> = &'a RefEntry;
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<CitationSlot<'static>>() == 8);
+
 /// Citation table accumulated while rendering one document page.
 pub struct Citations<'a> {
     pub refs: &'a [RefEntry],
-    pub(crate) order: Vec<&'static str>,
+    pub(crate) order: Vec<CitationSlot<'a>>,
     alloc: Alloc<'a>,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Citations<'static>>() == 48);
 
 impl<'a> Citations<'a> {
     pub fn new(refs: &'a [RefEntry], alloc: Alloc<'a>) -> Self {
@@ -203,11 +214,11 @@ impl<'a> Citations<'a> {
         let Some(entry) = self.refs.iter().find(|r| r.key == key) else {
             return Ok(None);
         };
-        if let Some(pos) = self.order.as_slice().iter().position(|&k| k == key) {
+        if let Some(pos) = self.order.as_slice().iter().position(|r| r.key == key) {
             return Ok(Some((pos + 1, entry)));
         }
         with alloc = self.alloc {
-            self.order.try_push(entry.key).map_err(|r| r.why)?;
+            self.order.try_push(entry).map_err(|r| r.why)?;
         }
         Ok(Some((self.order.len(), entry)))
     }
@@ -371,7 +382,12 @@ fn failed_render_rejects_the_prefix_and_releases_it() {
     let heap = blaze_own::Erased::new(&inline);
     let mut doc = HtmlDoc::new_in(32, heap.handle());
     assert!(doc.buf.as_str().is_ok());
-    doc.raw("this fragment exceeds the remaining space").raw("x");
+    doc.raw("this fragment exceeds the remaining space");
+    let first = doc.buf.as_str().err();
+    assert!(first.is_some());
+    assert_eq!(inline.used(), 0);
+    doc.raw("x");
+    assert_eq!(doc.buf.as_str().err(), first);
     assert!(doc.finish().is_err());
     assert_eq!(inline.used(), 0);
 }

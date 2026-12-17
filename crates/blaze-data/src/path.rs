@@ -27,8 +27,10 @@ pub enum Step<'p> {
 pub struct At<'p> {
     parent: Option<&'p At<'p>>,
     step: Step<'p>,
-    depth: usize,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<At<'static>>() == 32);
 
 const MAX_DEPTH: usize = 64;
 
@@ -41,14 +43,14 @@ impl fmt::Debug for At<'_> {
 }
 
 impl<'p> At<'p> {
-    pub const ROOT: At<'static> = At { parent: None, step: Step::Root, depth: 0 };
+    pub const ROOT: At<'static> = At { parent: None, step: Step::Root };
 
     pub fn key(&'p self, key: &'p str) -> At<'p> {
-        At { parent: Some(self), step: Step::Key(key), depth: self.depth.saturating_add(1) }
+        At { parent: Some(self), step: Step::Key(key) }
     }
 
     pub fn index(&'p self, index: usize) -> At<'p> {
-        At { parent: Some(self), step: Step::Index(index), depth: self.depth.saturating_add(1) }
+        At { parent: Some(self), step: Step::Index(index) }
     }
 
     /// The path as `a.b[3]`; a key that is not `[A-Za-z0-9_-]+` is quoted (`a."x.y"`); the
@@ -228,17 +230,22 @@ pub struct Cursor<'v, 'p, A: Allocator + Clone> {
     at: At<'p>,
     alloc: A,
     policy: FieldPolicy,
+    // Only cursors enforce a depth limit. Standalone paths can be arbitrarily deep.
+    depth: u8,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Cursor<'static, 'static, blaze_own::Alloc<'static>>>() == 56);
 
 impl<'v, 'p, A: Allocator + Clone> Cursor<'v, 'p, A> {
     /// The root of `value`.
     pub fn root(value: &'v Value<A>, alloc: A) -> Cursor<'v, 'static, A> {
-        Cursor { value, at: At::ROOT, alloc, policy: FieldPolicy::ReaderChoice }
+        Cursor { value, at: At::ROOT, alloc, policy: FieldPolicy::ReaderChoice, depth: 0 }
     }
 
     fn child<'q>(&self, value: &'v Value<A>, at: At<'q>) -> Result<Cursor<'v, 'q, A>, ShapeError<A>> {
-        let child = Cursor { value, at, alloc: self.alloc.clone(), policy: self.policy };
-        if at.depth > MAX_DEPTH {
+        let child = Cursor { value, at, alloc: self.alloc.clone(), policy: self.policy, depth: self.depth + 1 };
+        if usize::from(child.depth) > MAX_DEPTH {
             return Err(child.invalid("value", &"cursor nesting exceeds 64 steps"));
         }
         Ok(child)
@@ -248,7 +255,10 @@ impl<'v, 'p, A: Allocator + Clone> Cursor<'v, 'p, A> {
     /// fields, including readers using `fields_allowing_extra` or `fields_lossy`.
     /// Custom readers traversing raw maps still validate their own keys.
     pub fn strict(&self) -> Cursor<'v, 'p, A> {
-        Cursor { value: self.value, at: self.at, alloc: self.alloc.clone(), policy: FieldPolicy::RejectExtra }
+        Cursor {
+            value: self.value, at: self.at, alloc: self.alloc.clone(),
+            policy: FieldPolicy::RejectExtra, depth: self.depth,
+        }
     }
 
     pub(crate) fn check_lossy_fields(&self, map: &'v Map<A>, asked: &Asked<A>) -> Result<(), ShapeError<A>> {

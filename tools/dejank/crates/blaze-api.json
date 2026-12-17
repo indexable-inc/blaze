@@ -6,6 +6,17 @@
   "last_pr": 3989,
   "fixed": [
     {
+      "pr": null,
+      "lane": "H546",
+      "severity": "P2",
+      "summary": "Pin the sizes of command specifications, diagnostics and telemetry on 64-bit targets.",
+      "mechanism": "Group owned buffers ahead of optional integers and byte-sized flags. Keep public worker counts, source locations and enum payloads intact for CLI, REPL and MCP callers. The wire codecs select fields explicitly.",
+      "files": [
+        "crates/blaze-api/src/build_spec.rs",
+        "crates/blaze-api/src/lib.rs"
+      ]
+    },
+    {
       "pr": 3898,
       "lane": "H40",
       "severity": "P1",
@@ -132,6 +143,7 @@
     "notes": "Request and BuildSpec package validation belongs with the shared wire types."
   },
   "conclusions": [
+    "H546 static review only. On 64-bit targets ABuildSpec stays 208 -> 208 bytes, ATestSpec 80 -> 80, ACheckSpec 80 -> 80, ARunSpec 144 -> 144, ADiagnostic 120 -> 120 and CommandStats 48 -> 48. No redundant private fields or targeted macros found. No builds or tests ran.",
     "An empty build selection remains valid. Target::Packages still requires at least one name (#3898).",
     "H108 cross-crate seam audit verified API/MCP/REPL wire parity and added filter/target/TAB-expansion guards (#3989). Out-of-scope follow-up in blaze-cli: preserve expanded inline run/test argv through write_program_error so debug.plain applies to pre-launch diagnostics.",
     "H190 verified the 128-level JSON and TAB depth limits and preallocations based on materialized data. The audit found no Stage-0 traps or wildcard drift and required no source edits. No P0 or P1 findings remain.",

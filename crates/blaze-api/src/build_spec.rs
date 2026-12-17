@@ -246,10 +246,6 @@ pub struct BuildSpec<A: Allocator> {
     pub packages: Vec<String<A>, A>,
     /// Optional binary target name (`--bin <name>`).
     pub bin: Option<String<A>>,
-    /// Build optimization profile (`dev` or `release`).
-    pub profile: Profile,
-    /// Output emission mode (`jit`, `precompiled`, `bundle`, or `standalone { link }`).
-    pub emit: EmitMode,
     /// Optional cross-compile target triples (empty = host target).
     pub targets: Vec<String<A>, A>,
     /// Optional single-binary destination path (`-o <path>`).
@@ -258,15 +254,23 @@ pub struct BuildSpec<A: Allocator> {
     pub out_dir: Option<String<A>>,
     /// Optional portable `.blzpgo` profile path (`--pgo-profile <path>`).
     pub pgo_profile: Option<String<A>>,
+    /// Optional worker concurrency cap (`>= 1`).
+    pub workers: Option<u32>,
+    /// Build optimization profile (`dev` or `release`).
+    pub profile: Profile,
+    /// Output emission mode (`jit`, `precompiled`, `bundle`, or `standalone { link }`).
+    pub emit: EmitMode,
     /// Optimize every reachable function (`Standalone` only).
     pub opt_all: bool,
     /// Allow `unsafe` code (`--allow-unsafe`).
     pub allow_unsafe: bool,
-    /// Optional worker concurrency cap (`>= 1`).
-    pub workers: Option<u32>,
     /// Diagnostic / telemetry switches.
     pub debug: DebugOpts,
 }
+
+// The three empty EmitMode variants fit in unused values of a Standalone field.
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<ABuildSpec<'static>>() == 208);
 
 impl<A: Allocator> BuildSpec<A> {
     /// Default build spec (`Profile::Dev`, `EmitMode::Jit`, workspace default).
@@ -484,6 +488,9 @@ pub struct TestSpec<A: Allocator> {
     pub debug: DebugOpts,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<ATestSpec<'static>>() == 80);
+
 impl<A: Allocator> TestSpec<A> {
     /// Default empty test specification.
     pub fn default_in(alloc: A) -> Self {
@@ -619,15 +626,18 @@ impl fmt::Display for CfgMatrixMode {
 pub struct CheckSpec<A: Allocator> {
     pub packages: Vec<String<A>, A>,
     pub targets: Vec<String<A>, A>,
+    pub workers: Option<u32>,
     pub verify: Option<bool>,
     /// Opt-in certifying compilation (`--certify`; default `false`, 0 ms overhead when off).
     pub certify: bool,
     /// `#[cfg]` check matrix mode (`Default` vs `AllCfgs` / `--all-cfgs`).
     pub matrix: CfgMatrixMode,
     pub allow_unsafe: bool,
-    pub workers: Option<u32>,
     pub debug: DebugOpts,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<ACheckSpec<'static>>() == 80);
 
 impl<A: Allocator> CheckSpec<A> {
     /// Default workspace check specification (`certify: false`, `matrix: CfgMatrixMode::Default`).
@@ -734,10 +744,13 @@ pub struct RunSpec<A: Allocator> {
     pub bin: Option<String<A>>,
     pub args: Vec<String<A>, A>,
     pub pgo_profile: Option<String<A>>,
-    pub allow_unsafe: bool,
     pub workers: Option<u32>,
+    pub allow_unsafe: bool,
     pub debug: DebugOpts,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<ARunSpec<'static>>() == 144);
 
 impl<A: Allocator> RunSpec<A> {
     /// Convert this [`RunSpec`] into ONE canonical `blaze run` argv.

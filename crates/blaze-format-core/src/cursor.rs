@@ -2,11 +2,9 @@
 //! journal, report, blob and object-file reader in blaze reads its fields with, and [`Put`],
 //! what their writers append them with.
 //!
-//! A [`Reader`] holds the whole input and what is left of it. Each read is one length compare
-//! and one unaligned little-endian load, and moves past what it read; a read that fails leaves
-//! the reader where it was and says, in an [`Error`], at which byte and what it wanted. The
-//! error is built out of line (`#[cold]`), so the inlined read is the compare, the load and the
-//! move. Lengths and counts read from the bytes are checked against what is left before anything
+//! A [`Reader`] holds the whole input and the next byte offset. A failed read leaves
+//! the reader where it was and says, in an [`Error`], at which byte and what it wanted.
+//! The error is built out of line (`#[cold]`). Lengths and counts are checked before anything
 //! is sliced or allocated for them.
 //!
 //! A caller with its own error type writes one `impl From<cursor::Error> for ItsError` and uses
@@ -28,8 +26,12 @@ use crate::leb::{self, LebError};
 #[derive(Clone, Copy, Debug)]
 pub struct Reader<'a> {
     whole: &'a [u8],
-    rest: &'a [u8],
+    // Only advances past bytes already checked to exist, or seeks within whole.
+    at: usize,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Reader<'static>>() == 24);
 
 /// Why a read failed: at which byte the read started, and what it wanted there.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -107,7 +109,7 @@ impl From<Error> for alloc::string::String {
 impl<'a> Reader<'a> {
     #[inline]
     pub const fn new(bytes: &'a [u8]) -> Reader<'a> {
-        Reader { whole: bytes, rest: bytes }
+        Reader { whole: bytes, at: 0 }
     }
 
     /// A reader of `bytes` whose next read is at `at`, counted from the start of `bytes`.
@@ -121,19 +123,19 @@ impl<'a> Reader<'a> {
     /// Where the next read is, from the start of the bytes.
     #[inline]
     pub const fn at(&self) -> usize {
-        self.whole.len() - self.rest.len()
+        self.at
     }
 
     /// How many bytes are left.
     #[inline]
     pub const fn left(&self) -> usize {
-        self.rest.len()
+        self.whole.len() - self.at
     }
 
     /// Whether every byte was read.
     #[inline]
     pub const fn is_done(&self) -> bool {
-        self.rest.is_empty()
+        self.at == self.whole.len()
     }
 
     /// All the bytes, read or not.
@@ -145,31 +147,31 @@ impl<'a> Reader<'a> {
     /// The bytes left, not moving past them.
     #[inline]
     pub const fn remaining(&self) -> &'a [u8] {
-        self.rest
+        self.whole.split_at(self.at).1
     }
 
     /// The bytes left, moving past them all.
     #[inline]
     pub fn take_rest(&mut self) -> &'a [u8] {
-        core::mem::take(&mut self.rest)
+        let rest = self.remaining();
+        self.at = self.whole.len();
+        rest
     }
 
     /// Moves the next read to `at`, from the start of the bytes; at most their length.
     #[inline]
     pub fn seek(&mut self, at: usize) -> Result<(), Error> {
-        match self.whole.get(at..) {
-            Some(rest) => {
-                self.rest = rest;
-                Ok(())
-            }
-            None => Err(self.past(at)),
+        if at > self.whole.len() {
+            return Err(self.past(at));
         }
+        self.at = at;
+        Ok(())
     }
 
     /// Every byte was read; [`Wanted::End`] when some are left.
     #[inline]
     pub fn finish(&self) -> Result<(), Error> {
-        match self.rest.len() {
+        match self.left() {
             0 => Ok(()),
             left => Err(self.fail(Wanted::End { left })),
         }
@@ -178,12 +180,13 @@ impl<'a> Reader<'a> {
     /// The next `len` bytes.
     #[inline]
     pub fn take(&mut self, len: usize) -> Result<&'a [u8], Error> {
-        if len > self.rest.len() {
-            return Err(self.short(len));
+        match self.remaining().get(..len) {
+            Some(taken) => {
+                self.at += len;
+                Ok(taken)
+            }
+            None => Err(self.short(len)),
         }
-        let (taken, rest) = self.rest.split_at(len);
-        self.rest = rest;
-        Ok(taken)
     }
 
     /// Moves past the next `len` bytes.
@@ -195,21 +198,21 @@ impl<'a> Reader<'a> {
     /// The next `N` bytes, as an array a caller can copy or read in place.
     #[inline]
     pub fn array<const N: usize>(&mut self) -> Result<&'a [u8; N], Error> {
-        let Some(bytes) = self.rest.get(..N) else {
+        let Some(bytes) = self.remaining().get(..N) else {
             return Err(self.short(N));
         };
         let Ok(array) = bytes.try_into() else {
             return Err(self.short(N));
         };
-        self.skip(N)?;
+        self.at += N;
         Ok(array)
     }
 
     #[inline]
     pub fn u8(&mut self) -> Result<u8, Error> {
-        match self.rest.split_first() {
-            Some((&byte, rest)) => {
-                self.rest = rest;
+        match self.whole.get(self.at) {
+            Some(&byte) => {
+                self.at += 1;
                 Ok(byte)
             }
             None => Err(self.short(1)),
@@ -289,7 +292,7 @@ impl<'a> Reader<'a> {
     /// A `u32` length, then that many bytes.
     #[inline]
     pub fn bytes_u32(&mut self) -> Result<&'a [u8], Error> {
-        let start = *self;
+        let start = self.at;
         let len = self.u32()?;
         self.prefixed(start, u64::from(len))
     }
@@ -297,7 +300,7 @@ impl<'a> Reader<'a> {
     /// A `u64` length, then that many bytes.
     #[inline]
     pub fn bytes_u64(&mut self) -> Result<&'a [u8], Error> {
-        let start = *self;
+        let start = self.at;
         let len = self.u64()?;
         self.prefixed(start, len)
     }
@@ -305,7 +308,7 @@ impl<'a> Reader<'a> {
     /// An unsigned LEB128 length, then that many bytes.
     #[inline]
     pub fn bytes_uleb(&mut self) -> Result<&'a [u8], Error> {
-        let start = *self;
+        let start = self.at;
         let len = self.uleb()?;
         self.prefixed(start, len)
     }
@@ -313,7 +316,7 @@ impl<'a> Reader<'a> {
     /// A `u32` length, then that many bytes of UTF-8.
     #[inline]
     pub fn str_u32(&mut self) -> Result<&'a str, Error> {
-        let start = *self;
+        let start = self.at;
         let bytes = self.bytes_u32()?;
         self.utf8(start, bytes)
     }
@@ -321,7 +324,7 @@ impl<'a> Reader<'a> {
     /// A `u64` length, then that many bytes of UTF-8.
     #[inline]
     pub fn str_u64(&mut self) -> Result<&'a str, Error> {
-        let start = *self;
+        let start = self.at;
         let bytes = self.bytes_u64()?;
         self.utf8(start, bytes)
     }
@@ -329,7 +332,7 @@ impl<'a> Reader<'a> {
     /// An unsigned LEB128 length, then that many bytes of UTF-8.
     #[inline]
     pub fn str_uleb(&mut self) -> Result<&'a str, Error> {
-        let start = *self;
+        let start = self.at;
         let bytes = self.bytes_uleb()?;
         self.utf8(start, bytes)
     }
@@ -337,12 +340,13 @@ impl<'a> Reader<'a> {
     /// The bytes up to the next NUL, moving past the NUL too.
     #[inline]
     pub fn cstr(&mut self) -> Result<&'a [u8], Error> {
-        let mut fields = self.rest.splitn(2, |&byte| byte == 0);
-        if let (Some(taken), Some(rest)) = (fields.next(), fields.next()) {
-            self.rest = rest;
-            Ok(taken)
-        } else {
-            Err(self.fail(Wanted::Nul { left: self.rest.len() }))
+        let rest = self.remaining();
+        match rest.iter().position(|&byte| byte == 0) {
+            Some(len) => {
+                self.at += len + 1;
+                Ok(rest.split_at(len).0)
+            }
+            None => Err(self.fail(Wanted::Nul { left: rest.len() })),
         }
     }
 
@@ -351,7 +355,7 @@ impl<'a> Reader<'a> {
     /// bytes that are not there.
     #[inline]
     pub fn count_u32(&mut self, each: usize) -> Result<usize, Error> {
-        let start = *self;
+        let start = self.at;
         let count = self.u32()?;
         self.counted(start, u64::from(count), each)
     }
@@ -359,7 +363,7 @@ impl<'a> Reader<'a> {
     /// A `u64` count, as [`Reader::count_u32`].
     #[inline]
     pub fn count_u64(&mut self, each: usize) -> Result<usize, Error> {
-        let start = *self;
+        let start = self.at;
         let count = self.u64()?;
         self.counted(start, count, each)
     }
@@ -367,7 +371,7 @@ impl<'a> Reader<'a> {
     /// An unsigned LEB128 count, as [`Reader::count_u32`].
     #[inline]
     pub fn count_uleb(&mut self, each: usize) -> Result<usize, Error> {
-        let start = *self;
+        let start = self.at;
         let count = self.uleb()?;
         self.counted(start, count, each)
     }
@@ -377,28 +381,26 @@ impl<'a> Reader<'a> {
         &mut self,
         read: impl FnOnce(&[u8], &mut usize) -> Result<T, LebError>,
     ) -> Result<T, Error> {
-        let mut len = 0;
-        match read(self.rest, &mut len) {
-            Ok(value) => {
-                self.rest = self.rest.get(len..).unwrap_or(&[]);
-                Ok(value)
-            }
-            Err(error) => Err(self.fail(Wanted::Leb(error))),
-        }
+        read(self.whole, &mut self.at).map_err(|error| self.fail(Wanted::Leb(error)))
     }
 
     /// The `len` bytes after a length read from `start`; on an error, back at `start`.
     #[inline]
-    fn prefixed(&mut self, start: Reader<'a>, len: u64) -> Result<&'a [u8], Error> {
-        let len = usize::try_from(len).unwrap_or(usize::MAX);
-        self.take(len).map_err(|error| {
-            *self = start;
-            error
-        })
+    fn prefixed(&mut self, start: usize, len: u64) -> Result<&'a [u8], Error> {
+        let Ok(len) = usize::try_from(len) else {
+            return Err(self.reset(start, Wanted::Bytes { len: usize::MAX, left: self.left() }));
+        };
+        match self.take(len) {
+            Ok(bytes) => Ok(bytes),
+            Err(error) => {
+                self.at = start;
+                Err(error)
+            }
+        }
     }
 
     #[inline]
-    fn utf8(&mut self, start: Reader<'a>, bytes: &'a [u8]) -> Result<&'a str, Error> {
+    fn utf8(&mut self, start: usize, bytes: &'a [u8]) -> Result<&'a str, Error> {
         match core::str::from_utf8(bytes) {
             Ok(text) => Ok(text),
             Err(_) => Err(self.reset(start, Wanted::Utf8 { len: bytes.len() })),
@@ -406,19 +408,19 @@ impl<'a> Reader<'a> {
     }
 
     #[inline]
-    fn counted(&mut self, start: Reader<'a>, count: u64, each: usize) -> Result<usize, Error> {
+    fn counted(&mut self, start: usize, count: u64, each: usize) -> Result<usize, Error> {
         if let Ok(n) = usize::try_from(count) {
-            if n.checked_mul(each.max(1)).is_some_and(|need| need <= self.rest.len()) {
+            if n.checked_mul(each.max(1)).is_some_and(|need| need <= self.left()) {
                 return Ok(n);
             }
         }
-        Err(self.reset(start, Wanted::Count { count, left: self.rest.len() }))
+        Err(self.reset(start, Wanted::Count { count, left: self.left() }))
     }
 
     #[cold]
     #[inline(never)]
     fn short(&self, len: usize) -> Error {
-        self.fail(Wanted::Bytes { len, left: self.rest.len() })
+        self.fail(Wanted::Bytes { len, left: self.left() })
     }
 
     #[cold]
@@ -432,9 +434,9 @@ impl<'a> Reader<'a> {
 
     #[cold]
     #[inline(never)]
-    fn reset(&mut self, start: Reader<'a>, wanted: Wanted) -> Error {
+    fn reset(&mut self, start: usize, wanted: Wanted) -> Error {
         let error = self.fail(wanted);
-        *self = start;
+        self.at = start;
         error
     }
 
@@ -614,6 +616,25 @@ impl Put for Vec<u8> {
         slot.copy_from_slice(&bytes);
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn failed_reads_restore_the_offset_and_remaining_bytes() {
+    let mut reader = Reader::new(b"x\0\x02\x80");
+    assert_eq!(reader.cstr(), Ok(&b"x"[..]));
+    assert_eq!(
+        reader.bytes_uleb(),
+        Err(Error { at: 3, wanted: Wanted::Bytes { len: 2, left: 1 } }),
+    );
+    assert_eq!(reader.at(), 2);
+    assert_eq!(reader.uleb(), Ok(2));
+    assert_eq!(reader.uleb(), Err(Error { at: 3, wanted: Wanted::Leb(LebError::Truncated) }));
+    assert_eq!(reader.take_rest(), &b"\x80"[..]);
+    assert!(reader.is_done());
+    assert_eq!(reader.seek(2), Ok(()));
+    assert!(reader.seek(usize::MAX).is_err());
+    assert_eq!(reader.remaining(), &b"\x02\x80"[..]);
 }
 
 #[cfg(test)]

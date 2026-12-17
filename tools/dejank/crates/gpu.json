@@ -213,6 +213,19 @@
         "crates/gpu/src/spmd.rs",
         "crates/gpu/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H546",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Shrink symbolic differentiation scopes, reverse tapes, ray queries and launch proofs.",
+      "mechanism": "Use the scope entry type for basis seeds and derive gradient types from vector widths. Borrow function parameters in slot order, derive differentiability, pack hoist bits and narrow bounded tape links and counters. Share one traversal cursor, derive the ray limit from the committed hit and read thread counts from the validated grid. Pin 64-bit host sizes and show explicit prelude imports.",
+      "files": [
+        "crates/gpu/src/compute.rs",
+        "crates/gpu/src/diff.rs",
+        "crates/gpu/src/lib.rs",
+        "crates/gpu/src/ray.rs"
+      ]
     }
   ],
   "open": [],
@@ -237,6 +250,7 @@
     "H298 static review. No hash-backed iteration found in shader emission, binding layout, scheduling or CPU evaluation. No mismatch found with GPU AIR, LIR, silicon or hardware schedules. No listed Stage-0 trap found. No compilation or tests ran.",
     "H321 after H298 (#4152). Audited production sources against all six rules. Remaining integer casts widen on supported hosts or follow explicit bounds checks. Shader source strings are separate from Rust indexing. No unbounded capacity requests, unordered output iteration, partial comparison unwraps, finite-enum wildcard arms or listed Stage-0 traps found. Static review only. No compilation or tests ran.",
     "H375 static review. Removed 117 production casts, two vector macros and 52 lossy error mappings. The entries macro still needs the function address cast. Existing cap containers and allocator signatures are unchanged. No compilation or tests.",
-    "H419 source review. MuGraph uses cap::Vec and CompiledGpuKernel uses cap::String. No public stored-allocator or runtime panic API requiring an external caller port found. The private value! macro had one invocation. Public trait constants and signatures are unchanged. Retained vector operator generation and the exported entries! syntax. No allow attributes or discarded Result bindings found. No compilation or tests."
+    "H419 source review. MuGraph uses cap::Vec and CompiledGpuKernel uses cap::String. No public stored-allocator or runtime panic API requiring an external caller port found. The private value! macro had one invocation. Public trait constants and signatures are unchanged. Retained vector operator generation and the exported entries! syntax. No allow attributes or discarded Result bindings found. No compilation or tests.",
+    "H546 static review only. Calculated 64-bit host sizes in bytes: VarDiff 32 → 8, ScopeEntry 168 → 72, DiffScope 10768 → 4616, DiffTarget 56 → 24, TapeBlock 4 → 2, TapeStmt 18 → 10, PrimalTape 59128 → 52472, RayQuery 136 → 120, LaunchProof 48 → 40. DiffArena remains 45848. No targeted data or format macros found. Public signatures, GPU ABI and persisted layouts are unchanged. No builds or tests ran."
   ]
 }

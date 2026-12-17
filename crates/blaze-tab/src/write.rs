@@ -182,11 +182,15 @@ enum WriteFrame<'v, 'a, A: Allocator> {
     Table {
         items: &'v [Value<A>],
         cols: Columns<'v, 'a, A>,
-        row: usize,
-        col: usize,
+        // detect_table bounds both cursors, including their one-past positions.
+        row: u32,
+        col: u16,
         in_row: bool,
     },
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<WriteFrame<'static, 'static, Alloc<'static>>>() == 80);
 
 // Both public output families share the same traversal without copying the rendered text.
 pub(super) trait Output: fmt::Write {
@@ -392,7 +396,7 @@ fn render<'a, A: Allocator>(
             }
             WriteFrame::Table { items, cols, row, col, in_row } => {
                 if !*in_row {
-                    let row_idx = *row;
+                    let row_idx = row.widen_to::<usize>();
                     if let Some(map) = (*items).get(row_idx).and_then(Value::as_map) {
                         // Charge comparisons to present keys. Looking up every absent
                         // header in every row can rescan long common prefixes.
@@ -421,7 +425,7 @@ fn render<'a, A: Allocator>(
                         out.push(']');
                     }
                 } else {
-                    let col_idx = *col;
+                    let col_idx = usize::from(*col);
                     if let Some((_, cell)) = cols.cells.get_mut(col_idx) {
                         *col += 1;
                         if col_idx > 0 {
@@ -579,9 +583,9 @@ fn format_write_path<'v, 'a, A: Allocator>(
             }
             WriteFrame::Table { cols, row, col, in_row, .. } => {
                 if *in_row {
-                    append_path_step(&mut out, Step::Index(*row));
+                    append_path_step(&mut out, Step::Index(row.widen_to::<usize>()));
                     if *col > 0 {
-                        if let Some(&(col_name, _)) = cols.cells.get(*col - 1) {
+                        if let Some(&(col_name, _)) = cols.cells.get(usize::from(*col) - 1) {
                             append_path_step(&mut out, Step::Key(col_name));
                         }
                     }

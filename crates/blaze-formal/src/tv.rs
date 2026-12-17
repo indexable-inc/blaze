@@ -13,6 +13,8 @@
 
 #![blaze::sans_io]
 
+use core::num::NonZeroU32;
+
 use blaze_blake3::Hasher;
 use blaze_own::cap::{BTreeMap, CompactVec};
 use blaze_own::planted::{NoPlant, Planted};
@@ -198,7 +200,10 @@ impl Show for TvRejection {
 
 /// Hash-consed symbolic expression id inside [`SymPool`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-struct SymId(u32);
+struct SymId(NonZeroU32);
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Option<SymId>>() == 4);
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 enum SymNode {
@@ -245,11 +250,19 @@ struct GuardedUb {
     guard: Option<SymId>,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<GuardedUb>() == 16);
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<SymNode>() == 16);
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct LinearTerm {
-    base: SymId,
     coeff: i64,
+    base: SymId,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<LinearTerm>() == 16);
 
 #[blaze::linear]
 struct SymPool {
@@ -301,7 +314,7 @@ impl SymPool {
     }
 
     fn get(&self, id: SymId) -> Option<SymNode> {
-        let Ok(idx) = usize::try_from(id.0) else { return None };
+        let Ok(idx) = usize::try_from(id.0.get() - 1) else { return None };
         self.nodes.as_slice().get(idx).copied()
     }
 
@@ -313,8 +326,10 @@ impl SymPool {
         if let Some(&id) = self.ids.get(&node) {
             return Ok(id);
         }
-        let id = SymId(u32::try_from(self.nodes.len()).map_err(|_| TvRejection::DepthExceeded)?);
         self.nodes.try_push(node).map_err(|_| TvRejection::AllocFailure)?;
+        // One-based IDs leave zero for unassigned SSA slots and absent guards.
+        let end = u32::try_from(self.nodes.len()).map_err(|_| TvRejection::DepthExceeded)?;
+        let id = SymId(NonZeroU32::new(end).ok_or(TvRejection::DepthExceeded)?);
         if self.ids.try_insert(node, id).map_err(|_| TvRejection::AllocFailure)?.is_some() {
             return Err(TvRejection::InvalidIr);
         }
@@ -1084,7 +1099,7 @@ fn implication_requires_fuel_even_for_identical_obligations() {
         );
         pool.remaining = 1;
         assert_eq!(
-            pool.simplify_under_guard(None, SymId(0), 0),
+            pool.simplify_under_guard(None, SymId(NonZeroU32::MIN), 0),
             Err(TvRejection::InvalidIr),
         );
         pool.remaining = 3;

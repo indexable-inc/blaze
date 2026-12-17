@@ -951,7 +951,7 @@ fn pipeline_tokens<'s>(
     }
     let complete = open.is_empty();
     open.free();
-    if tokens.unterminated {
+    if tokens.unterminated() {
         toks.free();
         return Err(PipelineError::new_in("unterminated pipeline literal or comment"));
     }
@@ -969,28 +969,29 @@ fn pipeline_tokens<'s>(
 struct Parser<'s, 't> {
     src: &'s str,
     toks: &'t [Tok<'s>],
-    pos: usize,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Parser<'_, '_>>() == 32);
 
 impl<'s, 't> Parser<'s, 't> {
     const fn new(src: &'s str, toks: &'t [Tok<'s>]) -> Self {
-        Self { src, toks, pos: 0 }
+        Self { src, toks }
     }
 
     fn peek(&self) -> Option<Tok<'s>> {
-        self.toks.get(self.pos).copied()
+        self.toks.first().copied()
     }
 
     fn bump(&mut self) -> Option<Tok<'s>> {
-        let t = self.toks.get(self.pos).copied()?;
-        self.pos += 1;
-        Some(t)
+        let (&token, rest) = self.toks.split_first()?;
+        self.toks = rest;
+        Some(token)
     }
 
     fn eat_punct(&mut self, p: &str) -> bool {
         if self.peek().is_some_and(|t| (t.kind == TokKind::Punct || t.kind == TokKind::OpenDelim || t.kind == TokKind::CloseDelim) && t.text == p) {
-            self.pos += 1;
-            true
+            self.bump().is_some()
         } else {
             false
         }
@@ -1045,9 +1046,9 @@ pub fn eval_pipeline<H: PipelineHost>(
 
     // Optional `let [mut] <ident> = <expr>` binding.
     let bind_name: Option<&str> = if parser.peek().is_some_and(|t| t.kind == TokKind::Ident && t.text == "let") {
-        parser.pos += 1;
+        let _ = parser.bump();
         if parser.peek().is_some_and(|t| t.kind == TokKind::Ident && t.text == "mut") {
-            parser.pos += 1;
+            let _ = parser.bump();
         }
         let Some(id) = parser.bump().filter(|t| t.kind == TokKind::Ident) else {
             toks.free();
@@ -1069,8 +1070,6 @@ pub fn eval_pipeline<H: PipelineHost>(
         }
     }
     let mut action_log: CompactVec<ActionLogRow> = CompactVec::new();
-    let mut all_actions_ok = true;
-    let mut actions_dispatched: u32 = 0;
 
     let mut ctx = EvalCtx {
         catalog,
@@ -1079,8 +1078,6 @@ pub fn eval_pipeline<H: PipelineHost>(
         format,
         locals: CompactVec::new(),
         action_log: &mut action_log,
-        all_actions_ok: &mut all_actions_ok,
-        actions_dispatched: &mut actions_dispatched,
         in_pure_callback: false,
         short_circuit_skip: false,
         depth: 0,
@@ -1088,6 +1085,7 @@ pub fn eval_pipeline<H: PipelineHost>(
     };
 
     let val_res = eval_expr(&mut parser, &mut ctx);
+    let all_actions_ok = ctx.all_actions_ok();
     ctx.locals.drop_with_alloc_elems(alloc);
 
     let trailing = parser.peek();
@@ -1122,13 +1120,13 @@ pub fn eval_pipeline<H: PipelineHost>(
         }
     }
 
-    let rendered = if !action_log.is_empty() {
-        let tbl = build_action_report_table(action_log.as_slice());
+    let (rendered, actions_dispatched) = if !action_log.is_empty() {
+        let (tbl, dispatched) = build_action_report_table(action_log.as_slice());
         let out = tbl.render_in(format);
         tbl.free();
-        out
+        (out, dispatched)
     } else {
-        render_pipeline_value(&val, catalog, format)
+        (render_pipeline_value(&val, catalog, format), 0)
     };
     action_log.drop_with_alloc_elems(alloc);
 
@@ -1146,22 +1144,30 @@ pub fn eval_pipeline<H: PipelineHost>(
     })
 }
 
+#[derive(Clone, Copy)]
+enum ActionKind {
+    Check,
+    Build,
+    Test,
+}
+
 #[blaze::linear]
 struct ActionLogRow {
-    action: CompactString,
-    status: CompactString,
-    crates_count: i64,
     mode: CompactString,
-    wall_ms: u64,
     summary: CompactString,
-    exit_code: Option<i32>,
+    wall_ms: u64,
+    // Skipped batches have neither a host verdict nor an exit code.
+    result: Option<(bool, i32)>,
+    crates_count: u16,
+    action: ActionKind,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<ActionLogRow>() == 56);
 
 impl ActionLogRow {
     #[blaze::consumes]
     fn free(self) using alloc: Alloc<'_> {
-        self.action.free();
-        self.status.free();
         self.mode.free();
         self.summary.free();
     }
@@ -1177,28 +1183,38 @@ impl<'a> DropWith<Alloc<'a>> for ActionLogRow {
 
 fn build_action_report_table(
     log: &[ActionLogRow],
-) -> TableValue using alloc: Alloc<'_> {
+) -> (TableValue, u32) using alloc: Alloc<'_> {
     let cols = ["action", "status", "crates", "mode", "wall_ms", "summary", "exit_code"];
     let mut columns = CompactVec::with_capacity(cols.len().min(MAX_PREALLOC));
     for c in cols {
         columns.push(CompactString::from_str(c));
     }
     let mut rows = CompactVec::with_capacity(log.len().min(MAX_PREALLOC));
+    let mut dispatched = 0u32;
     for entry in log {
+        let action = match entry.action {
+            ActionKind::Check => "check",
+            ActionKind::Build => "build",
+            ActionKind::Test => "test",
+        };
+        let (status, exit_code) = match entry.result {
+            Some((ok, code)) => {
+                dispatched += 1;
+                (if ok { "ok" } else { "failed" }, CellValue::Int(i64::from(code)))
+            }
+            None => ("skipped", CellValue::Null),
+        };
         let mut row = CompactVec::with_capacity(cols.len().min(MAX_PREALLOC));
-        row.push(CellValue::Text(CompactString::from_str(entry.action.as_str())));
-        row.push(CellValue::Text(CompactString::from_str(entry.status.as_str())));
-        row.push(CellValue::Int(entry.crates_count));
+        row.push(CellValue::Text(CompactString::from_str(action)));
+        row.push(CellValue::Text(CompactString::from_str(status)));
+        row.push(CellValue::Int(i64::from(entry.crates_count)));
         row.push(CellValue::Text(CompactString::from_str(entry.mode.as_str())));
         row.push(CellValue::Int(i64::try_from(entry.wall_ms).unwrap_or(i64::MAX)));
         row.push(CellValue::Text(CompactString::from_str(entry.summary.as_str())));
-        row.push(match entry.exit_code {
-            Some(code) => CellValue::Int(i64::from(code)),
-            None => CellValue::Null,
-        });
+        row.push(exit_code);
         rows.push(row);
     }
-    TableValue::new(columns, rows)
+    (TableValue::new(columns, rows), dispatched)
 }
 
 // Text at the document root may itself be an explicitly rendered .to_json(),
@@ -1439,22 +1455,29 @@ impl<'a> DropWith<Alloc<'a>> for LocalBinding {
     }
 }
 
-struct EvalCtx<'a, H: PipelineHost> {
+struct EvalCtx<'a, H> {
     catalog: &'a WorkspaceCatalog,
     env: &'a PipelineEnv,
     host: &'a mut H,
-    format: OutputFormat,
     locals: CompactVec<LocalBinding>,
     action_log: &'a mut CompactVec<ActionLogRow>,
-    all_actions_ok: &'a mut bool,
-    actions_dispatched: &'a mut u32,
+    remaining: usize,
+    depth: u8,
+    format: OutputFormat,
     in_pure_callback: bool,
     short_circuit_skip: bool,
-    depth: usize,
-    remaining: usize,
 }
 
+const _: () = assert!(MAX_PIPELINE_DEPTH <= 255);
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<EvalCtx<'_, ()>>() == 64);
+
 impl<H: PipelineHost> EvalCtx<'_, H> {
+    fn all_actions_ok(&self) -> bool {
+        // Every dispatcher stops after the first failed batch.
+        !matches!(self.action_log.last().and_then(|row| row.result), Some((false, _)))
+    }
+
     fn lookup_local(&self, name: &str) -> Option<&LocalValue> {
         self.locals
             .iter()
@@ -1497,7 +1520,7 @@ fn eval_expr<H: PipelineHost>(
     ctx: &mut EvalCtx<'_, H>,
 ) -> Result<PipelineValue, PipelineError> using alloc: Alloc<'_> {
     // Callbacks re-enter through this same context, even for a fresh parser.
-    if ctx.depth >= MAX_PIPELINE_DEPTH {
+    if usize::from(ctx.depth) >= MAX_PIPELINE_DEPTH {
         return Err(PipelineError::new_in("pipeline expression depth limit exceeded"));
     }
     ctx.depth += 1;
@@ -1613,7 +1636,7 @@ fn eval_cmp<H: PipelineHost>(
     let lhs = eval_unary(p, ctx)?;
     let op = match p.peek() {
         Some(t) if t.kind == TokKind::Punct && matches!(t.text, "==" | "!=" | "<" | "<=" | ">" | ">=") => {
-            p.pos += 1;
+            let _ = p.bump();
             t.text
         }
         Some(_) | None => return Ok(lhs),
@@ -1635,9 +1658,9 @@ fn eval_unary<H: PipelineHost>(
     p: &mut Parser<'_, '_>,
     ctx: &mut EvalCtx<'_, H>,
 ) -> Result<PipelineValue, PipelineError> using alloc: Alloc<'_> {
-    let start = p.pos;
+    let start = p.toks;
     while p.eat_punct("!") || p.eat_punct("-") {}
-    let ops = p.toks.get(start..p.pos)
+    let ops = start.get(..start.len() - p.toks.len())
         .ok_or_else(|| PipelineError::new_in("invalid unary operator range"))?;
     // The magnitude of i64::MIN is the one decimal integer that only fits
     // when paired with its innermost minus. Outer negations remain checked.
@@ -1648,7 +1671,7 @@ fn eval_unary<H: PipelineHost>(
                     .eq("9223372036854775808".bytes())
         });
     let mut value = if min_literal {
-        p.pos += 1;
+        let _ = p.bump();
         PipelineValue::Int(i64::MIN)
     } else {
         eval_postfix(p, ctx)?
@@ -2120,8 +2143,8 @@ fn parse_closure_literal<H: PipelineHost>(
         params.drop_with_alloc_elems(alloc);
         return Err(PipelineError::new_in("expected closure body after `|...|`"));
     };
-    let start_tok = p.pos;
-    let start_byte = first_tok.start;
+    let start_tok = p.toks;
+    let start_byte = first_tok.start_in(p.src);
     let mut end_byte = start_byte;
     let mut depth = 0usize;
     while let Some(tok) = p.peek() {
@@ -2132,8 +2155,8 @@ fn parse_closure_literal<H: PipelineHost>(
             TokKind::Punct if depth == 0 && matches!(tok.text, "," | ";") => break,
             TokKind::Ident | TokKind::Literal | TokKind::Punct => {}
         }
-        end_byte = tok.start + tok.text.len();
-        p.pos += 1;
+        end_byte = tok.start_in(p.src) + tok.text.len();
+        let _ = p.bump();
     }
     let body_slice = p.src.get(start_byte..end_byte).unwrap_or("").trim();
     if body_slice.is_empty() {
@@ -2143,7 +2166,7 @@ fn parse_closure_literal<H: PipelineHost>(
     // Capture by value even for non-persistent bindings. Otherwise rebinding a
     // non-finite value changes the closure and makes it appear serializable.
     let mut captures = CompactVec::new();
-    let Some(body_toks) = p.toks.get(start_tok..p.pos) else {
+    let Some(body_toks) = start_tok.get(..start_tok.len() - p.toks.len()) else {
         params.drop_with_alloc_elems(alloc);
         captures.drop_with_alloc_elems(alloc);
         return Err(PipelineError::new_in("invalid closure body range"));
@@ -2492,7 +2515,7 @@ fn eval_crate_set_method<H: PipelineHost>(
                 Ok(_) if ctx.in_pure_callback => Err(PipelineError::new_in(
                     "`.changed(...)` cannot read workspace changes inside a pure callback",
                 )),
-                Ok(_) if ctx.short_circuit_skip || !*ctx.all_actions_ok => {
+                Ok(_) if ctx.short_circuit_skip || !ctx.all_actions_ok() => {
                     Ok(PipelineValue::CrateSet(cs.clone_in()))
                 }
                 Ok(ref_opt) => match ctx.host.changed_files(ref_opt) {
@@ -2679,7 +2702,7 @@ fn eval_store_usage_call<H: PipelineHost>(
     };
     args.drop_with_alloc_elems(alloc);
     let query = query_res?;
-    if ctx.short_circuit_skip || !*ctx.all_actions_ok {
+    if ctx.short_circuit_skip || !ctx.all_actions_ok() {
         return Ok(PipelineValue::Table(TableValue::new(CompactVec::new(), CompactVec::new())));
     }
     ctx.host
@@ -2778,7 +2801,7 @@ fn eval_runs_method_call<H: PipelineHost>(
     }
     let args = parse_call_args(p, ctx)?;
     let res = match method {
-        "last" | "spans" | "kpis" if ctx.short_circuit_skip || !*ctx.all_actions_ok => {
+        "last" | "spans" | "kpis" if ctx.short_circuit_skip || !ctx.all_actions_ok() => {
             Ok(PipelineValue::Table(TableValue::new(CompactVec::new(), CompactVec::new())))
         }
         "last" => {
@@ -2850,7 +2873,7 @@ fn eval_runs_method_call<H: PipelineHost>(
                     .and_then(|options| decode_ab_request(options))
                 {
                     Err(e) => Err(e),
-                    Ok(req) if ctx.short_circuit_skip || !*ctx.all_actions_ok => {
+                    Ok(req) if ctx.short_circuit_skip || !ctx.all_actions_ok() => {
                         req.free();
                         Ok(PipelineValue::Table(TableValue::new(CompactVec::new(), CompactVec::new())))
                     }
@@ -3510,7 +3533,7 @@ fn eval_snippet_expr<H: PipelineHost>(
     src: &str,
     ctx: &mut EvalCtx<'_, H>,
 ) -> Result<PipelineValue, PipelineError> using alloc: Alloc<'_> {
-    if ctx.depth >= MAX_PIPELINE_DEPTH || !charge_bytes(&mut ctx.remaining, src.len()) {
+    if usize::from(ctx.depth) >= MAX_PIPELINE_DEPTH || !charge_bytes(&mut ctx.remaining, src.len()) {
         return Err(PipelineError::new_in("pipeline callback size or depth limit exceeded"));
     }
     let toks = pipeline_tokens(src)?;
@@ -3541,6 +3564,10 @@ fn eval_snippet_expr<H: PipelineHost>(
 // Batched parallel DAG action dispatch (ONE invocation per action!)
 // ---------------------------------------------------------------------------
 
+fn batch_crate_count(count: usize) -> Result<u16, PipelineError> using alloc: Alloc<'_> {
+    u16::try_from(count).map_err(|_| PipelineError::new_in("action batch exceeds u16 crate count"))
+}
+
 fn dispatch_check_batch<H: PipelineHost>(
     cs: &CrateSet,
     opt_rec: Option<&PipelineValue>,
@@ -3552,38 +3579,32 @@ fn dispatch_check_batch<H: PipelineHost>(
         ));
     }
     let spec = build_check_spec_from_value(cs, ctx.catalog, opt_rec)?;
-    if ctx.short_circuit_skip || !*ctx.all_actions_ok {
+    if ctx.short_circuit_skip || !ctx.all_actions_ok() {
         return Ok(());
     }
     if cs.is_empty() {
         ctx.action_log.push(
             ActionLogRow {
-                action: CompactString::from_str("check"),
-                status: CompactString::from_str("skipped"),
+                action: ActionKind::Check,
                 crates_count: 0,
                 mode: CompactString::from_str("empty"),
                 wall_ms: 0,
                 summary: CompactString::from_str("empty CrateSet (0 crates matched)"),
-                exit_code: None,
+                result: None,
             },
         );
         return Ok(());
     }
-    let crates_count = i64::try_from(spec.packages.len()).unwrap_or(i64::MAX);
+    let crates_count = batch_crate_count(spec.packages.len())?;
     let exec = ctx.host.execute_check(&spec);
-    *ctx.actions_dispatched += 1;
-    if !exec.ok {
-        *ctx.all_actions_ok = false;
-    }
     ctx.action_log.push(
         ActionLogRow {
-            action: CompactString::from_str("check"),
-            status: CompactString::from_str(if exec.ok { "ok" } else { "failed" }),
+            action: ActionKind::Check,
             crates_count,
             mode: CompactString::from_str("check"),
             wall_ms: exec.wall_ms,
             summary: exec.summary,
-            exit_code: Some(exec.exit_code),
+            result: Some((exec.ok, exec.exit_code)),
         },
     );
     Ok(())
@@ -3600,39 +3621,33 @@ fn dispatch_build_batch<H: PipelineHost>(
         ));
     }
     let spec = build_spec_from_value(cs, ctx.catalog, opt_rec)?;
-    if ctx.short_circuit_skip || !*ctx.all_actions_ok {
+    if ctx.short_circuit_skip || !ctx.all_actions_ok() {
         return Ok(());
     }
     if cs.is_empty() {
         ctx.action_log.push(
             ActionLogRow {
-                action: CompactString::from_str("build"),
-                status: CompactString::from_str("skipped"),
+                action: ActionKind::Build,
                 crates_count: 0,
                 mode: CompactString::from_str("empty"),
                 wall_ms: 0,
                 summary: CompactString::from_str("empty CrateSet (0 crates matched)"),
-                exit_code: None,
+                result: None,
             },
         );
         return Ok(());
     }
-    let crates_count = i64::try_from(spec.packages.len()).unwrap_or(i64::MAX);
+    let crates_count = batch_crate_count(spec.packages.len())?;
     let mode_label = CompactString::from_str(spec.emit.cli_str());
     let exec = ctx.host.execute_build(&spec);
-    *ctx.actions_dispatched += 1;
-    if !exec.ok {
-        *ctx.all_actions_ok = false;
-    }
     ctx.action_log.push(
         ActionLogRow {
-            action: CompactString::from_str("build"),
-            status: CompactString::from_str(if exec.ok { "ok" } else { "failed" }),
+            action: ActionKind::Build,
             crates_count,
             mode: mode_label,
             wall_ms: exec.wall_ms,
             summary: exec.summary,
-            exit_code: Some(exec.exit_code),
+            result: Some((exec.ok, exec.exit_code)),
         },
     );
     Ok(())
@@ -3649,42 +3664,36 @@ fn dispatch_test_batch<H: PipelineHost>(
         ));
     }
     let spec = build_test_spec_from_value(cs, ctx.catalog, opt_rec)?;
-    if ctx.short_circuit_skip || !*ctx.all_actions_ok {
+    if ctx.short_circuit_skip || !ctx.all_actions_ok() {
         return Ok(());
     }
     if cs.is_empty() {
         ctx.action_log.push(
             ActionLogRow {
-                action: CompactString::from_str("test"),
-                status: CompactString::from_str("skipped"),
+                action: ActionKind::Test,
                 crates_count: 0,
                 mode: CompactString::from_str("empty"),
                 wall_ms: 0,
                 summary: CompactString::from_str("empty CrateSet (0 crates matched)"),
-                exit_code: None,
+                result: None,
             },
         );
         return Ok(());
     }
-    let crates_count = i64::try_from(spec.packages.len()).unwrap_or(i64::MAX);
+    let crates_count = batch_crate_count(spec.packages.len())?;
     let mode_label = match &spec.filter {
         Some(f) => CompactString::from_str(f.as_str()),
         None => CompactString::from_str("all"),
     };
     let exec = ctx.host.execute_test(&spec);
-    *ctx.actions_dispatched += 1;
-    if !exec.ok {
-        *ctx.all_actions_ok = false;
-    }
     ctx.action_log.push(
         ActionLogRow {
-            action: CompactString::from_str("test"),
-            status: CompactString::from_str(if exec.ok { "ok" } else { "failed" }),
+            action: ActionKind::Test,
             crates_count,
             mode: mode_label,
             wall_ms: exec.wall_ms,
             summary: exec.summary,
-            exit_code: Some(exec.exit_code),
+            result: Some((exec.ok, exec.exit_code)),
         },
     );
     Ok(())

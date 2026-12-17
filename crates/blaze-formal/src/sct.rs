@@ -113,13 +113,15 @@ impl EdgeCell {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct GraphHeader {
+    offset: u32,
     from: FuncId,
     to: FuncId,
     from_arity: u16,
     to_arity: u16,
-    offset: usize,
-    len: usize,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<GraphHeader>() == 12);
 
 /// Rule-74 proof token witnessing that every idempotent call-graph cycle has a strictly decreasing
 /// well-founded parameter (Lee-Jones-Ben-Amram SCT), authorizing elimination of runtime fuel
@@ -230,7 +232,7 @@ pub fn verify_termination_planted(
     let mut work = 1usize << 26;
     let mut order = LinearGuard::new(
         CompactVec::new(),
-        move |v: CompactVec<usize>| v.drop_with(alloc),
+        move |v: CompactVec<u32>| v.drop_with(alloc),
     );
 
     let mut headers = LinearGuard::new(
@@ -290,12 +292,11 @@ pub fn verify_termination_planted(
             *slot = slot.merge(incoming);
         }
 
-        let offset = cells.len();
+        let offset = u32::try_from(cells.len()).map_err(|_| SctFailure::SizeOverflow)?;
         insert_graph(
             &mut headers, &mut cells, &mut order, scratch.as_slice(),
             GraphHeader {
-                from: spec.from, to: spec.to, from_arity, to_arity,
-                offset, len: total,
+                offset, from: spec.from, to: spec.to, from_arity, to_arity,
             },
             max_graphs, &mut work,
         )?;
@@ -326,9 +327,9 @@ pub fn verify_termination_planted(
                     &mut work,
                 )?;
                 let hdr = GraphHeader {
+                    offset: u32::try_from(cells.len()).map_err(|_| SctFailure::SizeOverflow)?,
                     from: lhs.from, to: rhs.to,
                     from_arity: lhs.from_arity, to_arity: rhs.to_arity,
-                    offset: cells.len(), len: scratch.len(),
                 };
                 insert_graph(
                     &mut headers, &mut cells, &mut order, scratch.as_slice(),
@@ -376,8 +377,12 @@ pub fn verify_termination_planted(
 #[inline]
 fn slice_of(cells: &[EdgeCell], hdr: GraphHeader) -> Result<&[EdgeCell], SctFailure> {
     // Headers are published only after the whole matrix has been appended.
-    let end = hdr.offset.checked_add(hdr.len).ok_or(SctFailure::SizeOverflow)?;
-    cells.get(hdr.offset..end).ok_or(SctFailure::SizeOverflow)
+    let start = usize::try_from(hdr.offset).map_err(|_| SctFailure::SizeOverflow)?;
+    let len = usize::from(hdr.from_arity)
+        .checked_mul(usize::from(hdr.to_arity))
+        .ok_or(SctFailure::SizeOverflow)?;
+    let end = start.checked_add(len).ok_or(SctFailure::SizeOverflow)?;
+    cells.get(start..end).ok_or(SctFailure::SizeOverflow)
 }
 
 fn charge(work: &mut usize, amount: usize) -> Result<(), SctFailure> {
@@ -390,7 +395,7 @@ fn charge(work: &mut usize, amount: usize) -> Result<(), SctFailure> {
 fn insert_graph(
     headers: &mut CompactVec<GraphHeader>,
     cells: &mut CompactVec<EdgeCell>,
-    order: &mut CompactVec<usize>,
+    order: &mut CompactVec<u32>,
     candidate: &[EdgeCell],
     hdr: GraphHeader,
     limit: u32,
@@ -401,6 +406,7 @@ fn insert_graph(
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let &index = order.as_slice().get(mid).ok_or(SctFailure::SizeOverflow)?;
+        let index = usize::try_from(index).map_err(|_| SctFailure::SizeOverflow)?;
         let &prev = headers.as_slice().get(index).ok_or(SctFailure::SizeOverflow)?;
         charge(work, 1)?;
         let mut cmp = (prev.from, prev.to).cmp(&(hdr.from, hdr.to));
@@ -415,13 +421,14 @@ fn insert_graph(
         }
     }
     let index = headers.len();
-    if u32::try_from(index).map_err(|_| SctFailure::SizeOverflow)? >= limit {
+    let graph_id = u32::try_from(index).map_err(|_| SctFailure::SizeOverflow)?;
+    if graph_id >= limit {
         return Err(SctFailure::ClosureLimitExceeded { limit });
     }
     charge(work, index.checked_sub(lo).ok_or(SctFailure::SizeOverflow)?)?;
     cells.try_extend_from_slice(candidate).map_err(|_| SctFailure::AllocFailure)?;
     headers.try_push(hdr).map_err(|_| SctFailure::AllocFailure)?;
-    order.try_push(index).map_err(|_| SctFailure::AllocFailure)?;
+    order.try_push(graph_id).map_err(|_| SctFailure::AllocFailure)?;
     order.as_mut_slice().get_mut(lo..).ok_or(SctFailure::SizeOverflow)?.rotate_right(1);
     Ok(())
 }

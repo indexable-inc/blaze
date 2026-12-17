@@ -6,6 +6,20 @@
   "last_pr": 4132,
   "fixed": [
     {
+      "pr": null,
+      "lane": "H546",
+      "severity": "P2",
+      "summary": "Compact the C grammar, lexer, AST checkpoints and preprocessing state.",
+      "mechanism": "Consume remaining token slices in both parsers. Resume the lexer at an absolute offset with one line-start flag. Store compact AST lengths and macro indices, normalize saved pack alignment with NonZeroU32 and use Sym::NONE for absent line filenames. Borrow the include directory and root from the source map. Derive conditional parent activity and the opening header from the enclosing stacks and encode branch selection in one enum.",
+      "files": [
+        "crates/blaze-c/src/front/aro/ast.rs",
+        "crates/blaze-c/src/front/aro/lex.rs",
+        "crates/blaze-c/src/front/aro/parser.rs",
+        "crates/blaze-c/src/front/aro/pp.rs",
+        "crates/blaze-c/src/grammar.rs"
+      ]
+    },
+    {
       "pr": 3923,
       "lane": "H38",
       "severity": "P0",
@@ -92,6 +106,7 @@
     "notes": "The C declaration model, ABI, keys, importer and renderer share one crate. The opt-in aro feature adds front::aro without changing the provider interface or enabling model-front-end."
   },
   "conclusions": [
+    "H546 Default 64-bit rustc layout estimates in bytes. Cursor 32 to 24, resumed lexer 32 to 24, AstCheckpoint 32 to 16, IncludeFrame 96 to 76 plus removal of its directory allocation, CondFrame 16 to 12, PackEntry 12 to 8, ParamRef 16 to 8, argument cache range 24 to 12 and ExprEval 56 to 40 bytes. Children stays at 32 and ExpToken at 24. No targeted macro calls found. Public APIs and stored formats are unchanged. Static review only. No builds or tests ran.",
     "H120 Track A. Source review of both src trees, manifests, workspace references and lockfile. Regression cases added. Compilation, execution and smoke verification excluded by the task. H120 fixes are recorded here until a PR number is available for fixed.",
     "H120 source fix in import.rs, key.rs, lib.rs, model.rs, tests.rs. Bind declarations to the request ABI before publication. Scalar validates nonzero size and power-of-two array stride alignment. CAbi supplies integer layouts, extended integer availability, largest known alignment and the supported preprocessing data models. CTarget provides platform defaults. Import rejects ABI row, integer sign, width, alignment and floating layout mismatches before encoding.",
     "H120 source fix in canon.rs, differ.rs, model.rs, render.rs, tests.rs, view.rs. Refuse inconsistent layout metadata and invalid generated bindings. Validate record ABI flags, scalar metadata, enum completeness, integer bases through bounded typedef resolution, sign- or zero-extended enumerator values, function arity, storage unit extents and bitfield windows. Bound arrays, record sizes and slot arithmetic by target pointer width. Keep flexible arrays inexact for calls, reject array signatures, invalid floating constants, excess bitfield widths and unspellable Rust names. Follow enum bases through typedefs and walk anonymous records reached by macro casts. Compare relative field positions.",

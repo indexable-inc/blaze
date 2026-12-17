@@ -92,12 +92,15 @@ enum Input<'a> {
 /// Stream framed parts without summing their lengths into a machine word.
 /// A numeric part fits together with its length prefix in the pending word.
 struct Reader<'a> {
+    pending: u128,
     parts: &'a [Part<'a>],
     bytes: &'a [u8],
-    pending: u128,
-    remaining: u8,
     index: u64,
+    remaining: u8,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Reader<'static>>() == 64);
 
 impl<'a> Reader<'a> {
     const fn has_more(&self) -> bool {
@@ -186,12 +189,15 @@ const fn compress(
 /// A compression not yet run: the last one of a chunk or a parent, which is the root's when
 /// nothing follows.
 struct Output {
+    counter: u64,
     cv: [u32; 8],
     block: [u32; 16],
-    counter: u64,
     len: u32,
     flags: u32,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Output>() == 112);
 
 impl Output {
     const fn chaining_value(&self) -> [u32; 8] {

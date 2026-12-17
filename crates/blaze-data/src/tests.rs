@@ -332,16 +332,51 @@ pub(crate) fn deep_case(body: impl FnOnce() + Send + 'static) {
 fn deep(n: usize) -> Value<Heap> {
     let mut v = Value::Null;
     for i in 0..n {
-        v = match i % 2 {
-            0 => Value::List(Vec::from_array_in([v], heap())),
-            _ => {
-                let mut map = Map::new_in(heap());
-                map.insert(text("k"), v);
-                Value::Map(map)
-            }
+        v = if i % 2 == 0 {
+            Value::List(Vec::from_array_in([v], heap()))
+        } else {
+            let mut map = Map::new_in(heap());
+            map.insert(text("k"), v);
+            Value::Map(map)
         };
     }
     v
+}
+
+#[test]
+fn strict_cursor_keeps_the_depth_limit() {
+    fn descend(cursor: Cursor<'_, '_, Heap>, remaining: usize) -> Result<(), ShapeError<Heap>> {
+        if remaining == 0 {
+            return Ok(());
+        }
+        let strict = cursor.strict();
+        let child = if remaining % 2 == 0 { strict.field("k")? } else { strict.index(0)? };
+        descend(child, remaining - 1)
+    }
+
+    ok(descend(Cursor::root(&deep(64), heap()), 64));
+    let failure = err(descend(Cursor::root(&deep(65), heap()), 65));
+    assert_eq!(failure.shape, Shape::Invalid { ty: "value" });
+    assert!(failure.path.as_str().ends_with(".k[0]"));
+}
+
+#[test]
+fn length_first_paths_follow_the_open_maps() {
+    let child = Value::record(heap()).field("long", &1).field("b", &2).build();
+    let doc = Value::record(heap())
+        .field("last", &3)
+        .entry("a", Value::array_from([child], heap()))
+        .build();
+    let mut walk = crate::Walk::new_in(&doc, crate::Order::LengthFirst, heap());
+    let mut paths = Vec::new_in(heap());
+    while let Some(visit) = walk.next() {
+        if let crate::Visit::Leaf(_) = visit {
+            let mut path = String::new_in(heap());
+            ok(walk.path_into(&mut path));
+            paths.push(path);
+        }
+    }
+    assert_eq!(paths.as_slice(), &[text("a[0].b"), text("a[0].long"), text("last")]);
 }
 
 /// The most containers open at once, walked.

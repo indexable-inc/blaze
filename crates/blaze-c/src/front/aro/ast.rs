@@ -464,17 +464,23 @@ pub struct ForStmt {
 }
 
 pub(super) struct AstCheckpoint {
-    nodes: usize,
-    extra: usize,
-    lists: usize,
-    roots: usize,
+    nodes: u32,
+    extra: u32,
+    lists: u32,
+    roots: u32,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<AstCheckpoint>() == 16);
+
 struct Children<'a> {
-    before: [NodeId; 3],
     list: &'a [NodeId],
+    before: [NodeId; 3],
     after: NodeId,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Children<'_>>() == 32);
 
 /// Compact Struct-of-Arrays AST arena with **zero stored allocators** (`128 B` header).
 ///
@@ -525,24 +531,25 @@ impl Ast {
         self.roots.as_slice()
     }
 
-    pub(super) fn checkpoint(&self) -> AstCheckpoint {
-        AstCheckpoint {
-            nodes: self.len(),
-            extra: self.extra.len(),
-            lists: self.node_lists.len(),
-            roots: self.roots.len(),
-        }
+    pub(super) fn checkpoint(&self) -> Result<AstCheckpoint, AstError> {
+        Ok(AstCheckpoint {
+            nodes: u32::try_from(self.len()).map_err(|_| AstError::TooManyNodes)?,
+            extra: u32::try_from(self.extra.len()).map_err(|_| AstError::TooManyNodes)?,
+            lists: u32::try_from(self.node_lists.len()).map_err(|_| AstError::TooManyNodes)?,
+            roots: u32::try_from(self.roots.len()).map_err(|_| AstError::TooManyNodes)?,
+        })
     }
 
     pub(super) fn rollback(&mut self, checkpoint: AstCheckpoint) {
-        self.tags.truncate(checkpoint.nodes);
-        self.flags.truncate(checkpoint.nodes);
-        self.lhs.truncate(checkpoint.nodes);
-        self.rhs.truncate(checkpoint.nodes);
-        self.spans.truncate(checkpoint.nodes);
-        self.extra.truncate(checkpoint.extra);
-        self.node_lists.truncate(checkpoint.lists);
-        self.roots.truncate(checkpoint.roots);
+        let nodes = at(checkpoint.nodes);
+        self.tags.truncate(nodes);
+        self.flags.truncate(nodes);
+        self.lhs.truncate(nodes);
+        self.rhs.truncate(nodes);
+        self.spans.truncate(nodes);
+        self.extra.truncate(at(checkpoint.extra));
+        self.node_lists.truncate(at(checkpoint.lists));
+        self.roots.truncate(at(checkpoint.roots));
     }
 
     /// Extra payload words slice.
@@ -1225,7 +1232,7 @@ impl Ast {
     // -----------------------------------------------------------------------------------------
 
     fn children(&self, row: NodeRow) -> Option<Children<'_>> {
-        let mut children = Children { before: [NodeId::NONE; 3], list: &[], after: NodeId::NONE };
+        let mut children = Children { list: &[], before: [NodeId::NONE; 3], after: NodeId::NONE };
         let [first, second, third] = &mut children.before;
         let lhs = NodeId(row.lhs);
         let rhs = NodeId(row.rhs);

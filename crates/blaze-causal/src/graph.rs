@@ -17,6 +17,11 @@ use crate::model::{
     CausalHop, CausalRow, OverbroadCell, RootAttribution, StageCutoffStats, StageKind, TaskInput,
 };
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<TaskInput<'static>>() == 128);
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<StageCutoffStats>() == 40);
+
 /// Bound speculative allocation without limiting the number of processed tasks.
 pub(crate) const INITIAL_ROWS: usize = 1024;
 
@@ -343,11 +348,13 @@ impl<A: Allocator + Copy> CausalGraph<A> {
 
         #[derive(Clone, Copy)]
         struct Accum {
-            triggered_total: u32,
-            identical_triggers: u32,
             wasted_dur_ns: u64,
             total_dur_ns: u64,
+            triggered_total: u32,
+            identical_triggers: u32,
         }
+        #[cfg(all(target_pointer_width = "64", not(mblaze)))]
+        const _: () = assert!(core::mem::size_of::<Accum>() == 24);
 
         let mut by_cell: BTreeMap<(&str, &str), Accum, A> = BTreeMap::new_in(self.alloc);
         for row in self.rows.iter() {
@@ -361,10 +368,10 @@ impl<A: Allocator + Copy> CausalGraph<A> {
                 (
                     (d, c),
                     Accum {
-                        triggered_total: 0,
-                        identical_triggers: 0,
                         wasted_dur_ns: 0,
                         total_dur_ns: 0,
+                        triggered_total: 0,
+                        identical_triggers: 0,
                     },
                 )
             }).map_err(|refused| refused.why)?;
@@ -475,21 +482,22 @@ impl<A: Allocator + Copy> CausalGraph<A> {
             }
         }
 
-        let mut inside = LinearGuard::new(cap::Vec::try_from_elem(false, n)?, |v| v.drop_with(alloc));
-        let Some(seed) = inside.get_mut(target) else { return Ok(cap::Vec::new()) };
-        *seed = true;
+        // Bucket links point strictly forward or to n. A self-link marks
+        // membership once the link is consumed. The target is never bucketed.
+        let Some(seed) = next.get_mut(target) else { return Ok(cap::Vec::new()) };
+        *seed = target;
         let mut cone = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(alloc));
         for mut node in heads.iter().copied() {
             while node != n {
+                let Some(&link) = next.get(node) else { return Ok(cap::Vec::new()) };
                 if let Some(parent) = self.attributed_parent(node) {
-                    if inside.get(parent) == Some(&true) {
-                        let Some(slot) = inside.get_mut(node) else { return Ok(cap::Vec::new()) };
+                    if next.get(parent) == Some(&parent) {
+                        let Some(slot) = next.get_mut(node) else { return Ok(cap::Vec::new()) };
                         let Some(row) = self.rows.get(node) else { return Ok(cap::Vec::new()) };
-                        *slot = true;
+                        *slot = node;
                         cone.try_push(row.task_idx).map_err(|refused| refused.why)?;
                     }
                 }
-                let Some(&link) = next.get(node) else { return Ok(cap::Vec::new()) };
                 node = link;
             }
         }
@@ -521,9 +529,7 @@ pub fn attribute_causal_forest_planted<A: Allocator + Copy>(
         return CausalGraph::from_validated_rows(cap::Vec::new(), alloc);
     }
     let invalid = || CausalGraph { rows: cap::Vec::new(), alloc, valid: false };
-    if u32::try_from(n).is_err() {
-        return invalid();
-    }
+    let Ok(count) = u32::try_from(n) else { return invalid() };
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Visit {
@@ -532,19 +538,21 @@ pub fn attribute_causal_forest_planted<A: Allocator + Copy>(
         Resolved,
     }
 
-    // Keep each task's traversal state and totals together so one checked
-    // lookup covers every field of the same task.
+    // Only roots can have a repaired parent. Depth zero identifies them
+    // after resolution, so all other edges stay in the input slice.
     #[derive(Clone, Copy)]
     struct Node {
-        state: Visit,
-        parent_idx: i32,
+        subtree_dur_ns: u64,
         root_idx: u32,
         depth: u32,
         fanout_direct: u32,
         fanout_total: u32,
         wasted_descendants: u32,
-        subtree_dur_ns: u64,
+        state: Visit,
     }
+    #[cfg(all(target_pointer_width = "64", not(mblaze)))]
+    const _: () = assert!(core::mem::size_of::<Node>() == 32);
+
     let initial = n.min(crate::graph::INITIAL_ROWS);
     let arena = Erased::new(alloc);
     let scratch = arena.handle();
@@ -557,14 +565,13 @@ pub fn attribute_causal_forest_planted<A: Allocator + Copy>(
         total = total.and_then(|sum| sum.checked_add(input.dur_ns));
         valid &= input.start_ns.checked_add(input.dur_ns).is_some();
         let node = Node {
-            state: Visit::Unseen,
-            parent_idx: input.parent_idx,
+            subtree_dur_ns: input.dur_ns,
             root_idx: 0,
             depth: 0,
             fanout_direct: 0,
             fanout_total: 0,
             wasted_descendants: 0,
-            subtree_dur_ns: input.dur_ns,
+            state: Visit::Unseen,
         };
         with alloc = scratch { nodes.push(node); }
     }
@@ -572,28 +579,31 @@ pub fn attribute_causal_forest_planted<A: Allocator + Copy>(
 
     // Pass 1: break cycles and resolve roots and depths with a three-color walk.
     let mut order = with alloc = scratch {
-        LinearGuard::new(cap::Vec::with_capacity(initial), move |v| v.drop_with(scratch))
+        LinearGuard::new(cap::Vec::<u32>::with_capacity(initial), move |v| v.drop_with(scratch))
     };
-    let mut path = LinearGuard::new(cap::Vec::<usize>::new(), move |v| v.drop_with(scratch));
-    for start in 0..n {
-        let Some(first) = nodes.get(start) else { return invalid() };
+    for start in 0..count {
+        let Some(first) = nodes.get(start.widen_to::<usize>()) else { return invalid() };
         if first.state != Visit::Unseen {
             continue;
         }
-        let mut cur = start;
+        let path_start = order.len();
+        let mut index = start;
         loop {
+            let cur = index.widen_to::<usize>();
+            let Some(input) = inputs.get(cur) else { return invalid() };
             let Some(current) = nodes.get_mut(cur) else { return invalid() };
             current.state = Visit::Active;
-            if let Some(parent) = valid_parent(current.parent_idx, cur, n) {
+            if let Some(parent) = valid_parent(input.parent_idx, cur, n) {
                 let Some(ancestor) = nodes.get(parent) else { return invalid() };
                 match ancestor.state {
                     Visit::Unseen => {
-                        with alloc = scratch { path.push(cur); }
-                        cur = parent;
+                        with alloc = scratch { order.push(index); }
+                        let Ok(next) = u32::try_from(parent) else { return invalid() };
+                        index = next;
                         continue;
                     }
                     Visit::Resolved => {
-                        with alloc = scratch { path.push(cur); }
+                        with alloc = scratch { order.push(index); }
                         break;
                     }
                     Visit::Active => {}
@@ -601,33 +611,36 @@ pub fn attribute_causal_forest_planted<A: Allocator + Copy>(
             }
             // A missing, invalid, self, or cycle-closing edge ends this path.
             let Some(current) = nodes.get_mut(cur) else { return invalid() };
-            let Ok(index) = u32::try_from(cur) else { return invalid() };
-            valid &= current.parent_idx == -1;
-            current.parent_idx = -1;
+            valid &= input.parent_idx == -1;
             current.root_idx = index;
             current.state = Visit::Resolved;
             break;
         }
 
-        while let Some(node) = path.pop() {
-            let Some(child) = nodes.get(node) else { return invalid() };
-            let Some(parent) = valid_parent(child.parent_idx, node, n) else { return invalid() };
+        // The new suffix is the active path. Reverse it in place to leave
+        // each parent before its children without a second index stack.
+        let Some(path) = order.as_mut_slice().get_mut(path_start..) else { return invalid() };
+        path.reverse();
+        for &index in path.iter() {
+            let node = index.widen_to::<usize>();
+            let Some(input) = inputs.get(node) else { return invalid() };
+            let Some(parent) = valid_parent(input.parent_idx, node, n) else { return invalid() };
             let Some(&ancestor) = nodes.get(parent) else { return invalid() };
             let Some(child) = nodes.get_mut(node) else { return invalid() };
             child.root_idx = ancestor.root_idx;
             child.depth = ancestor.depth.saturating_add(1);
             child.state = Visit::Resolved;
-            with alloc = scratch { order.push(node); }
         }
     }
 
     // Pass 2: reversing the resolution order visits every child before its parent.
     let skip_parent = plant.has(CausalPlant::SkipParentAccumulation);
     let ignore_identical = plant.has(CausalPlant::IgnoreIdentical);
-    while let Some(node) = order.pop() {
+    while let Some(index) = order.pop() {
+        let node = index.widen_to::<usize>();
         let Some(&child) = nodes.get(node) else { return invalid() };
         let Some(input) = inputs.get(node) else { return invalid() };
-        let Some(parent) = valid_parent(child.parent_idx, node, n) else { return invalid() };
+        let Some(parent) = valid_parent(input.parent_idx, node, n) else { return invalid() };
         let Some(ancestor) = nodes.get_mut(parent) else { return invalid() };
         ancestor.fanout_direct = ancestor.fanout_direct.saturating_add(1);
         if !skip_parent {
@@ -655,7 +668,7 @@ pub fn attribute_causal_forest_planted<A: Allocator + Copy>(
             stage: input.stage,
             wave: input.wave,
             cause_kind: input.cause_kind,
-            parent_idx: node.parent_idx,
+            parent_idx: if node.depth == 0 { -1 } else { input.parent_idx },
             definer_label: String::from_str_in(input.definer_label, alloc),
             cell_kind: String::from_str_in(input.cell_kind, alloc),
             was_digest: input.was_digest,

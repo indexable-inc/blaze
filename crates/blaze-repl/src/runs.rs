@@ -178,15 +178,43 @@ pub fn interleaved_schedule_in(
 // Profile & Span Parsing + Hill-Climbing Bottleneck Analysis
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
+enum SpanGroup {
+    Build,
+    Lto,
+    Link,
+    Run,
+    Jit,
+    Start,
+    Phase,
+}
+
+impl SpanGroup {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Build => "build",
+            Self::Lto => "lto",
+            Self::Link => "link",
+            Self::Run => "run",
+            Self::Jit => "jit",
+            Self::Start => "start",
+            Self::Phase => "phase",
+        }
+    }
+}
+
 #[blaze::linear]
 struct ParsedSpan {
-    order: usize,
     phase: CompactString,
-    group: &'static str,
     wall_ms: f64,
     cpu_ms: f64,
+    order: u32,
+    group: SpanGroup,
     cold_fast_leak: bool,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<ParsedSpan>() == 40);
 
 impl ParsedSpan {
     #[blaze::consumes]
@@ -461,7 +489,7 @@ fn build_bottleneck_table_from_spans(
         let mut row = CompactVec::with_capacity(columns.len().min(11));
         row.push(CellValue::Text(CompactString::from_str(sp.phase.as_str())));
         if include_group {
-            row.push(CellValue::Text(CompactString::from_str(sp.group)));
+            row.push(CellValue::Text(CompactString::from_str(sp.group.as_str())));
         }
         row.push(CellValue::Float(round2(sp.wall_ms)));
         row.push(CellValue::Float(round2(sp.cpu_ms)));
@@ -537,7 +565,7 @@ fn parse_all_spans(
                     if let Some(ms) = parse_kv_ms(rest, key).filter(|ms| *ms > 0.0) {
                         let cpu = lookup_cpu_or_default(&phase_cpu, key, ms, beside_cpu_total);
                         let leak = lto_cold_fast_leak && key == "lto";
-                        push_span(&mut spans, key, "build", ms, cpu, leak);
+                        push_span(&mut spans, key, SpanGroup::Build, ms, cpu, leak);
                     }
                 }
             } else if let Some(rest) = line.strip_prefix("lto phases") {
@@ -548,7 +576,7 @@ fn parse_all_spans(
                             name.push_str(key);
                             let leak = lto_cold_fast_leak && key == "emit";
                             let cpu = lookup_cpu_or_default(&phase_cpu, key, ms, 0.0);
-                            push_span(&mut spans, name.as_str(), "lto", ms, cpu, leak);
+                            push_span(&mut spans, name.as_str(), SpanGroup::Lto, ms, cpu, leak);
                             name.free();
                         }
                     }
@@ -562,7 +590,7 @@ fn parse_all_spans(
                         if let Some(ms) = parse_kv_ms(rest, key).filter(|ms| *ms > 0.0) {
                             let mut name = CompactString::from_str("link.");
                             name.push_str(key);
-                            push_span(&mut spans, name.as_str(), "link", ms, ms, false);
+                            push_span(&mut spans, name.as_str(), SpanGroup::Link, ms, ms, false);
                             name.free();
                         }
                     }
@@ -575,7 +603,7 @@ fn parse_all_spans(
                 ] {
                     if let Some(ms) = parse_kv_u64(rest, key).filter(|&v| v > 0).map(count_f64) {
                         let leak = jit_cold_fast_leak && key == "jit_loop_ms";
-                        push_span(&mut spans, label, "run", ms, ms, leak);
+                        push_span(&mut spans, label, SpanGroup::Run, ms, ms, leak);
                     }
                 }
             } else if let Some(rest) = line.strip_prefix("run jit") {
@@ -587,7 +615,7 @@ fn parse_all_spans(
                     ] {
                         if let Some(ms) = parse_kv_u64(rest, key).filter(|&v| v > 0).map(count_f64) {
                             let leak = jit_cold_fast_leak && key == "make_ms";
-                            push_span(&mut spans, label, "jit", ms, ms, leak);
+                            push_span(&mut spans, label, SpanGroup::Jit, ms, ms, leak);
                         }
                     }
                 }
@@ -619,7 +647,7 @@ fn parse_all_spans(
             if let Some(ms) = parse_duration_ms(v.trim()).filter(|ms| *ms > 0.0) {
                 let mut name = CompactString::from_str("start.");
                 name.push_str(k.trim());
-                push_span(&mut spans, name.as_str(), "start", ms, ms, false);
+                push_span(&mut spans, name.as_str(), SpanGroup::Start, ms, ms, false);
                 name.free();
             }
         }
@@ -674,7 +702,7 @@ fn parse_main_phases_line(
             let wall_ms = count_f64(ns) / 1_000_000.0;
             let cpu_ms = lookup_cpu_or_default(phase_cpu, name, wall_ms, beside_cpu_total);
             let leak = lto_cold_fast_leak && (name.contains("lto") || name.contains("emit"));
-            push_span(spans, name, "phase", wall_ms, cpu_ms, leak);
+            push_span(spans, name, SpanGroup::Phase, wall_ms, cpu_ms, leak);
         }
     }
 }
@@ -682,18 +710,20 @@ fn parse_main_phases_line(
 fn push_span(
     spans: &mut CompactVec<ParsedSpan>,
     phase: &str,
-    group: &'static str,
+    group: SpanGroup,
     wall_ms: f64,
     cpu_ms: f64,
     cold_fast_leak: bool,
 ) using alloc: Alloc<'_> {
-    let order = spans.len();
+    // Until sorting, spans are append-only. CompactVec has a u32 length, so
+    // the last stored index is at most u32::MAX - 1 and its successor fits.
+    let order = spans.as_slice().last().map_or(0, |prev| prev.order + 1);
     spans.push(ParsedSpan {
-        order,
         phase: CompactString::from_str(phase),
-        group,
         wall_ms,
         cpu_ms,
+        order,
+        group,
         cold_fast_leak,
     });
 }

@@ -512,6 +512,12 @@ fn adversarial_errors_report_offset_line_col_and_path() {
     let nested = refuse(r#"{tbl:[[first next];[[["é"];[1]] {a:1 a:2}]]}"#.as_bytes());
     assert_eq!(nested.what, What::DuplicateKey);
     assert_eq!(nested.path.as_str(), "tbl[0].next.a");
+    let inner = refuse(br#"{tbl:[[first next];[0 [[x y];[_]]]]}"#);
+    assert_eq!(inner.what, What::RowArity { row: 0, expected: 2, found: 1 });
+    assert_eq!(inner.path.as_str(), "tbl[0].next[0].y");
+    let after = refuse(br#"{tbl:[[first next];[[[""];[1]] _] [2]]}"#);
+    assert_eq!(after.what, What::RowArity { row: 1, expected: 2, found: 1 });
+    assert_eq!(after.path.as_str(), "tbl[1].next");
     assert_eq!(refuse(br#"[[a "\u0061"]; [1 2]]"#).what, What::DuplicateColumn);
 
     // Empty table header

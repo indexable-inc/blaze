@@ -186,7 +186,7 @@ pub use worklist::{
     flash_attention_f32, naive_attention_f32, reduce_seq, reduce_tree, run_worklist,
 };
 
-/// What a shader module starts with: `use gpu::prelude::*;`.
+/// Common shader types and operations, for example `use gpu::prelude::{Grid, Thread};`.
 pub mod prelude {
     pub use crate::compute::{
         Chunks, DpsOut, Grid, IndexSet, IxSlice, ProdIx, RangeIx, SharedMem, SharedRead,

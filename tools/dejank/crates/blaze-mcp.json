@@ -6,6 +6,17 @@
   "last_pr": 3989,
   "fixed": [
     {
+      "pr": null,
+      "lane": "H546",
+      "severity": "P2",
+      "summary": "Pack MCP initialization and first-eval state into one byte.",
+      "mechanism": "Track the first valid eval with a bit instead of storing an optional default edition. Check that initialization between calls preserves the driver's edition. Assert at compile time that RequestId is 24 bytes on all 64-bit targets and McpCore is 24 bytes on 64-bit targets other than mblaze. Retain the unconditional RequestId runtime size test, including on mblaze.",
+      "files": [
+        "crates/blaze-mcp/src/lib.rs",
+        "crates/blaze-mcp/src/tests.rs"
+      ]
+    },
+    {
       "pr": 3898,
       "lane": "H40",
       "severity": "P1",
@@ -141,6 +152,7 @@
     "notes": "The sans-IO core owns frame validation and JSON-RPC replies. The stdio driver owns bounded reads."
   },
   "conclusions": [
+    "H546 static review only on 64-bit targets. The state fields go from 2 to 1 byte. Alignment keeps McpCore at 24 -> 24 bytes and RequestId stays at 24 -> 24 bytes. The public Step::CallRpc payload remains inline for the stdio driver. No targeted macros found. No builds or tests ran.",
     "H40 covered complete LF and CRLF frames, deep results and encoding errors in PR #3898.",
     "H108 cross-crate seam audit verified JSON-RPC/MCP framing, _meta handling, nonzero RPC failure fidelity, and diagnostic coordinate parsing across blaze-mcp <-> blaze-api <-> blaze-repl (#3989).",
     "H190 verified RPC framing and JSON depth limits. No P0 or P1 findings remain.",

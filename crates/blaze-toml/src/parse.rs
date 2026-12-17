@@ -52,12 +52,17 @@ enum Existing {
 /// A dotted key's parts, in place.
 struct Key {
     parts: [Part; MOST_KEY_PARTS],
-    len: usize,
+    len: u8,
 }
+
+const _: () = assert!(MOST_KEY_PARTS <= 255);
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Key>() == 1284);
 
 impl Key {
     fn split(&self) -> Option<(&Part, &[Part])> {
-        self.parts.get(..self.len)?.split_last()
+        self.parts.get(..usize::from(self.len))?.split_last()
     }
 }
 
@@ -147,14 +152,12 @@ impl<'t, 'id> Document<'t, 'id> {
             .map_err(|refused| Error { at: 0, what: What::Memory(refused.why) })?;
         let erased = Erased::new(alloc.alloc());
         let parser = Parser {
-            text,
-            b: text.as_bytes(),
-            at: 0,
-            limits,
             doc: &mut *doc,
-            table: 0,
-            section: 0,
-            depth: 0,
+            at: 0,
+            most_depth: limits.most_depth,
+            most_nodes: limits.most_nodes.min(widen(NONE)),
+            most_key_parts: limits.most_key_parts.min(MOST_KEY_PARTS),
+            most_float_len: limits.most_float_len.min(MOST_FLOAT_LEN),
             plant,
         };
 
@@ -165,20 +168,18 @@ impl<'t, 'id> Document<'t, 'id> {
 }
 
 struct Parser<'t, 'd, 'id, P: Planted<TomlPlant>> {
-    text: &'t str,
-    b: &'t [u8],
-    at: usize,
-    limits: Limits,
     doc: &'d mut Document<'t, 'id>,
-    /// The table key/values go into: the last header's, or the root.
-    table: u32,
-    /// The table whose section the current line is in, whose body end each entry moves.
-    section: u32,
-    /// Arrays and inline tables open.
-    depth: usize,
+    at: usize,
+    most_depth: usize,
+    most_nodes: usize,
+    most_key_parts: usize,
+    most_float_len: usize,
     /// The planted bug, if any: asked where it would be.
     plant: P,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Parser<'_, '_, '_, NoPlant>>() == 48);
 
 fn is_control(ch: char) -> bool {
     (ch < ' ' && ch != '\t') || ch == '\u{7f}'
@@ -200,15 +201,15 @@ fn days_in_month(year: u16, month: u8) -> u8 {
 
 impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
     fn peek(&self) -> Option<u8> {
-        self.b.get(self.at).copied()
+        self.doc.text.as_bytes().get(self.at).copied()
     }
 
     fn peek_at(&self, n: usize) -> Option<u8> {
-        self.b.get(self.at.checked_add(n)?).copied()
+        self.doc.text.as_bytes().get(self.at.checked_add(n)?).copied()
     }
 
     fn char_at(&self, at: usize) -> Option<char> {
-        self.text.get(at..)?.chars().next()
+        self.doc.text.get(at..)?.chars().next()
     }
 
     fn err(&self, at: usize, what: What) -> Error {
@@ -293,28 +294,29 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
     }
 
     fn document<A: Allocator>(mut self, branded: &BrandedAlloc<'id, A>) -> Result<(), Error> using alloc: Alloc<'_> {
+        let mut table = 0;
         loop {
             self.spaces();
             match self.peek() {
                 None => return Ok(()),
                 Some(b'#' | b'\n' | b'\r') => self.end_of_line()?,
-                Some(b'[') => self.header(branded)?,
+                Some(b'[') => table = self.header(branded)?,
                 Some(_) => {
-                    self.keyval(self.table, branded)?;
+                    self.keyval(table, branded)?;
                     self.end_of_line()?;
                     let end = match self.plant.has(TomlPlant::BodyEndShort) {
                         true => self.at.saturating_sub(1),
                         false => self.at,
                     };
                     let bound = self.node_bound();
-                    *self.doc.nodes.payloads_mut().get_mut(widen(self.section)).ok_or(bound)? = u64::from(narrow(end));
+                    *self.doc.nodes.payloads_mut().get_mut(widen(table)).ok_or(bound)? = u64::from(narrow(end));
                 }
             }
         }
     }
 
     /// `[a.b]` or `[[a.b]]` and the rest of its line.
-    fn header<A: Allocator>(&mut self, branded: &BrandedAlloc<'id, A>) -> Result<(), Error> using alloc: Alloc<'_> {
+    fn header<A: Allocator>(&mut self, branded: &BrandedAlloc<'id, A>) -> Result<u32, Error> using alloc: Alloc<'_> {
         let start = self.at;
         self.at += 1;
         let array = self.peek() == Some(b'[');
@@ -343,18 +345,16 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
             true => self.array_table(parent, last, span, branded)?,
             false => self.define_table(parent, last, span, branded)?,
         };
-        self.table = table;
-        self.section = table;
         self.end_of_line()?;
         let bound = self.node_bound();
         *self.doc.nodes.payloads_mut().get_mut(widen(table)).ok_or(bound)? = u64::from(narrow(self.at));
-        Ok(())
+        Ok(table)
     }
 
     /// A dotted key: simple keys joined by `.`, blanks allowed around each dot.
     fn key(&mut self) -> Result<Key, Error> using alloc: Alloc<'_> {
         let mut key = Key { parts: [Part::EMPTY; MOST_KEY_PARTS], len: 0 };
-        let most = self.limits.most_key_parts.min(MOST_KEY_PARTS);
+        let most = self.most_key_parts;
         let mut slots = key.parts.iter_mut().take(most);
         loop {
             let slot = slots.next()
@@ -506,7 +506,7 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
     }
 
     fn require_node_room(&self, at: usize) -> Result<(), Error> {
-        let most = self.limits.most_nodes.min(widen(NONE));
+        let most = self.most_nodes;
         if self.doc.nodes.len() >= most {
             return Err(self.err(at, What::TooManyNodes { most }));
         }
@@ -561,10 +561,11 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
     /// inline tables nest without recursion: the innermost open one is `open`, and the node
     /// tree's parent links are the stack, so no depth the limits accept overflows this stack.
     fn value<A: Allocator>(&mut self, parent: u32, key: Part, branded: &BrandedAlloc<'id, A>) -> Result<u32, Error> using alloc: Alloc<'_> {
-        let top = match self.begin(parent, key, branded)? {
+        let top = match self.begin(parent, key, 0, branded)? {
             Began::Done(id) => return Ok(id),
             Began::Opened(id) => id,
         };
+        let mut depth = 1;
         let mut open = top;
         let mut at = Within::Start;
         loop {
@@ -600,7 +601,7 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
                 self.at += 1;
                 let bound = self.node_bound();
                 self.doc.nodes.spans_mut().get_mut(widen(open)).ok_or(bound)?.end = narrow(self.at);
-                self.depth -= 1;
+                depth -= 1;
                 if open == top {
                     return Ok(top);
                 }
@@ -611,16 +612,17 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
             let began = match array {
                 true => {
                     let here = Span { start: narrow(self.at), end: narrow(self.at) };
-                    self.begin(open, Part { text: Text::EMPTY, span: here }, branded)?
+                    self.begin(open, Part { text: Text::EMPTY, span: here }, depth, branded)?
                 }
                 false => {
                     let (parent, last) = self.keyval_head(open, branded)?;
-                    self.begin(parent, last, branded)?
+                    self.begin(parent, last, depth, branded)?
                 }
             };
             match began {
                 Began::Done(_) => at = Within::After,
                 Began::Opened(id) => {
+                    depth += 1;
                     open = id;
                     at = Within::Start;
                 }
@@ -643,29 +645,28 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
 
     /// A value's start: a scalar read whole, or an array or inline table opened (its bracket
     /// eaten, its node added with its span's end still to set).
-    fn begin<A: Allocator>(&mut self, parent: u32, key: Part, branded: &BrandedAlloc<'id, A>) -> Result<Began, Error> using alloc: Alloc<'_> {
+    fn begin<A: Allocator>(&mut self, parent: u32, key: Part, depth: usize, branded: &BrandedAlloc<'id, A>) -> Result<Began, Error> using alloc: Alloc<'_> {
         let start = self.at;
         // A scalar may fill the string arena or datetime column before add sees it.
         // Refuse it before scanning or allocating if it cannot enter the tree.
         self.require_node_room(start)?;
         let (kind, payload) = match self.peek() {
             Some(b'"') => {
-                let multi = self.b.get(start..).is_some_and(|tail| tail.starts_with(b"\"\"\""));
+                let multi = self.doc.text.as_bytes().get(start..).is_some_and(|tail| tail.starts_with(b"\"\"\""));
                 let text = self.basic(multi)?;
                 (Kind::String, pack(text.at, text.len))
             }
             Some(b'\'') => {
-                let multi = self.b.get(start..).is_some_and(|tail| tail.starts_with(b"'''"));
+                let multi = self.doc.text.as_bytes().get(start..).is_some_and(|tail| tail.starts_with(b"'''"));
                 let text = self.literal(multi)?;
                 (Kind::String, pack(text.at, text.len))
             }
             Some(b't') => (Kind::Bool, self.word("true", 1)?),
             Some(b'f') => (Kind::Bool, self.word("false", 0)?),
             Some(open @ (b'[' | b'{')) => {
-                if self.depth == self.limits.most_depth {
-                    return Err(self.err(self.at, What::TooDeep { most: self.limits.most_depth }));
+                if depth == self.most_depth {
+                    return Err(self.err(self.at, What::TooDeep { most: self.most_depth }));
                 }
-                self.depth += 1;
                 let (kind, origin) = match open {
                     b'[' => (Kind::Array, Origin::Value),
                     _ => (Kind::Table, Origin::Inline),
@@ -698,7 +699,7 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
     /// the cursor, never a panic (rule 20: the caller's job fails, not the process).
     fn arena_str(&mut self, piece: core::ops::Range<usize>) -> Result<(), Error> using alloc: Alloc<'_> {
         let at = self.at;
-        let text = self.text.get(piece).ok_or_else(|| self.unexpected(at, Expected::Quote))?;
+        let text = self.doc.text.get(piece).ok_or_else(|| self.unexpected(at, Expected::Quote))?;
         self.doc.arena.try_push_str(text).map_err(|why| Error { at, what: What::Memory(why) })
     }
 
@@ -725,7 +726,7 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
                         self.at += 1;
                         break;
                     }
-                    let quotes = self.b.iter().skip(self.at).take_while(|&&b| b == b'"').count();
+                    let quotes = self.doc.text.as_bytes().iter().skip(self.at).take_while(|&&b| b == b'"').count();
                     if quotes < 3 {
                         self.at += quotes;
                         continue;
@@ -815,7 +816,7 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
         let start = self.at + 2;
         let mut value: u32 = 0;
         for i in 0..digits {
-            let d = match self.b.get(start + i).and_then(|&b| char::from(b).to_digit(16)) {
+            let d = match self.doc.text.as_bytes().get(start + i).and_then(|&b| char::from(b).to_digit(16)) {
                 Some(d) => d,
                 None => return Err(self.unexpected(start + i, Expected::Hex)),
             };
@@ -846,7 +847,7 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
                         self.at += 1;
                         break;
                     }
-                    let quotes = self.b.iter().skip(self.at).take_while(|&&b| b == b'\'').count();
+                    let quotes = self.doc.text.as_bytes().iter().skip(self.at).take_while(|&&b| b == b'\'').count();
                     if quotes < 3 {
                         self.at += quotes;
                         continue;
@@ -873,7 +874,7 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
 
     /// Whether the digits at the cursor start a date (`1979-`) or a time (`07:`).
     fn is_datetime(&self) -> bool {
-        let digits = self.b.iter().skip(self.at).take_while(|b| b.is_ascii_digit()).count();
+        let digits = self.doc.text.as_bytes().iter().skip(self.at).take_while(|b| b.is_ascii_digit()).count();
         matches!((digits, self.peek_at(digits)), (4, Some(b'-')) | (2, Some(b':')))
     }
 
@@ -987,7 +988,7 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
         }
         let at = self.at;
         let Ok(index) = u64::try_from(self.doc.datetimes.len()) else {
-            return Err(self.err(at, What::TooManyNodes { most: self.limits.most_nodes }));
+            return Err(self.err(at, What::TooManyNodes { most: self.most_nodes }));
         };
         self.doc.datetimes.try_push(dt).map_err(|refused| Error { at, what: What::Memory(refused.why) })?;
         Ok(index)
@@ -995,16 +996,17 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
 
     /// Digits of `radix` with single `_`s between them, from `i`; the end.
     fn digits_underscored(&self, i: usize, radix: u32) -> Result<usize, Error> {
+        let bytes = self.doc.text.as_bytes();
         let digit = |b: u8| char::from(b).is_digit(radix);
-        if !self.b.get(i).copied().is_some_and(digit) {
+        if !bytes.get(i).copied().is_some_and(digit) {
             return Err(self.unexpected(i, Expected::Digit));
         }
         let mut j = i;
-        while let Some(&b) = self.b.get(j) {
+        while let Some(&b) = bytes.get(j) {
             if digit(b) {
                 j += 1;
             } else if b == b'_' {
-                if !self.b.get(j + 1).copied().is_some_and(digit) {
+                if !bytes.get(j + 1).copied().is_some_and(digit) {
                     return Err(self.err(j, What::Underscore));
                 }
                 j += 1;
@@ -1017,6 +1019,7 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
 
     /// An integer (any radix) or a float (with `inf` and `nan`) at the cursor.
     fn number(&mut self) -> Result<(Kind, u64), Error> {
+        let bytes = self.doc.text.as_bytes();
         let start = self.at;
         let mut i = start;
         let sign = match self.peek() {
@@ -1027,10 +1030,10 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
             Some(_) | None => None,
         };
         let negative = sign == Some(b'-');
-        let most = self.limits.most_float_len.min(MOST_FLOAT_LEN);
+        let most = self.most_float_len;
         // Pin the quiet NaN payload and sign even on targets with a different default NaN.
         for (word, bits) in [("inf", f64::INFINITY.to_bits()), ("nan", 0x7ff8_0000_0000_0000)] {
-            if self.b.get(i..).is_some_and(|tail| tail.starts_with(word.as_bytes())) {
+            if bytes.get(i..).is_some_and(|tail| tail.starts_with(word.as_bytes())) {
                 let end = i + word.len();
                 if end - start > most {
                     return Err(self.err(start, What::NumberTooLong { most }));
@@ -1040,8 +1043,8 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
                 return Ok((Kind::Float, bits | sign_bit));
             }
         }
-        if sign.is_none() && self.b.get(i) == Some(&b'0') {
-            let radix = match self.b.get(i + 1) {
+        if sign.is_none() && bytes.get(i) == Some(&b'0') {
+            let radix = match bytes.get(i + 1) {
                 Some(b'x') => 16,
                 Some(b'o') => 8,
                 Some(b'b') => 2,
@@ -1050,7 +1053,7 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
             if radix != 0 {
                 let end = self.digits_underscored(i + 2, radix)?;
                 let mut value: u64 = 0;
-                let digits = self.b.get(i + 2..end).ok_or_else(|| self.unexpected(i + 2, Expected::Digit))?;
+                let digits = bytes.get(i + 2..end).ok_or_else(|| self.unexpected(i + 2, Expected::Digit))?;
                 for (offset, &b) in digits.iter().enumerate() {
                     if b == b'_' {
                         continue;
@@ -1069,19 +1072,19 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
         }
         let int_start = i;
         let int_end = self.digits_underscored(i, 10)?;
-        if self.b.get(int_start) == Some(&b'0') && int_end - int_start > 1 {
+        if bytes.get(int_start) == Some(&b'0') && int_end - int_start > 1 {
             return Err(self.err(int_start, What::LeadingZero));
         }
         let mut end = int_end;
         let mut float = false;
-        if self.b.get(end) == Some(&b'.') {
+        if bytes.get(end) == Some(&b'.') {
             float = true;
             end = self.digits_underscored(end + 1, 10)?;
         }
-        if let Some(b'e' | b'E') = self.b.get(end) {
+        if let Some(b'e' | b'E') = bytes.get(end) {
             float = true;
             end += 1;
-            if let Some(b'+' | b'-') = self.b.get(end) {
+            if let Some(b'+' | b'-') = bytes.get(end) {
                 end += 1;
             }
             end = self.digits_underscored(end, 10)?;
@@ -1090,7 +1093,7 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
         if float {
             let mut buf = [0u8; MOST_FLOAT_LEN];
             let invalid = self.err(start, What::FloatOutOfRange);
-            let number = self.b.get(start..end).ok_or(invalid)?;
+            let number = bytes.get(start..end).ok_or(invalid)?;
             let mut slots = buf.iter_mut().take(most);
             let mut len = 0;
             for &b in number.iter().filter(|&&b| b != b'_') {
@@ -1107,7 +1110,7 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
             };
         }
         let mut magnitude: u64 = 0;
-        let digits = self.b.get(int_start..int_end).ok_or_else(|| self.unexpected(int_start, Expected::Digit))?;
+        let digits = bytes.get(int_start..int_end).ok_or_else(|| self.unexpected(int_start, Expected::Digit))?;
         for &b in digits.iter().filter(|&&b| b != b'_') {
             magnitude = match magnitude.checked_mul(10).and_then(|m| m.checked_add(u64::from(b - b'0'))) {
                 Some(m) => m,

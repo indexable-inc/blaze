@@ -84,13 +84,14 @@ pub(crate) fn pack(out: &mut cap::Vec<u8>, values: impl Iterator<Item = u32>, ba
     }
 }
 
-/// The `i`th value [`pack`] wrote into `bytes` (its packed bytes alone), plus `base`.
+/// The `i`th delta after the read list's four-byte base, plus `base`.
+/// Validation supplies zero to inspect the delta before addition.
 pub(crate) fn unpack(bytes: &[u8], i: usize, base: u32, width: u32) -> u32 {
     if width == 0 {
         return base;
     }
     let bit = i * width.to_usize();
-    let at = bit / 8;
+    let at = 4 + bit / 8;
     let shift = bit % 8;
     let word = arr(bytes, at);
     let mask = (1u64 << width) - 1;

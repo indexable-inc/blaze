@@ -6,6 +6,18 @@
   "last_pr": 4177,
   "fixed": [
     {
+      "pr": null,
+      "lane": "H546",
+      "severity": "P2",
+      "summary": "Shrink each render buffer by 32 bytes and halve citation order storage on 64-bit targets.",
+      "mechanism": "Store either the text and allocator or the first allocation failure. Release partial output on failure. Keep borrowed reference entries in citation order so the bibliography needs no second key lookup.",
+      "files": [
+        "crates/blaze-site-gen/src/html.rs",
+        "crates/blaze-site-gen/src/lib.rs",
+        "crates/blaze-site-gen/src/pages/docs.rs"
+      ]
+    },
+    {
       "pr": 3894,
       "lane": "H50",
       "severity": "P1",
@@ -138,6 +150,7 @@
     "notes": "Clean split between sans-IO library core and thin bstd::fs CLI driver in main.rs."
   },
   "conclusions": [
+    "H546 static review only. On 64-bit targets RenderBuffer, HtmlDoc and CssSheet each go from 72 to 40 bytes. Citations stays at 48 bytes and each order element goes from 16 to 8 bytes. Public signatures are unchanged. No targeted macros found. No builds or tests ran.",
     "H111 source review. Links, URL attributes and font sources use the identical crate-local src/href.rs policy. Generation validates mount, origin and routes before joining metadata and sitemap URLs. Quoted font strings and inline JSON use context-specific escapes.",
     "Deterministic page declaration order and UTF-8-safe syntax highlighter advancement verified (#3894).",
     "Preserves #![no_std] library core, #![forbid(unsafe_code)], explicit allocators, and Stage-0 compatibility (#3894).",

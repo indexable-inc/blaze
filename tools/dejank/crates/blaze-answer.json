@@ -1,12 +1,23 @@
 {
   "crate": "blaze-answer",
-  "lane": "H460",
+  "lane": "H546",
   "edition_2026_11_ready": true,
   "zero_as_cast": true,
   "status": "clean",
   "wave": 3,
   "last_pr": 3940,
   "fixed": [
+    {
+      "pr": null,
+      "lane": "H546",
+      "severity": "P2",
+      "summary": "Remove redundant read slices, column sizes and offsets from stored-answer builders and views.",
+      "mechanism": "Derive dictionary filter lengths and row, tomb, cell and owed counts from validated column boundaries. Keep one read list per row, use its packed metadata for iterator counts and builder spans, and test iterator values and remaining length. Pin the in-memory layouts.",
+      "files": [
+        "crates/blaze-answer/src/bytes.rs",
+        "crates/blaze-answer/src/segment.rs"
+      ]
+    },
     {
       "pr": 3890,
       "lane": "H17",
@@ -112,6 +123,7 @@
     "notes": "Minimal sans-IO stored-answer format core over blaze-own and blaze-id; clean after H17 (#3890), H57 (#3911), and cross-crate durable-format audit H80 (#3940). H282 covers source-only Stage-0 compatibility changes. Source review found no workspace API mismatch."
   },
   "conclusions": [
+    "H546 static review only. On 64-bit targets DictView goes from 112 to 88 bytes, RowRec from 192 to 184, RowsLayout from 136 to 120, RowsView including RowsLayout from 184 to 144, RowView from 48 to 32, Reads from 40 to 32, and CellsView and OwedView each from 24 to 16. Public interfaces and stored bytes are unchanged. No builds or tests ran.",
     "H460 static audit only. No local builds, checks or tests ran. #4292 keeps all seven guarded AnswerView tables private. The CLI and engine use unchanged public signatures.",
     "Reverse postings are derived inside Commit by construction (#3822).",
     "AnswerView::open/adopt verifies child digests and indexes before reuse, rejects exhausted serials and out-of-order/duplicate segments, validates RowsView/CellsView bounds, and breaks ties deterministically in Effects::finish (#3890).",

@@ -127,6 +127,10 @@ pub struct Writer<P: WriterIn> {
     pub bytes: P::Buffer,
 }
 
+#[cfg(feature = "alloc")]
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(size_of::<Writer<Global>>() == 24);
+
 /// The room a writer's buffer is made with when its opts say `capacity: None`: what every writer
 /// was made with before the opts existed. It changes no byte written, only when the buffer grows.
 pub const WRITER_CAPACITY: usize = 4096;
@@ -312,9 +316,14 @@ const _: () = assert!(size_of::<Block>() == ALIGN && align_of::<Block>() == ALIG
 /// they are. Once the last [`Aligned`] is ported this is renamed `Aligned`.
 pub struct AlignedIn<A: Allocator> {
     blocks: Vec<Block>,
-    alloc: A,
+    // The last block may contain padding beyond the logical byte length.
     len: usize,
+    alloc: A,
 }
+
+#[cfg(feature = "alloc")]
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(size_of::<AlignedIn<Global>>() == 32);
 
 impl<A: Allocator> AlignedIn<A> {
     /// `bytes`, copied into blocks of [`ALIGN`] bytes in `alloc`, the last one's tail zeros.

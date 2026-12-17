@@ -69,25 +69,27 @@ impl From<AllocFailure> for SiteGenError {
 /// HTML, CSS and JSON use chained writes. Keep the first growth failure until
 /// the caller reads or publishes the output. No partial text can escape.
 pub struct RenderBuffer<'a> {
-    text: String,
-    alloc: Alloc<'a>,
-    failure: Option<AllocFailure>,
+    state: Result<(String, Alloc<'a>), AllocFailure>,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<RenderBuffer<'static>>() == 40);
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<css::CssSheet<'static>>() == 40);
 
 impl<'a> RenderBuffer<'a> {
     pub fn new_in(cap: usize, alloc: Alloc<'a>) -> Self {
         let reserved = with alloc = alloc { String::try_with_capacity(cap.min(MAX_INITIAL_BYTES)) };
-        match reserved {
-            Ok(text) => Self { text, alloc, failure: None },
-            Err(err) => Self { text: String::new(), alloc, failure: Some(err) },
-        }
+        Self { state: reserved.map(|text| (text, alloc)) }
     }
 
     fn push_str(&mut self, value: &str) {
-        if self.failure.is_none() {
-            let result = with alloc = self.alloc { self.text.try_push_str(value) };
-            if let Err(err) = result {
-                self.failure = Some(err);
+        let Ok((text, alloc)) = &mut self.state else { return };
+        let result = with alloc = *alloc { text.try_push_str(value) };
+        if let Err(err) = result {
+            // Failed writes make the partial text unreachable. Release it now.
+            if let Ok((partial, owner)) = replace_linear(&mut self.state, Err(err)) {
+                partial.drop_with(owner);
             }
         }
     }
@@ -97,15 +99,17 @@ impl<'a> RenderBuffer<'a> {
     }
 
     pub fn as_str(&self) -> Result<&str, AllocFailure> {
-        match self.failure {
-            Some(err) => Err(err),
-            None => Ok(self.text.as_str()),
+        match &self.state {
+            Ok((text, _)) => Ok(text.as_str()),
+            Err(err) => Err(*err),
         }
     }
 
     fn into_bytes(mut self) -> Result<Vec<u8>, AllocFailure> {
-        self.as_str()?;
-        Ok(replace_linear(&mut self.text, String::new()).into_bytes())
+        match &mut self.state {
+            Ok((text, _)) => Ok(replace_linear(text, String::new()).into_bytes()),
+            Err(err) => Err(*err),
+        }
     }
 }
 
@@ -118,7 +122,9 @@ impl fmt::Write for RenderBuffer<'_> {
 
 impl Drop for RenderBuffer<'_> {
     fn drop(&mut self) {
-        replace_linear(&mut self.text, String::new()).drop_with(self.alloc);
+        if let Ok((text, alloc)) = &mut self.state {
+            replace_linear(text, String::new()).drop_with(*alloc);
+        }
     }
 }
 

@@ -2,13 +2,14 @@
 //! written through writers in two different allocators, at two capacities, and through
 //! [`to_bytes`], is byte for byte the same buffer, and that buffer is pinned here byte by byte.
 
-use core::mem::offset_of;
+use core::mem::size_of;
 
 use blaze_own::{AllocFailure, Inline, cap::Vec as CapVec, testing::heap};
 
+use crate::declared::{Fields, Reflected, assert_declared};
 use crate::{
-    AlignedIn, FormatError, Own, Persist, Placed, Record, Rel, RelSpan, SchemaHash, Slice, Str,
-    WriteBuffer, Writer, WriterIn, WriterOpts, must_ok, open, open_as, record, schema, to_bytes,
+    AlignedIn, FormatError, Own, Part, Persist, Placed, Record, Rel, RelSpan, SchemaHash, Slice, Str,
+    WriteBuffer, Writer, WriterIn, WriterOpts, must_ok, open, open_as, schema, schema_of, to_bytes,
 };
 
 /// These writers always grow and release their buffers on the same test heap.
@@ -64,14 +65,45 @@ impl WriteBuffer for TestBytes {
     }
 }
 
-record! {
-    #[derive(Clone, Copy)]
-    struct NoteRoot: 1 {
-        spans: Slice<RelSpan>,
-        text: Str,
-        id: u64,
-    }
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct NoteRoot {
+    spans: Slice<RelSpan>,
+    text: Str,
+    id: u64,
 }
+
+impl NoteRoot {
+    const SPANS: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("spans");
+    const TEXT: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("text");
+    const ID: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("id");
+}
+
+const _: () = assert!(
+    size_of::<NoteRoot>() == size_of::<Slice<RelSpan>>()
+        + size_of::<Str>()
+        + size_of::<u64>(),
+    "NoteRoot has padding: order its fields by alignment",
+);
+
+impl crate::declared::Declared for NoteRoot {
+    const SCHEMA: SchemaHash = schema_of(&[
+        Part::Str("NoteRoot"),
+        Part::U64(1),
+        Part::Str("spans"),
+        Part::U64(crate::wire_size(Self::SPANS)),
+        Part::Schema(<Slice<RelSpan> as Record>::SCHEMA),
+        Part::Str("text"),
+        Part::U64(crate::wire_size(Self::TEXT)),
+        Part::Schema(<Str as Record>::SCHEMA),
+        Part::Str("id"),
+        Part::U64(crate::wire_size(Self::ID)),
+        Part::Schema(<u64 as Record>::SCHEMA),
+    ]);
+    type Layout = Fields<(Slice<RelSpan>, (Str, (u64, ())))>;
+}
+
+const _: () = assert_declared::<NoteRoot>();
 
 struct Note {
     spans: [RelSpan; 2],
@@ -89,8 +121,8 @@ impl Persist for Note {
         let at = out.next::<NoteRoot>();
         let field = |offset: usize| at + crate::derive_record::usize_to_u64(offset);
         let root = NoteRoot {
-            spans: Slice::between(field(offset_of!(NoteRoot, spans)), spans, self.spans.len()),
-            text: Slice::between(field(offset_of!(NoteRoot, text)), text, self.text.len()),
+            spans: Slice::between(field(NoteRoot::SPANS), spans, self.spans.len()),
+            text: Slice::between(field(NoteRoot::TEXT), text, self.text.len()),
             id: self.id,
         };
         let written = out.push(&root);

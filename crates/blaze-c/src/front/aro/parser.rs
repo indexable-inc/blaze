@@ -72,7 +72,7 @@ pub fn parse_tokens(
     if pp.state() != FrontState::Done {
         return Err(ParseError::PreprocessorIncomplete { state: pp.state() });
     }
-    let checkpoint = ast.checkpoint();
+    let checkpoint = ast.checkpoint()?;
     let mut bindings = LinearGuard::new(
         CompactVec::new(),
         |v: CompactVec<Binding>| v.drop_with(alloc),

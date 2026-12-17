@@ -516,13 +516,16 @@ impl DiagnosticSeverity {
 
 /// One structured diagnostic item returned in a [`Response`].
 pub struct Diagnostic<A: Allocator> {
-    pub severity: DiagnosticSeverity,
     pub message: String<A>,
     pub code: Option<String<A>>,
     pub file: Option<String<A>>,
     pub line: Option<u32>,
     pub column: Option<u32>,
+    pub severity: DiagnosticSeverity,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<ADiagnostic<'static>>() == 120);
 
 impl<A: Allocator + Clone> Clone for Diagnostic<A> {
     fn clone(&self) -> Self {
@@ -572,6 +575,9 @@ pub struct CommandStats {
     pub tasks_executed: u64,
     pub peak_rss_bytes: Option<u64>,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<CommandStats>() == 48);
 
 /// Machine-readable error payload inside [`Response::Err`].
 pub struct ResponseError<A: Allocator> {

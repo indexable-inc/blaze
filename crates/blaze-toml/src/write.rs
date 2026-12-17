@@ -142,35 +142,49 @@ fn bare_key(key: &str) -> bool {
 // manifest, config value or lockfile blaze writes is cargo's bytes.
 
 /// What a string holds that decides its spelling.
-struct Metrics {
-    most_single_quotes: usize,
-    most_double_quotes: usize,
-    /// A control character other than tab and newline, which only an escape can say.
-    escape_codes: bool,
-    /// A backslash.
-    escape: bool,
-    newline: bool,
-}
+struct Metrics(u8);
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Metrics>() == 1);
 
 impl Metrics {
+    const SINGLE: u8 = 1;
+    const DOUBLE: u8 = 2;
+    const TRIPLE_SINGLE: u8 = 4;
+    const TRIPLE_DOUBLE: u8 = 8;
+    const BACKSLASH: u8 = 16;
+    const NEWLINE: u8 = 32;
+    const CONTROL: u8 = 64;
+
     fn of(text: &str) -> Metrics {
-        let mut m =
-            Metrics { most_single_quotes: 0, most_double_quotes: 0, escape_codes: false, escape: false, newline: false };
-        let (mut single, mut double) = (0usize, 0usize);
+        let mut flags = 0;
+        let mut previous = [0, 0];
         for &b in text.as_bytes() {
-            single = if b == b'\'' { single + 1 } else { 0 };
-            double = if b == b'"' { double + 1 } else { 0 };
-            m.most_single_quotes = m.most_single_quotes.max(single);
-            m.most_double_quotes = m.most_double_quotes.max(double);
-            match b {
-                b'\\' => m.escape = true,
-                b'\t' => {}
-                b'\n' => m.newline = true,
-                c if c <= 0x1f || c == 0x7f => m.escape_codes = true,
-                _ => {}
-            }
+            flags |= match b {
+                b'\'' if previous == [b; 2] => Self::TRIPLE_SINGLE,
+                b'\'' => Self::SINGLE,
+                b'"' if previous == [b; 2] => Self::TRIPLE_DOUBLE,
+                b'"' => Self::DOUBLE,
+                b'\\' => Self::BACKSLASH,
+                b'\t' => 0,
+                b'\n' => Self::NEWLINE,
+                0..=0x1f | 0x7f => Self::CONTROL,
+                _ => 0,
+            };
+            let [_, last] = previous;
+            previous = [last, b];
         }
-        m
+        Metrics(flags)
+    }
+
+    fn permits_unescaped(&self, form: StringForm) -> bool {
+        let forbidden = match form {
+            StringForm::Basic => Self::BACKSLASH | Self::DOUBLE | Self::NEWLINE,
+            StringForm::Literal => Self::SINGLE | Self::NEWLINE,
+            StringForm::MultiLineBasic => Self::BACKSLASH | Self::TRIPLE_DOUBLE,
+            StringForm::MultiLineLiteral => Self::TRIPLE_SINGLE,
+        };
+        self.0 & (Self::CONTROL | forbidden) == 0
     }
 }
 
@@ -192,15 +206,15 @@ impl StringForm {
     /// multi-line form, else an escaped basic string.
     pub fn of(text: &str) -> StringForm {
         let m = Metrics::of(text);
-        if !m.escape_codes && !m.escape && m.most_double_quotes == 0 && !m.newline {
+        if m.permits_unescaped(StringForm::Basic) {
             StringForm::Basic
-        } else if !m.escape_codes && m.most_single_quotes == 0 && !m.newline {
+        } else if m.permits_unescaped(StringForm::Literal) {
             StringForm::Literal
-        } else if !m.escape_codes && !m.escape && m.most_double_quotes <= 2 {
+        } else if m.permits_unescaped(StringForm::MultiLineBasic) {
             StringForm::MultiLineBasic
-        } else if !m.escape_codes && m.most_single_quotes <= 2 {
+        } else if m.permits_unescaped(StringForm::MultiLineLiteral) {
             StringForm::MultiLineLiteral
-        } else if m.newline {
+        } else if m.0 & Metrics::NEWLINE != 0 {
             StringForm::MultiLineBasic
         } else {
             StringForm::Basic
@@ -209,11 +223,9 @@ impl StringForm {
 
     /// Whether `text` can be spelled this way and read back as itself.
     pub fn holds(self, text: &str) -> bool {
-        let m = Metrics::of(text);
         match self {
             StringForm::Basic | StringForm::MultiLineBasic => true,
-            StringForm::Literal => !m.escape_codes && m.most_single_quotes == 0 && !m.newline,
-            StringForm::MultiLineLiteral => !m.escape_codes && m.most_single_quotes <= 2,
+            StringForm::Literal | StringForm::MultiLineLiteral => Metrics::of(text).permits_unescaped(self),
         }
     }
 }
@@ -313,18 +325,8 @@ pub(super) fn key_to(key: &str, out: &mut impl Put) {
         out.put_str(key);
         return;
     }
-    let (mut single, mut double, mut backslash, mut codes) = (false, false, false, false);
-    for &b in key.as_bytes() {
-        match b {
-            b'\'' => single = true,
-            b'"' => double = true,
-            b'\\' => backslash = true,
-            b'\t' => {}
-            c if c <= 0x1f || c == 0x7f => codes = true,
-            _ => {}
-        }
-    }
-    let form = if !codes && (backslash || double) && !single {
+    let m = Metrics::of(key);
+    let form = if !m.permits_unescaped(StringForm::Basic) && m.permits_unescaped(StringForm::Literal) {
         StringForm::Literal
     } else {
         StringForm::Basic
@@ -439,16 +441,15 @@ fn entry<'v, A: Allocator>(value: &'v Value<A>, path: Path, options: DocumentOpt
     }
 }
 
-/// A table being written: its map, its depth (the root is 0), the next entry to look at for a
-/// sub-table, the next element of an array of tables under that entry, and how many steps of
-/// the path lead to it.
+/// A table being written and the next entry and array element to visit.
 struct Table<'v, A: Allocator> {
     map: &'v Map<A>,
-    path: Path,
     next: usize,
     element: usize,
-    steps: usize,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Table<'_, Alloc<'_>>>() == 24);
 
 // By hand: a derive would ask `A: Copy` of the allocator, which only the reference holds.
 impl<A: Allocator> Clone for Table<'_, A> {
@@ -473,15 +474,19 @@ pub fn write_document<A: Allocator, B: Allocator + Clone>(
     let root = Path { depth: 0 };
     with alloc = scratch {
         plain(map, root, out, options, &mut steps)?;
-        stack.push(Table { map, path: root, next: 0, element: 0, steps: 0 });
+        stack.push(Table { map, next: 0, element: 0 });
     }
-    while let Some(top) = stack.as_mut_slice().last_mut() {
+    while let Some((top, parents)) = stack.as_mut_slice().split_last_mut() {
         let table = *top;
         let Some((key, value)) = table.map.entry_at(table.next) else {
+            // Each non-root table pushed a key followed by an optional array index.
+            if !parents.is_empty() && matches!(steps.pop(), Some(Step::Index(_))) {
+                steps.pop();
+            }
             stack.pop();
             continue;
         };
-        let path = table.path.child();
+        let path = Path { depth: parents.len() + 1 };
         let (child, array) = match entry(value, path, options, table.element) {
             Entry::Plain => {
                 top.next += 1;
@@ -503,7 +508,6 @@ pub fn write_document<A: Allocator, B: Allocator + Clone>(
                 }
             },
         };
-        steps.truncate(table.steps);
         with alloc = scratch { steps.push(Step::Key(key)); }
         let header_due = match array {
             true => true,
@@ -519,7 +523,7 @@ pub fn write_document<A: Allocator, B: Allocator + Clone>(
                 steps.push(Step::Index(table.element));
             }
             plain(child, path, out, options, &mut steps)?;
-            stack.push(Table { map: child, path, next: 0, element: 0, steps: steps.len() });
+            stack.push(Table { map: child, next: 0, element: 0 });
         }
     }
     Ok(())

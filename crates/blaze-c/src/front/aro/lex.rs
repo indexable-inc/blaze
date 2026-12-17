@@ -526,11 +526,25 @@ pub struct Lexer<'src> {
     at_line_start: bool,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Lexer<'_>>() == 24);
+
 impl<'src> Lexer<'src> {
     /// Creates a new lexer at offset 0 of a Phase 1–2 spliced buffer.
     #[inline]
     pub const fn new(src: &'src [u8], dialect: CDialect, lang: Lang) -> Lexer<'src> {
         Lexer { src, pos: 0, dialect, lang, at_line_start: true }
+    }
+
+    /// Resume at an absolute offset in the same spliced buffer, including EOF.
+    pub(super) fn resume(
+        src: &'src [u8],
+        pos: u32,
+        at_line_start: bool,
+        dialect: CDialect,
+        lang: Lang,
+    ) -> Option<Self> {
+        (at(pos) <= src.len()).then_some(Self { src, pos, dialect, lang, at_line_start })
     }
 
     /// Current logical byte offset.

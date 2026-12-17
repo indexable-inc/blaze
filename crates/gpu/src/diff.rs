@@ -344,8 +344,8 @@ const fn is_vec_ty(ty: IrTy) -> bool {
 }
 
 #[inline]
-fn swizzle_ty(field: &str) -> IrTy {
-    match field.len() {
+fn float_ty_for_width(width: usize) -> IrTy {
+    match width {
         1 => IrTy::F32,
         2 => IrTy::Vec2,
         3 => IrTy::Vec3,
@@ -1044,7 +1044,7 @@ impl<'a> DiffArena<'a> {
                 }
             }
         }
-        let fty = swizzle_ty(name);
+        let fty = float_ty_for_width(name.len());
         if let SymNode::Construct(cty, off, cnt) = self.live_node(base) {
             if !is_vec_ty(cty) || self.node_args(off, cnt).iter().any(|&arg| is_vec_ty(self.live_ty(arg))) {
                 return self.push(SymNode::Field(base, name), fty);
@@ -1989,7 +1989,7 @@ fn infer_call_ret_ty(name: &str, args: &[SymId], arena: &DiffArena<'_>) -> IrTy 
 enum VarDiff {
     Zero,
     ConstF32(f32),
-    UnitBasis { ty: IrTy, comp: u8 },
+    UnitBasis { comp: u8 },
     TangentVar { channel: Option<u8> },
 }
 
@@ -2003,12 +2003,19 @@ struct ScopeEntry<'a> {
 #[derive(Copy, Clone, Debug)]
 struct DiffScope<'a> {
     entries: [ScopeEntry<'a>; 64],
-    len: usize,
-    channels: usize,
+    len: u8,
+    channels: u8,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<VarDiff>() == 8);
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<ScopeEntry<'static>>() == 72);
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<DiffScope<'static>>() == 4616);
+
 impl<'a> DiffScope<'a> {
-    const fn new(channels: usize) -> Self {
+    const fn new(channels: u8) -> Self {
         Self {
             entries: [ScopeEntry { name: "", ty: IrTy::Void, diffs: [VarDiff::Zero; 4] }; 64],
             len: 0,
@@ -2017,26 +2024,26 @@ impl<'a> DiffScope<'a> {
     }
 
     fn set(&mut self, name: &'a str, ty: IrTy, diffs: [VarDiff; 4]) -> Result<(), DiffError> {
-        for entry in self.entries.iter_mut().take(self.len) {
+        for entry in self.entries.iter_mut().take(usize::from(self.len)) {
             if entry.name == name {
                 entry.ty = ty;
                 entry.diffs = diffs;
                 return Ok(());
             }
         }
-        let next = self.entries.get_mut(self.len).ok_or(DiffError::ScopeFull)?;
+        let next = self.entries.get_mut(usize::from(self.len)).ok_or(DiffError::ScopeFull)?;
         *next = ScopeEntry { name, ty, diffs };
         self.len += 1;
         Ok(())
     }
 
     fn get(&self, name: &str) -> Option<&ScopeEntry<'a>> {
-        self.entries.iter().take(self.len).rfind(|entry| entry.name == name)
+        self.entries.iter().take(usize::from(self.len)).rfind(|entry| entry.name == name)
     }
 
     fn to_type_env(&self) -> Result<TypeEnv<'a>, DiffError> {
         let mut env = TypeEnv::new();
-        for entry in self.entries.iter().take(self.len) {
+        for entry in self.entries.iter().take(usize::from(self.len)) {
             env.insert(entry.name, entry.ty)?;
         }
         Ok(env)
@@ -2048,11 +2055,11 @@ impl<'a> DiffScope<'a> {
         arena: &mut DiffArena<'a>,
     ) -> Result<DiffSeeds<'a>, DiffError> {
         let mut seeds = DiffSeeds::new();
-        for e in self.entries.iter().take(self.len) {
+        for e in self.entries.iter().take(usize::from(self.len)) {
             let sym = match *e.diffs.get(ch).ok_or(DiffError::ScopeFull)? {
                 VarDiff::Zero => continue,
                 VarDiff::ConstF32(v) => arena.lit_f32(v)?,
-                VarDiff::UnitBasis { ty, comp } => arena.unit_basis(ty, comp)?,
+                VarDiff::UnitBasis { comp } => arena.unit_basis(e.ty, comp)?,
                 VarDiff::TangentVar { channel } => arena.dvar(e.name, channel, e.ty)?,
             };
             seeds.insert(e.name, sym)?;
@@ -2066,29 +2073,36 @@ enum DiffTarget<'a> {
     /// Partial derivative w.r.t. scalar parameter `param`.
     ScalarParam(&'a str),
     /// Partial derivative w.r.t. vector component `param.<comp>`.
-    VecComp(&'a str, IrTy, u8),
-    /// Full analytic vector gradient `\nabla_{param} f` returning `vec_ty`.
-    VecGrad(&'a str, IrTy, usize),
-    /// Forward-mode JVP with tangent parameters for all differentiable inputs.
-    Jvp,
+    VecComp(&'a str, u8),
+    /// Full analytic vector gradient with one channel per component.
+    VecGrad(&'a str, u8),
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<DiffTarget<'static>>() == 24);
+
 impl DiffTarget<'_> {
+    fn output(self, ret: IrTy) -> (IrTy, u8) {
+        match self {
+            DiffTarget::ScalarParam(_) | DiffTarget::VecComp(..) => (ret, 1),
+            DiffTarget::VecGrad(_, n) => (float_ty_for_width(usize::from(n)), n),
+        }
+    }
+
     fn param_diffs(self, name: &str) -> [VarDiff; 4] {
         let mut diffs = [VarDiff::Zero; 4];
         let [first, ..] = &mut diffs;
         match self {
             DiffTarget::ScalarParam(p) if p == name => *first = VarDiff::ConstF32(1.0),
-            DiffTarget::VecComp(p, ty, comp) if p == name => {
-                *first = VarDiff::UnitBasis { ty, comp };
+            DiffTarget::VecComp(p, comp) if p == name => {
+                *first = VarDiff::UnitBasis { comp };
             }
-            DiffTarget::VecGrad(p, ty, n) if p == name => {
-                for (comp, diff) in (0u8..4).zip(diffs.iter_mut().take(n)) {
-                    *diff = VarDiff::UnitBasis { ty, comp };
+            DiffTarget::VecGrad(p, n) if p == name => {
+                for (comp, diff) in (0..n).zip(&mut diffs) {
+                    *diff = VarDiff::UnitBasis { comp };
                 }
             }
-            DiffTarget::ScalarParam(_) | DiffTarget::VecComp(..) | DiffTarget::VecGrad(..)
-            | DiffTarget::Jvp => {}
+            DiffTarget::ScalarParam(_) | DiffTarget::VecComp(..) | DiffTarget::VecGrad(..) => {}
         }
         diffs
     }
@@ -2112,7 +2126,7 @@ fn resolve_target<'a>(func: &IrFn<'a>, respect_to: &'a str) -> Result<DiffTarget
         if !is_diff_ty(func.ret) {
             return Err(DiffError::NonDifferentiableReturn);
         }
-        return Ok(DiffTarget::VecComp(param.name, param.ty, comp));
+        return Ok(DiffTarget::VecComp(param.name, comp));
     }
 
     let param = func
@@ -2132,7 +2146,7 @@ fn resolve_target<'a>(func: &IrFn<'a>, respect_to: &'a str) -> Result<DiffTarget
             if func.ret != IrTy::F32 {
                 return Err(DiffError::NonDifferentiableReturn);
             }
-            Ok(DiffTarget::VecGrad(param.name, param.ty, usize::from(n)))
+            Ok(DiffTarget::VecGrad(param.name, n))
         }
     }
 }
@@ -2201,11 +2215,7 @@ fn emit_diff_helper(
     out: &mut dyn Write,
 ) -> Result<(), DiffError> {
     let target = resolve_target(func, respect_to)?;
-    let (ret_ty, channels) = match target {
-        DiffTarget::ScalarParam(_) | DiffTarget::VecComp(_, _, _) => (func.ret, 1usize),
-        DiffTarget::VecGrad(_, vty, n) => (vty, n),
-        DiffTarget::Jvp => (func.ret, 1usize),
-    };
+    let (ret_ty, channels) = target.output(func.ret);
 
     let mut scope = DiffScope::new(channels);
     for p in func.params {
@@ -2218,11 +2228,10 @@ fn emit_diff_helper(
     } else {
         match target {
             DiffTarget::ScalarParam(p) => write!(&mut fn_name_buf, "d_{}_d_{p}", func.name)?,
-            DiffTarget::VecComp(p, _, comp) => {
+            DiffTarget::VecComp(p, comp) => {
                 write!(&mut fn_name_buf, "d_{}_d_{p}_{}", func.name, comp_name(comp))?;
             }
-            DiffTarget::VecGrad(p, _, _) => write!(&mut fn_name_buf, "grad_{}_{p}", func.name)?,
-            DiffTarget::Jvp => write!(&mut fn_name_buf, "jvp_{}", func.name)?,
+            DiffTarget::VecGrad(p, _) => write!(&mut fn_name_buf, "grad_{}_{p}", func.name)?,
         }
     }
 
@@ -2344,7 +2353,7 @@ fn emit_stmts<'a>(
     if depth > MAX_BLOCK_DEPTH {
         return Err(DiffError::UnsupportedExpr("statement nesting too deep"));
     }
-    let channels = scope.channels;
+    let channels = usize::from(scope.channels);
     for (stmt_idx, stmt) in stmts.iter().enumerate() {
         let is_last = is_top_level && stmt_idx + 1 == stmts.len();
         arena.clear();
@@ -2384,8 +2393,8 @@ fn emit_stmts<'a>(
                             *diff = VarDiff::Zero;
                         } else if let Some(c) = arena.as_lit_f32(d_id) {
                             *diff = VarDiff::ConstF32(c);
-                        } else if let Some((bty, comp)) = arena.as_unit_basis(d_id) {
-                            *diff = VarDiff::UnitBasis { ty: bty, comp };
+                        } else if let Some((_, comp)) = arena.as_unit_basis(d_id).filter(|(ty, _)| *ty == var_ty) {
+                            *diff = VarDiff::UnitBasis { comp };
                         } else {
                             write_indent(out, depth)?;
                             write_tangent_decl(lang, out, var_ty, name, ch_tag, false)?;
@@ -2582,7 +2591,7 @@ fn emit_return_deriv<'a>(
         // Multi-channel vector gradient: `float3(d0, d1, d2)` / `vec3<f32>(d0, d1, d2)`.
         write_ty(lang, out, ret_ty)?;
         out.write_str("(")?;
-        for ch in 0..scope.channels {
+        for ch in 0..usize::from(scope.channels) {
             if ch > 0 {
                 out.write_str(", ")?;
             }
@@ -2662,11 +2671,7 @@ pub fn eval_symbolic_grad_fn<'a>(
     args: &[(&'a str, EvalVal)],
 ) -> Result<EvalVal, DiffError> {
     let target = resolve_target(func, respect_to)?;
-    let (ret_ty, channels) = match target {
-        DiffTarget::ScalarParam(_) | DiffTarget::VecComp(_, _, _) => (func.ret, 1usize),
-        DiffTarget::VecGrad(_, vty, n) => (vty, n),
-        DiffTarget::Jvp => (func.ret, 1usize),
-    };
+    let (ret_ty, channels) = target.output(func.ret);
 
     let mut scope = DiffScope::new(channels);
     let mut frame = EvalFrame::new();
@@ -2700,7 +2705,7 @@ fn eval_stmts<'a>(
     if depth > MAX_BLOCK_DEPTH {
         return Err(DiffError::UnsupportedExpr("statement nesting too deep"));
     }
-    let channels = scope.channels;
+    let channels = usize::from(scope.channels);
     for (stmt_idx, stmt) in stmts.iter().enumerate() {
         let is_last = is_top_level && stmt_idx + 1 == stmts.len();
         arena.clear();
@@ -2735,8 +2740,8 @@ fn eval_stmts<'a>(
                             *diff = VarDiff::Zero;
                         } else if let Some(c) = arena.as_lit_f32(d_id) {
                             *diff = VarDiff::ConstF32(c);
-                        } else if let Some((bty, comp)) = arena.as_unit_basis(d_id) {
-                            *diff = VarDiff::UnitBasis { ty: bty, comp };
+                        } else if let Some((_, comp)) = arena.as_unit_basis(d_id).filter(|(ty, _)| *ty == var_ty) {
+                            *diff = VarDiff::UnitBasis { comp };
                         } else {
                             let d_val = arena.eval_with_tangents(
                                 d_id,
@@ -2888,7 +2893,7 @@ fn eval_return_deriv<'a>(
         arena.eval_with_tangents(d_id, frame.primals_slice()?, frame.tangents_slice()?)
     } else {
         let mut comps = [0.0_f32; 4];
-        for (ch, component) in comps.iter_mut().take(scope.channels).enumerate() {
+        for (ch, component) in comps.iter_mut().take(usize::from(scope.channels)).enumerate() {
             arena.clear();
             let seeds = scope.seeds_for_channel(ch, arena)?;
             let (_, d_id) = arena.differentiate_expr(expr, env, &seeds)?;
@@ -3617,9 +3622,16 @@ const MAX_LOOP_ITERATIONS: usize = MAX_TAPE_STMTS * MAX_UNROLL_ITERS;
 pub const MAX_BWD_PARAMS: usize = 16;
 
 const MAX_TAPE_SLOTS: usize = 192;
+const HOIST_WORDS: usize = (MAX_TAPE_SLOTS + 63) / 64;
 const MAX_TAPE_CONDS: usize = 32;
 const MAX_TAPE_PHIS: usize = 64;
-const TAPE_NONE: u16 = u16::MAX;
+const TAPE_NONE: u8 = u8::MAX;
+
+// Statement links reserve 255 for the empty list. Counts and phi ends can reach capacity.
+const _: () = assert!(MAX_TAPE_STMTS <= crate::usize_from_u8(TAPE_NONE));
+const _: () = assert!(MAX_TAPE_SLOTS <= crate::usize_from_u8(u8::MAX));
+const _: () = assert!(MAX_TAPE_CONDS <= crate::usize_from_u8(u8::MAX));
+const _: () = assert!(MAX_TAPE_PHIS <= crate::usize_from_u8(u8::MAX));
 
 /// Associative gradient accumulation effect (`0` identity, `+=` combine) used by reverse-mode
 /// automatic differentiation (`bwd_diff`) for fan-out variables, vector swizzle scatter-add,
@@ -3868,24 +3880,9 @@ fn eval_val_matches_ty(val: EvalVal, ty: IrTy) -> bool {
 }
 
 #[derive(Copy, Clone, Debug)]
-struct TapeParam<'a> {
-    name: &'a str,
-    ty: IrTy,
-    slot: u16,
-    diff: bool,
-}
-
-#[derive(Copy, Clone, Debug)]
-struct TapeSlot<'a> {
-    ty: IrTy,
-    param_name: Option<&'a str>,
-    hoisted: bool,
-}
-
-#[derive(Copy, Clone, Debug)]
 struct TapeBlock {
-    head: u16,
-    tail: u16,
+    head: u8,
+    tail: u8,
 }
 
 impl TapeBlock {
@@ -3906,15 +3903,20 @@ enum TapeStmt {
         expr: SymId,
     },
     Branch {
-        cond_id: u16,
         cond_expr: SymId,
-        cond_hoisted: bool,
         then_block: TapeBlock,
         else_block: TapeBlock,
-        phi_start: u16,
-        phi_len: u16,
+        cond_id: u8,
+        phi_start: u8,
+        phi_len: u8,
+        cond_hoisted: bool,
     },
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<TapeBlock>() == 2);
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<TapeStmt>() == 10);
 
 #[derive(Copy, Clone, Debug)]
 struct TapeVarScope<'a> {
@@ -4074,24 +4076,30 @@ fn block_always_returns(stmts: &[IrStmt<'_>], depth: usize) -> Result<bool, Diff
 /// phi joins, and statically unrolled bounded `ForRange` (`<= MAX_UNROLL_ITERS`) while loudly
 /// refusing unbounded/dynamic reverse loops with [`DiffError::UnboundedReverseLoop`].
 pub struct PrimalTape<'a> {
+    arena: DiffArena<'a>,
     fn_name: &'a str,
     ret_ty: IrTy,
-    params: [TapeParam<'a>; MAX_BWD_PARAMS],
-    param_len: usize,
-    slots: [TapeSlot<'a>; MAX_TAPE_SLOTS],
-    slot_len: usize,
-    stmts: [TapeStmt; MAX_TAPE_STMTS],
-    next: [u16; MAX_TAPE_STMTS],
-    prev: [u16; MAX_TAPE_STMTS],
-    stmt_len: usize,
-    phis: [TapePhi; MAX_TAPE_PHIS],
-    phi_len: usize,
-    cond_count: u16,
+    // Parameters occupy the first slots in declaration order.
+    params: &'a [crate::emit::IrFnParam],
+    slot_types: [IrTy; MAX_TAPE_SLOTS],
+    hoisted: [u64; HOIST_WORDS],
     remaining_iterations: usize,
+    stmts: [TapeStmt; MAX_TAPE_STMTS],
+    phis: [TapePhi; MAX_TAPE_PHIS],
+    ret_slot: u16,
+    next: [u8; MAX_TAPE_STMTS],
+    prev: [u8; MAX_TAPE_STMTS],
     root_block: TapeBlock,
-    ret_slot: Option<u16>,
-    arena: DiffArena<'a>,
+    slot_len: u8,
+    stmt_len: u8,
+    phi_len: u8,
+    cond_count: u8,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<DiffArena<'static>>() == 45_848);
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<PrimalTape<'static>>() == 52_472);
 
 impl<'a> PrimalTape<'a> {
     /// Records `func` into a fixed-capacity `#![no_std]` SSA primal tape.
@@ -4106,9 +4114,9 @@ impl<'a> PrimalTape<'a> {
         let mut tape = Self {
             fn_name: func.name,
             ret_ty: func.ret,
-            params: [TapeParam { name: "", ty: IrTy::Void, slot: 0, diff: false }; MAX_BWD_PARAMS],
-            param_len: 0,
-            slots: [TapeSlot { ty: IrTy::Void, param_name: None, hoisted: false }; MAX_TAPE_SLOTS],
+            params: func.params,
+            slot_types: [IrTy::Void; MAX_TAPE_SLOTS],
+            hoisted: [0; HOIST_WORDS],
             slot_len: 0,
             stmts: [TapeStmt::Bind { dst: 0, expr: SymId(0) }; MAX_TAPE_STMTS],
             next: [TAPE_NONE; MAX_TAPE_STMTS],
@@ -4119,24 +4127,17 @@ impl<'a> PrimalTape<'a> {
             cond_count: 0,
             remaining_iterations: MAX_LOOP_ITERATIONS,
             root_block: TapeBlock::EMPTY,
-            ret_slot: None,
+            ret_slot: 0,
             arena: DiffArena::new(),
         };
 
         let mut scope = TapeVarScope::new();
-        let mut any_diff_param = false;
-        for p in func.params {
-            let slot = tape.alloc_slot(p.ty, Some(p.name), false)?;
-            let diff = is_diff_ty(p.ty);
-            if diff {
-                any_diff_param = true;
-            }
-            *tape.params.get_mut(tape.param_len).ok_or(DiffError::TapeOverflow)? = TapeParam { name: p.name, ty: p.ty, slot, diff };
-            tape.param_len += 1;
-            scope.push(p.name, slot)?;
-        }
-        if !any_diff_param {
+        if !func.params.iter().any(|p| is_diff_ty(p.ty)) {
             return Err(DiffError::NonDifferentiableParam);
+        }
+        for p in func.params {
+            let slot = tape.alloc_slot(p.ty, false)?;
+            scope.push(p.name, slot)?;
         }
 
         let mut loop_consts = ConstIntScope::new();
@@ -4144,73 +4145,68 @@ impl<'a> PrimalTape<'a> {
         let (root, ret_slot) =
             tape.record_block(func.body, &mut scope, &mut loop_consts, &mut let_consts, true, false, 1)?;
         tape.root_block = root;
-        tape.ret_slot = ret_slot;
-        if tape.ret_slot.is_none() {
-            return Err(DiffError::NonDifferentiableReturn);
-        }
+        tape.ret_slot = ret_slot.ok_or(DiffError::NonDifferentiableReturn)?;
         Ok(tape)
     }
 
     /// Number of recorded primal tape statements (`Bind` + `Branch`).
     #[inline]
     pub const fn stmt_count(&self) -> usize {
-        self.stmt_len
+        crate::usize_from_u8(self.stmt_len)
     }
 
     /// Total number of SSA slots (parameters + intermediate `_t0, _t1, ...` + phi slots).
     #[inline]
     pub const fn slot_count(&self) -> usize {
-        self.slot_len
+        crate::usize_from_u8(self.slot_len)
     }
 
     /// Number of recorded boolean branch predicates (`_c0, _c1, ...`).
     #[inline]
     pub const fn branch_count(&self) -> usize {
-        crate::usize_from_u16(self.cond_count)
+        crate::usize_from_u8(self.cond_count)
     }
 
     #[inline]
     fn slot_of_param(&self, name: &str) -> Option<u16> {
-        for param in self.params.iter().take(self.param_len) {
+        for (slot, param) in (0u16..).zip(self.params) {
             if param.name == name {
-                return Some(param.slot);
+                return Some(slot);
             }
         }
         None
     }
 
-    fn phi_range(&self, start: u16, len: u16) -> Option<&[TapePhi]> {
+    fn phi_range(&self, start: u8, len: u8) -> Option<&[TapePhi]> {
         let start = usize::from(start);
         self.phis.get(start..start.checked_add(usize::from(len))?)
     }
 
     fn differentiable_slot(&self, slot: u16) -> bool {
-        self.slots.get(usize::from(slot)).is_some_and(|info| is_diff_ty(info.ty))
+        self.slot_types.get(usize::from(slot)).is_some_and(|&ty| is_diff_ty(ty))
     }
 
-    fn alloc_slot(
-        &mut self,
-        ty: IrTy,
-        param_name: Option<&'a str>,
-        hoisted: bool,
-    ) -> Result<u16, DiffError> {
-        if self.slot_len >= MAX_TAPE_SLOTS {
-            return Err(DiffError::TapeOverflow);
+    fn is_hoisted(&self, slot: usize) -> Result<bool, fmt::Error> {
+        let word = self.hoisted.get(slot / 64).ok_or(fmt::Error)?;
+        Ok(word & (1u64 << (slot % 64)) != 0)
+    }
+
+    fn alloc_slot(&mut self, ty: IrTy, hoisted: bool) -> Result<u16, DiffError> {
+        let id = self.slot_len;
+        let slot = usize::from(id);
+        *self.slot_types.get_mut(slot).ok_or(DiffError::TapeOverflow)? = ty;
+        if hoisted {
+            *self.hoisted.get_mut(slot / 64).ok_or(DiffError::TapeOverflow)? |= 1u64 << (slot % 64);
         }
-        let Ok(id) = u16::try_from(self.slot_len) else { return Err(DiffError::TapeOverflow) };
-        *self.slots.get_mut(self.slot_len).ok_or(DiffError::TapeOverflow)? = TapeSlot { ty, param_name, hoisted };
         self.slot_len += 1;
-        Ok(id)
+        Ok(u16::from(id))
     }
 
-    fn push_stmt(&mut self, block: &mut TapeBlock, stmt: TapeStmt) -> Result<u16, DiffError> {
-        if self.stmt_len >= MAX_TAPE_STMTS {
-            return Err(DiffError::TapeOverflow);
-        }
-        let Ok(id) = u16::try_from(self.stmt_len) else { return Err(DiffError::TapeOverflow) };
-        *self.stmts.get_mut(self.stmt_len).ok_or(DiffError::TapeOverflow)? = stmt;
-        *self.next.get_mut(self.stmt_len).ok_or(DiffError::TapeOverflow)? = TAPE_NONE;
-        *self.prev.get_mut(self.stmt_len).ok_or(DiffError::TapeOverflow)? = block.tail;
+    fn push_stmt(&mut self, block: &mut TapeBlock, stmt: TapeStmt) -> Result<(), DiffError> {
+        let id = self.stmt_len;
+        let index = usize::from(id);
+        *self.stmts.get_mut(index).ok_or(DiffError::TapeOverflow)? = stmt;
+        *self.prev.get_mut(index).ok_or(DiffError::TapeOverflow)? = block.tail;
         if block.tail != TAPE_NONE {
             *self.next.get_mut(usize::from(block.tail)).ok_or(DiffError::TapeOverflow)? = id;
         } else {
@@ -4218,7 +4214,7 @@ impl<'a> PrimalTape<'a> {
         }
         block.tail = id;
         self.stmt_len += 1;
-        Ok(id)
+        Ok(())
     }
 
     fn append_block(&mut self, dst: &mut TapeBlock, src: TapeBlock) -> Result<(), DiffError> {
@@ -4236,10 +4232,10 @@ impl<'a> PrimalTape<'a> {
     }
 
     fn slot_primal_sym(&mut self, slot: u16) -> Result<SymId, DiffError> {
-        let info = *self.slots.get(usize::from(slot)).ok_or(DiffError::TapeOverflow)?;
-        match info.param_name {
-            Some(name) => self.arena.var(name, info.ty),
-            None => self.arena.tape_var(slot, info.ty),
+        let ty = *self.slot_types.get(usize::from(slot)).ok_or(DiffError::TapeOverflow)?;
+        match self.params.get(usize::from(slot)) {
+            Some(param) => self.arena.var(param.name, ty),
+            None => self.arena.tape_var(slot, ty),
         }
     }
 
@@ -4392,7 +4388,7 @@ impl<'a> PrimalTape<'a> {
             | SymNode::Binary(..) | SymNode::Field(..) | SymNode::Construct(..)
             | SymNode::Call(..) | SymNode::Cast(..) | SymNode::Select { .. } => {}
         }
-        let dst = self.alloc_slot(self.ret_ty, None, in_branch)?;
+        let dst = self.alloc_slot(self.ret_ty, in_branch)?;
         self.push_stmt(block, TapeStmt::Bind { dst, expr: expr_id })?;
         Ok(dst)
     }
@@ -4418,7 +4414,7 @@ impl<'a> PrimalTape<'a> {
                 IrStmt::Let { name, ty, mutable, init } => {
                     let expr_id = self.lower_tape_expr_at(init, scope, loop_consts, next)?;
                     let var_ty = ty.unwrap_or_else(|| self.arena.live_ty(expr_id));
-                    let dst = self.alloc_slot(var_ty, None, in_branch)?;
+                    let dst = self.alloc_slot(var_ty, in_branch)?;
                     self.push_stmt(&mut block, TapeStmt::Bind { dst, expr: expr_id })?;
                     scope.push(name, dst)?;
                     loop_consts.remove(name);
@@ -4435,16 +4431,16 @@ impl<'a> PrimalTape<'a> {
                 IrStmt::Assign { target, value } => match target {
                     IrExpr::Var(name) => {
                         let prev_slot = scope.get(name).ok_or(DiffError::UnknownParam)?;
-                        let var_ty = self.slots.get(usize::from(prev_slot)).ok_or(DiffError::TapeOverflow)?.ty;
+                        let var_ty = *self.slot_types.get(usize::from(prev_slot)).ok_or(DiffError::TapeOverflow)?;
                         let val_id = self.lower_tape_expr_at(value, scope, loop_consts, next)?;
-                        let dst = self.alloc_slot(var_ty, None, in_branch)?;
+                        let dst = self.alloc_slot(var_ty, in_branch)?;
                         self.push_stmt(&mut block, TapeStmt::Bind { dst, expr: val_id })?;
                         scope.assign(name, dst)?;
                         let_consts.remove(name);
                     }
                     IrExpr::Field(IrExpr::Var(name), field) => {
                         let prev_slot = scope.get(name).ok_or(DiffError::UnknownParam)?;
-                        let vec_ty = self.slots.get(usize::from(prev_slot)).ok_or(DiffError::TapeOverflow)?.ty;
+                        let vec_ty = *self.slot_types.get(usize::from(prev_slot)).ok_or(DiffError::TapeOverflow)?;
                         let n = usize::from(vec_len(vec_ty)
                             .ok_or(DiffError::UnsupportedExpr("non-vector field assign"))?);
                         let val_id = self.lower_tape_expr_at(value, scope, loop_consts, next)?;
@@ -4470,7 +4466,7 @@ impl<'a> PrimalTape<'a> {
                             };
                         }
                         let new_vec = self.arena.construct(vec_ty, comps.get(..n).ok_or(DiffError::TapeOverflow)?)?;
-                        let dst = self.alloc_slot(vec_ty, None, in_branch)?;
+                        let dst = self.alloc_slot(vec_ty, in_branch)?;
                         self.push_stmt(&mut block, TapeStmt::Bind { dst, expr: new_vec })?;
                         scope.assign(name, dst)?;
                     }
@@ -4530,17 +4526,14 @@ impl<'a> PrimalTape<'a> {
                         depth + 1,
                     )?;
 
-                    let Ok(phi_start) = u16::try_from(self.phi_len) else { return Err(DiffError::TapeOverflow) };
+                    let phi_start = self.phi_len;
                     for ((entry, &(_, t_slot)), &(_, e_slot)) in scope.entries.iter_mut()
                         .zip(then_scope.entries.iter()).zip(else_scope.entries.iter()).take(outer_len)
                     {
                         if t_slot != e_slot {
-                            let pre_ty = self.slots.get(usize::from(entry.1)).ok_or(DiffError::TapeOverflow)?.ty;
-                            let phi_slot = self.alloc_slot(pre_ty, None, true)?;
-                            if self.phi_len >= MAX_TAPE_PHIS {
-                                return Err(DiffError::TapeOverflow);
-                            }
-                            *self.phis.get_mut(self.phi_len).ok_or(DiffError::TapeOverflow)? =
+                            let pre_ty = *self.slot_types.get(usize::from(entry.1)).ok_or(DiffError::TapeOverflow)?;
+                            let phi_slot = self.alloc_slot(pre_ty, true)?;
+                            *self.phis.get_mut(usize::from(self.phi_len)).ok_or(DiffError::TapeOverflow)? =
                                 TapePhi { phi_slot, then_slot: t_slot, else_slot: e_slot };
                             self.phi_len += 1;
                             entry.1 = phi_slot;
@@ -4550,11 +4543,8 @@ impl<'a> PrimalTape<'a> {
 
                     let branch_ret = match (then_ret, else_ret) {
                         (Some(tr), Some(er)) => {
-                            let ret_phi = self.alloc_slot(self.ret_ty, None, true)?;
-                            if self.phi_len >= MAX_TAPE_PHIS {
-                                return Err(DiffError::TapeOverflow);
-                            }
-                            *self.phis.get_mut(self.phi_len).ok_or(DiffError::TapeOverflow)? =
+                            let ret_phi = self.alloc_slot(self.ret_ty, true)?;
+                            *self.phis.get_mut(usize::from(self.phi_len)).ok_or(DiffError::TapeOverflow)? =
                                 TapePhi { phi_slot: ret_phi, then_slot: tr, else_slot: er };
                             self.phi_len += 1;
                             Some(ret_phi)
@@ -4567,8 +4557,7 @@ impl<'a> PrimalTape<'a> {
                         }
                     };
 
-                    let Ok(phi_end) = u16::try_from(self.phi_len) else { return Err(DiffError::TapeOverflow) };
-                    let phi_len = phi_end - phi_start;
+                    let phi_len = self.phi_len - phi_start;
                     self.push_stmt(
                         &mut block,
                         TapeStmt::Branch {
@@ -4935,9 +4924,7 @@ fn compute_active_block(
 
 fn compute_active_adjoints(tape: &PrimalTape<'_>) -> Result<[bool; MAX_TAPE_SLOTS], DiffError> {
     let mut active = [false; MAX_TAPE_SLOTS];
-    if let Some(ret) = tape.ret_slot {
-        *active.get_mut(usize::from(ret)).ok_or(DiffError::TapeOverflow)? = true;
-    }
+    *active.get_mut(usize::from(tape.ret_slot)).ok_or(DiffError::TapeOverflow)? = true;
     compute_active_block(tape, tape.root_block, &mut active)?;
     Ok(active)
 }
@@ -4947,10 +4934,10 @@ fn slot_adj_sym<'a>(
     slot: u16,
     scratch: &mut DiffArena<'a>,
 ) -> Result<SymId, DiffError> {
-    let info = *tape.slots.get(usize::from(slot)).ok_or(DiffError::TapeOverflow)?;
-    match info.param_name {
-        Some(name) => scratch.dvar(name, None, info.ty),
-        None => scratch.adj_var(slot, info.ty),
+    let ty = *tape.slot_types.get(usize::from(slot)).ok_or(DiffError::TapeOverflow)?;
+    match tape.params.get(usize::from(slot)) {
+        Some(param) => scratch.dvar(param.name, None, ty),
+        None => scratch.adj_var(slot, ty),
     }
 }
 
@@ -4963,13 +4950,13 @@ fn pullback_bind<'a>(
 ) -> Result<(), DiffError> {
     scratch.clear();
     contribs.clear();
-    let dst_ty = tape.slots.get(usize::from(dst)).ok_or(DiffError::TapeOverflow)?.ty;
+    let dst_ty = *tape.slot_types.get(usize::from(dst)).ok_or(DiffError::TapeOverflow)?;
     if !is_diff_ty(dst_ty) {
         return Ok(());
     }
     let adj = slot_adj_sym(tape, dst, scratch)?;
-    let top_primal = match tape.slots.get(usize::from(dst)).ok_or(DiffError::TapeOverflow)?.param_name {
-        Some(name) => scratch.var(name, dst_ty)?,
+    let top_primal = match tape.params.get(usize::from(dst)) {
+        Some(param) => scratch.var(param.name, dst_ty)?,
         None => scratch.tape_var(dst, dst_ty)?,
     };
     pullback_sym(tape, expr, adj, Some(top_primal), scratch, contribs)
@@ -5703,15 +5690,21 @@ fn write_zero_lit(lang: DiffLang, out: &mut dyn Write, ty: IrTy) -> fmt::Result 
 }
 
 fn write_slot_primal_name(tape: &PrimalTape<'_>, slot: u16, out: &mut dyn Write) -> fmt::Result {
-    match tape.slots.get(usize::from(slot)).ok_or(fmt::Error)?.param_name {
-        Some(name) => out.write_str(name),
+    if usize::from(slot) >= tape.slot_count() {
+        return Err(fmt::Error);
+    }
+    match tape.params.get(usize::from(slot)) {
+        Some(param) => out.write_str(param.name),
         None => write!(out, "_t{slot}"),
     }
 }
 
 fn write_slot_adj_name(tape: &PrimalTape<'_>, slot: u16, out: &mut dyn Write) -> fmt::Result {
-    match tape.slots.get(usize::from(slot)).ok_or(fmt::Error)?.param_name {
-        Some(name) => write!(out, "d_{name}"),
+    if usize::from(slot) >= tape.slot_count() {
+        return Err(fmt::Error);
+    }
+    match tape.params.get(usize::from(slot)) {
+        Some(param) => write!(out, "d_{}", param.name),
         None => write!(out, "d__t{slot}"),
     }
 }
@@ -5724,14 +5717,14 @@ fn emit_bwd_diff_inner(
 ) -> Result<(), DiffError> {
     let tape = PrimalTape::record(func)?;
     let active = compute_active_adjoints(&tape)?;
-    let ret_slot = tape.ret_slot.ok_or(DiffError::NonDifferentiableReturn)?;
+    let ret_slot = tape.ret_slot;
 
     // 1. Emit result struct (`LocalStruct`) or WGSL CAS atomic-add helper (`AtomicBuffer`).
     match (lang, mode) {
         (DiffLang::Msl, AccumMode::LocalStruct) => {
             writeln!(out, "struct BwdGrad_{} {{", tape.fn_name)?;
-            for p in tape.params.iter().take(tape.param_len) {
-                if p.diff {
+            for p in tape.params {
+                if is_diff_ty(p.ty) {
                     write_indent(out, 1)?;
                     write_ty(lang, out, p.ty)?;
                     writeln!(out, " d_{};", p.name)?;
@@ -5742,8 +5735,8 @@ fn emit_bwd_diff_inner(
         }
         (DiffLang::Wgsl, AccumMode::LocalStruct) => {
             writeln!(out, "struct BwdGrad_{} {{", tape.fn_name)?;
-            for p in tape.params.iter().take(tape.param_len) {
-                if p.diff {
+            for p in tape.params {
+                if is_diff_ty(p.ty) {
                     write_indent(out, 1)?;
                     write!(out, "d_{}: ", p.name)?;
                     write_ty(lang, out, p.ty)?;
@@ -5777,7 +5770,7 @@ fn emit_bwd_diff_inner(
     match (lang, mode) {
         (DiffLang::Msl, AccumMode::LocalStruct) => {
             write!(out, "BwdGrad_{} bwd_{}(", tape.fn_name, tape.fn_name)?;
-            for p in tape.params.iter().take(tape.param_len) {
+            for p in tape.params {
                 write_ty(lang, out, p.ty)?;
                 write!(out, " {}, ", p.name)?;
             }
@@ -5786,7 +5779,7 @@ fn emit_bwd_diff_inner(
         }
         (DiffLang::Msl, AccumMode::AtomicBuffer) => {
             write!(out, "void bwd_{}_atomic(", tape.fn_name)?;
-            for p in tape.params.iter().take(tape.param_len) {
+            for p in tape.params {
                 write_ty(lang, out, p.ty)?;
                 write!(out, " {}, ", p.name)?;
             }
@@ -5798,7 +5791,7 @@ fn emit_bwd_diff_inner(
         }
         (DiffLang::Wgsl, AccumMode::LocalStruct) => {
             write!(out, "fn bwd_{}(", tape.fn_name)?;
-            for p in tape.params.iter().take(tape.param_len) {
+            for p in tape.params {
                 write!(out, "{}: ", p.name)?;
                 write_ty(lang, out, p.ty)?;
                 out.write_str(", ")?;
@@ -5809,7 +5802,7 @@ fn emit_bwd_diff_inner(
         }
         (DiffLang::Wgsl, AccumMode::AtomicBuffer) => {
             write!(out, "fn bwd_{}_atomic(", tape.fn_name)?;
-            for p in tape.params.iter().take(tape.param_len) {
+            for p in tape.params {
                 write!(out, "{}: ", p.name)?;
                 write_ty(lang, out, p.ty)?;
                 out.write_str(", ")?;
@@ -5825,21 +5818,21 @@ fn emit_bwd_diff_inner(
 
     // 3. Hoist branch-local primal tape slots and nested branch predicates so they remain in scope
     //    during the reverse pass.
-    for (slot_idx, info) in tape.slots.iter().take(tape.slot_len).enumerate() {
-        if info.param_name.is_none() && info.hoisted {
+    for (slot_idx, &ty) in tape.slot_types.iter().take(tape.slot_count()).enumerate().skip(tape.params.len()) {
+        if tape.is_hoisted(slot_idx)? {
             write_indent(out, 1)?;
             match lang {
                 DiffLang::Msl => {
-                    write_ty(lang, out, info.ty)?;
+                    write_ty(lang, out, ty)?;
                     write!(out, " _t{slot_idx} = ")?;
                 }
                 DiffLang::Wgsl => {
                     write!(out, "var _t{slot_idx}: ")?;
-                    write_ty(lang, out, info.ty)?;
+                    write_ty(lang, out, ty)?;
                     out.write_str(" = ")?;
                 }
             }
-            write_zero_lit(lang, out, info.ty)?;
+            write_zero_lit(lang, out, ty)?;
             writeln!(out, ";")?;
         }
     }
@@ -5849,8 +5842,8 @@ fn emit_bwd_diff_inner(
     emit_tape_forward_block(lang, &tape, tape.root_block, 1, out)?;
 
     // 5. Declare adjoint variables (all differentiable params + active intermediate tape slots).
-    for p in tape.params.iter().take(tape.param_len) {
-        if !p.diff {
+    for (slot, p) in tape.params.iter().enumerate() {
+        if !is_diff_ty(p.ty) {
             continue;
         }
         write_indent(out, 1)?;
@@ -5865,33 +5858,33 @@ fn emit_bwd_diff_inner(
                 out.write_str(" = ")?;
             }
         }
-        if p.slot == ret_slot {
+        if slot == usize::from(ret_slot) {
             out.write_str("d_out")?;
         } else {
             write_zero_lit(lang, out, p.ty)?;
         }
         writeln!(out, ";")?;
     }
-    for (slot_idx, info) in tape.slots.iter().take(tape.slot_len).enumerate() {
-        if info.param_name.is_some() || !*active.get(slot_idx).ok_or(DiffError::TapeOverflow)? || !is_diff_ty(info.ty) {
+    for (slot_idx, &ty) in tape.slot_types.iter().take(tape.slot_count()).enumerate().skip(tape.params.len()) {
+        if !*active.get(slot_idx).ok_or(DiffError::TapeOverflow)? || !is_diff_ty(ty) {
             continue;
         }
         write_indent(out, 1)?;
         match lang {
             DiffLang::Msl => {
-                write_ty(lang, out, info.ty)?;
+                write_ty(lang, out, ty)?;
                 write!(out, " d__t{slot_idx} = ")?;
             }
             DiffLang::Wgsl => {
                 write!(out, "var d__t{slot_idx}: ")?;
-                write_ty(lang, out, info.ty)?;
+                write_ty(lang, out, ty)?;
                 out.write_str(" = ")?;
             }
         }
         if slot_idx == usize::from(ret_slot) {
             out.write_str("d_out")?;
         } else {
-            write_zero_lit(lang, out, info.ty)?;
+            write_zero_lit(lang, out, ty)?;
         }
         writeln!(out, ";")?;
     }
@@ -5915,8 +5908,8 @@ fn emit_bwd_diff_inner(
         (DiffLang::Msl, AccumMode::LocalStruct) => {
             write_indent(out, 1)?;
             writeln!(out, "BwdGrad_{} _grads;", tape.fn_name)?;
-            for p in tape.params.iter().take(tape.param_len) {
-                if p.diff {
+            for p in tape.params {
+                if is_diff_ty(p.ty) {
                     write_indent(out, 1)?;
                     writeln!(out, "_grads.d_{} = d_{};", p.name, p.name)?;
                 }
@@ -5928,8 +5921,8 @@ fn emit_bwd_diff_inner(
             write_indent(out, 1)?;
             write!(out, "return BwdGrad_{}(", tape.fn_name)?;
             let mut first = true;
-            for p in tape.params.iter().take(tape.param_len) {
-                if p.diff {
+            for p in tape.params {
+                if is_diff_ty(p.ty) {
                     if !first {
                         out.write_str(", ")?;
                     }
@@ -5941,8 +5934,8 @@ fn emit_bwd_diff_inner(
         }
         (DiffLang::Msl, AccumMode::AtomicBuffer) => {
             let mut offset = 0u32;
-            for p in tape.params.iter().take(tape.param_len) {
-                if !p.diff {
+            for p in tape.params {
+                if !is_diff_ty(p.ty) {
                     continue;
                 }
                 match vec_len(p.ty) {
@@ -5972,8 +5965,8 @@ fn emit_bwd_diff_inner(
         }
         (DiffLang::Wgsl, AccumMode::AtomicBuffer) => {
             let mut offset = 0u32;
-            for p in tape.params.iter().take(tape.param_len) {
-                if !p.diff {
+            for p in tape.params {
+                if !is_diff_ty(p.ty) {
                     continue;
                 }
                 match vec_len(p.ty) {
@@ -6045,20 +6038,20 @@ fn emit_tape_forward_block(
     while cur != TAPE_NONE {
         match *tape.stmts.get(usize::from(cur)).ok_or(fmt::Error)? {
             TapeStmt::Bind { dst, expr } => {
-                let info = *tape.slots.get(usize::from(dst)).ok_or(fmt::Error)?;
+                let ty = *tape.slot_types.get(usize::from(dst)).ok_or(fmt::Error)?;
                 write_indent(out, depth)?;
-                if info.hoisted {
+                if tape.is_hoisted(usize::from(dst))? {
                     write!(out, "_t{dst} = ")?;
                 } else {
                     match lang {
                         DiffLang::Msl => {
                             out.write_str("const ")?;
-                            write_ty(lang, out, info.ty)?;
+                            write_ty(lang, out, ty)?;
                             write!(out, " _t{dst} = ")?;
                         }
                         DiffLang::Wgsl => {
                             write!(out, "let _t{dst}: ")?;
-                            write_ty(lang, out, info.ty)?;
+                            write_ty(lang, out, ty)?;
                             out.write_str(" = ")?;
                         }
                     }
@@ -6237,26 +6230,26 @@ pub fn eval_bwd_diff_fn<'a>(
     if !eval_val_matches_ty(d_out, tape.ret_ty) {
         return Err(DiffError::NonDifferentiableReturn);
     }
-    let ret_slot = tape.ret_slot.ok_or(DiffError::NonDifferentiableReturn)?;
+    let ret_slot = tape.ret_slot;
 
     let mut slot_vals = [EvalVal::F32(0.0); MAX_TAPE_SLOTS];
     let mut adj_vals = [EvalVal::F32(0.0); MAX_TAPE_SLOTS];
-    for ((slot, adj), info) in slot_vals.iter_mut().zip(adj_vals.iter_mut())
-        .zip(tape.slots.iter()).take(tape.slot_len)
+    for ((slot, adj), &ty) in slot_vals.iter_mut().zip(adj_vals.iter_mut())
+        .zip(tape.slot_types.iter()).take(tape.slot_count())
     {
-        let z = EvalVal::zero_of(info.ty);
+        let z = EvalVal::zero_of(ty);
         *slot = z;
         *adj = z;
     }
 
-    for p in tape.params.iter().take(tape.param_len) {
+    for (slot, p) in tape.params.iter().enumerate() {
         let val = bindings
             .iter()
             .rev()
             .find(|(k, _)| *k == p.name)
             .map(|(_, v)| *v)
             .ok_or(DiffError::UnknownParam)?;
-        *slot_vals.get_mut(usize::from(p.slot)).ok_or(DiffError::TapeOverflow)? = val;
+        *slot_vals.get_mut(slot).ok_or(DiffError::TapeOverflow)? = val;
     }
 
     // 1. Forward pass: evaluate primal tape & record branch choices.
@@ -6283,9 +6276,9 @@ pub fn eval_bwd_diff_fn<'a>(
 
     // 3. Collect all differentiable parameter gradients into `BwdGrads`.
     let mut grads = BwdGrads::new();
-    for p in tape.params.iter().take(tape.param_len) {
-        if p.diff {
-            grads.push(p.name, *adj_vals.get(usize::from(p.slot)).ok_or(DiffError::TapeOverflow)?)?;
+    for (slot, p) in tape.params.iter().enumerate() {
+        if is_diff_ty(p.ty) {
+            grads.push(p.name, *adj_vals.get(slot).ok_or(DiffError::TapeOverflow)?)?;
         }
     }
     Ok(grads)

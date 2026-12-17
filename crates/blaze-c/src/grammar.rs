@@ -297,20 +297,22 @@ impl Request<'_> {
 }
 
 struct Cursor<'k, 't> {
-    toks: &'k [Tok<'t>],
-    next: usize,
+    remaining: &'k [Tok<'t>],
     /// Where the call ends, for an error at the end.
     end: u32,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Cursor<'_, '_>>() == 24);
+
 impl<'k, 't> Cursor<'k, 't> {
     fn peek(&self) -> Option<Tok<'t>> {
-        self.toks.get(self.next).copied()
+        self.remaining.first().copied()
     }
 
     fn take(&mut self) -> Option<Tok<'t>> {
-        let tok = self.peek()?;
-        self.next += 1;
+        let (&tok, rest) = self.remaining.split_first()?;
+        self.remaining = rest;
         Some(tok)
     }
 
@@ -430,7 +432,7 @@ impl<'k, 't> Cursor<'k, 't> {
 /// the end of the arguments).
 pub fn parse<'r>(toks: &[Tok<'r>], end: u32) -> Result<Request<'r>, GrammarError> using alloc: Alloc<'r> {
     let mut result = Request::new("", alloc);
-    let mut c = Cursor { toks, next: 0, end };
+    let mut c = Cursor { remaining: toks, end };
     let mut module: Option<&'r str> = None;
     let mut link: Option<&'r str> = None;
     let mut seen = crate::scoped(BTreeSet::<(Arg, &'r str)>::new());

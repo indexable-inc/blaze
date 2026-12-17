@@ -13,6 +13,7 @@
 #![blaze::sans_io]
 
 use core::alloc::Allocator;
+use core::num::NonZeroU32;
 
 use blaze_blake3::Hasher;
 use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, cap::{BTreeSet, CompactVec}};
@@ -183,10 +184,13 @@ struct AbstractCube {
 #[derive(Clone, Copy, Debug)]
 struct BfsNode {
     cube: AbstractCube,
-    parent: Option<u32>,
+    /// One-based node index. Only the root has no parent.
+    parent: Option<NonZeroU32>,
     via_transition: u16,
-    depth: u32,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<BfsNode>() == 16);
 
 /// Runs the bounded CEGAR predicate-abstraction loop on `system`.
 pub fn verify_cegar(
@@ -262,15 +266,22 @@ fn verify_branded<'id>(
             .map_err(|_| CegarError::Domain(FormalError::AllocFailure))?;
         nodes
             .try_push(
-                BfsNode { cube: init_cube, parent: None, via_transition: 0, depth: 0 },
+                BfsNode { cube: init_cube, parent: None, via_transition: 0 },
             )
             .map_err(|_| CegarError::Domain(FormalError::AllocFailure))?;
 
         let mut cursor = 0usize;
+        // FIFO discovery appends the next depth after the entire current layer.
+        let mut layer_end = nodes.len();
+        let mut depth = 0u32;
         let mut bad_node_idx: Option<usize> = None;
         let mut truncated_limit: Option<CegarError> = None;
 
         while cursor < nodes.len() {
+            if cursor == layer_end {
+                layer_end = nodes.len();
+                depth = depth.checked_add(1).ok_or(CegarError::Domain(FormalError::SizeOverflow))?;
+            }
             let cur_node = *nodes.as_slice().get(cursor)
                 .ok_or(CegarError::Domain(FormalError::SizeOverflow))?;
             let cur_oct = LinearGuard::new(
@@ -299,7 +310,7 @@ fn verify_branded<'id>(
                         let next_cube = abstract_cube(&post, preds.as_slice())
                             .map_err(CegarError::Domain)?;
                         if !seen.contains(&next_cube) {
-                            if cur_node.depth >= system.config.max_trace_len {
+                            if depth >= system.config.max_trace_len {
                                 if truncated_limit.is_none() {
                                     truncated_limit = Some(CegarError::Domain(
                                         FormalError::LimitExceeded {
@@ -321,7 +332,10 @@ fn verify_branded<'id>(
                                 continue;
                             }
                             let parent_id = u32::try_from(cursor)
-                                .map_err(|_| CegarError::Domain(FormalError::SizeOverflow))?;
+                                .map_err(|_| CegarError::Domain(FormalError::SizeOverflow))?
+                                .checked_add(1)
+                                .and_then(NonZeroU32::new)
+                                .ok_or(CegarError::Domain(FormalError::SizeOverflow))?;
                             let tr_id = u16::try_from(t_idx)
                                 .map_err(|_| CegarError::Domain(FormalError::SizeOverflow))?;
                             seen.try_insert(next_cube)
@@ -330,7 +344,6 @@ fn verify_branded<'id>(
                                 cube: next_cube,
                                 parent: Some(parent_id),
                                 via_transition: tr_id,
-                                depth: cur_node.depth + 1,
                             }).map_err(|_| CegarError::Domain(FormalError::AllocFailure))?;
                         }
                     }
@@ -371,7 +384,7 @@ fn verify_branded<'id>(
                     trace
                         .try_push(node.via_transition)
                         .map_err(|_| CegarError::Domain(FormalError::AllocFailure))?;
-                    walk = usize::try_from(p)
+                    walk = usize::try_from(p.get() - 1)
                         .map_err(|_| CegarError::Domain(FormalError::SizeOverflow))?;
                 }
                 None => break,

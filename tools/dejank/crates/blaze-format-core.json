@@ -1,6 +1,6 @@
 {
   "crate": "blaze-format-core",
-  "lane": "H460",
+  "lane": "H546",
   "edition_2026_11_ready": false,
   "edition_2026_11_blockers": [
     "src/declared.rs exports record! and __record_fields! and src/verified.rs exports field!.",
@@ -14,6 +14,24 @@
   "wave": 2,
   "last_pr": 3906,
   "fixed": [
+    {
+      "lane": "H546",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Remove internal record and field macro calls and shrink validation, cursor and row state.",
+      "mechanism": "Spell out the original C layouts, ordered schema parts and field type lists. Use checked reflected offsets for schemas and projections. TypeId determines the record schema, and the reference kind doubles as the occupancy marker. Keep the buffer lifetime in PhantomData. Store one cursor offset, derive row counts from validated byte lengths and advance the iterator by consuming whole rows.",
+      "files": [
+        "crates/blaze-format-core/src/cursor.rs",
+        "crates/blaze-format-core/src/declared.rs",
+        "crates/blaze-format-core/src/derive_record.rs",
+        "crates/blaze-format-core/src/lib.rs",
+        "crates/blaze-format-core/src/schema.rs",
+        "crates/blaze-format-core/src/verified.rs",
+        "crates/blaze-format-core/src/verified_tests.rs",
+        "crates/blaze-format-core/src/writer.rs",
+        "crates/blaze-format-core/src/writer_tests.rs"
+      ]
+    },
     {
       "lane": "H460",
       "pr": null,
@@ -192,6 +210,7 @@
     "notes": "Wave-2 P0/P1 audit (#3895) and cross-crate format tuple hardening (#3906) complete. H282 covers source-only Stage-0 compatibility changes. Source review found no workspace API mismatch."
   },
   "conclusions": [
+    "H546 static review only. On 64-bit targets MemoKey goes from 72 to 32 bytes, saving 5 MiB across 64 slots of 2048 entries. ScopeGuard goes from 32 to 16 bytes, cursor::Reader from 32 to 24, RowSlice and SortedRowSlice each from 24 to 16, and RowIter from 32 to 16. Items stays at 24 bytes because a verified prefix cannot determine the item count, especially for zero-sized records. FormatError and DeriveRecordError retain both 32-byte IDs in public mismatch variants. Internal record! calls fell from 7 to 0 and field! calls from 14 to 0. Exported macros, persisted layouts and schema inputs are unchanged. No builds or tests ran.",
     "H460 static audit and edits only. No local builds, checks or tests ran. No broken workspace callers found for #4292's cursor, LEB, derived record or WordTables changes.",
     "ZST slice validation is O(1), standalone ZST records reserve a valid position byte, and Rel/Slice DAG verification uses a 64-slot #![no_std] pool with interval-cached UTF-8 checking (#3878, #3895, #3906).",
     "AlignedIn::try_copy_from provides fallible 16-byte-aligned block copying for untrusted wire decoders while preserving infallible copy_from refusal diagnostics (#3906).",

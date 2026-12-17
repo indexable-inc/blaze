@@ -6,6 +6,16 @@
   "last_pr": 3932,
   "fixed": [
     {
+      "pr": null,
+      "lane": "H546",
+      "severity": "P2",
+      "summary": "Shrink causal forest scratch nodes and share traversal buffers.",
+      "mechanism": "Read parent indices from the inputs and emit the root sentinel at depth zero. Reverse each active path in the resolution buffer using the existing u32 task bound. Mark impact-cone membership with a self-link after consuming each forward bucket link.",
+      "files": [
+        "crates/blaze-causal/src/graph.rs"
+      ]
+    },
+    {
       "pr": 3910,
       "lane": "H35",
       "severity": "P0",
@@ -103,6 +113,7 @@
     "notes": "Self-contained causal provenance DAG and strict Parquet codec tested via blaze-sim; clean after H35 (#3910) and H76 cross-crate tuple audit (#3932)."
   },
   "conclusions": [
+    "H546 static review only on 64-bit targets. Node goes from 40 to 32 bytes. Resolution indices go from 8 to 4 bytes and the separate 8-byte-per-entry path stack is gone. Impact-cone scratch goes from 17 to 16 bytes per row excluding output and buffer headers. Accum stays 24 bytes, TaskInput 128 and StageCutoffStats 40. No internal data macros found. Public APIs and causal.v1 are unchanged. No builds or tests ran.",
     "Causal ancestry checks, linear depth-bucket impact_cone, exhaustive cycle-breaking forest attribution, and strict per-column Parquet validation are hardened (#3910).",
     "Cross-crate audit in H76 (#3932) verified blaze-sim test integration (2 256-case entry points, 3 planted faults) and blaze-lint fixture alignment with zero P0/P1 mismatches.",
     "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3910, synced in #3932).",

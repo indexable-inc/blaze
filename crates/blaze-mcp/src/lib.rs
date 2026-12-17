@@ -25,7 +25,6 @@
 
 use core::alloc::Allocator;
 use core::fmt;
-use core::mem;
 
 use blaze_api::{DiagnosticSeverity, Request, Response};
 use blaze_data::{Cursor, Int, Map, ShapeError, ToValue, Value};
@@ -120,9 +119,7 @@ impl<B: Allocator + Clone> ToValue<B> for RequestId {
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = {
-    assert!(mem::size_of::<RequestId>() == 24);
-};
+const _: () = assert!(core::mem::size_of::<RequestId>() == 24);
 
 /// Action returned by [`McpCore::step`] for the thin stdio driver.
 #[blaze::linear]
@@ -193,13 +190,18 @@ impl fmt::Debug for Step<'_> {
     }
 }
 
+// Initialization and the first valid eval may arrive in either order.
+const INITIALIZED: u8 = 1;
+const EVAL_STARTED: u8 = 2;
+
 /// Sans-IO MCP JSON-RPC 2.0 protocol state machine (zero stored allocator).
 pub struct McpCore {
     server_version: &'static str,
-    initialized: bool,
-    // After the first valid eval the driver owns the edition, including :edition changes.
-    initial_edition: Option<ReplEdition>,
+    flags: u8,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<McpCore>() == 24);
 
 impl Default for McpCore {
     fn default() -> Self {
@@ -215,12 +217,12 @@ impl McpCore {
 
     /// Create a new MCP protocol core reporting a custom `server_version`.
     pub const fn with_version(server_version: &'static str) -> Self {
-        Self { server_version, initialized: false, initial_edition: Some(ReplEdition::Blaze2026_11) }
+        Self { server_version, flags: 0 }
     }
 
     /// Whether the client has completed MCP initialization (`initialize` or `notifications/initialized`).
     pub const fn is_initialized(&self) -> bool {
-        self.initialized
+        self.flags & INITIALIZED != 0
     }
 
     /// Process one newline-delimited JSON-RPC 2.0 frame (optional LF or CRLF).
@@ -335,7 +337,7 @@ impl McpCore {
         // Notifications have no `id` and MUST NEVER receive a reply per JSON-RPC 2.0.
         let Some(req_id) = id else {
             if method == "notifications/initialized" && only_meta() && valid_meta {
-                self.initialized = true;
+                self.flags |= INITIALIZED;
             }
             return Step::NoReply;
         };
@@ -386,7 +388,7 @@ impl McpCore {
                         return Step::Reply(reply);
                     }
                 }
-                self.initialized = true;
+                self.flags |= INITIALIZED;
                 let res = build_initialize_result(self.server_version, alloc);
                 let reply = encode_result_in(&req_id, &res);
                 req_id.free();
@@ -504,7 +506,7 @@ impl McpCore {
         };
 
         match tool_name {
-            "blaze_eval" => decode_eval_tool_call(id, args_val, &mut self.initial_edition),
+            "blaze_eval" => decode_eval_tool_call(id, args_val, &mut self.flags),
             "blaze_rpc" => decode_rpc_tool_call(id, args_val),
             other => {
                 let msg = blaze_own::text::format(
@@ -522,7 +524,7 @@ impl McpCore {
 fn decode_eval_tool_call<'a>(
     id: RequestId,
     args_val: &Value<Alloc<'a>>,
-    initial_edition: &mut Option<ReplEdition>,
+    flags: &mut u8,
 ) -> Step<'a> using alloc: Alloc<'a> {
     let cursor = Cursor::root(args_val, alloc);
     let parsed = cursor.fields(|f| {
@@ -545,8 +547,10 @@ fn decode_eval_tool_call<'a>(
                 id.free();
                 return Step::Reply(reply);
             }
-            // Consume the initial default even when the first turn explicitly selects 2024.
-            let edition = edition.or(initial_edition.take());
+            // After the first valid eval the driver owns the edition, including :edition changes.
+            let first = *flags & EVAL_STARTED == 0;
+            *flags |= EVAL_STARTED;
+            let edition = edition.or(first.then_some(ReplEdition::Blaze2026_11));
             Step::CallEval { id, code: CompactString::from_str(code), reset, edition }
         }
         Err(err) => {

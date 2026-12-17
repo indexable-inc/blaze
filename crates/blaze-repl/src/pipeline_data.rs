@@ -897,27 +897,32 @@ pub fn tarjan_sccs_table(
         adj.push(neighbors);
     }
 
+    // from_crates caps the graph. Only active nodes need their discovery index.
+    const UNSEEN: u16 = u16::MAX;
+    const FINISHED: u16 = UNSEEN - 1;
+    const _: () = assert!(MAX_CATALOG_CRATES <= 65_534);
     #[derive(Clone, Copy)]
     struct Node {
-        index: i32,
-        low: i32,
-        active: bool,
+        index: u16,
+        low: u16,
     }
-    let mut nodes = CompactVec::from_elem(Node { index: -1, low: 0, active: false }, n);
+    #[cfg(all(target_pointer_width = "64", not(mblaze)))]
+    const _: () = assert!(core::mem::size_of::<Node>() == 4);
+    let mut nodes = CompactVec::from_elem(Node { index: UNSEEN, low: 0 }, n);
 
     let mut tarjan_stack: CompactVec<usize> = CompactVec::new();
     // Explicit DFS call stack: `(node, next_neighbor_pos)`.
     let mut dfs_stack: CompactVec<(usize, usize)> = CompactVec::new();
-    let mut next_index: i32 = 0;
+    let mut next_index: u16 = 0;
 
     let mut components: CompactVec<CompactVec<usize>> = CompactVec::new();
 
     for (start, &included) in in_subset.iter().enumerate() {
         let Some(node) = nodes.as_mut_slice().get_mut(start) else { break };
-        if !included || node.index != -1 {
+        if !included || node.index != UNSEEN {
             continue;
         }
-        *node = Node { index: next_index, low: next_index, active: true };
+        *node = Node { index: next_index, low: next_index };
         next_index += 1;
         tarjan_stack.push(start);
         dfs_stack.push((start, 0));
@@ -928,12 +933,12 @@ pub fn tarjan_sccs_table(
                     top.1 = edge_i + 1;
                 }
                 let Some(child) = nodes.as_mut_slice().get_mut(w) else { break };
-                if child.index == -1 {
-                    *child = Node { index: next_index, low: next_index, active: true };
+                if child.index == UNSEEN {
+                    *child = Node { index: next_index, low: next_index };
                     next_index += 1;
                     tarjan_stack.push(w);
                     dfs_stack.push((w, 0));
-                } else if child.active {
+                } else if child.index != FINISHED {
                     let index = child.index;
                     if let Some(node) = nodes.as_mut_slice().get_mut(v) {
                         node.low = node.low.min(index);
@@ -951,7 +956,7 @@ pub fn tarjan_sccs_table(
                     let mut comp = CompactVec::new();
                     while let Some(w) = tarjan_stack.pop() {
                         if let Some(member) = nodes.as_mut_slice().get_mut(w) {
-                            member.active = false;
+                            member.index = FINISHED;
                         }
                         comp.push(w);
                         if w == v {
@@ -1818,13 +1823,13 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
     let p = pattern.as_bytes();
     let t = text.as_bytes();
     let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
+    let mut resume: Option<core::num::NonZeroUsize> = None;
     let mut star_ti = 0usize;
 
     while ti < t.len() {
         if p.get(pi) == Some(&b'*') {
-            star_pi = Some(pi);
             pi += 1;
+            resume = core::num::NonZeroUsize::new(pi);
             star_ti = ti;
         } else if p.get(pi) == Some(&b'?') && text.is_char_boundary(ti) {
             pi += 1;
@@ -1833,8 +1838,8 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
         } else if p.get(pi) == t.get(ti) {
             pi += 1;
             ti += 1;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
+        } else if let Some(after_star) = resume {
+            pi = after_star.get();
             star_ti += 1;
             ti = star_ti;
         } else {

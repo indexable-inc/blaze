@@ -416,19 +416,27 @@ impl Tlas {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Traversal {
+    Triangles,
+    Procedural,
+    Done,
+}
+
 /// Full inline ray query state machine executing over a [`Tlas`].
 pub struct RayQuery<'a> {
     tlas: &'a Tlas,
+    cursor: usize,
     ray: Ray,
     flags: RayFlags,
-    mask: u32,
-    tri_cursor: usize,
-    aabb_cursor: usize,
-    done: bool,
     pending: Option<Candidate>,
     committed: Option<Hit>,
-    current_tmax: f32,
+    mask: u8,
+    phase: Traversal,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<RayQuery<'static>>() == 120);
 
 impl<'a> RayQuery<'a> {
     /// Starts a new inline ray query with default visibility mask `0xFF`.
@@ -450,25 +458,29 @@ impl<'a> RayQuery<'a> {
             && ray.dir.y.is_finite()
             && ray.dir.z.is_finite()
             && (ray.dir.x != 0.0 || ray.dir.y != 0.0 || ray.dir.z != 0.0);
+        let [mask, ..] = mask.to_le_bytes();
         Self {
             tlas,
             ray,
             flags,
-            mask: mask & 0xFF,
-            tri_cursor: 0,
-            aabb_cursor: 0,
-            done: !valid,
+            mask,
+            cursor: 0,
+            phase: if valid { Traversal::Triangles } else { Traversal::Done },
             pending: None,
             committed: None,
-            current_tmax: ray.tmax,
         }
+    }
+
+    #[inline]
+    fn tmax(&self) -> f32 {
+        self.committed.as_ref().map_or(self.ray.tmax, |hit| hit.t)
     }
 
     /// Advances traversal until either a non-opaque / procedural [`Candidate`] needs shader
     /// inspection (`Some(candidate)`) or traversal completes (`None`).
     pub fn proceed(&mut self) -> Option<Candidate> {
         self.pending = None;
-        if self.done {
+        if self.phase == Traversal::Done {
             return None;
         }
         let tris = self.tlas.triangles();
@@ -478,13 +490,18 @@ impl<'a> RayQuery<'a> {
         let cull_back = self.flags.contains(RayFlags::CULL_BACK_FACING);
         let cull_front = self.flags.contains(RayFlags::CULL_FRONT_FACING);
 
-        while let Some(tri) = tris.get(self.tri_cursor) {
-            self.tri_cursor += 1;
-            if (u32::from(tri.mask) & self.mask) == 0 {
+        while self.phase == Traversal::Triangles {
+            let Some(tri) = tris.get(self.cursor) else {
+                self.phase = Traversal::Procedural;
+                self.cursor = 0;
+                break;
+            };
+            self.cursor += 1;
+            if (tri.mask & self.mask) == 0 {
                 continue;
             }
             let Some((t, bary, front_face)) =
-                intersect_triangle(self.ray.origin, self.ray.dir, self.ray.tmin, self.current_tmax, tri)
+                intersect_triangle(self.ray.origin, self.ray.dir, self.ray.tmin, self.tmax(), tri)
             else {
                 continue;
             };
@@ -502,10 +519,9 @@ impl<'a> RayQuery<'a> {
             };
             let is_opaque = force_opaque || (tri.opaque && !force_no_opaque);
             if is_opaque {
-                self.current_tmax = t;
                 self.committed = Some(hit);
                 if terminate_first {
-                    self.done = true;
+                    self.phase = Traversal::Done;
                     return None;
                 }
             } else {
@@ -516,13 +532,13 @@ impl<'a> RayQuery<'a> {
         }
 
         let aabbs = self.tlas.procedural_aabbs();
-        while let Some(aabb) = aabbs.get(self.aabb_cursor) {
-            self.aabb_cursor += 1;
-            if (u32::from(aabb.mask) & self.mask) == 0 {
+        while let Some(aabb) = aabbs.get(self.cursor) {
+            self.cursor += 1;
+            if (aabb.mask & self.mask) == 0 {
                 continue;
             }
             if let Some((t_enter, t_exit)) =
-                intersect_aabb(self.ray.origin, self.ray.dir, self.ray.tmin, self.current_tmax, aabb)
+                intersect_aabb(self.ray.origin, self.ray.dir, self.ray.tmin, self.tmax(), aabb)
             {
                 let cand = Candidate::Procedural {
                     instance_index: aabb.instance_index,
@@ -537,20 +553,19 @@ impl<'a> RayQuery<'a> {
             }
         }
 
-        self.done = true;
+        self.phase = Traversal::Done;
         None
     }
 
     /// Commits the current [`Candidate::Triangle`] candidate returned by [`Self::proceed`].
     pub fn commit(&mut self) {
         if let Some(Candidate::Triangle(hit)) = self.pending {
-            if !(hit.t >= self.ray.tmin && hit.t <= self.current_tmax) {
+            if !(hit.t >= self.ray.tmin && hit.t <= self.tmax()) {
                 return;
             }
-            self.current_tmax = hit.t;
             self.committed = Some(hit);
             if self.flags.contains(RayFlags::TERMINATE_ON_FIRST_HIT) {
-                self.done = true;
+                self.phase = Traversal::Done;
             }
         }
     }
@@ -565,10 +580,9 @@ impl<'a> RayQuery<'a> {
             tmin,
             tmax,
         }) = self.pending {
-            if self.done || !t.is_finite() || t < tmin || t > tmax || t > self.current_tmax {
+            if self.phase == Traversal::Done || !t.is_finite() || t < tmin || t > tmax || t > self.tmax() {
                 return;
             }
-            self.current_tmax = t;
             self.committed = Some(Hit {
                 t,
                 instance_index,
@@ -579,7 +593,7 @@ impl<'a> RayQuery<'a> {
                 front_face: true,
             });
             if self.flags.contains(RayFlags::TERMINATE_ON_FIRST_HIT) {
-                self.done = true;
+                self.phase = Traversal::Done;
             }
         }
     }
