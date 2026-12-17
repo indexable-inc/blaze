@@ -104,16 +104,6 @@ pub fn repo_root() -> std::io::Result<PathBuf> {
     })
 }
 
-/// UTF-8 workspace root for the syntax tests. Once they use [`repo_root`], remove this
-/// function, its equality assertion below and the single `paths.workspace = true` manifest line.
-#[track_caller]
-pub fn project_root() -> paths::Utf8PathBuf {
-    // Every ancestor is a component prefix of the UTF-8 manifest directory.
-    let root = repo_root().unwrap_or_else(|error| panic!("{error}"));
-    paths::Utf8PathBuf::from_path_buf(root)
-        .unwrap_or_else(|path| panic!("workspace root is not UTF-8: {path:?}"))
-}
-
 pub fn format_diff(chunks: Vec<Chunk<'_>>) -> String {
     let mut buf = String::new();
     for chunk in chunks {
@@ -204,7 +194,6 @@ mod tests {
         let root = repo_root()?;
         assert!(root.join("Cargo.toml").is_file());
         assert!(root.join("crates").is_dir());
-        assert_eq!(project_root().as_std_path(), root.as_path());
         // Simulates 2-, 3-, and 4-level crate paths under `crates/`.
         for sub in [
             "crates/flat-crate",

@@ -141,7 +141,6 @@ std-allow-rust = [
     "blaze-url",
     "blaze-world",
     "parser",
-    "paths",
     "scripts",
     "scripts-release",
     "test-utils",
@@ -559,7 +558,6 @@ objc2-core-media = { version = "0.3.2", default-features = false, features = ["s
 objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVPixelBufferPool", "CVReturn"] }
 objc2-video-toolbox = { version = "0.3.2", default-features = false, features = ["std", "objc2", "VTBase", "VTErrors", "VTSession", "VTCompressionSession", "VTCompressionProperties", "objc2-core-media", "objc2-core-video"] }
 parser = { path = "crates/parser", version = "0.0.0", features = ["trace", "mem"] }
-paths = { path = "crates/paths", version = "0.0.0" }
 rustc_lexer = { path = "crates/rustc_lexer" }
 scripts = { path = "scripts" }
 scripts-release = { path = "scripts-release" }
