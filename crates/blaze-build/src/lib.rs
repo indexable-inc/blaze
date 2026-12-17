@@ -131,7 +131,7 @@ use blaze_typeck::{
 };
 
 pub use body_lower::{
-    CalleeTarget, LoweredAir, lower_checked_to_air, lower_closure_to_air,
+    AllocRegionId, CalleeTarget, LoweredAir, WrongAllocatorDrop, lower_checked_to_air, lower_closure_to_air,
 };
 pub use machine_lower::build_do_machine_body;
 pub use body_layout::{
@@ -655,6 +655,16 @@ pub trait Adts {
     ) -> Result<Option<bool>, BuildError> {
         let _ = (instance, ground);
         Ok(None)
+    }
+
+    /// Written `using` parameters in declaration order, indexed by
+    /// `ResolvedUsingArg::ordinal`. These declarations are authoritative.
+    /// With `None`, lowering can infer allocator forwarding only when an
+    /// `alloc` binding and its copied or converted allocator operand both
+    /// identify the active provider. See [`Adts::using_caps`] for hidden ABI slots.
+    fn using_params(&self, item: ItemKey) -> Option<&[blaze_typeck::UsingParam]> {
+        let _ = item;
+        None
     }
 
     /// The capability ABI of a ground call target.
@@ -1521,7 +1531,7 @@ impl BuildError {
 
 impl fmt::Display for BuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        use body_lower::{INCOMPATIBLE_DROP_ALLOC, MISSING_DROP_ALLOC};
+        use body_lower::{INCOMPATIBLE_DROP_ALLOC, MISSING_DROP_ALLOC, WRONG_ALLOC_DROP};
         match self {
             BuildError::AirBody(error) => write!(f, "Stage A AIR does not verify: {error:?}"),
             BuildError::AirDrop { statement, what } => {
@@ -1529,13 +1539,13 @@ impl fmt::Display for BuildError {
             }
             BuildError::AirStageB(error) => write!(f, "Stage B AIR lowering: {error}"),
             BuildError::AirSink(error) => write!(f, "AIR sink emission: {error}"),
-            BuildError::Unsupported { expr, what: what @ (MISSING_DROP_ALLOC | INCOMPATIBLE_DROP_ALLOC) } => {
+            BuildError::Unsupported { expr, what: what @ (MISSING_DROP_ALLOC | INCOMPATIBLE_DROP_ALLOC | WRONG_ALLOC_DROP) } => {
                 write!(f, "{what} at expression {}", expr.0)
             }
-            BuildError::UnsupportedPat { pat, what: what @ (MISSING_DROP_ALLOC | INCOMPATIBLE_DROP_ALLOC) } => {
+            BuildError::UnsupportedPat { pat, what: what @ (MISSING_DROP_ALLOC | INCOMPATIBLE_DROP_ALLOC | WRONG_ALLOC_DROP) } => {
                 write!(f, "{what} at binding {}", pat.0)
             }
-            BuildError::UnsupportedSig { what: what @ (MISSING_DROP_ALLOC | INCOMPATIBLE_DROP_ALLOC) } => {
+            BuildError::UnsupportedSig { what: what @ (MISSING_DROP_ALLOC | INCOMPATIBLE_DROP_ALLOC | WRONG_ALLOC_DROP) } => {
                 f.write_str(what)
             }
             BuildError::Unsupported { expr, what } => {

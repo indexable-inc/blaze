@@ -1249,6 +1249,22 @@ impl<'a, 's, A: Allocator + Copy> Projection<'a, 's, A> {
             }
             StmtKind::DropPlace { place, next, unwind }
             | StmtKind::DropWith { place, next, unwind, .. } => {
+                let owner = self.view.places.get(place.index()).ok_or("missing linear place")?;
+                // Check the binding even when a bump drop will be elided.
+                let obligation = if let StmtKind::DropWith { ctx, .. } = kind {
+                    if owner.parent.is_none()
+                        && let Some(decl) = self.view.locals.get(owner.local.index())
+                        && let Some(expected) = decl.drop_context
+                        && expected.binding != ctx
+                    {
+                        return Err("DropWith context local disagrees with local originating drop context");
+                    }
+                    ObligationKind::DropWithAlloc
+                } else if owner.parent.is_none() && linear_locals.contains(&owner.local) {
+                    ObligationKind::LinearConsume
+                } else {
+                    ObligationKind::DropGlue
+                };
                 let drop = self.write(place)?;
                 let flow = self.builder.stmt(FlowStmtKind::Drop(drop), span);
                 // The ownership transfer still happens, but no call can
@@ -1257,15 +1273,9 @@ impl<'a, 's, A: Allocator + Copy> Projection<'a, 's, A> {
                     self.builder.goto(self.target(next), span);
                     return Ok(());
                 }
-                let owner = self.view.places.get(place.index()).ok_or("missing linear place")?;
-                let kind = if matches!(kind, StmtKind::DropWith { .. }) {
-                    ObligationKind::DropWithAlloc
-                } else if owner.parent.is_none() && linear_locals.contains(&owner.local) {
-                    ObligationKind::LinearConsume
-                } else {
-                    ObligationKind::DropGlue
-                };
-                with alloc = self.obligations.1 { self.obligations.0.push(ObligationRow { statement, flow, place, kind }); }
+                with alloc = self.obligations.1 {
+                    self.obligations.0.push(ObligationRow { statement, flow, place, kind: obligation });
+                }
                 self.finish_edge(Some(next), unwind, span);
             }
             StmtKind::StorageLive(local) => {
@@ -1394,15 +1404,18 @@ mod tests {
     use alloc::alloc::Global;
 
     use blaze_typeck::typed_body::{
-        AirBodyBuilder, BlockDecl, BlockKind, LocalDecl, Place, PortableTys, Span, Statement,
-        SwitchCase,
+        AirBodyBuilder, AirTy, Block, BlockDecl, BlockKind, DropContext, Local, LocalDecl, LocalKind,
+        Operand, Place, PlaceId, PortableTy, PortableTys, Proj, Range, Span, Statement, StmtKind,
+        SwitchCase, Unwind,
     };
     use blaze_own::{Alloc, DropWith, LinearGuard};
-    use blaze_typeck::{Adt, IntTy, ItemKey, PortableTys as GroundTys};
+    use blaze_typeck::{Adt, IntTy, ItemKey, PNode, PortableTys as GroundTys};
 
-    use super::*;
-    use crate::layout::{LayoutFacts, Missing, ReprAttrs, ValidRange};
-    use crate::{OverflowChecks, UbChecks};
+    use super::{LinearObligation, LinearViolation, ObligationKind, analyze_with_coroutine, live_unresolved_drop};
+    use crate::instance::PtyMap;
+    use crate::layout::{LayoutCx, LayoutFacts, Layouts, Missing, ReprAttrs, ValidRange};
+    use crate::lower_lir::{DropState, StageBError};
+    use crate::{Adts, BuildError, OverflowChecks, UbChecks};
 
     // The primitive AIR fixture has no ADT layout queries.
     struct TestAdts;
@@ -1601,6 +1614,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn contextual_drop_rejects_a_different_binding_before_elision() -> Result<(), BuildError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let adts = TestAdts;
+            let mut ground = GroundTys::new_in(alloc);
+            let i32_ty = ground.intern(PNode::Int(IntTy::I32)).map_err(BuildError::Erasure)?;
+            for is_bump_alloc in [false, true] {
+                let mut types = PortableTys::new();
+                let int = types.push(PortableTy::I32);
+                let mut body = AirBodyBuilder::new(types);
+                let ret = add_local(&mut body, int, LocalKind::Return);
+                let context = add_local(&mut body, int, LocalKind::Param(0));
+                add_local(&mut body, int, LocalKind::Param(1));
+                let owner = add_local(&mut body, int, LocalKind::Param(2));
+                let Some(decl) = body.locals.last_mut() else { panic!("missing fixture owner") };
+                decl.drop_context = Some(DropContext { binding: Local(1), slot: 1 });
+                add_block(&mut body, &[StmtKind::DropWith {
+                    place: owner, ctx: Local(2), is_bump_alloc, needs_drop: false,
+                    next: Block(1), unwind: Unwind::Continue,
+                }]);
+                add_block(&mut body, &[
+                    StmtKind::LoadPlace { dest: ret, place: context },
+                    StmtKind::Return,
+                ]);
+                let body = LinearGuard::new(body.finish(), |body| body.drop_with(alloc));
+                let body = body.verify().map_err(BuildError::AirBody)?;
+                let mut layout_cx = LayoutCx { ground: &mut ground, facts: &adts, scratch: alloc };
+                let result = analyze_with_coroutine(
+                    body.as_lowering(), &[i32_ty], &mut Layouts::new_in(Global), &mut layout_cx,
+                    &adts, &[], None, None, &mut PtyMap::new_in(Global), Global,
+                );
+                assert!(matches!(result, Err(BuildError::AirDrop {
+                    statement: 0,
+                    what: "DropWith context local disagrees with local originating drop context",
+                })));
+            }
+        }
+        Ok(())
     }
 
     #[test]

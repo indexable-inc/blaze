@@ -18,20 +18,36 @@ use blaze_typeck::regex_dfa::{
 };
 use blaze_typeck::{
     AdjustKind, AdtKind, BinOp as RustBin, CaptureKind, CtorKind, Def, Expr, ExprId, ItemKey, List,
-    Lit, Mutbl, PNode, PTy, StructBase, UintTy, UnOp as RustUn, UsingPassMode,
+    Lit, Mutbl, PNode, PTy, Pat, StructBase, UintTy, UnOp as RustUn, UsingCap, UsingPassMode,
 };
 #[cfg(feature = "regex")]
-use blaze_typeck::{Pat, PatId};
+use blaze_typeck::PatId;
 
 use super::place::{PlaceKind, is_copy_pty};
 use super::{
-    Abi, Adjustments, BecomeRefusal, BuildError, DropAction, FnTrait, IndexSlots, Instance, IntRepr, Intrinsic,
-    LayoutCx, Layouts, Lower, NonParamLocalKind, PTR_BYTES, SimdOp, StatePlant, Which, WitnessBuiltin,
+    Abi, Adjustments, BecomeRefusal, BuildError, CallAlloc, DropAction, FnTrait, IndexSlots, Instance, IntRepr, Intrinsic,
+    LayoutCx, Layouts, Lower, NonParamLocalKind, OriginRegion, PTR_BYTES, SimdOp, StatePlant, Which, WitnessBuiltin,
     adjustments, expr_def, ground, ix, layout_error, malformed, missing_record,
 };
 
 #[path = "fmt.rs"]
 mod fmt;
+
+#[derive(Clone, Copy)]
+enum WriteSource {
+    Ambient,
+    Place(PlaceId),
+    Aggregate(Range),
+}
+
+impl WriteSource {
+    fn operand(value: Operand) -> Self {
+        match value {
+            Operand::Move(place) | Operand::Copy(place) => Self::Place(place),
+            Operand::Const(_) => Self::Ambient,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct StructField {
@@ -976,7 +992,7 @@ using alloc: Alloc<'a> {
     ) -> Result<(), BuildError> using alloc: Alloc<'a> {
         let args = self.ops(args)?;
         let using_args = self.ops(using_args)?;
-        self.emit_call_ranges(callee, args, using_args, dest, expr)
+        self.emit_call_ranges(callee, args, using_args, dest, expr, false)
     }
 
     pub(super) fn commit_operands(&mut self, mark: usize) -> Result<Range, BuildError>
@@ -989,8 +1005,64 @@ using alloc: Alloc<'a> {
         Ok(Range { start, end: ix(self.air.0.operands.len())? })
     }
 
-    fn callee_row(&self, id: CalleeId) -> Result<Callee, BuildError> {
+    pub(super) fn callee_row(&self, id: CalleeId) -> Result<Callee, BuildError> {
         self.air.0.callees.get(id.index()).copied().ok_or(malformed("an AIR callee index"))
+    }
+
+    fn resolved_call_passes_alloc(
+        &mut self, expr: ExprId, callee: CalleeId, using_args: Range,
+    ) -> Result<CallAlloc, BuildError> {
+        let Some(super::CalleeTarget::Direct(instance)) = self.callees.get(callee.index()) else {
+            return Ok(CallAlloc::None);
+        };
+        let rows = self.checked.call_using_args_of(expr);
+        let count = idx(using_args.len());
+        let classify = |this: &Self, i: usize, eligible: bool| -> Result<CallAlloc, BuildError> {
+            let args = this.air.0.operands.get(using_args.range()).ok_or(malformed("AIR capability operands"))?;
+            if eligible && rows.len() == count
+                && let Some(row) = rows.get(i)
+                && idx(row.ordinal) == i
+                && matches!(row.pass, UsingPassMode::CopyLocal | UsingPassMode::Convert { .. })
+                && let Some(Operand::Copy(p) | Operand::Move(p)) = args.get(i)
+                && this.is_active_provider(*p)
+                && let Some(region) = this.active_alloc_region()
+            {
+                return Ok(CallAlloc::Active { region, ordinal: i });
+            }
+            Ok(CallAlloc::Foreign)
+        };
+        if instance.item == self.body.owner && let Some((i, mutbl)) = self.own_alloc_ordinal {
+            return classify(self, i, mutbl == Mutbl::Not);
+        }
+        if let Some(params) = self.adts.using_params(instance.item) {
+            let Some((i, param)) = params.iter().enumerate().find(|(_, p)| p.cap() == UsingCap::Alloc) else {
+                return Ok(CallAlloc::None);
+            };
+            return classify(self, i, param.mutbl == Mutbl::Not && params.len() == count);
+        }
+        // Synthetic calls (including Provide conversions) share the outer
+        // expression but do not pass its implicit arguments.
+        if count == 0 {
+            return Ok(CallAlloc::None);
+        }
+        if rows.len() != count {
+            return Err(malformed("a call with mismatched resolved capabilities"));
+        }
+        // Frontends without signatures still identify alloc by binding and target type.
+        for (i, row) in rows.iter().enumerate() {
+            if matches!(row.pass, UsingPassMode::CopyLocal | UsingPassMode::Convert { .. })
+                && matches!(self.pat(row.binding)?, Pat::Bind { name: blaze_typeck::UsingParam::ALLOC_NAME, .. })
+            {
+                let target = self.ground_type(row.target_ty)?;
+                if crate::body_layout::is_canonical_alloc(
+                    self.adts.type_names(), target, self.subst.ground.view(),
+                )? || self.adts.is_bump_alloc(target, self.subst.ground)
+                {
+                    return classify(self, i, self.is_active_provider(self.binding(row.binding)?));
+                }
+            }
+        }
+        Ok(CallAlloc::None)
     }
 
     pub(super) fn emit_call_ranges(
@@ -1000,6 +1072,7 @@ using alloc: Alloc<'a> {
         using_args: Range,
         dest: Option<PlaceId>,
         expr: ExprId,
+        closure_dispatch: bool,
     ) -> Result<(), BuildError> using alloc: Alloc<'a> {
         let span = self.span(expr);
         let next = if let Some(dest) = dest {
@@ -1027,7 +1100,8 @@ using alloc: Alloc<'a> {
                 unwind,
             }
         };
-        self.emit(row, span)?;
+        let call_alloc = self.resolved_call_passes_alloc(expr, callee, using_args)?;
+        self.emit_with_call_binding(row, span, call_alloc, closure_dispatch)?;
         if let Some(next) = next {
             self.begin(next)?;
         }
@@ -1232,7 +1306,11 @@ using alloc: Alloc<'a> {
                             .map_err(BuildError::Erasure)?;
                         let provide = self.direct_callee(fn_key, args, true)?;
                         let output = self.temp(target, expr)?;
+                        let active = self.is_active_provider(place);
                         self.emit_call(provide, &[ref_op], &[], Some(output), expr)?;
+                        if active {
+                            self.set_provider_region(output, self.active_alloc_region())?;
+                        }
                         self.consume(output)?
                     } else {
                         self.cast_value(expr, ref_op, target, CastKind::Unsize)?
@@ -1250,16 +1328,37 @@ using alloc: Alloc<'a> {
             self.emit(StmtKind::TwoPhaseActivate(loan), self.span(expr))?;
         }
         self.expr_scratch.0.activations.truncate(activation_mark);
+        let args = self.commit_operands(mark)?;
+        let split = args.start.checked_add(ix(explicit)?)
+            .filter(|&split| split <= args.end)
+            .ok_or(malformed("explicit arguments outside the call operand range"))?;
+        let explicit_args = Range { end: split, ..args };
+        let using_args = Range { start: split, ..args };
         if dest.is_some() {
-            let args = self.commit_operands(mark)?;
-            let split = args.start.checked_add(ix(explicit)?)
-                .filter(|&split| split <= args.end)
-                .ok_or(malformed("explicit arguments outside the call operand range"))?;
-            return self.emit_call_ranges(
-                callee, Range { end: split, ..args }, Range { start: split, ..args }, dest, expr,
-            );
+            return self.emit_call_ranges(callee, explicit_args, using_args, dest, expr, prefix.is_some());
         }
-        self.emit_tail_call(callee, mark, expr)
+        // A tail call bypasses both CallPoly write tracking and return_now.
+        // Check the two ranges before cleanup and the terminal move resets.
+        let call_alloc = self.resolved_call_passes_alloc(expr, callee, using_args)?;
+        let origin = self.call_origin(
+            self.ret, explicit_args, using_args, call_alloc, self.callee_row(callee)?, false,
+        )?;
+        if let (Some(ret), Some(entry)) = (self.ret, self.entry_alloc_region)
+            && self.ty_is_contextual(self.ground_row(self.place_row(ret)?.ty)?)?
+        {
+            // A neutral constructor takes its region from the caller too.
+            let result = if origin == OriginRegion::Unwritten {
+                self.active_alloc_region().map_or(OriginRegion::Unwritten, OriginRegion::Exact)
+            } else {
+                origin
+            };
+            if result != OriginRegion::Exact(entry) {
+                return Err(BuildError::UnsupportedSig { what: super::WRONG_ALLOC_DROP });
+            }
+            self.record_origin(ret, result)?;
+            self.record_checked_return(ret, entry)?;
+        }
+        self.emit_tail_call(callee, args, expr)
     }
 
     /// Synthesizes a zero-sized canonical default behavioral-trait witness at a call site
@@ -1359,7 +1458,7 @@ using alloc: Alloc<'a> {
         }
     }
 
-    fn emit_tail_call(&mut self, callee: CalleeId, args_mark: usize, expr: ExprId) -> Result<(), BuildError>
+    fn emit_tail_call(&mut self, callee: CalleeId, args: Range, expr: ExprId) -> Result<(), BuildError>
 using alloc: Alloc<'a> {
         let pointer = match self.callee_row(callee)? {
             Callee::Value(value) => {
@@ -1374,7 +1473,6 @@ using alloc: Alloc<'a> {
             Callee::FnItem { .. } | Callee::Method { .. } | Callee::Intrinsic { .. } => None,
         };
         let span = self.span(expr);
-        let args = self.commit_operands(args_mark)?;
         // Keep the already evaluated argument homes across the caller's cleanup.
         // Putting them first also leaves them live on a destructor's unwind edge.
         let operands = self.air.0.operands.get(args.range())
@@ -1459,7 +1557,7 @@ using alloc: Alloc<'a> {
         self.spread_call_tuple(operand, tuple)?;
         let callee = self.direct_callee(item, generics, false)?;
         let args = self.commit_operands(mark)?;
-        self.emit_call_ranges(callee, args, Range { start: args.end, end: args.end }, Some(dest), expr)
+        self.emit_call_ranges(callee, args, Range { start: args.end, end: args.end }, Some(dest), expr, false)
     }
 
     fn layout_builtin(
@@ -1946,7 +2044,9 @@ using alloc: Alloc<'a> {
             Expr::Path(_) => self.path(expr, dest, span),
             Expr::Paren(inner) => self.lower_into(inner, dest),
             Expr::Block { stmts, tail, .. } => self.lower_block(expr, stmts, tail, dest),
-            Expr::If { cond, then, else_ } => self.lower_if(expr, cond, then, else_, dest),
+            Expr::If { cond, then, else_ } => self.in_control(|cx| with alloc = alloc {
+                cx.lower_if(expr, cond, then, else_, dest)
+            }),
             Expr::Match { scrutinee, arms } => {
                 // Typeck marks both expressions as diverging when it omits FromResidual.
                 if let Some(site) = blaze_typeck::const_try::detect_desugared_try_match(self.body, expr) {
@@ -1961,13 +2061,17 @@ using alloc: Alloc<'a> {
                         ));
                     }
                 }
-                #[cfg(feature = "regex")]
-                if self.try_lower_regex_match(expr, scrutinee, arms, dest)? {
-                    return Ok(());
-                }
-                self.lower_match(expr, scrutinee, arms, dest)
+                self.in_control(|cx| with alloc = alloc {
+                    #[cfg(feature = "regex")]
+                    if cx.try_lower_regex_match(expr, scrutinee, arms, dest)? {
+                        return Ok(());
+                    }
+                    cx.lower_match(expr, scrutinee, arms, dest)
+                })
             }
-            Expr::Loop { body } => self.lower_loop(expr, body, dest),
+            Expr::Loop { body } => self.in_control(|cx| with alloc = alloc {
+                cx.lower_loop(expr, body, dest)
+            }),
             Expr::Break { value, target } => self.lower_break(expr, value, target),
             Expr::Continue { target } => self.lower_continue(expr, target),
             Expr::Return { value } => {
@@ -2011,9 +2115,9 @@ using alloc: Alloc<'a> {
                 }
                 self.assign(dest, Value::Unary { op, operand }, span)
             }
-            Expr::Binary { op: RustBin::And | RustBin::Or, lhs, rhs } => {
-                self.short_circuit(expr, lhs, rhs, dest)
-            }
+            Expr::Binary { op: RustBin::And | RustBin::Or, lhs, rhs } => self.in_control(|cx| with alloc = alloc {
+                cx.short_circuit(expr, lhs, rhs, dest)
+            }),
             Expr::Binary { op, lhs, rhs } => {
                 if matches!(
                     op,
@@ -2185,6 +2289,230 @@ using alloc: Alloc<'a> {
         }
     }
 
+    pub(super) fn track_write(
+        &mut self, kind: StmtKind, call_alloc: CallAlloc, closure_dispatch: bool,
+    ) -> Result<(), BuildError> {
+        use super::RefTarget;
+
+        let mut call = OriginRegion::Unwritten;
+        let (dest, source) = match kind {
+            StmtKind::InlineAsm { outputs, .. } => {
+                for i in outputs.range() {
+                    if let Some(dest) = self.asm_output(i)? {
+                        if self.is_reference(dest)? {
+                            self.write_referent(dest, RefTarget::Ambiguous, None)?;
+                        } else {
+                            self.invalidate_aggregate_write(dest)?;
+                        }
+                        // Assembly supplies no proof of the allocator used by the output.
+                        if self.enclosing_contextual_ancestor(dest).is_some()
+                            || self.ty_is_contextual(self.ground_row(self.place_row(dest)?.ty)?)?
+                        {
+                            let origin = OriginRegion::Exact(self.fresh_alloc_region()?);
+                            self.record_origin(dest, origin)?;
+                            if let DropAction::Fields { start, end } = self.write_action(dest)? {
+                                for index in start..end {
+                                    let &(field, drop) = self.work.0.drop_fields.get(index)
+                                        .ok_or(malformed("an AIR assembly output field"))?;
+                                    if matches!(drop, DropAction::Context { region: Some(_), .. } | DropAction::Unresolved) {
+                                        self.record_origin(field, origin)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            StmtKind::BorrowPlace { dest, place, .. }
+            | StmtKind::Assign { dest, value: Value::RawAddress { place, .. } } => {
+                let target = self.deref_target(place)?.unwrap_or(RefTarget::Place(place));
+                return self.write_referent(dest, target, Some((place, true)));
+            }
+            StmtKind::Assign { dest, value: Value::Use(value) }
+            | StmtKind::Assign { dest, value: Value::Cast { operand: value, .. } }
+            | StmtKind::Assign { dest, value: Value::Repeat { operand: value, .. } }
+            | StmtKind::StorePlace { place: dest, value } => (dest, WriteSource::operand(value)),
+            StmtKind::LoadPlace { dest, place } | StmtKind::MovePlace { dest, place } => {
+                (dest, WriteSource::Place(place))
+            }
+            StmtKind::Assign { dest, value: Value::Aggregate { operands, .. } } => {
+                (dest, WriteSource::Aggregate(operands))
+            }
+            StmtKind::CallPoly { callee, dest, args, .. }
+            | StmtKind::Intrinsic { callee, dest, args, .. } => {
+                let using_args = if let StmtKind::CallPoly { using_args, .. } = kind {
+                    using_args
+                } else {
+                    Range::EMPTY
+                };
+                call = self.call_origin(
+                    dest, args, using_args, call_alloc, self.callee_row(callee)?, closure_dispatch,
+                )?;
+                let Some(dest) = dest else { return Ok(()) };
+                (dest, WriteSource::Ambient)
+            }
+            // These operations do not transfer ownership of an operand.
+            StmtKind::Assign {
+                dest,
+                value: Value::Binary { .. } | Value::CheckedBinary { .. } | Value::Unary { .. }
+                    | Value::Len(_) | Value::Discriminant(_) | Value::SizeOf(_) | Value::AlignOf(_)
+                    | Value::ThreadLocalAddr(_) | Value::OffsetOf { .. } | Value::FormatArgs { .. },
+            }
+            | StmtKind::MakeClosure { dest, .. }
+            | StmtKind::Suspend { kind: SuspendKind::Do { dest, .. }, .. } => (dest, WriteSource::Ambient),
+            StmtKind::Suspend { kind: SuspendKind::Await, .. }
+            | StmtKind::Nop | StmtKind::TwoPhaseActivate(_)
+            | StmtKind::DropPlace { .. } | StmtKind::DropWith { .. }
+            | StmtKind::StorageLive(_) | StmtKind::StorageDead(_)
+            | StmtKind::SwitchInt { .. } | StmtKind::Goto(_) | StmtKind::Return
+            | StmtKind::Resume | StmtKind::Unreachable
+            | StmtKind::Assert { .. } | StmtKind::Assume(_) | StmtKind::RefineCheck { .. }
+            | StmtKind::SetDiscriminant { .. } | StmtKind::Cancelled | StmtKind::Terminate
+            | StmtKind::FakeRead(_) | StmtKind::Deinit(_) | StmtKind::Defer(_)
+            | StmtKind::TailCall { .. } => return Ok(()),
+        };
+        // Reference values generally have no destructor. Propagate their
+        // targets before taking the non-contextual fast path.
+        self.invalidate_aggregate_write(dest)?;
+        // A repeat inherits its element's origin, but the array itself is never a reference.
+        if !matches!(kind, StmtKind::CallPoly { .. } | StmtKind::Intrinsic { .. }
+            | StmtKind::Assign { value: Value::Repeat { .. }, .. })
+        {
+            let src = match source {
+                WriteSource::Place(src) => Some(src),
+                WriteSource::Ambient | WriteSource::Aggregate(_) => None,
+            };
+            let target = src.map(|place| self.referent(place)).transpose()?.flatten();
+            if target.is_some() || self.referent(dest)?.is_some() || self.is_reference(dest)? {
+                self.write_referent(dest, target.unwrap_or(RefTarget::Ambiguous), src.map(|p| (p, false)))?;
+            }
+        }
+        let action = self.write_action(dest)?;
+        if matches!(action, DropAction::None | DropAction::Ordinary | DropAction::Context { region: None, .. }) {
+            return Ok(());
+        }
+        let fallback = if call != OriginRegion::Unwritten {
+            call
+        } else if matches!(kind, StmtKind::Assign {
+            value: Value::Aggregate { kind: AggregateKind::Closure, .. }, ..
+        }) {
+            OriginRegion::Unwritten
+        } else {
+            self.active_alloc_region().map_or(OriginRegion::Unwritten, OriginRegion::Exact)
+        };
+        if let DropAction::Fields { start, end } = action {
+            // The product plan is flat, even for nested tuples and structs.
+            for i in start..end {
+                let &(field, drop) = self.work.0.drop_fields.get(i).ok_or(malformed("an AIR write field"))?;
+                if matches!(drop, DropAction::Context { region: Some(_), .. } | DropAction::Unresolved) {
+                    let (child, leaf_fallback) = self.field_source(dest, field, source, fallback, 0)?;
+                    let incoming = self.source_origin(child, leaf_fallback)?;
+                    if let WriteSource::Place(src) = child {
+                        self.record_flow(src, field)?;
+                    } else if let WriteSource::Place(src) = source && self.has_deref(src)? {
+                        // The source field may never have been projected in AIR.
+                        self.record_flow(src, field)?;
+                    } else if matches!(kind, StmtKind::CallPoly { .. } | StmtKind::Intrinsic { .. }) {
+                        // Call arguments flow to the result root. Share that
+                        // join across the contextual leaves of the result.
+                        self.record_flow(dest, field)?;
+                    }
+                    self.record_origin(field, incoming)?;
+                }
+            }
+            return Ok(());
+        }
+        let origin = self.source_origin(source, fallback)?;
+        if let WriteSource::Place(src) = source {
+            self.record_flow(src, dest)?;
+        }
+        // Like a repeat, an array inherits its elements' allocator when known.
+        let is_array = matches!(kind, StmtKind::Assign {
+            value: Value::Aggregate { kind: AggregateKind::Array, .. }, ..
+        });
+        if !is_array {
+            self.record_origin(dest, origin)?;
+        }
+        if let WriteSource::Aggregate(operands) = source {
+            let mut has_origin = false;
+            // A whole-value destructor must agree with the origins of the
+            // contextual values consumed by its constructor.
+            for i in operands.range() {
+                let operand = *self.air.0.operands.get(i).ok_or(malformed("an AIR aggregate operand"))?;
+                if let WriteSource::Place(place) = WriteSource::operand(operand) {
+                    self.record_flow(place, dest)?;
+                    let incoming = self.contextual_origin(place)?;
+                    if incoming != OriginRegion::Unwritten {
+                        self.record_origin(dest, incoming)?;
+                        has_origin = true;
+                    }
+                }
+            }
+            if is_array && !has_origin {
+                self.record_origin(dest, origin)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn source_origin(&mut self, source: WriteSource, fallback: OriginRegion) -> Result<OriginRegion, BuildError> {
+        use super::RefTarget;
+        if let WriteSource::Place(place) = source {
+            // A reused projection can still hold the origin of a previous
+            // pointee. Resolve the current owner before consulting cached writes.
+            match self.deref_target(place)? {
+                Some(RefTarget::Place(owner)) => return self.owner_origin(owner),
+                Some(RefTarget::External(Some(region))) => return Ok(OriginRegion::Exact(region)),
+                Some(RefTarget::External(None) | RefTarget::Ambiguous) => {
+                    return Ok(OriginRegion::Exact(self.fresh_alloc_region()?));
+                }
+                None => {}
+            }
+            // A repeat consumes the whole product, including its leaf origins.
+            let origin = self.contextual_origin(place)?;
+            if origin != OriginRegion::Unwritten {
+                return Ok(origin);
+            }
+        }
+        Ok(fallback)
+    }
+
+    // Replay the destination field path on the source without creating
+    // projections. An aggregate's first field selects its operand instead.
+    fn field_source(
+        &mut self, dest: PlaceId, field: PlaceId, source: WriteSource, origin: OriginRegion, depth: u32,
+    ) -> Result<(WriteSource, OriginRegion), BuildError> {
+        if field == dest || matches!(source, WriteSource::Ambient) {
+            return Ok((source, origin));
+        }
+        if depth >= 256 {
+            return Err(BuildError::UnsupportedSig { what: "contextual drop exceeds 256 nested products" });
+        }
+        let row = self.place_row(field)?;
+        let (Some(parent), Some(Proj::Field(k))) = (row.parent, row.projection) else {
+            return Err(malformed("a contextual product field without a parent or index"));
+        };
+        let (base, fallback) = self.field_source(dest, parent, source, origin, depth + 1)?;
+        let child = match base {
+            WriteSource::Ambient => WriteSource::Ambient,
+            WriteSource::Place(place) => {
+                // Only an absent projection needs the enclosing product's
+                // origin. An unwritten projected leaf must not inherit siblings.
+                let Some(child) = self.find_projection(place, Proj::Field(k), row.ty) else {
+                    return Ok((WriteSource::Ambient, self.source_origin(base, fallback)?));
+                };
+                WriteSource::Place(child)
+            }
+            WriteSource::Aggregate(operands) => {
+                let operand = self.air.0.operands.get(operands.range()).and_then(|ops| ops.get(idx(k)))
+                    .ok_or(malformed("a missing contextual field operand"))?;
+                WriteSource::operand(*operand)
+            }
+        };
+        Ok((child, fallback))
+    }
+
     fn drop_assignment_target(
         &mut self,
         target: PlaceId,
@@ -2301,8 +2629,14 @@ using alloc: Alloc<'a> {
         }
     }
 
-    fn capture_env_tuple(&mut self, expr: ExprId) -> Result<PlaceId, BuildError>
+    fn capture_env_tuple(
+        &mut self, expr: ExprId, closure_dest: Option<PlaceId>,
+    ) -> Result<(PlaceId, Option<super::AllocRegionId>, OriginRegion), BuildError>
 using alloc: Alloc<'a> {
+        let provider = self.captured_alloc_region(expr)?;
+        let captured_alloc = provider.map(|(_, region)| region);
+        let mut closure_region = captured_alloc;
+        let mut origin = OriginRegion::Unwritten;
         let mark = self.expr_scratch.0.operands.len();
         let type_mark = self.expr_scratch.0.ground.len();
         for field in self.checked.env_fields_by::<blaze_typeck::Places>(expr) {
@@ -2329,6 +2663,40 @@ using alloc: Alloc<'a> {
                     }
                 };
                 place = self.project(place, projection, ty)?;
+            }
+            // Validate owners against the captured alloc even if another
+            // provider prevents attributing the whole environment to it.
+            if let Some((source, region)) = provider
+                && place != source
+            {
+                let ty = self.place_row(place)?.ty;
+                let root = self.ground_row(ty)?;
+                if self.ty_reaches_provider(root, |this, field| this.is_alloc_provider(field))? {
+                    let direct = self.is_alloc_provider(root)?
+                        || matches!(self.node(ty)?, PNode::Ref(Mutbl::Not, inner) if self.is_alloc_provider(inner)?);
+                    if !direct || self.operand_provider_region(Operand::Copy(place))? != Some(region) {
+                        closure_region = None;
+                    } else {
+                        self.record_checked_provider(place, region)?;
+                    }
+                }
+            }
+            let is_ref = self.contextual_pointee(place)?;
+            if is_ref || self.ty_is_contextual(self.ground_row(self.place_row(place)?.ty)?)? {
+                self.validate_capture(expr, place, captured_alloc, is_ref)?;
+                self.record_checked_capture(expr, place, captured_alloc, is_ref)?;
+                // Building the tuple can end a moved owner's epoch.
+                if let Some(dest) = closure_dest {
+                    let target = if is_ref { self.referent(place)? } else { self.deref_target(place)? };
+                    let local = self.place_row(dest)?.local;
+                    origin = origin.join(self.contextual_origin(place)?, local);
+                    if let Some(super::RefTarget::Place(owner)) = target && owner != place {
+                        self.record_flow(owner, dest)?;
+                        origin = origin.join(self.contextual_origin(owner)?, local);
+                    } else {
+                        self.record_flow(place, dest)?;
+                    }
+                }
             }
             let operand = match field.how {
                 CaptureKind::ByValue => self.consume(place)?,
@@ -2361,7 +2729,7 @@ using alloc: Alloc<'a> {
             Value::Aggregate { kind: AggregateKind::Tuple, ty: tuple_ty, operands: captures },
             span,
         )?;
-        Ok(tuple)
+        Ok((tuple, closure_region, origin))
     }
 
     fn closure_value(&mut self, expr: ExprId, dest: PlaceId) -> Result<(), BuildError>
@@ -2370,13 +2738,18 @@ using alloc: Alloc<'a> {
         let PNode::Closure { .. } = self.node(ty)? else {
             return Err(malformed("a closure expression's AIR type"));
         };
-        let tuple = self.capture_env_tuple(expr)?;
+        let (tuple, captured_alloc, origin) = self.capture_env_tuple(expr, Some(dest))?;
         let operands = self.ops(&[Operand::Move(tuple)])?;
         self.assign(
             dest,
             Value::Aggregate { kind: AggregateKind::Closure, ty, operands },
             self.span(expr),
-        )
+        )?;
+        self.join_origin(dest, origin)?;
+        if let Some(region) = captured_alloc {
+            self.set_provider_region(dest, Some(region))?;
+        }
+        Ok(())
     }
 
     fn coroutine_value(&mut self, expr: ExprId, dest: PlaceId) -> Result<(), BuildError>
@@ -2385,7 +2758,7 @@ using alloc: Alloc<'a> {
         let PNode::Coroutine { .. } = self.node(ty)? else {
             return Err(malformed("a coroutine expression's AIR type"));
         };
-        let tuple = self.capture_env_tuple(expr)?;
+        let (tuple, _, _) = self.capture_env_tuple(expr, None)?;
         let operands = self.ops(&[Operand::Move(tuple)])?;
         self.assign(
             dest,

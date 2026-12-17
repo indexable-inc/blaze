@@ -38,11 +38,14 @@ use crate::shims::{layout_error, needs_drop_error};
 use crate::using_cap::{UsingCapList, UsingCapQuery};
 
 mod asm;
+mod call_origin;
 mod closure;
 mod control;
+mod epochs;
 mod expr;
 mod outline;
 pub(crate) mod place;
+mod provenance;
 mod types;
 
 pub use crate::body_layout::build_air_stage_b;
@@ -440,7 +443,8 @@ pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
             let live = *cx.work.0.live.get(i).ok_or(malformed("a coroutine capture drop"))?;
             if live.drop != DropAction::None {
                 let next = cx.block(BlockKind::Normal)?;
-                cx.emit_drop(live.drop, live.place, next, Unwind::Terminate, span)?;
+                let resolved = cx.resolve_drop_for_site(live.place, live.drop, Some(i))?;
+                cx.emit_drop(resolved, live.place, next, Unwind::Terminate, span)?;
                 cx.begin(next)?;
             }
         }
@@ -613,6 +617,136 @@ struct PendingBlock {
 
 const NO_STMT: u32 = u32::MAX;
 
+/// Identity of a lexical allocator binding or an opaque result within one lowered body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AllocRegionId(pub u32);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CallAlloc {
+    None,
+    Active { region: AllocRegionId, ordinal: usize },
+    Foreign,
+}
+
+/// Witness for an owner that cannot be destroyed with the available binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WrongAllocatorDrop {
+    pub local: Local,
+    pub origin_region: AllocRegionId,
+    pub active_region: Option<AllocRegionId>,
+}
+
+#[derive(Clone, Copy)]
+struct AllocScope {
+    region: AllocRegionId,
+    // Lexical binding used by calls. A captured field may need a separate
+    // AIR local in `place` for DropWith teardown.
+    source: PlaceId,
+    place: PlaceId,
+    live_index: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OriginRegion {
+    Unwritten,
+    Exact(AllocRegionId),
+    Conflict(WrongAllocatorDrop),
+}
+
+impl OriginRegion {
+    fn join(self, incoming: Self, local: Local) -> Self {
+        match (self, incoming) {
+            (Self::Conflict(_), _) | (_, Self::Unwritten) => self,
+            (_, Self::Conflict(wrong)) => Self::Conflict(WrongAllocatorDrop { local, ..wrong }),
+            (Self::Unwritten, Self::Exact(_)) => incoming,
+            (Self::Exact(a), Self::Exact(b)) if a == b => self,
+            (Self::Exact(a), Self::Exact(b)) => Self::Conflict(WrongAllocatorDrop {
+                local, origin_region: b, active_region: Some(a),
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RefTarget {
+    Place(PlaceId),
+    External(Option<AllocRegionId>),
+    Ambiguous,
+}
+
+impl RefTarget {
+    fn join(self, other: Self) -> Self {
+        if self == other { self } else { Self::Ambiguous }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OriginEdge {
+    src: PlaceId,
+    src_epoch: u32,
+    dest: PlaceId,
+    dest_epoch: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallCheckKind {
+    Owner,
+    NoConflict,
+    Ref,
+    Provider,
+}
+
+#[derive(Clone, Copy)]
+struct CheckedCall {
+    loop_id: u32,
+    place: PlaceId,
+    epoch: u32,
+    expected_region: AllocRegionId,
+    kind: CallCheckKind,
+}
+
+#[derive(Clone, Copy)]
+struct CheckedCapture {
+    loop_id: u32,
+    expr: ExprId,
+    place: PlaceId,
+    epoch: u32,
+    expected_region: Option<AllocRegionId>,
+    is_ref: bool,
+}
+
+#[derive(Clone, Copy)]
+struct CheckedReturn {
+    loop_id: u32,
+    place: PlaceId,
+    epoch: u32,
+    entry_region: AllocRegionId,
+}
+
+#[derive(Clone, Copy)]
+struct LoopWrite {
+    loop_id: u32,
+    block: Block,
+    place: PlaceId,
+}
+
+#[derive(Clone, Copy)]
+struct IndirectRefWrite {
+    base: PlaceId,
+    epoch: u32,
+    loop_id: u32,
+    block: Block,
+}
+
+#[derive(Clone, Copy)]
+struct EmittedDrop {
+    stmt_index: u32,
+    place: PlaceId,
+    region: AllocRegionId,
+    epoch: u32,
+}
+
+pub(crate) const WRONG_ALLOC_DROP: &str = "wrong using alloc region to drop local across `with alloc` boundary";
 pub(crate) const MISSING_DROP_ALLOC: &str = "missing using alloc: Alloc<'_> to drop local";
 pub(crate) const INCOMPATIBLE_DROP_ALLOC: &str = "incompatible using alloc provider to drop local";
 
@@ -627,6 +761,7 @@ struct Live {
 
 #[derive(Clone, Copy)]
 enum DropRefusal {
+    WrongAllocator(WrongAllocatorDrop),
     Provider(&'static str),
     Aggregate(&'static str),
 }
@@ -638,7 +773,7 @@ enum DropAction {
     Fields { start: usize, end: usize },
     // A DropPlace used only to prove the value was moved on every exit.
     Unresolved,
-    Context { binding: Local, needs_drop: bool, is_bump_alloc: bool },
+    Context { region: Option<AllocRegionId>, binding: Local, needs_drop: bool, is_bump_alloc: bool },
 }
 
 impl DropAction {
@@ -646,7 +781,7 @@ impl DropAction {
         Some(match self {
             Self::None | Self::Fields { .. } => return None,
             Self::Ordinary | Self::Unresolved => StmtKind::DropPlace { place, next, unwind },
-            Self::Context { binding, needs_drop, is_bump_alloc } => StmtKind::DropWith {
+            Self::Context { binding, needs_drop, is_bump_alloc, .. } => StmtKind::DropWith {
                 place,
                 ctx: binding,
                 is_bump_alloc,
@@ -660,9 +795,13 @@ impl DropAction {
 
 #[derive(Clone, Copy)]
 struct Target {
+    loop_id: u32,
     expr: ExprId,
     dest: PlaceId,
     head: Option<Block>,
+    backedge: bool,
+    local_mark: usize,
+    alloc_scope_mark: usize,
     exit: Block,
     mark: usize,
     defer_mark: usize,
@@ -681,6 +820,26 @@ struct LowerScratch {
     capture_fields: CapVec<blaze_typeck::EnvField>,
     captures: CapVec<closure::CapturePlace>,
     coroutine_provider: Option<(Local, PlaceId)>,
+    alloc_scopes: CapVec<AllocScope>,
+    // Append-only in region order, including scopes already popped at loop exit.
+    scoped_regions: CapVec<AllocRegionId>,
+    provider_regions: CapVec<Option<AllocRegionId>>,
+    provider_writes: CapVec<Option<PlaceId>>,
+    origin_regions: CapVec<OriginRegion>,
+    referents: CapVec<Option<RefTarget>>,
+    place_epochs: CapVec<u32>,
+    emitted_drops: CapVec<EmittedDrop>,
+    origin_edges: CapVec<OriginEdge>,
+    reference_edges: CapVec<(OriginEdge, bool)>,
+    checked_calls: CapVec<CheckedCall>,
+    checked_captures: CapVec<CheckedCapture>,
+    checked_returns: CapVec<CheckedReturn>,
+    loop_writes: CapVec<LoopWrite>,
+    indirect_ref_writes: CapVec<IndirectRefWrite>,
+    emitted_drop_locals: CapVec<bool>,
+    // Each root heads a list of projected reference fields on that local.
+    reference_fields: CapVec<Option<PlaceId>>,
+    local_decl_regions: CapVec<Option<AllocRegionId>>,
     live: CapVec<Live>,
     drop_fields: CapVec<(PlaceId, DropAction)>,
     scheduled: CapVec<Option<DropAction>>,
@@ -705,6 +864,24 @@ impl DropWith<Alloc<'_>> for LowerScratch {
         self.bindings.drop_with(alloc);
         self.capture_fields.drop_with(alloc);
         self.captures.drop_with(alloc);
+        self.alloc_scopes.drop_with(alloc);
+        self.scoped_regions.drop_with(alloc);
+        self.provider_regions.drop_with(alloc);
+        self.provider_writes.drop_with(alloc);
+        self.origin_regions.drop_with(alloc);
+        self.referents.drop_with(alloc);
+        self.place_epochs.drop_with(alloc);
+        self.emitted_drops.drop_with(alloc);
+        self.origin_edges.drop_with(alloc);
+        self.reference_edges.drop_with(alloc);
+        self.checked_calls.drop_with(alloc);
+        self.checked_captures.drop_with(alloc);
+        self.checked_returns.drop_with(alloc);
+        self.loop_writes.drop_with(alloc);
+        self.indirect_ref_writes.drop_with(alloc);
+        self.emitted_drop_locals.drop_with(alloc);
+        self.reference_fields.drop_with(alloc);
+        self.local_decl_regions.drop_with(alloc);
         self.live.drop_with(alloc);
         self.drop_fields.drop_with(alloc);
         self.scheduled.drop_with(alloc);
@@ -740,7 +917,12 @@ struct Lower<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> {
     callees: Vec<CalleeTarget, A>,
     in_defer: bool,
     using_caps: UsingCapList,
-    active_alloc: Option<PlaceId>,
+    own_alloc_ordinal: Option<(usize, Mutbl)>,
+    next_alloc_region: u32,
+    entry_alloc_region: Option<AllocRegionId>,
+    entry_unmapped_region: Option<AllocRegionId>,
+    control_depth: u32,
+    next_loop_id: u32,
     allocator: AllocLookup,
     outline_plan: MonoOutlinePlan<'a>,
     resume: Option<Block>,
@@ -842,6 +1024,24 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
                 capture_fields: CapVec::new(),
                 captures: CapVec::new(),
                 coroutine_provider: None,
+                alloc_scopes: CapVec::new(),
+                scoped_regions: CapVec::new(),
+                provider_regions: CapVec::new(),
+                provider_writes: CapVec::new(),
+                origin_regions: CapVec::new(),
+                referents: CapVec::new(),
+                place_epochs: CapVec::new(),
+                emitted_drops: CapVec::new(),
+                origin_edges: CapVec::new(),
+                reference_edges: CapVec::new(),
+                checked_calls: CapVec::new(),
+                checked_captures: CapVec::new(),
+                checked_returns: CapVec::new(),
+                loop_writes: CapVec::new(),
+                indirect_ref_writes: CapVec::new(),
+                emitted_drop_locals: CapVec::new(),
+                reference_fields: CapVec::new(),
+                local_decl_regions: CapVec::new(),
                 live: CapVec::new(),
                 drop_fields: CapVec::new(),
                 scheduled: CapVec::new(),
@@ -862,7 +1062,12 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
             callees: Vec::new_in(backing),
             in_defer: false,
             using_caps: UsingCapList::EMPTY,
-            active_alloc: None,
+            own_alloc_ordinal: None,
+            next_alloc_region: 0,
+            entry_alloc_region: None,
+            entry_unmapped_region: None,
+            control_depth: 0,
+            next_loop_id: 0,
             allocator: AllocLookup::default(),
             outline_plan: MonoOutlinePlan::empty_in(arena),
             resume: None,
@@ -913,6 +1118,9 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
     ) -> Result<(), BuildError> using alloc: Alloc<'a>
     {
         self.using_caps = UsingCapList::from_sig(sig);
+        self.own_alloc_ordinal = sig.using_params.iter()
+            .enumerate().find(|(_, p)| p.cap() == crate::UsingCap::Alloc)
+            .map(|(i, p)| (i, p.mutbl));
         let entry = self.block(BlockKind::Normal)?;
         self.begin(entry)?;
         let output = self.sig_type(sig, sig.output)?;
@@ -970,8 +1178,9 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
         // call_inputs skips the hidden caller location, and a rust-call tuple
         // may have expanded into multiple AIR locals.
         if let Some(index) = allocator_parameter(sig)? {
-            self.active_alloc = Some(parameters.get(index).copied().flatten()
-                .ok_or(malformed("a using alloc parameter without an AIR place"))?);
+            let place = parameters.get(index).copied().flatten()
+                .ok_or(malformed("a using alloc parameter without an AIR place"))?;
+            self.set_entry_alloc_scope((place, place))?;
         }
         if let Some((index, ty, operands)) = tuple {
             let place = self.local(ty, NonParamLocalKind::Temp(self.body.root.0), true)?;
@@ -983,6 +1192,7 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
         for (i, &pat) in self.body.params.iter().enumerate() {
             let place = parameters.get(i).copied().flatten().ok_or(malformed("a source parameter without an AIR place"))?;
             self.schedule(place, false, self.pat_span(pat))?;
+            self.seed_entry_origin(place)?;
             if matches!(self.pat(pat)?, Pat::Bind { ann, sub: None, .. } if ann.by_ref.is_none())
                 && self.binding_type(pat)?.air_ty() == self.place_row(place)?.ty
             {
@@ -1001,6 +1211,7 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
 
     fn finish_direct(mut self, source_entry: bool) -> Result<DirectAirLowering<A>, BuildError> using alloc: Alloc<'a>
     {
+        self.finish_origin_flows()?;
         self.finish_refs()?;
         let entry = if source_entry {
             let args = self
@@ -1014,6 +1225,8 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
         };
         let mut stmt_order = None;
         let mut end = 0u32;
+        // Recheck backedges while statement indices still refer to emission order.
+        self.verify_emitted_drops()?;
         let work = &mut self.work.0;
         for (index, block) in work.blocks.iter().copied().enumerate() {
             let start = end;
@@ -1075,7 +1288,8 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
                 self.coro.map(|c| (c.state, c.unresumed)), self.backing,
             )? {
                 // The driver maps these IDs back to item-relative source spans.
-                let what = match work.unresolved.iter().find(|row| row.0 == place).map(|row| row.1) {
+                let what = match work.unresolved.iter().rev().find(|row| row.0 == place).map(|row| row.1) {
+                    Some(DropRefusal::WrongAllocator(_wrong)) => WRONG_ALLOC_DROP,
                     Some(DropRefusal::Provider(what)) => what,
                     Some(DropRefusal::Aggregate(what)) => return Err(BuildError::UnsupportedSig { what }),
                     None => return Err(malformed("an unresolved drop without a diagnostic")),
@@ -1301,6 +1515,12 @@ using alloc: Alloc<'a> {
         mutable: bool,
     ) -> Result<PlaceId, BuildError> using alloc: Alloc<'a> {
         let place = local_gate::param(&mut self.air.0, &mut self.facts.0.root_places, ty, index, mutable)?;
+        self.work.0.provider_writes.push(Some(place));
+        let region = self.active_alloc_region();
+        self.work.0.local_decl_regions.push(region);
+        if self.is_reference(place)? {
+            self.set_referent(place, RefTarget::External(self.entry_alloc_region))?;
+        }
         if self.track_identities {
             self.work.0.local_identities.push(None);
             self.work.0.local_exprs.push(None);
@@ -1347,6 +1567,9 @@ using alloc: Alloc<'a> {
         expr_id: Option<ExprId>,
     ) -> Result<PlaceId, BuildError> using alloc: Alloc<'a> {
         let place = local_gate::non_param(&mut self.air.0, &mut self.facts.0.root_places, ty, kind, mutable)?;
+        self.work.0.provider_writes.push(None);
+        let region = self.active_alloc_region();
+        self.work.0.local_decl_regions.push(region);
         if self.track_identities {
             self.work.0.local_identities.push(identity);
             self.work.0.local_exprs.push(expr_id);
@@ -1422,6 +1645,17 @@ using alloc: Alloc<'a> {
         Ok(())
     }
 
+    fn find_projection(&self, base: PlaceId, projection: Proj, ty: AirTy) -> Option<PlaceId> {
+        let places = &self.air.0.places;
+        let rows = &self.work.0.proj_places;
+        let i = self.proj_slots.find_by(rows, hash_proj_key(base, projection), |&pid| {
+            places.get(pid.index()).is_some_and(|p| {
+                p.parent == Some(base) && p.projection == Some(projection) && p.ty == ty
+            })
+        })?;
+        rows.get(i).copied()
+    }
+
     fn intern_projection(
         &mut self,
         base: PlaceId,
@@ -1431,15 +1665,8 @@ using alloc: Alloc<'a> {
         // Only IDs freshly appended to the append-only places column enter
         // proj_places. The table callbacks never index with a source body ID.
         let hash = hash_proj_key(base, projection);
-        {
-            let places = &self.air.0.places;
-            if let Some(i) = self.proj_slots.find_by(&self.work.0.proj_places, hash, |&pid| {
-                places.get(pid.index()).map_or(false, |p| {
-                    p.parent == Some(base) && p.projection == Some(projection) && p.ty == ty
-                })
-            }) {
-                return self.work.0.proj_places.get(i).copied().ok_or(malformed("an AIR projection slot"));
-            }
+        if let Some(place) = self.find_projection(base, projection, ty) {
+            return Ok(place);
         }
         let local = self.place_row(base)?.local;
         let place = PlaceId(ix(self.air.0.places.len())?);
@@ -1460,6 +1687,17 @@ using alloc: Alloc<'a> {
         });
         if matches!(projection, Proj::Field(_)) {
             self.mark_field_child(base)?;
+        }
+        if self.is_reference(place)? {
+            let root = self.root_place(local)?;
+            // Indexed slots invalidate the existing list. Link only after
+            // this slot has storage for its own ambiguous target.
+            self.set_referent(place, RefTarget::Ambiguous)?;
+            let fields = &mut self.work.0.reference_fields;
+            fields.resize(place.index(), None);
+            let head = fields.get_mut(root.index()).ok_or(malformed("an AIR reference field root"))?;
+            let previous = head.replace(place);
+            fields.push(previous);
         }
         Ok(place)
     }
@@ -1493,6 +1731,377 @@ using alloc: Alloc<'a> {
         })
     }
 
+    fn active_alloc_scope(&self) -> Option<AllocScope> {
+        self.work.0.alloc_scopes.last().copied()
+    }
+
+    fn active_alloc(&self) -> Option<PlaceId> {
+        self.active_alloc_scope().map(|scope| scope.source)
+    }
+
+    fn active_alloc_region(&self) -> Option<AllocRegionId> {
+        self.active_alloc_scope().map(|scope| scope.region)
+    }
+
+    fn provider_region(&self, place: PlaceId) -> Option<AllocRegionId> {
+        let region = self.work.0.provider_regions.get(place.index()).copied().flatten()?;
+        // A later reassignment on a backedge may precede this read at run
+        // time. Only immutable bindings, fresh temporaries and the protected
+        // providers themselves can establish identity inside control flow.
+        if self.control_depth != 0 {
+            let row = self.air.0.places.get(place.index())?;
+            let decl = self.air.0.locals.get(row.local.index())?;
+            if decl.mutable && matches!(decl.kind, LocalKind::Var(_) | LocalKind::Param(_))
+                && !self.work.0.alloc_scopes.iter().any(|s| s.source == place || s.place == place)
+            {
+                return None;
+            }
+        }
+        Some(region)
+    }
+
+    fn is_active_provider(&self, place: PlaceId) -> bool {
+        self.active_alloc_region().is_some_and(|region| self.provider_region(place) == Some(region))
+    }
+
+    fn record_loop_write(&mut self, place: PlaceId) {
+        let Some(block) = self.current else { return };
+        let Some(target) = self.active_loop() else { return };
+        let writes = &mut self.work.0.loop_writes;
+        // One assignment can update several provenance tables for the same place.
+        if writes.last().is_some_and(|last| last.block == block && last.place == place) {
+            return;
+        }
+        with alloc = self.air.1 {
+            writes.push(LoopWrite { loop_id: target.loop_id, block, place });
+        }
+    }
+
+    fn set_provider_region(
+        &mut self, place: PlaceId, region: Option<AllocRegionId>,
+    ) -> Result<(), BuildError> {
+        self.record_loop_write(place);
+        let regions = &mut self.work.0.provider_regions;
+        if regions.len() <= place.index() {
+            if region.is_none() {
+                return Ok(());
+            }
+            let len = place.index().checked_add(1).ok_or(malformed("an AIR provider index overflow"))?;
+            with alloc = self.air.1 { regions.resize(len, None); }
+        }
+        *regions.get_mut(place.index()).ok_or(malformed("a missing AIR provider"))? = region;
+        Ok(())
+    }
+
+    // Parents precede their children in the append-only place table. Climb
+    // the newer parent chain, retaining both children at the common parent.
+    fn places_overlap(&self, mut a: PlaceId, mut b: PlaceId) -> Result<bool, BuildError> {
+        if self.place_row(a)?.local != self.place_row(b)?.local {
+            return Ok(false);
+        }
+        while a != b {
+            let left = self.place_row(a)?;
+            let right = self.place_row(b)?;
+            let (Some(parent_a), Some(parent_b)) = (left.parent, right.parent) else {
+                return Ok(true);
+            };
+            if parent_a == parent_b {
+                let (pa, pb) = left.projection.zip(right.projection)
+                    .ok_or(malformed("AIR siblings without projections"))?;
+                return Ok(match (pa, pb) {
+                    (Proj::Field(i), Proj::Field(j)) => i == j,
+                    (Proj::Downcast(v1), Proj::Downcast(v2)) => v1 == v2,
+                    (Proj::Field(_) | Proj::Downcast(_) | Proj::Fields(_) | Proj::Deref
+                    | Proj::DerefBox | Proj::Index(_) | Proj::ConstIndex { .. }
+                    | Proj::Subslice { .. }, _) => true,
+                });
+            }
+            if parent_a.index() > parent_b.index() {
+                a = parent_a;
+            } else {
+                b = parent_b;
+            }
+        }
+        Ok(true)
+    }
+
+    // Guard both the written projection and any known owner behind a dereference.
+    fn forbid_active_provider_mutation(&mut self, dest: PlaceId) -> Result<Option<PlaceId>, BuildError> {
+        if self.work.0.alloc_scopes.is_empty() {
+            return Ok(Some(dest));
+        }
+        let row = self.place_row(dest)?;
+        let target = self.deref_target(dest)?;
+        let owner = match target {
+            Some(RefTarget::Place(owner)) => Some(owner),
+            Some(RefTarget::Ambiguous | RefTarget::External(_)) => None,
+            None => Some(dest),
+        };
+        for scope in self.work.0.alloc_scopes.iter() {
+            for target in [Some(dest), owner.filter(|&p| p != dest)].into_iter().flatten() {
+                if self.places_overlap(target, scope.source)? || self.places_overlap(target, scope.place)? {
+                    return Err(BuildError::UnsupportedSig { what: WRONG_ALLOC_DROP });
+                }
+            }
+            // The overlap checks already proved sibling fields of the same
+            // dereference disjoint, even when both store the same allocator type.
+            if owner.is_none() && self.deref_base(dest)? != self.deref_base(scope.source)? {
+                let ty = self.ground_row(row.ty)?;
+                if ty == self.ground_row(self.place_row(scope.source)?.ty)?
+                    || ty == self.ground_row(self.place_row(scope.place)?.ty)?
+                {
+                    return Err(BuildError::UnsupportedSig { what: WRONG_ALLOC_DROP });
+                }
+            }
+        }
+        Ok(owner)
+    }
+
+    // Scope entry can brand a projection independently of the last write.
+    fn clear_provider_tree(&mut self, owner: PlaceId) -> Result<(), BuildError> {
+        let target = self.forbid_active_provider_mutation(owner)?.filter(|&p| p != owner);
+        for root in [Some(owner), target].into_iter().flatten() {
+            for i in 0..self.work.0.provider_regions.len() {
+                let place = PlaceId(ix(i)?);
+                if self.work.0.provider_regions.get(i).is_some_and(Option::is_some)
+                    && self.places_overlap(root, place)?
+                {
+                    self.set_provider_region(place, None)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Retain at most one verified copy per local. A write to any projection
+    // can overlap that copy. Distinguish the first initialization of a fresh
+    // freeze temp from a control-flow join with an unknown incoming value.
+    fn record_provider_write(
+        &mut self, dest: PlaceId, mut region: Option<AllocRegionId>,
+    ) -> Result<(), BuildError> {
+        let row = self.place_row(dest)?;
+        let previous = self.work.0.provider_writes.get_mut(row.local.index())
+            .ok_or(malformed("a missing AIR provider write slot"))?.replace(dest);
+        if let Some(old) = previous {
+            if self.control_depth != 0 && (old != dest || self.provider_region(old) != region) {
+                region = None;
+            }
+            if old != dest {
+                self.set_provider_region(old, None)?;
+            }
+        }
+        self.set_provider_region(dest, region)
+    }
+
+    fn asm_output(&self, index: usize) -> Result<Option<PlaceId>, BuildError> {
+        self.air.0.asm_outputs.get(index).copied().ok_or(malformed("an AIR assembly output"))
+    }
+
+    fn provider_write(
+        &mut self, kind: StmtKind,
+    ) -> Result<Option<(PlaceId, Option<AllocRegionId>)>, BuildError> {
+        if let StmtKind::Assign { value: Value::RawAddress { place, mutable: true }, .. } = kind {
+            self.clear_provider_tree(place)?;
+        } else if let StmtKind::BorrowPlace {
+            place, kind: BorrowKind::Mut | BorrowKind::TwoPhase | BorrowKind::Out, ..
+        } = kind
+            && let Some(owner) = self.forbid_active_provider_mutation(place)?
+        {
+            self.record_provider_write(owner, None)?;
+        }
+        let (dest, region) = match kind {
+            StmtKind::InlineAsm { outputs, .. } => {
+                // Check all owners before output writes can obscure a dereference.
+                for i in outputs.range() {
+                    if let Some(dest) = self.asm_output(i)? {
+                        let owner = self.forbid_active_provider_mutation(dest)?;
+                        self.set_provider_region(dest, None)?;
+                        if let Some(owner) = owner {
+                            self.record_provider_write(owner, None)?;
+                        }
+                    }
+                }
+                return Ok(None);
+            }
+            StmtKind::Assign { dest, value: Value::Use(Operand::Copy(src) | Operand::Move(src)) }
+            | StmtKind::LoadPlace { dest, place: src }
+            | StmtKind::MovePlace { dest, place: src } => (dest, self.provider_region(src)),
+            StmtKind::Assign { dest, .. } | StmtKind::BorrowPlace { dest, .. }
+            | StmtKind::StorePlace { place: dest, .. }
+            | StmtKind::CallPoly { dest: Some(dest), .. } | StmtKind::Intrinsic { dest: Some(dest), .. }
+            | StmtKind::MakeClosure { dest, .. }
+            | StmtKind::Suspend { kind: SuspendKind::Do { dest, .. }, .. } => (dest, None),
+            StmtKind::CallPoly { dest: None, .. } | StmtKind::Intrinsic { dest: None, .. }
+            | StmtKind::Suspend { kind: SuspendKind::Await, .. }
+            | StmtKind::Nop | StmtKind::TwoPhaseActivate(_)
+            | StmtKind::DropPlace { .. } | StmtKind::DropWith { .. }
+            | StmtKind::StorageLive(_) | StmtKind::StorageDead(_) | StmtKind::Goto(_) | StmtKind::Return
+            | StmtKind::Resume | StmtKind::Unreachable | StmtKind::SetDiscriminant { .. }
+            | StmtKind::Cancelled | StmtKind::Terminate | StmtKind::FakeRead(_)
+            | StmtKind::Deinit(_) | StmtKind::Defer(_) | StmtKind::SwitchInt { .. }
+            | StmtKind::Assert { .. } | StmtKind::Assume(_) | StmtKind::RefineCheck { .. }
+            | StmtKind::TailCall { .. } => return Ok(None),
+        };
+        // A dereference may denote a different slot on the next use. Kill
+        // the owner's old fact without branding the pointer or its projection.
+        let Some(owner) = self.forbid_active_provider_mutation(dest)? else { return Ok(None) };
+        let mut base = dest;
+        if region.is_some() {
+            while let Some(parent) = self.place_row(base)?.parent {
+                if matches!(self.place_row(base)?.projection, Some(Proj::Index(_))) {
+                    return Ok(Some((owner, None)));
+                }
+                base = parent;
+            }
+        }
+        Ok(Some((owner, if owner == dest { region } else { None })))
+    }
+
+    fn alloc_scope_for_region(&self, region: AllocRegionId) -> Option<AllocScope> {
+        self.work.0.alloc_scopes.iter().rev().find(|scope| scope.region == region).copied()
+    }
+
+    fn alloc_scope_live_for_entry(&self, region: AllocRegionId, live_index: usize) -> Option<AllocScope> {
+        self.alloc_scope_for_region(region).filter(|scope| {
+            // Extended temporaries and super lets can reorder the live stack.
+            // Never trust an old mark if the provider moved past this entry.
+            live_index >= scope.live_index && match scope.live_index.checked_sub(1) {
+                None => true,
+                Some(i) => self.work.0.live.get(i).is_some_and(|entry| entry.place == scope.place)
+                    || self.work.0.live.get(..live_index).is_some_and(|prefix| {
+                        prefix.iter().any(|entry| entry.place == scope.place)
+                    }),
+            }
+        })
+    }
+
+    fn fresh_alloc_region(&mut self) -> Result<AllocRegionId, BuildError> {
+        let region = AllocRegionId(self.next_alloc_region);
+        self.next_alloc_region = self.next_alloc_region.checked_add(1)
+            .ok_or(malformed("an allocator region index past u32"))?;
+        Ok(region)
+    }
+
+    fn push_alloc_scope(
+        &mut self, (source, place): (PlaceId, PlaceId), live_index: usize,
+    ) -> Result<AllocRegionId, BuildError> {
+        let region = self.fresh_alloc_region()?;
+        self.set_provider_region(source, Some(region))?;
+        self.set_provider_region(place, Some(region))?;
+        with alloc = self.air.1 {
+            self.work.0.scoped_regions.push(region);
+            self.work.0.alloc_scopes.push(AllocScope { region, source, place, live_index });
+        }
+        Ok(region)
+    }
+
+    fn set_entry_alloc_scope(&mut self, provider: (PlaceId, PlaceId)) -> Result<(), BuildError> {
+        let region = self.push_alloc_scope(provider, 0)?;
+        self.entry_alloc_region = Some(region);
+        // The ABI locals precede discovery of the parameter or captured provider.
+        self.work.0.local_decl_regions.as_mut_slice().fill(Some(region));
+        for target in self.work.0.referents.as_mut_slice() {
+            if *target == Some(RefTarget::External(None)) {
+                *target = Some(RefTarget::External(Some(region)));
+            }
+        }
+        Ok(())
+    }
+
+    fn origin_region(&self, place: PlaceId) -> OriginRegion {
+        self.work.0.origin_regions.get(place.index()).copied().unwrap_or(OriginRegion::Unwritten)
+    }
+
+    fn declaration_region(&self, local: Local) -> Result<Option<AllocRegionId>, BuildError> {
+        self.work.0.local_decl_regions.get(local.index()).copied()
+            .ok_or(malformed("an AIR local without a declaration region"))
+    }
+
+    fn record_origin(&mut self, place: PlaceId, incoming: OriginRegion) -> Result<(), BuildError> {
+        self.record_loop_write(place);
+        self.record_owner_origin(place, incoming)?;
+        self.join_origin(place, incoming)
+    }
+
+    fn join_origin(&mut self, place: PlaceId, incoming: OriginRegion) -> Result<(), BuildError> {
+        let local = self.place_row(place)?.local;
+        let old = self.origin_region(place);
+        let joined = old.join(incoming, local);
+        if joined == old {
+            return Ok(());
+        }
+        let origins = &mut self.work.0.origin_regions;
+        if origins.len() <= place.index() {
+            let len = place.index().checked_add(1).ok_or(malformed("an AIR origin index overflow"))?;
+            with alloc = self.air.1 {
+                origins.resize(len, OriginRegion::Unwritten);
+            }
+        }
+        *origins.get_mut(place.index()).ok_or(malformed("a missing AIR origin"))? = joined;
+        self.invalidate_cleanup(place)
+    }
+
+    fn invalidate_cleanup(&mut self, place: PlaceId) -> Result<(), BuildError> {
+        if self.adts.panic() == Panic::Abort {
+            return Ok(());
+        }
+        let local = self.place_row(place)?.local;
+        // A field shares its owner's cleanup. Every later cached block links
+        // to this prefix, even if its own binding is unchanged.
+        let root = self.root_place(local)?;
+        let mut owner = if self.work.0.scheduled.get(root.index()).is_some_and(Option::is_some) {
+            root
+        } else {
+            place
+        };
+        loop {
+            if let Some(i) = self.work.0.live.iter().rposition(|entry| entry.place == owner) {
+                for entry in self.work.0.live.get_mut(i..).ok_or(malformed("an AIR cleanup suffix"))? {
+                    entry.cleanup = None;
+                }
+                break;
+            }
+            let Some(parent) = self.place_row(owner)?.parent else { break };
+            owner = parent;
+        }
+        Ok(())
+    }
+
+    fn seed_entry_origin(&mut self, place: PlaceId) -> Result<(), BuildError> {
+        // Captured fields arrive initialized outside the ABI parameter list.
+        if self.place_row(place)?.parent.is_some() && self.is_reference(place)? {
+            self.set_referent(place, RefTarget::External(self.entry_alloc_region))?;
+        }
+        let action = self.plan_in_scope(place, self.active_alloc_scope())?;
+        if !matches!(action, DropAction::Fields { .. } | DropAction::Context { region: Some(_), .. }
+            | DropAction::Unresolved)
+        {
+            return Ok(());
+        }
+        // Without an entry provider, all parameters share a caller region
+        // that no local allocator scope can discharge.
+        let region = match self.entry_alloc_region.or(self.entry_unmapped_region) {
+            Some(region) => region,
+            None => {
+                let region = self.fresh_alloc_region()?;
+                self.entry_unmapped_region = Some(region);
+                region
+            }
+        };
+        if let DropAction::Fields { start, end } = action {
+            for i in start..end {
+                let &(field, drop) = self.work.0.drop_fields.get(i).ok_or(malformed("an AIR entry field"))?;
+                if matches!(drop, DropAction::Context { region: Some(_), .. } | DropAction::Unresolved) {
+                    self.join_origin(field, OriginRegion::Exact(region))?;
+                }
+            }
+            if self.entry_alloc_region.is_some() {
+                return Ok(());
+            }
+        }
+        self.join_origin(place, OriginRegion::Exact(region))
+    }
+
     fn unresolved_drop(&mut self, place: PlaceId, reason: DropRefusal) -> DropAction {
         with alloc = self.air.1 {
             self.work.0.unresolved.push((place, reason));
@@ -1501,6 +2110,13 @@ using alloc: Alloc<'a> {
     }
 
     fn scheduled_drop(&mut self, place: PlaceId) -> Result<DropAction, BuildError> {
+        self.scheduled_drop_in_scope(place, self.active_alloc_scope())
+    }
+
+    fn scheduled_drop_in_scope(
+        &mut self, place: PlaceId, scope: Option<AllocScope>,
+    ) -> Result<DropAction, BuildError> {
+        let provider = scope.map(|s| s.place);
         let row = self.place_row(place)?;
         let local = row.local;
         let needs_drop = self.place_needs_drop(place)?;
@@ -1514,13 +2130,13 @@ using alloc: Alloc<'a> {
         };
         let context = if let Some((_, owner)) = explicit {
             Some(self.binding(owner)?)
-        } else if self.active_alloc == Some(place) {
+        } else if provider == Some(place) {
             None
         } else {
-            let ty = self.active_alloc.map(|p| self.ground_row(self.place_row(p)?.ty)).transpose()?;
+            let ty = provider.map(|p| self.ground_row(self.place_row(p)?.ty)).transpose()?;
             match contextual_drop(self.adts, value, ty, self.subst.ground, &mut self.allocator)? {
                 ContextualDrop::None => None,
-                ContextualDrop::Bound => Some(self.active_alloc.ok_or(malformed("a bound drop without a provider"))?),
+                ContextualDrop::Bound => Some(provider.ok_or(malformed("a bound drop without a provider"))?),
                 ContextualDrop::Missing => {
                     return Ok(self.unresolved_drop(place, DropRefusal::Provider(MISSING_DROP_ALLOC)));
                 }
@@ -1541,14 +2157,11 @@ using alloc: Alloc<'a> {
             let is_bump_alloc = self.adts.is_bump_alloc(context_ty, self.subst.ground);
             let needs_drop = needs_drop
                 || (is_bump_alloc && self.bump_payload_needs_drop(value, context_ty, explicit, row, context)?);
-            if row.parent.is_none() {
-                self.air.0.locals.get_mut(local.index()).ok_or(malformed("an AIR drop local"))?.drop_context =
-                    Some(DropContext { binding, slot: binding.0 });
-            }
+            let region = if explicit.is_some() { None } else { scope.map(|s| s.region) };
             if explicit.is_some() || is_bump_alloc {
                 self.air.0.locals.get_mut(binding.index()).ok_or(malformed("an AIR region binding"))?.region_alloc = true;
             }
-            DropAction::Context { binding, needs_drop, is_bump_alloc }
+            DropAction::Context { region, binding, needs_drop, is_bump_alloc }
         } else if needs_drop {
             DropAction::Ordinary
         } else {
@@ -1557,12 +2170,111 @@ using alloc: Alloc<'a> {
         Ok(drop)
     }
 
-    fn assignment_drop(&mut self, place: PlaceId) -> Result<DropAction, BuildError> {
+    fn plan_in_scope(
+        &mut self, place: PlaceId, scope: Option<AllocScope>,
+    ) -> Result<DropAction, BuildError> {
         if let Some(action) = self.work.0.scheduled.get(place.index()).copied().flatten() {
             return Ok(action);
         }
-        let drop = self.scheduled_drop(place)?;
-        self.product_drop(place, drop)
+        let action = self.scheduled_drop_in_scope(place, scope)?;
+        let action = self.product_drop_in_scope(place, action, scope)?;
+        self.remember_drop(place, action)?;
+        Ok(action)
+    }
+
+    fn write_action(&mut self, place: PlaceId) -> Result<DropAction, BuildError> {
+        if self.has_deref(place)? {
+            return self.pointee_plan(place);
+        }
+        if let Some(action) = self.work.0.scheduled.get(place.index()).copied().flatten() {
+            return Ok(action);
+        }
+        if self.active_alloc_scope().is_some_and(|scope| scope.source == place || scope.place == place) {
+            return Ok(DropAction::None);
+        }
+        if self.ret == Some(place) {
+            let Some(entry) = self.entry_alloc_region else { return Ok(DropAction::None) };
+            return self.plan_in_scope(place, self.alloc_scope_for_region(entry));
+        }
+        if self.enclosing_contextual_ancestor(place).is_some() {
+            return self.assignment_drop(place);
+        }
+        Ok(DropAction::None)
+    }
+
+    fn resolve_drop_for_site(
+        &mut self, place: PlaceId, scheduled: DropAction, live_index: Option<usize>,
+    ) -> Result<DropAction, BuildError> {
+        let resolved = self.resolve_drop_origin(place, scheduled, live_index)?;
+        let DropAction::Context { binding, region, .. } = resolved else { return Ok(resolved) };
+        let row = self.place_row(place)?;
+        if row.parent.is_none() {
+            // Stage B reads one binding per root local, across all its drop sites.
+            let decl = self.air.0.locals.get_mut(row.local.index()).ok_or(malformed("an AIR drop local"))?;
+            if decl.drop_context.is_some_and(|old| old.binding != binding) {
+                let Some(origin_region) = region else {
+                    return Err(BuildError::UnsupportedSig { what: WRONG_ALLOC_DROP });
+                };
+                let wrong = WrongAllocatorDrop {
+                    local: row.local, origin_region, active_region: self.active_alloc_region(),
+                };
+                return Ok(self.unresolved_drop(place, DropRefusal::WrongAllocator(wrong)));
+            }
+            decl.drop_context = Some(DropContext { binding, slot: binding.0 });
+        }
+        Ok(resolved)
+    }
+
+    fn resolve_drop_origin(
+        &mut self, place: PlaceId, scheduled: DropAction, live_index: Option<usize>,
+    ) -> Result<DropAction, BuildError> {
+        let declared = match scheduled {
+            DropAction::None | DropAction::Ordinary | DropAction::Context { region: None, .. } => {
+                return Ok(scheduled);
+            }
+            DropAction::Fields { start, end } => return self.resolve_field_drops(start, end, live_index),
+            DropAction::Context { region: Some(region), .. } => Some(region),
+            DropAction::Unresolved => None,
+        };
+        let origin_region = match self.origin_region(place) {
+            OriginRegion::Unwritten => {
+                let Some(region) = declared else { return Ok(scheduled) };
+                region
+            }
+            OriginRegion::Exact(region) if scheduled == DropAction::Unresolved
+                && self.entry_unmapped_region == Some(region)
+                && self.active_alloc_region().is_none() =>
+            {
+                // Scheduling already recorded the missing entry provider.
+                return Ok(DropAction::Unresolved);
+            }
+            OriginRegion::Exact(region) => region,
+            OriginRegion::Conflict(wrong) => {
+                return Ok(self.unresolved_drop(place, DropRefusal::WrongAllocator(wrong)));
+            }
+        };
+        let scope = match live_index {
+            Some(i) => self.alloc_scope_live_for_entry(origin_region, i),
+            None => self.alloc_scope_for_region(origin_region),
+        };
+        let Some(scope) = scope else {
+            let wrong = WrongAllocatorDrop {
+                local: self.place_row(place)?.local, origin_region, active_region: self.active_alloc_region(),
+            };
+            return Ok(self.unresolved_drop(place, DropRefusal::WrongAllocator(wrong)));
+        };
+        if declared == Some(origin_region) {
+            return Ok(scheduled);
+        }
+        // Provider selection cannot discharge unsupported array or variant glue.
+        let resolved = self.scheduled_drop_in_scope(place, Some(scope))?;
+        if matches!(resolved, DropAction::None | DropAction::Ordinary) {
+            if scheduled == DropAction::Unresolved {
+                return Ok(scheduled);
+            }
+            return Ok(self.unresolved_drop(place, DropRefusal::Provider(INCOMPATIBLE_DROP_ALLOC)));
+        }
+        Ok(resolved)
     }
 
     fn schedule(&mut self, place: PlaceId, storage: bool, span: Span) -> Result<(), BuildError> {
@@ -1626,19 +2338,40 @@ using alloc: Alloc<'a> {
     }
 
     fn emit(&mut self, kind: StmtKind, span: Span) -> Result<(), BuildError> {
+        self.emit_with_call_binding(kind, span, CallAlloc::None, false)
+    }
+
+    fn emit_with_call_binding(
+        &mut self, kind: StmtKind, span: Span, call_alloc: CallAlloc, closure_dispatch: bool,
+    ) -> Result<(), BuildError> {
+        let write = self.provider_write(kind)?;
+        self.track_write(kind, call_alloc, closure_dispatch)?;
+        // Call arguments still see the pre-call destination until this point.
+        if let Some((dest, region)) = write {
+            self.record_provider_write(dest, region)?;
+        }
+        self.reset_moves(kind)?;
         // Coroutine state retains the copyable handle across resume and
         // cancellation, including before first poll. It needs no extra slot.
         if let StmtKind::DropWith { ctx, .. } = kind
             && let Some((local, source)) = self.work.0.coroutine_provider
             && local == ctx
         {
-            self.assign(self.root_place(ctx)?, Value::Use(Operand::Copy(source)), span)?;
+            // Only this compiler-generated refresh may write a live context.
+            // Both slots were branded together when the scope was pushed.
+            let dest = self.root_place(ctx)?;
+            self.append_statement(StmtKind::Assign { dest, value: Value::Use(Operand::Copy(source)) }, span)?;
         }
+        self.append_statement(kind, span)
+    }
+
+    fn append_statement(&mut self, kind: StmtKind, span: Span) -> Result<(), BuildError> {
         let block = self.current.ok_or(malformed("an AIR statement outside a block"))?;
         let at = ix(self.air.0.statements.len())?;
         if at == NO_STMT {
             return Err(malformed("an AIR statement column past u32"));
         }
+        self.record_emitted_drop(kind, at)?;
         self.record_statement(block, kind, span)?;
         let arena = self.air.1;
         let work = &mut self.work.0;
@@ -1738,12 +2471,13 @@ using alloc: Alloc<'a> {
                 // Later entries in this range have already been dropped. The
                 // entries above the range are still live on the unwind edge.
                 // Stage B can reject a proposed bump elision after layout.
-                let unwind = if live.drop == DropAction::Unresolved {
+                let resolved = self.resolve_drop_for_site(live.place, live.drop, Some(i))?;
+                let unwind = if resolved == DropAction::Unresolved {
                     Unwind::Unreachable
                 } else {
                     self.unwind_ranges(i, end, span)?
                 };
-                self.emit_drop(live.drop, live.place, next, unwind, span)?;
+                self.emit_drop(resolved, live.place, next, unwind, span)?;
                 self.begin(next)?;
             }
             if live.storage {
@@ -1798,7 +2532,8 @@ using alloc: Alloc<'a> {
             };
             let block = self.block(BlockKind::Cleanup)?;
             self.begin(block)?;
-            self.emit_drop(live.drop, live.place, next, Unwind::Terminate, span)?;
+            let resolved = self.resolve_drop_for_site(live.place, live.drop, Some(i))?;
+            self.emit_drop(resolved, live.place, next, Unwind::Terminate, span)?;
             if i < prefix {
                 self.work.0.live.get_mut(i).ok_or(malformed("an AIR cleanup entry"))?.cleanup = Some(block);
             }
@@ -1824,6 +2559,10 @@ using alloc: Alloc<'a> {
 
     fn return_now(&mut self, span: Span) -> Result<(), BuildError> using alloc: Alloc<'a>
     {
+        if let (Some(entry), Some(ret)) = (self.entry_alloc_region, self.ret) {
+            self.validate_return_origin(ret, entry)?;
+            self.record_checked_return(ret, entry)?;
+        }
         self.exit_scope(0, 0, span)?;
         if let Some((dest, ty, ready)) = self.ready {
             let ret = self.ret.ok_or(malformed("missing coroutine return place"))?;
