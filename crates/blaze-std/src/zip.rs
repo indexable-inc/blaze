@@ -292,8 +292,8 @@ impl<'a, A: Allocator> ZipReader<'a, A> {
             });
         }
 
-        let cd_offset = usize::try_from(cd_offset_u32).map_err(|_| ZipError::Truncated)?;
-        let cd_size = usize::try_from(cd_size_u32).map_err(|_| ZipError::Truncated)?;
+        let cd_offset = crate::int::idx(cd_offset_u32);
+        let cd_size = crate::int::idx(cd_size_u32);
         let cd_end = cd_offset.checked_add(cd_size).ok_or(ZipError::Truncated)?;
         if cd_end > eocd_pos {
             return Err(ZipError::Truncated);
@@ -347,9 +347,7 @@ impl<'a, A: Allocator> ZipReader<'a, A> {
                 });
             }
 
-            let uncomp_usize = usize::try_from(uncompressed_size).map_err(|_| {
-                ZipError::EntryTooLarge { bytes: usize::MAX, limit: limits.most_entry_bytes }
-            })?;
+            let uncomp_usize = crate::int::idx(uncompressed_size);
             if uncomp_usize > limits.most_entry_bytes {
                 return Err(ZipError::EntryTooLarge {
                     bytes: uncomp_usize,
@@ -379,8 +377,7 @@ impl<'a, A: Allocator> ZipReader<'a, A> {
             validate_entry_name(name)?;
             let is_dir = name.ends_with('/');
 
-            let local_header_offset =
-                usize::try_from(local_offset_u32).map_err(|_| ZipError::Truncated)?;
+            let local_header_offset = crate::int::idx(local_offset_u32);
             if local_header_offset >= cd_offset {
                 return Err(ZipError::Truncated);
             }
@@ -512,14 +509,11 @@ impl<'a, A: Allocator> ZipReader<'a, A> {
         }
 
         let data_start = lfh_name_end.checked_add(lfh_extra_len).ok_or(ZipError::Truncated)?;
-        let comp_len =
-            usize::try_from(entry.meta.compressed_size).map_err(|_| ZipError::Truncated)?;
+        let comp_len = crate::int::idx(entry.meta.compressed_size);
         let data_end = data_start.checked_add(comp_len).ok_or(ZipError::Truncated)?;
         let payload = self.bytes.get(data_start..data_end).ok_or(ZipError::Truncated)?;
 
-        let expected_uncomp = usize::try_from(entry.meta.uncompressed_size).map_err(|_| {
-            ZipError::EntryTooLarge { bytes: usize::MAX, limit: self.limits.most_entry_bytes }
-        })?;
+        let expected_uncomp = crate::int::idx(entry.meta.uncompressed_size);
         if expected_uncomp > self.limits.most_entry_bytes {
             return Err(ZipError::EntryTooLarge {
                 bytes: expected_uncomp,

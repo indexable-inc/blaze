@@ -17,7 +17,7 @@
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_own::{AllocFailure, ByteCursor, Vec};
+use blaze_own::{AllocFailure, ByteCursor, Erased, Vec};
 
 use crate::digest::crc32c;
 use crate::lz4::{
@@ -177,9 +177,9 @@ pub const fn mask_crc32c(crc: u32) -> u32 {
 
 #[inline]
 fn read_u24_le(bytes: &[u8], offset: usize) -> Result<u32, SnappyError> {
-    let end = offset.checked_add(3).ok_or(SnappyError::Truncated)?;
-    let slice = bytes.get(offset..end).ok_or(SnappyError::Truncated)?;
-    let [b0, b1, b2]: [u8; 3] = slice.try_into().map_err(|_| SnappyError::Truncated)?;
+    let &[b0, b1, b2, ..] = bytes.get(offset..).ok_or(SnappyError::Truncated)? else {
+        return Err(SnappyError::Truncated);
+    };
     Ok(u32::from_le_bytes([b0, b1, b2, 0]))
 }
 
@@ -267,76 +267,82 @@ fn write_literal<A: Allocator>(
     input: &[u8],
     src_pos: usize,
     lit_len: usize,
-) {
+) -> Result<(), SnappyError> {
     if lit_len == 0 {
-        return;
+        return Ok(());
     }
     let n = lit_len - 1;
     if n < 60 {
         let tag = (u8::try_from(n).unwrap_or(0) << 2) | TAG_LITERAL;
-        let _ = cur.push_within_cap(tag);
+        cur.try_push(tag)?;
     } else {
-        write_long_literal_hdr(cur, n);
+        write_long_literal_hdr(cur, n)?;
     }
-    let _ = cur.write_lits_wild(input, src_pos, lit_len);
+    let bytes = input.get(src_pos..).and_then(|s| s.get(..lit_len)).ok_or(SnappyError::Truncated)?;
+    cur.try_write_slice(bytes)?;
+    Ok(())
 }
 
 #[cold]
 #[inline(never)]
-fn write_long_literal_hdr<A: Allocator>(cur: &mut ByteCursor<'_, A>, n: usize) {
+fn write_long_literal_hdr<A: Allocator>(cur: &mut ByteCursor<'_, A>, n: usize) -> Result<(), AllocFailure> {
     if n <= 0xFF {
         let b0 = u8::try_from(n).unwrap_or(0);
-        let _ = cur.write_array_within_cap([(60u8 << 2) | TAG_LITERAL, b0]);
+        cur.try_write_slice(&[(60u8 << 2) | TAG_LITERAL, b0])
     } else if n <= 0xFFFF {
         let [b0, b1] = u16::try_from(n).unwrap_or(0).to_le_bytes();
-        let _ = cur.write_array_within_cap([(61u8 << 2) | TAG_LITERAL, b0, b1]);
+        cur.try_write_slice(&[(61u8 << 2) | TAG_LITERAL, b0, b1])
     } else if n <= 0xFF_FFFF {
         let [b0, b1, b2, _] = u32::try_from(n).unwrap_or(0).to_le_bytes();
-        let _ = cur.write_array_within_cap([(62u8 << 2) | TAG_LITERAL, b0, b1, b2]);
+        cur.try_write_slice(&[(62u8 << 2) | TAG_LITERAL, b0, b1, b2])
     } else {
         let [b0, b1, b2, b3] = u32::try_from(n).unwrap_or(0).to_le_bytes();
-        let _ = cur.write_array_within_cap([(63u8 << 2) | TAG_LITERAL, b0, b1, b2, b3]);
+        cur.try_write_slice(&[(63u8 << 2) | TAG_LITERAL, b0, b1, b2, b3])
     }
 }
 
 #[inline]
-fn write_copy_chunk<A: Allocator>(cur: &mut ByteCursor<'_, A>, offset: usize, chunk_len: usize) {
+fn write_copy_chunk<A: Allocator>(
+    cur: &mut ByteCursor<'_, A>,
+    offset: usize,
+    chunk_len: usize,
+) -> Result<(), AllocFailure> {
     if offset < 2_048 && (4..=11).contains(&chunk_len) {
         let off_hi = u8::try_from(offset >> 8).unwrap_or(0);
         let off_lo = u8::try_from(offset & 0xFF).unwrap_or(0);
         let len_bits = u8::try_from(chunk_len - 4).unwrap_or(0);
         let tag = (off_hi << 5) | (len_bits << 2) | TAG_COPY_1;
-        let _ = cur.write_array_within_cap([tag, off_lo]);
+        cur.try_write_slice(&[tag, off_lo])
     } else if offset <= 65_535 {
         let len_bits = u8::try_from(chunk_len - 1).unwrap_or(0);
         let tag = (len_bits << 2) | TAG_COPY_2;
         let [o0, o1] = u16::try_from(offset).unwrap_or(0).to_le_bytes();
-        let _ = cur.write_array_within_cap([tag, o0, o1]);
+        cur.try_write_slice(&[tag, o0, o1])
     } else {
         let len_bits = u8::try_from(chunk_len - 1).unwrap_or(0);
         let tag = (len_bits << 2) | TAG_COPY_4;
         let [o0, o1, o2, o3] = u32::try_from(offset).unwrap_or(0).to_le_bytes();
-        let _ = cur.write_array_within_cap([tag, o0, o1, o2, o3]);
+        cur.try_write_slice(&[tag, o0, o1, o2, o3])
     }
 }
 
 #[inline]
-fn write_copy<A: Allocator>(cur: &mut ByteCursor<'_, A>, offset: usize, mut len: usize) {
+fn write_copy<A: Allocator>(cur: &mut ByteCursor<'_, A>, offset: usize, mut len: usize) -> Result<(), AllocFailure> {
     if len <= 64 {
-        write_copy_chunk(cur, offset, len);
-        return;
+        return write_copy_chunk(cur, offset, len);
     }
     while len >= 68 {
-        write_copy_chunk(cur, offset, 64);
+        write_copy_chunk(cur, offset, 64)?;
         len -= 64;
     }
     if len > 64 {
-        write_copy_chunk(cur, offset, 60);
+        write_copy_chunk(cur, offset, 60)?;
         len -= 60;
     }
     if len > 0 {
-        write_copy_chunk(cur, offset, len);
+        write_copy_chunk(cur, offset, len)?;
     }
+    Ok(())
 }
 
 fn compress_raw_into_cursor<A: Allocator>(
@@ -405,8 +411,8 @@ fn compress_raw_into_cursor<A: Allocator>(
             cur.try_reserve(extra)?;
         }
 
-        write_literal(cur, input, anchor, lit_len);
-        write_copy(cur, offset, match_len);
+        write_literal(cur, input, anchor, lit_len)?;
+        write_copy(cur, offset, match_len)?;
 
         ip += match_len;
         anchor = ip;
@@ -430,7 +436,7 @@ fn compress_raw_into_cursor<A: Allocator>(
         cur.try_reserve(tail_bytes.saturating_add(32))?;
     }
 
-    write_literal(cur, input, anchor, tail_len);
+    write_literal(cur, input, anchor, tail_len)?;
     Ok(true)
 }
 
@@ -453,7 +459,7 @@ pub fn compress_in<A: Allocator + Copy>(
         let mut out = Vec::try_with_capacity_in(cap, alloc)?;
         let mut cur = out.byte_cursor();
         write_varint_u32(&mut cur, len_u32)?;
-        write_literal(&mut cur, input, 0, input.len());
+        write_literal(&mut cur, input, 0, input.len())?;
         cur.finish();
         return Ok(out);
     }
@@ -461,13 +467,16 @@ pub fn compress_in<A: Allocator + Copy>(
     let init_size = input.len().saturating_add(input.len() / 6).saturating_add(64);
     let mut out = Vec::try_with_capacity_in(init_size, alloc)?;
 
-    let mut table_vec = alloc_hash_table(alloc)?;
+    let scratch = Erased::new(alloc);
+    let mut table_vec = alloc_hash_table(scratch.handle())?;
     let table_arr: &mut [u32; HASH_SIZE] =
         table_vec.as_mut_slice().try_into().map_err(|_| SnappyError::Truncated)?;
 
     let mut cur = out.byte_cursor();
     write_varint_u32(&mut cur, len_u32)?;
-    let _ = compress_raw_into_cursor(input, &mut cur, table_arr, None)?;
+    if !compress_raw_into_cursor(input, &mut cur, table_arr, None)? {
+        return Err(SnappyError::InputTooLarge { bytes: input.len(), limit: max_u32 });
+    }
     cur.finish();
     Ok(out)
 }
@@ -589,8 +598,7 @@ fn decompress_raw_into<A: Allocator>(
                 let copy_len = usize::from(tag >> 2) + 1;
                 let offset_u32 = read_u32_le_fast(input, pos).ok_or(SnappyError::Truncated)?;
                 pos += 4;
-                let offset = usize::try_from(offset_u32)
-                    .map_err(|_| SnappyError::InvalidOffset { offset: usize::MAX, available })?;
+                let offset = crate::int::idx(offset_u32);
                 (offset, copy_len)
             }
         };
@@ -633,9 +641,7 @@ pub fn decompress_in<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<Vec<u8, A>, SnappyError> {
     let (declared_u32, start_pos) = decode_varint_u32(input)?;
-    let declared_len = usize::try_from(declared_u32).map_err(|_| {
-        SnappyError::OutputLimitExceeded { bytes: usize::MAX, limit: max_output_bytes }
-    })?;
+    let declared_len = crate::int::idx(declared_u32);
     if declared_len > max_output_bytes {
         return Err(SnappyError::OutputLimitExceeded {
             bytes: declared_len,
@@ -682,7 +688,8 @@ pub fn compress_framed_in<A: Allocator + Copy>(
     let mut out = Vec::try_with_capacity_in(max_framed_len, alloc)?;
     out.try_extend_from_slice(&STREAM_IDENTIFIER_CHUNK)?;
 
-    let mut table_vec = if input.len() >= 4 { Some(alloc_hash_table(alloc)?) } else { None };
+    let scratch = Erased::new(alloc);
+    let mut table_vec = if input.len() >= 4 { Some(alloc_hash_table(scratch.handle())?) } else { None };
 
     for chunk in input.chunks(MAX_CHUNK_UNCOMPRESSED) {
         let masked_crc = mask_crc32c(crc32c(chunk));
@@ -791,7 +798,7 @@ fn decompress_framed_in_planted<A: Allocator + Copy>(
             let chunk_len_u32 = read_u24_le(input, pos + 1)?;
             pos += 4;
 
-            let chunk_len = usize::try_from(chunk_len_u32).map_err(|_| SnappyError::Truncated)?;
+            let chunk_len = crate::int::idx(chunk_len_u32);
             let body_end = pos.checked_add(chunk_len).ok_or(SnappyError::Truncated)?;
             let body = input.get(pos..body_end).ok_or(SnappyError::Truncated)?;
             pos = body_end;
@@ -817,12 +824,7 @@ fn decompress_framed_in_planted<A: Allocator + Copy>(
                     let expected_masked = read_u32_le(body, 0)?;
                     let block_bytes = body.get(4..).ok_or(SnappyError::Truncated)?;
                     let (declared_u32, data_start) = decode_varint_u32(block_bytes)?;
-                    let declared_len = usize::try_from(declared_u32).map_err(|_| {
-                        SnappyError::ChunkTooLarge {
-                            bytes: usize::MAX,
-                            limit: MAX_CHUNK_UNCOMPRESSED,
-                        }
-                    })?;
+                    let declared_len = crate::int::idx(declared_u32);
                     if declared_len > MAX_CHUNK_UNCOMPRESSED {
                         return Err(SnappyError::ChunkTooLarge {
                             bytes: declared_len,

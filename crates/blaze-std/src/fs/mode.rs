@@ -46,7 +46,7 @@ fn put_octal<P: Put + ?Sized>(out: &mut P, value: u32) {
     let mut rest = value;
     loop {
         at -= 1;
-        digits[at] = b'0' + (rest & 7) as u8;
+        digits[at] = b'0' + crate::int::Cast::<u32, u8>::truncate(rest & 7);
         rest >>= 3;
         if rest == 0 {
             break;

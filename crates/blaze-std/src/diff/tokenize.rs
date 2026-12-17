@@ -4,12 +4,9 @@
 //! the input text so coalescing requires zero string copies, zero pointer casts, and zero
 //! panicking slice indexes.
 
-use core::alloc::Allocator;
 use core::hash::{Hash, Hasher};
 
-use blaze_own::Vec;
-
-use super::DiffError;
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec};
 
 /// A borrowed token slice together with its byte span `[start..end)` in the source string.
 /// Equality and hashing compare only `text`, so identical tokens at different offsets match.
@@ -37,43 +34,36 @@ impl Hash for Token<'_> {
 }
 
 /// Split `text` into line slices where every line keeps its trailing `\n` (if present).
-pub(crate) fn split_lines<'a, A: Allocator>(
-    text: &'a str,
-    alloc: A,
-) -> Result<Vec<&'a str, A>, DiffError> {
-    collect_lines(text, alloc, |token| token.text)
+pub(crate) fn split_lines<'a>(text: &'a str) -> Result<Vec<&'a str>, AllocFailure> using alloc: Alloc<'_> {
+    collect_lines(text, |token| token.text)
 }
 
 /// Split `text` into line [`Token`]s with byte spans.
-pub(crate) fn split_line_tokens<'a, A: Allocator>(
-    text: &'a str,
-    alloc: A,
-) -> Result<Vec<Token<'a>, A>, DiffError> {
-    collect_lines(text, alloc, |token| token)
+pub(crate) fn split_line_tokens<'a>(text: &'a str) -> Result<Vec<Token<'a>>, AllocFailure> using alloc: Alloc<'_> {
+    collect_lines(text, |token| token)
 }
 
-fn collect_lines<'a, T, A: Allocator>(
+fn collect_lines<'a, T>(
     text: &'a str,
-    alloc: A,
     mut map: impl FnMut(Token<'a>) -> T,
-) -> Result<Vec<T, A>, DiffError> {
-    let mut out = Vec::new_in(alloc);
+) -> Result<Vec<T>, AllocFailure> using alloc: Alloc<'_> {
+    let mut out = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
     let mut start = 0;
     crate::simd::try_for_each_newline(text.as_bytes(), |newline| {
         let end = newline + 1;
         // An ASCII newline ends at a UTF-8 character boundary.
         if let Some(line) = text.get(start..end) {
-            out.try_push(map(Token { text: line, start, end }))
-                .map_err(|r| DiffError::Alloc(r.why))?;
+            with alloc = alloc { out.try_push(map(Token { text: line, start, end })) }
+                .map_err(|r| r.why)?;
             start = end;
         }
-        Ok(())
+        Ok::<(), AllocFailure>(())
     })?;
     if let Some(line) = text.get(start..).filter(|line| !line.is_empty()) {
         out.try_push(map(Token { text: line, start, end: text.len() }))
-            .map_err(|r| DiffError::Alloc(r.why))?;
+            .map_err(|r| r.why)?;
     }
-    Ok(out)
+    Ok(LinearGuard::dismiss(out))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -94,14 +84,11 @@ fn char_kind(ch: char) -> WordKind {
 }
 
 /// Split `text` into lossless word/whitespace/punctuation [`Token`]s with byte spans.
-pub(crate) fn split_word_tokens<'a, A: Allocator>(
-    text: &'a str,
-    alloc: A,
-) -> Result<Vec<Token<'a>, A>, DiffError> {
-    let mut out = Vec::new_in(alloc);
+pub(crate) fn split_word_tokens<'a>(text: &'a str) -> Result<Vec<Token<'a>>, AllocFailure> using alloc: Alloc<'_> {
+    let mut out = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
     let mut iter = text.char_indices();
     let Some((mut start, first)) = iter.next() else {
-        return Ok(out);
+        return Ok(LinearGuard::dismiss(out));
     };
     let mut kind = char_kind(first);
     let mut prev_nl = first == '\n';
@@ -117,7 +104,7 @@ pub(crate) fn split_word_tokens<'a, A: Allocator>(
         if split {
             if let Some(slice) = text.get(start..idx) {
                 out.try_push(Token { text: slice, start, end: idx })
-                    .map_err(|r| DiffError::Alloc(r.why))?;
+                    .map_err(|r| r.why)?;
             }
             start = idx;
             kind = next_kind;
@@ -126,25 +113,22 @@ pub(crate) fn split_word_tokens<'a, A: Allocator>(
     }
     if let Some(slice) = text.get(start..) {
         out.try_push(Token { text: slice, start, end: text.len() })
-            .map_err(|r| DiffError::Alloc(r.why))?;
+            .map_err(|r| r.why)?;
     }
-    Ok(out)
+    Ok(LinearGuard::dismiss(out))
 }
 
 /// Split `text` into single Unicode scalar [`Token`]s with byte spans.
-pub(crate) fn split_char_tokens<'a, A: Allocator>(
-    text: &'a str,
-    alloc: A,
-) -> Result<Vec<Token<'a>, A>, DiffError> {
-    let mut out = Vec::new_in(alloc);
+pub(crate) fn split_char_tokens<'a>(text: &'a str) -> Result<Vec<Token<'a>>, AllocFailure> using alloc: Alloc<'_> {
+    let mut out = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
     for (idx, ch) in text.char_indices() {
         let end = idx + ch.len_utf8();
         if let Some(slice) = text.get(idx..end) {
             out.try_push(Token { text: slice, start: idx, end })
-                .map_err(|r| DiffError::Alloc(r.why))?;
+                .map_err(|r| r.why)?;
         }
     }
-    Ok(out)
+    Ok(LinearGuard::dismiss(out))
 }
 
 /// Strip a single trailing `\n` from a line slice, returning `(body, had_lf)`.

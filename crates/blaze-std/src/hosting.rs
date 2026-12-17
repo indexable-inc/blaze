@@ -16,9 +16,11 @@ use blaze_core::{lock::Lock, wait::Deadline};
 use blaze_own::SharedAlloc;
 
 use crate::{
+    int::Int,
     io::Io,
     layers::{Decide, Fakes, Gate, Pass, Withheld},
     out::Stream,
+    safety::IntNarrowExt,
     wire::{self, Answer, HostTable, code},
 };
 
@@ -212,7 +214,7 @@ impl Record {
         blaze_cbor::array(&mut out, 3);
         blaze_cbor::text(&mut out, Record::MAGIC);
         blaze_cbor::uint(&mut out, Record::VERSION);
-        blaze_cbor::array(&mut out, self.calls.len() as u64);
+        blaze_cbor::array(&mut out, self.calls.len().widen_to::<u64>());
         for called in &self.calls {
             let fields: u64 = match called.call {
                 Call::Grant { .. } | Call::Write { .. } | Call::Effect { .. } => 2,
@@ -246,7 +248,7 @@ impl Record {
                 Call::Exit { status } => {
                     blaze_cbor::uint(&mut out, 5);
                     // The status's bits, as the wire carries them.
-                    blaze_cbor::uint(&mut out, u64::from(*status as u32));
+                    blaze_cbor::uint(&mut out, u64::from(u32::from_ne_bytes(status.to_ne_bytes())));
                 }
             }
             blaze_cbor::uint(&mut out, u64::from(called.code));
@@ -284,10 +286,10 @@ impl Record {
             }
             let call = match entry {
                 0 => {
-                    let stream = reader.uint_most(u64::from(u32::MAX), "a stream handle")? as u32;
+                    let stream = reader.uint_most(u64::from(u32::MAX), "a stream handle")?.trunc_u32();
                     Call::Write { stream, bytes: reader.bytes(Record::BYTES_MOST, "written bytes")?.to_vec() }
                 }
-                1 => Call::Clock { which: reader.uint_most(u64::from(u32::MAX), "a clock")? as u32 },
+                1 => Call::Clock { which: reader.uint_most(u64::from(u32::MAX), "a clock")?.trunc_u32() },
                 2 => Call::Arg { index: reader.uint()? },
                 3 => {
                     let kind = reader.bytes(Record::BYTES_MOST, "a grant's kind")?.to_vec();
@@ -297,12 +299,15 @@ impl Record {
                     let bytes = reader.bytes(Record::BYTES_MOST, "an effect's bytes")?.to_vec();
                     Call::Effect { bytes, budget_ns: reader.uint()? }
                 }
-                _ => Call::Exit { status: reader.uint_most(u64::from(u32::MAX), "an exit status")? as u32 as i32 },
+                _ => {
+                    let bits = reader.uint_most(u64::from(u32::MAX), "an exit status")?.trunc_u32();
+                    Call::Exit { status: i32::from_ne_bytes(bits.to_ne_bytes()) }
+                }
             };
-            let code = reader.uint_most(u64::from(u32::MAX), "an answer's code")? as u32;
+            let code = reader.uint_most(u64::from(u32::MAX), "an answer's code")?.trunc_u32();
             let value = reader.uint()?;
             let back = reader.bytes(Record::BYTES_MOST, "an answer's bytes")?.to_vec();
-            if call.answers_bytes() && code == code::OK && value != back.len() as u64 {
+            if call.answers_bytes() && code == code::OK && value != back.len().widen_to::<u64>() {
                 return Err(RecordError { at, why: "an answer whose value is not the length of its bytes" });
             }
             calls.push(Called { call, code, value, back });
@@ -449,7 +454,7 @@ impl Hosting {
     pub fn table(&self) -> HostTable {
         HostTable {
             version: wire::VERSION,
-            size: size_of::<HostTable>() as u32,
+            size: size_of::<HostTable>().trunc_u32(),
             host: core::ptr::from_ref(self).cast_mut().cast::<c_void>(),
             exchange: core::cell::UnsafeCell::raw_get(self.exchange.as_ptr()),
             exchange_len: self.exchange.len(),
@@ -731,7 +736,7 @@ impl Hosting {
         unsafe {
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), core::cell::UnsafeCell::raw_get(self.exchange.as_ptr()), bytes.len());
         }
-        Answer::ok(bytes.len() as u64)
+        Answer::ok(bytes.len().widen_to::<u64>())
     }
 }
 
@@ -759,7 +764,7 @@ unsafe extern "C" fn write(host: *mut c_void, stream: u32, at: usize, len: usize
     };
     let Some(bytes) = hosting.range(at, len) else { return Answer::refused(code::OUT_OF_RANGE) };
     hosting.through(Call::Write { stream, bytes: bytes.to_vec() }, None, || match hosting.io.write_out(to, &[bytes]) {
-        Ok(()) => Answer::ok(len as u64),
+        Ok(()) => Answer::ok(len.widen_to::<u64>()),
         Err(_) => Answer::refused(code::FAILED),
     })
 }

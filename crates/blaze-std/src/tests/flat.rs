@@ -68,10 +68,9 @@ mod refused {
 }
 
 /// Whether the walk refuses `T`, as a constant.
-macro_rules! refuses {
-    ($ty:ty) => {
-        matches!(reaches::<$ty, AnyAddress>(), Verdict::Refused(_))
-    };
+#[rustc_comptime]
+fn refuses<T: ?Sized>() -> bool {
+    matches!(reaches::<T, AnyAddress>(), Verdict::Refused(_))
 }
 
 // Tuples are the shape that made the compiler panic when the walk asked `info` of one (rustc
@@ -87,17 +86,17 @@ const _: () = assert!(is_flat::<[[u16; 2]; 3]>());
 const _: () = assert!(is_flat::<(u8, i128, Option<core::num::NonZeroU32>)>());
 
 const REFUSED: [bool; 11] = [
-    refuses!(refused::Borrowed),
-    refuses!(refused::Pointer),
-    refuses!(refused::Boxed),
-    refuses!(refused::Listed),
-    refuses!(refused::Counted),
-    refuses!(refused::Celled),
-    refuses!(refused::Called),
-    refuses!(refused::Wide),
-    refuses!(refused::Authority),
-    refuses!(refused::Allocating),
-    refuses!(refused::Deep),
+    refuses::<refused::Borrowed>(),
+    refuses::<refused::Pointer>(),
+    refuses::<refused::Boxed>(),
+    refuses::<refused::Listed>(),
+    refuses::<refused::Counted>(),
+    refuses::<refused::Celled>(),
+    refuses::<refused::Called>(),
+    refuses::<refused::Wide>(),
+    refuses::<refused::Authority>(),
+    refuses::<refused::Allocating>(),
+    refuses::<refused::Deep>(),
 ];
 
 /// A type with drop glue is not flat, though nothing in it is an address.

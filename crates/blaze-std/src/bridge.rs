@@ -25,7 +25,7 @@ use core::{
 };
 
 use blaze_own::{
-    Alloc, AllocFailure, Erased, Provide, SharedAlloc, String as OwnString, Vec as OwnVec,
+    Alloc, AllocFailure, DropWith, Erased, LinearGuard, Provide, SharedAlloc, String as OwnString, cap::Vec,
 };
 
 use crate::mem::{Frame, MemError, Tag};
@@ -181,36 +181,31 @@ unsafe impl AllocatorClone for StdHeap {}
 )]
 unsafe impl StaticAllocator for StdHeap {}
 
-/// Moves the elements of a `blaze_own::Vec<T, A>` into a `std::vec::Vec<T>` without cloning `T`
-/// and without transmuting container layouts.
+/// Move the elements into a standard vector and free the source in its original allocator.
 #[inline]
 #[must_use]
-pub fn into_std_vec<T, A: Allocator>(v: OwnVec<T, A>) -> StdVec<T> {
-    let mut out = StdVec::with_capacity(v.len());
-    out.extend(v);
+pub fn into_std_vec<T>(#[blaze::consumes] v: Vec<T>) -> StdVec<T> using alloc: Alloc<'_> {
+    let mut source = LinearGuard::new(v, move |v| v.drop_with(alloc));
+    let mut out = StdVec::with_capacity(source.len());
+    while let Some(item) = source.pop() {
+        out.push(item);
+    }
+    out.reverse();
     out
 }
 
-/// Moves the elements of a `std::vec::Vec<T>` into a `blaze_own::Vec<T, StdHeap>` in a single
-/// exact allocation without cloning `T` and without transmuting container layouts.
+/// Move a standard vector into the active allocator without cloning its elements.
 #[inline]
-pub fn from_std_vec<T>(v: StdVec<T>) -> Result<OwnVec<T, StdHeap>, AllocFailure> {
-    let mut out = OwnVec::new_in(STD_HEAP);
-    out.try_reserve_exact(v.len())?;
-    for item in v {
-        out.try_push(item).map_err(|refused| refused.why)?;
-    }
-    Ok(out)
+pub fn from_std_vec<T>(v: StdVec<T>) -> Result<Vec<T>, AllocFailure> using alloc: Alloc<'_> {
+    let mut out = LinearGuard::new(Vec::try_with_capacity(v.len())?, move |v| v.drop_with(alloc));
+    out.try_extend_from_iter(v)?;
+    Ok(LinearGuard::dismiss(out))
 }
 
-/// Copies/clones a borrowed slice into a `blaze_own::Vec<T, StdHeap>` in a single exact
-/// allocation (`memcpy` for `Copy` / `TrivialClone` elements).
+/// Clone a borrowed slice into the active allocator.
 #[inline]
-pub fn from_std_slice<T: Clone>(slice: &[T]) -> Result<OwnVec<T, StdHeap>, AllocFailure> {
-    let mut out = OwnVec::new_in(STD_HEAP);
-    out.try_reserve_exact(slice.len())?;
-    out.try_extend_from_slice(slice)?;
-    Ok(out)
+pub fn from_std_slice<T: Clone>(slice: &[T]) -> Result<Vec<T>, AllocFailure> using alloc: Alloc<'_> {
+    Vec::try_from_slice(slice)
 }
 
 /// Converts a `blaze_own::String<A>` into a `std::string::String` in one allocation with no
@@ -279,17 +274,19 @@ mod tests {
 
         // `Provide` + `From` conversions.
         let a: blaze_own::Alloc<'static> = STD_HEAP.into();
-        let mut av = OwnVec::new_in(a);
-        av.push(7u8);
-        assert_eq!(into_std_vec(av), std::vec![7u8]);
+        with alloc = a {
+            let mut av = CapVec::new();
+            av.push(7u8);
+            assert_eq!(into_std_vec(av), std::vec![7u8]);
+        }
     }
 
     #[test]
     fn vec_and_string_round_trips_empty_large_and_zst() {
         // Empty vec & string
-        let empty_v = from_std_vec(std::vec::Vec::<u32>::new()).expect("empty vec");
+        let empty_v = with alloc = STD_HEAP.alloc() { from_std_vec(std::vec::Vec::<u32>::new()) }.expect("empty vec");
         assert!(empty_v.is_empty());
-        assert!(into_std_vec(empty_v).is_empty());
+        assert!(with alloc = STD_HEAP.alloc() { into_std_vec(empty_v) }.is_empty());
 
         let empty_s = from_std_str("").expect("empty str");
         assert!(empty_s.is_empty());
@@ -297,17 +294,17 @@ mod tests {
 
         // Large vec (triggers non-trivial allocations)
         let large: std::vec::Vec<u64> = (0..10_000).collect();
-        let own_large = from_std_vec(large.clone()).expect("large vec");
+        let own_large = with alloc = STD_HEAP.alloc() { from_std_vec(large.clone()) }.expect("large vec");
         assert_eq!(own_large.as_slice(), large.as_slice());
-        assert_eq!(into_std_vec(own_large), large);
+        assert_eq!(with alloc = STD_HEAP.alloc() { into_std_vec(own_large) }, large);
 
         // Slice helper (Copy + non-Copy)
-        let copied = from_std_slice(&[10u8, 20, 30, 40]).expect("copy slice");
-        assert_eq!(into_std_vec(copied), std::vec![10u8, 20, 30, 40]);
+        let copied = with alloc = STD_HEAP.alloc() { from_std_slice(&[10u8, 20, 30, 40]) }.expect("copy slice");
+        assert_eq!(with alloc = STD_HEAP.alloc() { into_std_vec(copied) }, std::vec![10u8, 20, 30, 40]);
 
         let owned_strings = std::vec![std::string::String::from("a"), std::string::String::from("bb")];
-        let cloned = from_std_slice(&owned_strings).expect("clone slice");
-        assert_eq!(into_std_vec(cloned), owned_strings);
+        let cloned = with alloc = STD_HEAP.alloc() { from_std_slice(&owned_strings) }.expect("clone slice");
+        assert_eq!(with alloc = STD_HEAP.alloc() { into_std_vec(cloned) }, owned_strings);
 
         // Unicode string round-trip
         let text = "blaze 🚀 bstd::bridge — naïve café 日本語";
@@ -317,9 +314,9 @@ mod tests {
 
         // ZST vec round-trip
         let zsts = std::vec![(); 256];
-        let own_zsts = from_std_vec(zsts).expect("zst vec");
+        let own_zsts = with alloc = STD_HEAP.alloc() { from_std_vec(zsts) }.expect("zst vec");
         assert_eq!(own_zsts.len(), 256);
-        assert_eq!(into_std_vec(own_zsts).len(), 256);
+        assert_eq!(with alloc = STD_HEAP.alloc() { into_std_vec(own_zsts) }.len(), 256);
     }
 
     #[test]
@@ -341,13 +338,13 @@ mod tests {
             .map(|id| Tracked { id, drops: StdArc::clone(&drops) })
             .collect();
 
-        let own = from_std_vec(std_in).expect("from_std_vec tracked");
+        let own = with alloc = STD_HEAP.alloc() { from_std_vec(std_in) }.expect("from_std_vec tracked");
         assert_eq!(drops.load(Ordering::Relaxed), 0, "move must not drop elements");
         assert_eq!(own.len(), count);
         assert_eq!(own[0].id, 0);
         assert_eq!(own[count - 1].id, count - 1);
 
-        let std_out = into_std_vec(own);
+        let std_out = with alloc = STD_HEAP.alloc() { into_std_vec(own) };
         assert_eq!(drops.load(Ordering::Relaxed), 0, "move back must not drop elements");
         assert_eq!(std_out.len(), count);
         assert_eq!(std_out[count - 1].id, count - 1);
@@ -397,16 +394,12 @@ mod tests {
         let inflate_limits = compress::Limits { most_out: 4096, most_ratio: 100, most_header: 1024 };
         compress::gunzip(&gz, inflate_limits, STD_HEAP, &mut inflated)
             .expect("bstd::compress::gunzip");
-        assert_eq!(into_std_vec(inflated), payload);
+        assert_eq!(inflated.as_slice(), payload);
 
         // 5. `bstd::base64`: canonical RFC 4648 encode + decode
         let encoded = into_std_string(base64::STANDARD.encode_in(payload, STD_HEAP));
-        let decoded = into_std_vec(
-            base64::STANDARD
-                .decode_in(encoded.as_bytes(), STD_HEAP)
-                .expect("bstd::base64 decode"),
-        );
-        assert_eq!(decoded, payload);
+        let decoded = base64::STANDARD.decode_in(encoded.as_bytes(), STD_HEAP).expect("bstd::base64 decode");
+        assert_eq!(decoded.as_slice(), payload);
 
         // 6. `bstd::digest`: BLAKE3 + SHA-256 + HMAC-SHA256 + constant-time verify
         let b3 = digest::blake3(payload);

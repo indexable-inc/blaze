@@ -23,6 +23,8 @@ use core::fmt;
 
 use blaze_own::Vec;
 
+use crate::int::{self, Cast};
+
 /// The most a PNG's width or height may be (2^31 - 1, the PNG spec's).
 pub const MAX_SIDE: u32 = (1 << 31) - 1;
 
@@ -111,8 +113,9 @@ impl<A: Allocator> Image<A> {
         let stride = u64::from(width) * u64::from(color.channels()) * u64::from(depth.bytes());
         // The full product can exceed u64. No byte vector can match the saturated size.
         let expected = stride.saturating_mul(u64::from(height));
-        if expected != pixels.len() as u64 {
-            return Err(ImageError::Pixels { width, height, color, depth, expected, got: pixels.len() as u64 });
+        let got = Cast::<usize, u64>::widen(pixels.len());
+        if expected != got {
+            return Err(ImageError::Pixels { width, height, color, depth, expected, got });
         }
         Ok(Image { width, height, color, depth, pixels })
     }
@@ -149,7 +152,7 @@ impl<A: Allocator> Image<A> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn stride(&self) -> usize {
-        self.pixels.len() / self.height as usize
+        self.pixels.len() / int::idx(self.height)
     }
 
     #[blaze::nopanic]

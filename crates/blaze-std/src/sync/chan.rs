@@ -303,7 +303,7 @@ impl<T, A: Allocator> Queue<T, A> {
             };
             let seq = slot.seq.load(Ordering::Acquire);
             let want = pos.wrapping_mul(2);
-            let diff = seq.wrapping_sub(want) as isize;
+            let diff = isize::from_ne_bytes(seq.wrapping_sub(want).to_ne_bytes());
             if diff == 0 {
                 // Reserve the final representable ticket and close in the same CAS.
                 // Reusing a ticket could let a suspended producer claim a stale slot,

@@ -25,8 +25,9 @@ use blaze_sys::posix::io::{MapFlags, OpenFlags, OwnedFd, Prot, ftruncate, mmap, 
 use blaze_sys::posix::proc::stat_fd;
 use blaze_sys::{Errno, Fd, Path as SysPath};
 
-use super::io::{BlockIo, BlockIoExt, PAGE_BYTES, check_page_buffer};
-use super::{Aligned, AlignedMut, BlockError, BlockKind, BlockOp, Blocks, Lba, Range};
+use super::io::{BlockIo, BlockIoExt, check_page_buffer};
+use super::{Aligned, AlignedMut, BlockError, BlockKind, BlockOp, BlockSize, Blocks, Lba, Range};
+use crate::int::Int;
 use crate::rt::retry_intr;
 
 /// Maximum syscall retries on `EINTR` or partial `pread`/`pwrite` per call (bounded progress, Rule 18).
@@ -66,7 +67,7 @@ impl MappedFileIo {
         let current_bytes = u64::try_from(stat.st_size).map_err(|_| {
             errno_err(&DirName::Root, BlockOp::Open, None, BlockKind::InvalidArg { what: "negative file size" })
         })?;
-        if current_bytes % PAGE_BYTES as u64 != 0 {
+        if current_bytes % BlockSize::PAGE.bytes() != 0 {
             return Err(errno_err(
                 &DirName::Root,
                 BlockOp::Open,
@@ -75,7 +76,7 @@ impl MappedFileIo {
             ));
         }
 
-        let min_bytes = min_blocks.0.checked_mul(PAGE_BYTES as u64).ok_or_else(|| {
+        let min_bytes = min_blocks.0.checked_mul(BlockSize::PAGE.bytes()).ok_or_else(|| {
             errno_err(
                 &DirName::Root,
                 BlockOp::Open,
@@ -89,7 +90,7 @@ impl MappedFileIo {
             sync_fd(fd.fd(), &DirName::Root, BlockOp::Open)?;
         }
 
-        let total_pages = Blocks(target_bytes / PAGE_BYTES as u64);
+        let total_pages = Blocks(target_bytes / BlockSize::PAGE.bytes());
         let mut io = Self {
             fd,
             map_ptr: None,
@@ -104,7 +105,7 @@ impl MappedFileIo {
     /// Grows the backing container file to at least `new_total_blocks` 4 KiB pages, preallocates
     /// the added range, syncs, and refreshes the read-only `mmap` window.
     pub fn grow(&mut self, new_total_blocks: Blocks) -> Result<(), BlockError> {
-        let old_bytes = self.total_pages.0 * PAGE_BYTES as u64;
+        let old_bytes = self.total_pages.0 * BlockSize::PAGE.bytes();
         if new_total_blocks.0 <= self.total_pages.0 {
             // A previous extension may have synced successfully but failed to map.
             // Retry just the mapping, without allocating the same space again.
@@ -113,7 +114,7 @@ impl MappedFileIo {
             }
             return Ok(());
         }
-        let new_bytes = new_total_blocks.0.checked_mul(PAGE_BYTES as u64).ok_or_else(|| {
+        let new_bytes = new_total_blocks.0.checked_mul(BlockSize::PAGE.bytes()).ok_or_else(|| {
             errno_err(
                 &self.device,
                 BlockOp::Write,
@@ -165,7 +166,7 @@ impl MappedFileIo {
     fn check_range(&self, op: BlockOp, at: Lba, pages: Blocks) -> Result<u64, BlockError> {
         match at.plus(pages) {
             Some(end) if end.0 <= self.total_pages.0 => {
-                at.0.checked_mul(PAGE_BYTES as u64).ok_or_else(|| {
+                at.0.checked_mul(BlockSize::PAGE.bytes()).ok_or_else(|| {
                     errno_err(
                         &self.device,
                         op,
@@ -207,7 +208,7 @@ impl BlockIo for MappedFileIo {
             if done == buf.len() {
                 return Ok(());
             }
-            match pread(self.fd.fd(), &mut buf[done..], offset + done as u64) {
+            match pread(self.fd.fd(), &mut buf[done..], offset + done.widen_to::<u64>()) {
                 Ok(0) => break,
                 Ok(n) => done += n,
                 Err(Errno::Intr) => continue,
@@ -221,7 +222,7 @@ impl BlockIo for MappedFileIo {
             &self.device,
             BlockOp::Read,
             Some(Range { at, len: pages }),
-            BlockKind::Short { moved: done as u64 },
+            BlockKind::Short { moved: done.widen_to::<u64>() },
         ))
     }
 
@@ -235,7 +236,7 @@ impl BlockIo for MappedFileIo {
             if done == bytes.len() {
                 return Ok(());
             }
-            match pwrite(self.fd.fd(), &bytes[done..], offset + done as u64) {
+            match pwrite(self.fd.fd(), &bytes[done..], offset + done.widen_to::<u64>()) {
                 Ok(0) => break,
                 Ok(n) => done += n,
                 Err(Errno::Intr) => continue,
@@ -249,7 +250,7 @@ impl BlockIo for MappedFileIo {
             &self.device,
             BlockOp::Write,
             Some(Range { at, len: pages }),
-            BlockKind::Short { moved: done as u64 },
+            BlockKind::Short { moved: done.widen_to::<u64>() },
         ))
     }
 

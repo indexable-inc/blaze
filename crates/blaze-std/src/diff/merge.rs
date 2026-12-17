@@ -7,7 +7,7 @@
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_own::{AllocFailure, String, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, String, Vec, cap};
 
 use super::tokenize::{split_lines, strip_lf};
 use super::{Algorithm, DiffError, DiffOpts, Op, ops};
@@ -136,11 +136,8 @@ struct SideSpan {
 }
 
 /// Extract non-equal change spans mapping base ranges to side ranges.
-fn extract_spans<A: Allocator>(
-    ops_list: &[Op],
-    alloc: A,
-) -> Result<Vec<SideSpan, A>, DiffError> {
-    let mut out = Vec::new_in(alloc);
+fn extract_spans(ops_list: &[Op]) -> Result<cap::Vec<SideSpan>, DiffError> using alloc: Alloc<'_> {
+    let mut out = LinearGuard::new(cap::Vec::<SideSpan>::new(), move |v| v.drop_with(alloc));
     let mut base_pos = 0usize;
     let mut side_pos = 0usize;
 
@@ -178,7 +175,7 @@ fn extract_spans<A: Allocator>(
             }
         }
     }
-    Ok(out)
+    Ok(LinearGuard::dismiss(out))
 }
 
 fn push_clean<'a, A: Allocator + Copy>(
@@ -262,16 +259,33 @@ pub fn merge3<'a, A: Allocator + Copy>(
     opts: MergeOpts<'_, A>,
 ) -> Result<MergeResult<'a, A>, DiffError> {
     let alloc = opts.alloc;
-    let base_lines = split_lines(base, alloc)?;
-    let ours_lines = split_lines(ours, alloc)?;
-    let theirs_lines = split_lines(theirs, alloc)?;
+    let scratch = Erased::new(alloc);
+    let grant = scratch.handle();
+    let base_lines = LinearGuard::new(
+        with alloc = grant { split_lines(base) }.map_err(DiffError::Alloc)?,
+        move |v| v.drop_with(grant),
+    );
+    let ours_lines = LinearGuard::new(
+        with alloc = grant { split_lines(ours) }.map_err(DiffError::Alloc)?,
+        move |v| v.drop_with(grant),
+    );
+    let theirs_lines = LinearGuard::new(
+        with alloc = grant { split_lines(theirs) }.map_err(DiffError::Alloc)?,
+        move |v| v.drop_with(grant),
+    );
 
     let diff_opts = DiffOpts { algorithm: opts.algorithm, budget: opts.budget, alloc };
     let ours_ops = ops(base_lines.as_slice(), ours_lines.as_slice(), diff_opts)?;
     let theirs_ops = ops(base_lines.as_slice(), theirs_lines.as_slice(), diff_opts)?;
 
-    let ours_spans = extract_spans(ours_ops.as_slice(), alloc)?;
-    let theirs_spans = extract_spans(theirs_ops.as_slice(), alloc)?;
+    let ours_spans = LinearGuard::new(
+        with alloc = grant { extract_spans(ours_ops.as_slice()) }?,
+        move |v| v.drop_with(grant),
+    );
+    let theirs_spans = LinearGuard::new(
+        with alloc = grant { extract_spans(theirs_ops.as_slice()) }?,
+        move |v| v.drop_with(grant),
+    );
 
     let mut regions: Vec<MergeRegion<'a, A>, A> = Vec::new_in(alloc);
     let mut conflict_count = 0usize;

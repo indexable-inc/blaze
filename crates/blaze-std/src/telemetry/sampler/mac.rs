@@ -51,7 +51,7 @@ impl<'r> MacSampler<'r> {
     pub fn pass(&mut self) -> Result<(), SamplerError> {
         self.tick = self.tick.saturating_add(1);
         for (worker, slot) in self.roster.slots().iter().enumerate() {
-            macos_sample::sample(slot, self.tick).map_err(|kern| mach(worker as u32, "thread_suspend/get_state/resume", kern))?;
+            macos_sample::sample(slot, self.tick).map_err(|kern| mach(crate::int::Cast::<usize, u32>::truncate(worker), "thread_suspend/get_state/resume", kern))?;
         }
         Ok(())
     }

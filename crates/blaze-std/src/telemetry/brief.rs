@@ -1,7 +1,7 @@
 //! [`Brief`]: the projection of a `Used` a span row keeps (20 numbers, 160 bytes, against a
 //! `Used`'s 1.5 KB), each a monotone counter so a stretch is the difference of two.
 
-use blaze_meter::{Call, Cells, Count, Meter, Reading, System, Tally, Waited};
+use blaze_meter::{Cells, Count, Meter, Reading, System, Tally, Waited};
 
 /// One number of a [`Brief`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -56,6 +56,10 @@ impl Field {
         Field::Waits,
         Field::WaitNs,
     ];
+
+    const fn index(self) -> usize {
+        self as usize
+    }
 
     pub const fn name(self) -> &'static str {
         match self {
@@ -120,7 +124,7 @@ impl Brief {
     pub const ZERO: Brief = Brief { v: [0; FIELDS] };
 
     pub const fn get(&self, field: Field) -> u64 {
-        self.v[field as usize]
+        self.v[field.index()]
     }
 
     /// The projection of `cells` and `waited`, and of `system` where given (a reading the
@@ -128,35 +132,29 @@ impl Brief {
     pub fn of(cells: &Cells, waited: &Waited, system: Option<&System>) -> Brief {
         let mut v = [0u64; FIELDS];
         if let Some(system) = system {
-            v[Field::Instructions as usize] = got(system.instructions);
-            v[Field::Cycles as usize] = got(system.cycles);
-            v[Field::UserNs as usize] = got(system.user_ns);
-            v[Field::SystemNs as usize] = got(system.system_ns);
-            v[Field::Faults as usize] = got(system.faults());
+            v[Field::Instructions.index()] = got(system.instructions);
+            v[Field::Cycles.index()] = got(system.cycles);
+            v[Field::UserNs.index()] = got(system.user_ns);
+            v[Field::SystemNs.index()] = got(system.system_ns);
+            v[Field::Faults.index()] = got(system.faults());
         }
         let count = |c: Count| cells.counts[c as usize];
-        v[Field::Allocs as usize] = cells.sizes.iter().fold(0u64, |sum, n| sum.saturating_add(*n));
-        v[Field::HeapBytes as usize] = count(Count::HeapBytes);
-        v[Field::Frees as usize] = count(Count::HeapFrees);
-        v[Field::FreedBytes as usize] = count(Count::HeapFreedBytes);
-        v[Field::FrameBytes as usize] = cells.frame_bytes.iter().fold(0u64, |sum, n| sum.saturating_add(*n));
-        v[Field::Mapped as usize] = count(Count::Mapped);
-        v[Field::StoreGets as usize] = count(Count::StoreGets);
-        v[Field::StoreRead as usize] = count(Count::StoreRead);
-        v[Field::StorePuts as usize] = count(Count::StorePuts);
-        v[Field::StorePutBytes as usize] = count(Count::StorePutBytes);
-        v[Field::Hashed as usize] = count(Count::Hashed);
-        let mut calls = 0u64;
-        let mut call_ns = 0u64;
-        for call in Call::ALL {
-            calls = calls.saturating_add(cells.calls[call as usize]);
-            call_ns = call_ns.saturating_add(cells.call_ns[call as usize]);
-        }
-        v[Field::Calls as usize] = calls;
-        v[Field::CallNs as usize] = call_ns;
+        v[Field::Allocs.index()] = cells.sizes.iter().fold(0u64, |sum, n| sum.saturating_add(*n));
+        v[Field::HeapBytes.index()] = count(Count::HeapBytes);
+        v[Field::Frees.index()] = count(Count::HeapFrees);
+        v[Field::FreedBytes.index()] = count(Count::HeapFreedBytes);
+        v[Field::FrameBytes.index()] = cells.frame_bytes.iter().fold(0u64, |sum, n| sum.saturating_add(*n));
+        v[Field::Mapped.index()] = count(Count::Mapped);
+        v[Field::StoreGets.index()] = count(Count::StoreGets);
+        v[Field::StoreRead.index()] = count(Count::StoreRead);
+        v[Field::StorePuts.index()] = count(Count::StorePuts);
+        v[Field::StorePutBytes.index()] = count(Count::StorePutBytes);
+        v[Field::Hashed.index()] = count(Count::Hashed);
+        v[Field::Calls.index()] = cells.calls.iter().copied().fold(0u64, u64::saturating_add);
+        v[Field::CallNs.index()] = cells.call_ns.iter().copied().fold(0u64, u64::saturating_add);
         let (waits, wait_ns) = waited.total();
-        v[Field::Waits as usize] = waits;
-        v[Field::WaitNs as usize] = wait_ns;
+        v[Field::Waits.index()] = waits;
+        v[Field::WaitNs.index()] = wait_ns;
         Brief { v }
     }
 

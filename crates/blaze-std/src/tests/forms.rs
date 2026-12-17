@@ -551,8 +551,18 @@ fn batteries_are_exposed_and_work_in_a_frame() {
     let xb = crate::crypto::x25519_public_key([2u8; 32]);
     assert_eq!(crate::crypto::x25519([1u8; 32], xb), crate::crypto::x25519([2u8; 32], xa));
     let xchacha = crate::crypto::XChaCha20Poly1305::new([9u8; 32]);
-    let xct = xchacha.encrypt_in([3u8; 24], b"ad", b"hi", alloc).expect("xseal");
-    assert_eq!(xchacha.decrypt_in([3u8; 24], b"ad", xct.as_slice(), alloc).expect("xopen").as_slice(), b"hi");
+    use blaze_own::{DropWith, LinearGuard};
+    let erased = Erased::new(alloc);
+    let scratch = erased.handle();
+    let xct = LinearGuard::new(
+        with alloc = scratch { xchacha.encrypt_in([3u8; 24], b"ad", b"hi") }.expect("xseal"),
+        move |v| v.drop_with(scratch),
+    );
+    let opened = LinearGuard::new(
+        with alloc = scratch { xchacha.decrypt_in([3u8; 24], b"ad", xct.as_slice()) }.expect("xopen"),
+        move |v| v.drop_with(scratch),
+    );
+    assert_eq!(opened.as_slice(), b"hi");
 
     let mut router = crate::router::Router::new_in(alloc);
     router.insert(crate::router::Method::Get, "/users/:id", "user").expect("route");
@@ -567,9 +577,10 @@ fn batteries_are_exposed_and_work_in_a_frame() {
         assert!(matches!(sub_val, Some(crate::data::Value::Text(s)) if s.as_str() == "u1"));
     }
 
-    let mut dns_pkt = crate::vec::Vec::new_in(alloc);
-    crate::dns::encode_query_into(0x1234, "example.com", crate::dns::RecordType::A, true, &mut dns_pkt)
-        .expect("dns enc");
+    let mut dns_pkt = LinearGuard::new(crate::cap::Vec::<u8>::new(), move |v| v.drop_with(scratch));
+    with alloc = scratch {
+        crate::dns::encode_query_into(0x1234, "example.com", crate::dns::RecordType::A, true, &mut dns_pkt)
+    }.expect("dns enc");
     let dns_msg = crate::dns::decode_message_in(dns_pkt.as_slice(), crate::dns::DnsLimits::USUAL, alloc)
         .expect("dns dec");
     assert_eq!(dns_msg.header.id, 0x1234);

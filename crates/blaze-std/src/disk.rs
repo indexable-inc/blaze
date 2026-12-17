@@ -16,6 +16,7 @@
 //! driver). It reads every effect as it is handed to the driver and every completion as it is
 //! polled, so no file call can forget to tell it.
 
+use crate::int::Int;
 use alloc::vec::Vec;
 use blaze_core::{Completion, Done, Effect, FileName, Tag};
 
@@ -153,10 +154,10 @@ impl Disk {
     pub(crate) fn submitted(&mut self, effect: &Effect) {
         match effect {
             Effect::Append { file, bytes, .. } | Effect::WriteAt { file, bytes, .. } => {
-                self.wrote(file, bytes.len() as u64);
+                self.wrote(file, bytes.len().widen_to::<u64>());
             }
             Effect::WriteMany { file, chunks, .. } => {
-                let total = chunks.iter().fold(0u64, |sum, c| sum.saturating_add(c.len() as u64));
+                let total = chunks.iter().fold(0u64, |sum, c| sum.saturating_add(c.len().widen_to::<u64>()));
                 self.wrote(file, total);
             }
             // Cut, preallocated, hole-punched, or mapped write: metadata/block change with no
@@ -168,14 +169,14 @@ impl Disk {
             | Effect::MapWrite { file, .. } => self.wrote(file, 0),
             // blaze-core's whole-file write is durable when it completes.
             Effect::Write { file, bytes, .. } => {
-                self.counts.written = self.counts.written.saturating_add(bytes.len() as u64);
+                self.counts.written = self.counts.written.saturating_add(bytes.len().widen_to::<u64>());
                 self.take_dirty(file);
             }
             // Atomic whole-file replacement without sync: old unflushed bytes of `file` are gone
             // with the replaced file, and the new bytes stay dirty until flushed.
             Effect::WriteUnsynced { file, bytes, .. } => {
                 self.take_dirty(file);
-                self.wrote(file, bytes.len() as u64);
+                self.wrote(file, bytes.len().widen_to::<u64>());
             }
             Effect::Sync { file, tag } | Effect::SyncExisting { file, tag } => {
                 self.counts.flushes = self.counts.flushes.saturating_add(1);
@@ -250,7 +251,7 @@ impl Disk {
         if let Some(at) = self.reading.iter().position(|it| *it == tag) {
             self.reading.swap_remove(at);
             if let Done::Read(bytes) = &completion.done {
-                self.counts.read = self.counts.read.saturating_add(bytes.len() as u64);
+                self.counts.read = self.counts.read.saturating_add(bytes.len().widen_to::<u64>());
             }
         }
     }

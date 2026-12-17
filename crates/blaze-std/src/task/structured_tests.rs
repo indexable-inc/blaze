@@ -10,7 +10,7 @@ use core::{
 };
 use std::time::Instant;
 
-use blaze_own::testing::TestHeap;
+use blaze_own::{DropWith, Erased, LinearGuard, testing::TestHeap};
 
 use super::{
     CancelSource, Race2, RaceWinner, TaskError, TaskWhy, join_all, race, race2,
@@ -143,7 +143,12 @@ fn join_all_collects_in_input_order_and_preserves_lowest_index_error() {
     // Empty input returns empty Vec cleanly.
     let inline = sim_cx(104);
     let empty_fns: [(&'static str, fn(&Cx) -> Result<u32, Stopped>); 0] = [];
-    let empty_out = join_all(&inline, TASK_FRAME, TestHeap, empty_fns).expect("empty join_all");
+    let storage = Erased::new(TestHeap);
+    let alloc = storage.handle();
+    let empty_out = LinearGuard::new(
+        with alloc = alloc { join_all(&inline, TASK_FRAME, empty_fns).expect("empty join_all") },
+        move |v| v.drop_with(alloc),
+    );
     assert!(empty_out.is_empty());
 
     // Deterministic input index ordering under 1, 2, and 4 workers.
@@ -163,7 +168,10 @@ fn join_all_collects_in_input_order_and_preserves_lowest_index_error() {
             };
             (name, move |_cx: &Cx| -> Result<u32, &'static str> { Ok(idx * 10 + 7) })
         });
-        let got = join_all(&cx, TASK_FRAME, TestHeap, tasks).expect("join_all ok");
+        let got = LinearGuard::new(
+            with alloc = alloc { join_all(&cx, TASK_FRAME, tasks).expect("join_all ok") },
+            move |v| v.drop_with(alloc),
+        );
         assert_eq!(got.as_slice(), &[7, 17, 27, 37, 47, 57], "{workers} workers: input index order");
 
         // Fail-fast lowest-index error semantics: both task #2 and task #4 fail; task #2 wins!
@@ -183,9 +191,15 @@ fn join_all_collects_in_input_order_and_preserves_lowest_index_error() {
                 }
             })
         });
-        let err = join_all(&cx, TASK_FRAME, TestHeap, fail_tasks)
-            .err()
-            .expect("join_all must fail when tasks fail");
+        let err = with alloc = alloc {
+            match join_all(&cx, TASK_FRAME, fail_tasks) {
+                Err(err) => err,
+                Ok(unexpected) => {
+                    unexpected.free();
+                    panic!("join_all must fail when tasks fail");
+                }
+            }
+        };
         assert_eq!(err.task, "f2", "{workers} workers: lowest-index failure must be preserved");
         assert!(matches!(err.why, TaskWhy::Failed(_)));
 

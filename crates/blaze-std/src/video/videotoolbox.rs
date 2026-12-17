@@ -48,6 +48,7 @@ use objc2_video_toolbox::{
 
 use super::{Colour, EncoderConfig, Frame, Packet, PixelFormat, VideoError};
 use crate::gpu::Gpu;
+use crate::int::{self, Cast};
 
 /// Frames handed to the encoder and not yet back, past which [`Session::send`] has the encoder
 /// finish the oldest first: each holds a pool buffer (25 MB at 4K in P010).
@@ -94,7 +95,7 @@ unsafe extern "C-unwind" fn encoded(
     // after Invalidate returns. Lock is Sync, so the encoder's threads may share it.
     let outbox = unsafe { &*refcon.cast_const().cast::<Lock<Outbox>>() };
     // The refcon carries the signed timestamp's bits, including negative times.
-    let time = i64::from_ne_bytes((frame.addr() as u64).to_ne_bytes());
+    let time = i64::from_ne_bytes(Cast::<usize, u64>::widen(frame.addr()).to_ne_bytes());
     let result = if status != 0 {
         Err(VideoError::Platform { call: "VTCompressionOutputCallback", status })
     } else if flags.contains(VTEncodeInfoFlags::FrameDropped) {
@@ -121,7 +122,7 @@ fn checked(call: &'static str, status: i32) -> Result<(), VideoError> {
 /// A CMTime of `value` ticks of `timescale` (checked to fit an i32 by the config).
 fn time(value: i64, timescale: u32) -> CMTime {
     // SAFETY: CMTimeMake, a pure constructor, with a positive timescale.
-    unsafe { CMTime::new(value, timescale as i32) }
+    unsafe { CMTime::new(value, i32::from_ne_bytes(timescale.to_ne_bytes())) }
 }
 
 /// The config's colour as CoreVideo's names: primaries, transfer and matrix. A code point it has
@@ -209,7 +210,7 @@ impl Session {
                 PixelFormat::P010 => kVTProfileLevel_HEVC_Main10_AutoLevel,
             }
         };
-        let (width, height) = (config.width as i32, config.height as i32);
+        let (width, height) = (i32::from_ne_bytes(config.width.to_ne_bytes()), i32::from_ne_bytes(config.height.to_ne_bytes()));
         // SAFETY: CoreVideo and VideoToolbox string constants, alive for the process.
         let (spec, attrs) = unsafe {
             let spec = CFDictionary::<CFString, CFType>::from_slices(
@@ -217,7 +218,7 @@ impl Session {
                 &[CFBoolean::new(true)],
             );
             let (fmt, w, h) =
-                (CFNumber::new_i32(format as i32), CFNumber::new_i32(width), CFNumber::new_i32(height));
+                (CFNumber::new_i32(i32::from_ne_bytes(format.to_ne_bytes())), CFNumber::new_i32(width), CFNumber::new_i32(height));
             let surface = CFDictionary::<CFString, CFType>::empty();
             let attrs = CFDictionary::<CFString, CFType>::from_slices(
                 &[
@@ -332,7 +333,7 @@ impl Session {
         if self.recent.len() > IN_FLIGHT {
             if let Some(oldest) = self.recent.pop_front() {
                 let done = self.outbox.lock().done;
-                if self.sent.saturating_sub(done) > IN_FLIGHT as u64 {
+                if self.sent.saturating_sub(done) > Cast::<usize, u64>::widen(IN_FLIGHT) {
                     // SAFETY: a live session; a numeric time completes the frames up to it.
                     let status = unsafe { self.session.0.complete_frames(time(oldest, self.config.timescale)) };
                     checked("VTCompressionSessionCompleteFrames", status)?;
@@ -359,8 +360,8 @@ impl Session {
     fn copy_in<A: Allocator>(&self, buffer: &CVPixelBuffer, frame: &Frame<A>) -> Result<(), VideoError> {
         let at = frame.time();
         let (width, height) = frame.size();
-        let row = width as usize * frame.format().sample_bytes();
-        let rows = [height as usize, height as usize / 2];
+        let row = int::idx(width) * frame.format().sample_bytes();
+        let rows = [int::idx(height), int::idx(height) / 2];
         // SAFETY: a live buffer from the pool, locked for writing (flags 0) and unlocked below
         // on every path.
         checked("CVPixelBufferLockBaseAddress", unsafe {
@@ -371,7 +372,7 @@ impl Session {
             let base = CVPixelBufferGetBaseAddressOfPlane(buffer, index).cast::<u8>();
             let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, index);
             if base.is_null() || stride < row || CVPixelBufferGetHeightOfPlane(buffer, index) < rows
-                || stride > (isize::MAX as usize) / rows
+                || stride > isize::MAX.unsigned_abs() / rows
             {
                 copied = Err(VideoError::Frame { time: at, why: "the pool's buffer has a plane smaller than the frame's" });
                 break;
@@ -496,7 +497,7 @@ fn configure(
         set(
             "VTSessionSetProperty(MaxKeyFrameInterval)",
             kVTCompressionPropertyKey_MaxKeyFrameInterval,
-            &CFNumber::new_i32(config.keyframe_every as i32),
+            &CFNumber::new_i32(i32::from_ne_bytes(config.keyframe_every.to_ne_bytes())),
         )?;
         set(
             "VTSessionSetProperty(ExpectedFrameRate)",
@@ -537,7 +538,7 @@ fn ticks(t: CMTime, timescale: u32) -> Result<Option<i64>, VideoError> {
     if !t.flags.contains(CMTimeFlags::Valid) || t.timescale <= 0 {
         return Ok(None);
     }
-    if t.timescale as u32 == timescale {
+    if i64::from(t.timescale) == i64::from(timescale) {
         return Ok(Some(t.value));
     }
     let scaled = i128::from(t.value) * i128::from(timescale);

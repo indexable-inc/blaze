@@ -154,7 +154,7 @@ pub(crate) fn check_page_buffer(
     size: BlockSize,
     byte_len: usize,
 ) -> Result<Blocks, BlockError> {
-    let blocks = Blocks((byte_len as u64) / (PAGE_BYTES as u64));
+    let blocks = Blocks(crate::int::Cast::<usize, u64>::widen(byte_len) / BlockSize::PAGE.bytes());
     let range = Some(Range { at, len: blocks });
     if !BlockSize::PAGE.divides(size) || byte_len == 0 || byte_len % PAGE_BYTES != 0 {
         return Err(BlockError {

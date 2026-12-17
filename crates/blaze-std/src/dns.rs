@@ -15,7 +15,7 @@ use core::fmt;
 use core::net::{Ipv4Addr, Ipv6Addr};
 use core::str;
 
-use blaze_own::{AllocFailure, String, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, String, Vec, cap};
 
 const HEADER_LEN: usize = 12;
 const MAX_LABEL_LEN: usize = 63;
@@ -637,13 +637,13 @@ impl core::error::Error for DnsError {}
 /// Encode a single-question standard DNS query directly into `out`.
 ///
 /// Leaves `out` unchanged if `name` is invalid or allocation fails.
-pub fn encode_query_into<A: Allocator>(
+pub fn encode_query_into(
     id: u16,
     name: &str,
     qtype: RecordType,
     rd: bool,
-    out: &mut Vec<u8, A>,
-) -> Result<(), DnsError> {
+    out: &mut cap::Vec<u8>,
+) -> Result<(), DnsError> using alloc: Alloc<'_> {
     let wire_name_len = validate_name_wire_len(name)?;
     let start_len = out.len();
     let total_add = HEADER_LEN + wire_name_len + 4;
@@ -667,12 +667,12 @@ pub fn encode_query_into<A: Allocator>(
     result
 }
 
-fn encode_query_inner<A: Allocator>(
+fn encode_query_inner(
     header: Header,
     name: &str,
     qtype: RecordType,
-    out: &mut Vec<u8, A>,
-) -> Result<(), DnsError> {
+    out: &mut cap::Vec<u8>,
+) -> Result<(), DnsError> using alloc: Alloc<'_> {
     encode_header_into(header, 1, 0, 0, 0, out)?;
     encode_name_into(name, out)?;
     out.try_extend_from_slice(&qtype.to_u16().to_be_bytes())?;
@@ -686,8 +686,8 @@ fn encode_query_inner<A: Allocator>(
 /// lengths (`<= 255`), and `RDLENGTH` (`<= 65535`). Leaves `out` unchanged on error.
 pub fn encode_message_into<A: Allocator>(
     msg: &Message<A>,
-    out: &mut Vec<u8, A>,
-) -> Result<(), DnsError> {
+    out: &mut cap::Vec<u8>,
+) -> Result<(), DnsError> using alloc: Alloc<'_> {
     let qdcount = u16::try_from(msg.questions.len()).map_err(|_| DnsError::TooManyRecords {
         count: msg.questions.len(),
         limit: usize::from(u16::MAX),
@@ -719,8 +719,8 @@ fn encode_message_inner<A: Allocator>(
     ancount: u16,
     nscount: u16,
     arcount: u16,
-    out: &mut Vec<u8, A>,
-) -> Result<(), DnsError> {
+    out: &mut cap::Vec<u8>,
+) -> Result<(), DnsError> using alloc: Alloc<'_> {
     encode_header_into(msg.header, qdcount, ancount, nscount, arcount, out)?;
     for question in msg.questions.as_slice() {
         encode_name_into(question.name.as_str(), out)?;
@@ -1027,14 +1027,14 @@ fn decode_rdata<A: Allocator + Copy>(
     }
 }
 
-fn encode_header_into<A: Allocator>(
+fn encode_header_into(
     header: Header,
     qdcount: u16,
     ancount: u16,
     nscount: u16,
     arcount: u16,
-    out: &mut Vec<u8, A>,
-) -> Result<(), DnsError> {
+    out: &mut cap::Vec<u8>,
+) -> Result<(), DnsError> using alloc: Alloc<'_> {
     let rcode_raw = header.rcode.to_u8();
     if header.opcode > 0x0F || rcode_raw > 0x0F {
         return Err(DnsError::InvalidHeaderField);
@@ -1081,7 +1081,7 @@ fn validate_name_wire_len(name: &str) -> Result<usize, DnsError> {
     Ok(wire_len)
 }
 
-fn encode_name_into<A: Allocator>(name: &str, out: &mut Vec<u8, A>) -> Result<(), DnsError> {
+fn encode_name_into(name: &str, out: &mut cap::Vec<u8>) -> Result<(), DnsError> using alloc: Alloc<'_> {
     let wire_len = validate_name_wire_len(name)?;
     out.try_reserve(wire_len)?;
     if name.is_empty() || name == "." {
@@ -1108,8 +1108,8 @@ fn encode_name_into<A: Allocator>(name: &str, out: &mut Vec<u8, A>) -> Result<()
 
 fn encode_record_into<A: Allocator>(
     record: &Record<A>,
-    out: &mut Vec<u8, A>,
-) -> Result<(), DnsError> {
+    out: &mut cap::Vec<u8>,
+) -> Result<(), DnsError> using alloc: Alloc<'_> {
     validate_rdata_matches_type(record.rtype, &record.rdata)?;
     encode_name_into(record.name.as_str(), out)?;
     out.try_extend_from_slice(&record.rtype.to_u16().to_be_bytes())?;
@@ -1214,7 +1214,9 @@ fn decode_name_in_planted<A: Allocator + Copy>(
     plant_skip_loop_check: bool,
 ) -> Result<(String<A>, usize), DnsError> {
     let mut out = String::new_in(alloc);
-    let mut visited_segments: Vec<(usize, usize), A> = Vec::new_in(alloc);
+    let erased = Erased::new(alloc);
+    let scratch = erased.handle();
+    let mut visited_segments = LinearGuard::new(cap::Vec::<(usize, usize)>::new(), move |v| v.drop_with(scratch));
     let mut seg_start = start;
     let mut cur = start;
     let mut end_after_name: Option<usize> = None;
@@ -1249,9 +1251,8 @@ fn decode_name_in_planted<A: Allocator + Copy>(
                 {
                     return Err(DnsError::CompressionLoop { offset: target });
                 }
-                if let Err(refused) = visited_segments.try_push((seg_start, cur_seg_end)) {
-                    return Err(DnsError::Alloc(refused.why));
-                }
+                with alloc = scratch { visited_segments.try_push((seg_start, cur_seg_end)) }
+                    .map_err(|r| DnsError::Alloc(r.why))?;
             }
 
             jumps += 1;
@@ -1342,7 +1343,7 @@ mod tests {
     use core::net::{Ipv4Addr, Ipv6Addr};
 
     use blaze_own::testing::heap;
-    use blaze_own::{String as OwnString, Vec as OwnVec, format_in};
+    use blaze_own::{DropWith, LinearGuard, String as OwnString, Vec as OwnVec, cap, format_in};
     use blaze_sim::{Broke, Config, Tape, check, control};
 
     use super::{
@@ -1355,8 +1356,8 @@ mod tests {
     fn encode_and_decode_standard_query() {
         let h = heap();
         let alloc = h.alloc();
-        let mut wire = OwnVec::new_in(alloc);
-        assert_eq!(encode_query_into(0x1234, "example.com", RecordType::A, true, &mut wire), Ok(()));
+        let mut wire = LinearGuard::new(cap::Vec::<u8>::new(), move |v| v.drop_with(alloc));
+        assert_eq!(with alloc = alloc { encode_query_into(0x1234, "example.com", RecordType::A, true, &mut wire) }, Ok(()));
 
         let decoded = match decode_message_in(wire.as_slice(), DnsLimits::USUAL, alloc) {
             Ok(m) => m,
@@ -1511,8 +1512,8 @@ mod tests {
             additionals,
         };
 
-        let mut wire = OwnVec::new_in(alloc);
-        assert_eq!(encode_message_into(&msg, &mut wire), Ok(()));
+        let mut wire = LinearGuard::new(cap::Vec::<u8>::new(), move |v| v.drop_with(alloc));
+        assert_eq!(with alloc = alloc { encode_message_into(&msg, &mut wire) }, Ok(()));
 
         let decoded = match decode_message_in(wire.as_slice(), DnsLimits::USUAL, alloc) {
             Ok(m) => m,
@@ -1621,14 +1622,14 @@ mod tests {
         );
 
         // Label > 63 bytes refused on encode.
-        let mut wire = OwnVec::new_in(alloc);
+        let mut wire = LinearGuard::new(cap::Vec::<u8>::new(), move |v| v.drop_with(alloc));
         let mut long_label = OwnString::new_in(alloc);
         for _ in 0..64 {
             long_label.push('a');
         }
         long_label.push_str(".com");
         assert_eq!(
-            encode_query_into(1, long_label.as_str(), RecordType::A, true, &mut wire),
+            with alloc = alloc { encode_query_into(1, long_label.as_str(), RecordType::A, true, &mut wire) },
             Err(DnsError::LabelTooLong { len: 64 })
         );
         assert!(wire.is_empty());
@@ -1644,7 +1645,7 @@ mod tests {
             }
         }
         assert_eq!(
-            encode_query_into(1, long_name.as_str(), RecordType::A, true, &mut wire),
+            with alloc = alloc { encode_query_into(1, long_name.as_str(), RecordType::A, true, &mut wire) },
             Err(DnsError::NameTooLong { len: 257 })
         );
         assert!(wire.is_empty());
@@ -1851,8 +1852,8 @@ mod tests {
             }
 
             let original = Message { header, questions, answers, authorities, additionals };
-            let mut wire = OwnVec::new_in(alloc);
-            encode_message_into(&original, &mut wire).map_err(|e| {
+            let mut wire = LinearGuard::new(cap::Vec::<u8>::new(), move |v| v.drop_with(alloc));
+            with alloc = alloc { encode_message_into(&original, &mut wire) }.map_err(|e| {
                 Broke::Oracle(format_in!(alloc, "encode_message_into failed: {e}").as_str().into())
             })?;
             let decoded =

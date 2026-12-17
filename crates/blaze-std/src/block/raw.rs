@@ -179,7 +179,7 @@ impl Device for RawDevice {
         let asked = into.len();
         match self.file.read_into(into, offset).wait(cx) {
             Ok(n) if n == asked => Ok(()),
-            Ok(n) => Err(BlockKind::Short { moved: n as u64 }),
+            Ok(n) => Err(BlockKind::Short { moved: crate::int::Cast::<usize, u64>::widen(n) }),
             Err(error) => Err(BlockKind::Fs(error)),
         }
     }

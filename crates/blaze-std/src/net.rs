@@ -36,6 +36,7 @@ pub use datagrams::{Datagrams, DatagramsOrAccept, RecvArm};
 mod socket_addr;
 pub use socket_addr::AddrOfError;
 
+use crate::int::Cast;
 use crate::{
     Plant, Stopped,
     budget::{Budget, Over},
@@ -608,19 +609,19 @@ impl<'buf> pending::Complete<'buf> for ReadInto<'buf> {
                 Ok(Done::Read(bytes)) if bytes.len() <= most && bytes.len() <= into.len() => {
                     into[..bytes.len()].copy_from_slice(&bytes);
                     if let Some(budget) = budget {
-                        budget.give_back((most - bytes.len()) as u64);
+                        budget.give_back(Cast::<usize, u64>::widen(most - bytes.len()));
                     }
                     Ok(bytes.len())
                 }
                 Ok(done) => {
                     if let Some(budget) = budget {
-                        budget.give_back(most as u64);
+                        budget.give_back(Cast::<usize, u64>::widen(most));
                     }
                     Err(unexpected(NetOp::Recv, peer, done))
                 }
                 Err(stopped) => {
                     if let Some(budget) = budget {
-                        budget.give_back(most as u64);
+                        budget.give_back(Cast::<usize, u64>::widen(most));
                     }
                     Err(error(NetOp::Recv, peer, NetKind::Stopped(stopped)))
                 }
@@ -655,7 +656,7 @@ impl Conn {
     pub fn write_from<'buf>(&'buf self, from: &'buf [u8]) -> Pending<'buf, WriteFrom<'buf>> {
         let conn = self.link.conn;
         let peer = &self.peer;
-        let asked = from.len() as u64;
+        let asked = Cast::<usize, u64>::widen(from.len());
         // The planted bug of the budget tests: the limit is looked at once the bytes are gone.
         let after = self.link.io.plant() == Plant::BudgetCheckedAfter;
         let budget = self.budget.as_deref();
@@ -691,7 +692,7 @@ impl Conn {
         ));
         let total = parts.iter().try_fold(0usize, |n, part| n.checked_add(part.len()))
             .ok_or_else(|| out_of_memory(usize::MAX))?;
-        let asked = total as u64;
+        let asked = Cast::<usize, u64>::widen(total);
         let after = self.link.io.plant() == Plant::BudgetCheckedAfter;
         let budget = self.budget.as_deref();
         if let Some(budget) = budget.filter(|_| !after) {
@@ -733,8 +734,8 @@ impl Conn {
         if let Some(budget) = budget {
             most = most.min(usize::try_from(budget.left()).unwrap_or(usize::MAX));
             let short = match most {
-                0 if !into.is_empty() => Some(budget.over(into.len() as u64)),
-                _ => budget.take(most as u64).err(),
+                0 if !into.is_empty() => Some(budget.over(Cast::<usize, u64>::widen(into.len()))),
+                _ => budget.take(Cast::<usize, u64>::widen(most)).err(),
             };
             if let Some(short) = short {
                 let over = error(NetOp::Recv, peer, NetKind::OverLimit(short));
@@ -758,8 +759,8 @@ impl Conn {
         if let Some(budget) = budget {
             ask = ask.min(usize::try_from(budget.left()).unwrap_or(usize::MAX));
             let short = match ask {
-                0 if most > 0 => Some(budget.over(most as u64)),
-                _ => budget.take(ask as u64).err(),
+                0 if most > 0 => Some(budget.over(Cast::<usize, u64>::widen(most))),
+                _ => budget.take(Cast::<usize, u64>::widen(ask)).err(),
             };
             if let Some(short) = short {
                 return Err(error(NetOp::Recv, peer, NetKind::OverLimit(short)));
@@ -770,7 +771,7 @@ impl Conn {
         match done {
             Ok(Done::Read(bytes)) if bytes.len() <= ask => {
                 if let Some(budget) = budget {
-                    budget.give_back((ask - bytes.len()) as u64);
+                    budget.give_back(Cast::<usize, u64>::widen(ask - bytes.len()));
                 }
                 let n = bytes.len();
                 into.try_extend(&bytes).map_err(stopped)?;
@@ -778,19 +779,19 @@ impl Conn {
             }
             Ok(Done::Broken { error: why, .. }) => {
                 if let Some(budget) = budget {
-                    budget.give_back(ask as u64);
+                    budget.give_back(Cast::<usize, u64>::widen(ask));
                 }
                 Err(error(NetOp::Recv, peer, NetKind::Driver(why.0)))
             }
             Ok(other) => {
                 if let Some(budget) = budget {
-                    budget.give_back(ask as u64);
+                    budget.give_back(Cast::<usize, u64>::widen(ask));
                 }
                 Err(unexpected(NetOp::Recv, peer, other))
             }
             Err(why) => {
                 if let Some(budget) = budget {
-                    budget.give_back(ask as u64);
+                    budget.give_back(Cast::<usize, u64>::widen(ask));
                 }
                 Err(stopped(why))
             }

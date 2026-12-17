@@ -11,6 +11,7 @@ use core::{
 use blaze_own::{String, Vec};
 
 use super::{Dist, Level};
+use crate::int::Cast;
 use crate::safety::truncate_utf8;
 
 /// Maximum distinct custom metrics retained by a [`CustomRecorder`].
@@ -124,8 +125,8 @@ impl<A: Allocator> CustomMetric<A> {
         if self.total == 0 {
             return None;
         }
-        let pct = (self.hits as u128 * 100) / (self.total as u128);
-        Some(if pct > 100 { 100 } else { pct as u8 })
+        let pct = (Cast::<u64, u128>::widen(self.hits) * 100) / Cast::<u64, u128>::widen(self.total);
+        Some(if pct > 100 { 100 } else { Cast::<u128, u8>::truncate(pct) })
     }
 
     /// Deep copy into `alloc`.
@@ -497,7 +498,7 @@ impl ProfileControl {
     pub const fn new(enabled: bool, level: Level, sampler: bool) -> ProfileControl {
         ProfileControl {
             enabled: AtomicBool::new(enabled),
-            level: AtomicU8::new(level.code() as u8),
+            level: AtomicU8::new(Cast::<u64, u8>::truncate(level.code())),
             sampler: AtomicBool::new(sampler),
             generation: AtomicU64::new(0),
         }
@@ -531,7 +532,7 @@ impl ProfileControl {
     pub fn set(&self, enabled: bool, level: Option<Level>, sampler: Option<bool>) -> u64 {
         self.enabled.store(enabled, Ordering::Release);
         if let Some(level) = level {
-            self.level.store(level.code() as u8, Ordering::Release);
+            self.level.store(Cast::<u64, u8>::truncate(level.code()), Ordering::Release);
         }
         if let Some(sampler) = sampler {
             self.sampler.store(sampler, Ordering::Release);

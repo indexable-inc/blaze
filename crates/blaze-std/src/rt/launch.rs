@@ -145,7 +145,7 @@ fn read_fd3() -> Result<Option<Vec<u8>>, String> {
             return Err(why);
         }
     };
-    let most = (SPEC_HEADER.len() + SPEC_LIMITS.most_bytes + 1) as u64;
+    let most = crate::int::Cast::<usize, u64>::widen(SPEC_HEADER.len() + SPEC_LIMITS.most_bytes + 1);
     let (told, heard) = std::sync::mpsc::channel();
     // The read is on a thread of its own so its wait has a deadline (rule bounded-progress): a
     // parent that never closes its end leaves that thread blocked, and the process refuses.

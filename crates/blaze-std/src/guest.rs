@@ -476,10 +476,12 @@ impl Guest {
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.table.exchange, bytes.len());
             let answer = (self.table.effect)(self.table.host, 0, bytes.len(), budget);
             match Refusal::of(answer) {
-                Ok(len) if len <= self.table.exchange_len as u64 => {
-                    Ok(codec::done(core::slice::from_raw_parts(self.table.exchange, len as usize)))
-                }
-                Ok(_) => Err(Refusal::TooSmall),
+                Ok(len) => match usize::try_from(len) {
+                    Ok(n) if n <= self.table.exchange_len => {
+                        Ok(codec::done(core::slice::from_raw_parts(self.table.exchange, n)))
+                    }
+                    Ok(_) | Err(_) => Err(Refusal::TooSmall),
+                },
                 Err(refusal) => Err(refusal),
             }
         };
@@ -523,6 +525,7 @@ pub(crate) mod codec {
 
     use blaze_cbor::Reader;
     use blaze_core::{Done, Effect, FileName, IoError, RANDOM_MOST, Tag};
+    use crate::int::Int;
 
     pub const TIMER: u64 = 1;
     pub const RANDOM: u64 = 2;
@@ -564,7 +567,7 @@ pub(crate) mod codec {
             Effect::Random { len, tag } => {
                 blaze_cbor::array(out, 2);
                 blaze_cbor::uint(out, RANDOM);
-                blaze_cbor::uint(out, *len as u64);
+                blaze_cbor::uint(out, (*len).widen_to::<u64>());
                 Some((*tag, 0))
             }
             Effect::ReadAll { file, tag } => named(out, READ_ALL, &[file], None, *tag),
@@ -640,7 +643,7 @@ pub(crate) mod codec {
 
     /// A file effect: `[kind, name.., bytes?]`.
     fn named<A: core::alloc::Allocator>(out: &mut blaze_own::Vec<u8, A>, kind: u64, names: &[&FileName], bytes: Option<&[u8]>, tag: Tag) -> Option<(Tag, u64)> {
-        blaze_cbor::array(out, 1 + names.len() as u64 + u64::from(bytes.is_some()));
+        blaze_cbor::array(out, 1 + names.len().widen_to::<u64>() + u64::from(bytes.is_some()));
         blaze_cbor::uint(out, kind);
         for name in names {
             blaze_cbor::text(out, name.as_str());
@@ -687,8 +690,8 @@ pub(crate) mod codec {
         let effect = match kind {
             TIMER => Effect::Timer { after: Duration::from_nanos(reader.uint()?), tag },
             RANDOM => {
-                let len = reader.uint_most(RANDOM_MOST as u64, "random bytes asked")?;
-                Effect::Random { len: len as usize, tag }
+                let len = reader.uint_most(RANDOM_MOST.widen_to::<u64>(), "random bytes asked")?;
+                Effect::Random { len: len.truncate_to::<usize>(), tag }
             }
             READ_ALL => Effect::ReadAll { file: name(&mut reader)?, tag },
             WRITE => Effect::Write { file: name(&mut reader)?, bytes: Vec::from(reader.bytes(FILE_MOST, "a file's bytes")?), tag },
@@ -829,12 +832,12 @@ fn checked(table: *const HostTable, heap: crate::mem::Heap) -> Result<Run, Start
     if version != wire::VERSION {
         return Err(StartError::Version { found: version });
     }
-    if (size as usize) < size_of::<HostTable>() {
+    if crate::int::idx(size) < size_of::<HostTable>() {
         return Err(StartError::Size { found: size });
     }
     // SAFETY: as above, now known to be this version's whole table.
     let table = unsafe { *table };
-    if table.exchange.is_null() || table.exchange_len < EXCHANGE_LEAST || table.exchange_len > isize::MAX as usize {
+    if table.exchange.is_null() || table.exchange_len < EXCHANGE_LEAST || table.exchange_len > isize::MAX.unsigned_abs() {
         return Err(StartError::Exchange { len: table.exchange_len });
     }
     Ok(Run { table, limits: Limits::USUAL, heap, later: UnsafeCell::new(MaybeUninit::uninit()), made: Cell::new(false) })

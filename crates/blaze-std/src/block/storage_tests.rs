@@ -14,6 +14,7 @@ use std::alloc::System;
 use std::fmt;
 
 use blaze_mem::{Frame, Tag};
+use blaze_own::{DropWith, Erased, LinearGuard};
 use blaze_sim::{Broken, Config, Tape, check, controls};
 
 use super::io::{BlockIo, BlockIoExt, StoragePlant};
@@ -428,16 +429,20 @@ fn run_storage_dst(tape: &Tape, plant: StoragePlant) -> Result<(), Broken<Storag
                     continue;
                 }
                 // Compact verified WAL records straight to slab without re-hashing.
-                let (compacted, next_wm) = match wal.compact_to_slab(&mut io, &mut slab, System) {
+                let erased = Erased::new(System);
+                let handle = erased.handle();
+                let result = with alloc = handle { wal.compact_to_slab(&mut io, &mut slab) };
+                let (compacted, next_wm) = match result {
                     Ok(res) => res,
                     Err(err) if matches!(err.kind, BlockKind::Past { .. }) => continue,
                     Err(err) => return Err(Broken::Harness(format!("compact_to_slab: {err}"))),
                 };
+                let compacted = LinearGuard::new(compacted, move |v| v.drop_with(handle));
                 slab.flush_tail(&mut io)
                     .map_err(|e| Broken::Harness(format!("compact flush_tail: {e}")))?;
 
                 let mut next_entries = model.current_slab_entries();
-                for entry in &compacted {
+                for entry in compacted.as_slice() {
                     let orig = model.wal_by_seq[entry.seq as usize].clone();
                     next_entries.push((entry.slab_offset, orig));
                 }
@@ -555,11 +560,15 @@ fn wal_wrap_around_compaction_and_stale_tail_truncation() {
             next_id += 1;
             wal.append(&mut io, &rec).expect("append");
         }
-        let (compacted, next_wm) = wal.compact_to_slab(&mut io, &mut slab, System).expect("compact");
+        let erased = Erased::new(System);
+        let handle = erased.handle();
+        let result = with alloc = handle { wal.compact_to_slab(&mut io, &mut slab) };
+        let (compacted, next_wm) = result.expect("compact");
+        let compacted = LinearGuard::new(compacted, move |v| v.drop_with(handle));
         assert_eq!(compacted.len(), 5);
         slab.flush_tail(&mut io).expect("flush tail");
 
-        for (i, entry) in compacted.iter().enumerate() {
+        for (i, entry) in compacted.as_slice().iter().enumerate() {
             let id = round * 5 + i as u64 + 1;
             all_expected.push((entry.slab_offset, make_record_bytes(id, 1500)));
         }

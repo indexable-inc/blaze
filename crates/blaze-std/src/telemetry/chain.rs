@@ -16,10 +16,11 @@
 use core::{alloc::Allocator, cmp::Ordering};
 
 use blaze_own::{
-    Vec,
+    Alloc, DropWith, Erased, LinearGuard, Vec, cap,
     planted::{NoPlant, Planted},
 };
 
+use crate::int::{idx, len32};
 use super::{ChainPlant, TelemetryError};
 
 /// The tasks a worker keeps (40 bytes each: 40 KiB).
@@ -77,7 +78,7 @@ struct Kept<T: Copy, A: Allocator + Copy> {
 
 impl<T: Copy, A: Allocator + Copy> Kept<T, A> {
     fn new(most: usize, alloc: A, what: &'static str) -> Result<Kept<T, A>, TelemetryError> {
-        let rows = Vec::try_with_capacity_in(most, alloc).map_err(|_| TelemetryError::Reserve { what, bytes: most.saturating_mul(size_of::<T>()) })?;
+        let rows = Vec::try_with_capacity_in(most, alloc).map_err(|cause| TelemetryError::reservation::<T>(what, cause))?;
         Ok(Kept { rows, past: 0, heaped: false })
     }
 
@@ -218,74 +219,111 @@ pub fn longest_chain<A: Allocator + Copy>(
     alloc: A,
     plant: impl Planted<ChainPlant>,
 ) -> Result<Option<ChainReport>, TelemetryError> {
-    let reserve = |what: &'static str, bytes: usize| TelemetryError::Reserve { what, bytes };
+    let scratch = Erased::new(alloc);
+    with alloc = scratch.handle() { walk(tasks, waits, partial, plant) }
+}
+
+fn walk(
+    tasks: &[TaskRec],
+    waits: &[WaitRec],
+    partial: Partial,
+    plant: impl Planted<ChainPlant>,
+) -> Result<Option<ChainReport>, TelemetryError> using alloc: Alloc<'_> {
     let n = tasks.len();
     let w = waits.len();
     // Both index arrays and the public chain length use u32.
-    if n > u32::MAX as usize || w > u32::MAX as usize {
-        return Err(reserve("the chain's 32-bit indices", n.max(w).saturating_mul(4)));
-    }
+    let (Ok(task_count), Ok(wait_count)) = (len32(n), len32(w)) else {
+        return Err(TelemetryError::Reserve { what: "the chain's 32-bit indices", bytes: n.max(w).saturating_mul(4) });
+    };
     // Tasks by id, for a wait's lookup.
-    let mut by_id: Vec<u32, A> = Vec::try_with_capacity_in(n, alloc).map_err(|_| reserve("the chain's index", n.saturating_mul(size_of::<u32>())))?;
-    for at in 0..n {
-        by_id.push(at as u32);
+    let mut by_id = LinearGuard::new(
+        cap::Vec::<u32>::try_with_capacity(n)
+            .map_err(|cause| TelemetryError::reservation::<u32>("the chain's index", cause))?,
+        move |v| v.drop_with(alloc),
+    );
+    for at in 0..task_count {
+        by_id.push(at);
     }
-    by_id.sort_unstable_by_key(|at| tasks[*at as usize].task);
+    by_id.sort_unstable_by_key(|at| tasks[idx(*at)].task);
     // Waits by waiter, then start, then position: one task's waits are a run.
-    let mut by_waiter: Vec<u32, A> = Vec::try_with_capacity_in(w, alloc).map_err(|_| reserve("the chain's wait index", w.saturating_mul(size_of::<u32>())))?;
-    for at in 0..w {
-        by_waiter.push(at as u32);
+    let mut by_waiter = LinearGuard::new(
+        cap::Vec::<u32>::try_with_capacity(w)
+            .map_err(|cause| TelemetryError::reservation::<u32>("the chain's wait index", cause))?,
+        move |v| v.drop_with(alloc),
+    );
+    for at in 0..wait_count {
+        by_waiter.push(at);
     }
     by_waiter.sort_unstable_by(|a, b| {
-        let (x, y) = (&waits[*a as usize], &waits[*b as usize]);
+        let (x, y) = (&waits[idx(*a)], &waits[idx(*b)]);
         x.task.cmp(&y.task).then(x.start.cmp(&y.start)).then(a.cmp(b))
     });
-    let find = |id: u64| -> Option<usize> {
-        by_id.binary_search_by(|at| tasks[*at as usize].task.cmp(&id)).ok().map(|i| by_id[i] as usize)
+    let find = |id: u64| -> Option<u32> {
+        match by_id.binary_search_by(|at| tasks[idx(*at)].task.cmp(&id)) {
+            Ok(i) => Some(by_id[i]),
+            Err(_) => None,
+        }
     };
     let runs = |id: u64| -> (usize, usize) {
-        let first = by_waiter.partition_point(|at| waits[*at as usize].task < id);
-        let end = by_waiter.partition_point(|at| waits[*at as usize].task <= id);
+        let first = by_waiter.partition_point(|at| waits[idx(*at)].task < id);
+        let end = by_waiter.partition_point(|at| waits[idx(*at)].task <= id);
         (first, end)
     };
-    let mut value: Vec<u64, A> = Vec::try_with_capacity_in(n, alloc).map_err(|_| reserve("the chain's values", n.saturating_mul(size_of::<u64>())))?;
-    let mut best: Vec<(u64, Back), A> = Vec::try_with_capacity_in(n, alloc).map_err(|_| reserve("the chain's links", n.saturating_mul(size_of::<(u64, Back)>())))?;
+    let mut value = LinearGuard::new(
+        cap::Vec::<u64>::try_with_capacity(n)
+            .map_err(|cause| TelemetryError::reservation::<u64>("the chain's values", cause))?,
+        move |v| v.drop_with(alloc),
+    );
+    let mut best = LinearGuard::new(
+        cap::Vec::<(u64, Back)>::try_with_capacity(n)
+            .map_err(|cause| TelemetryError::reservation::<(u64, Back)>("the chain's links", cause))?,
+        move |v| v.drop_with(alloc),
+    );
     // 0: not met, 1: on the walk's stack, 2: valued.
-    let mut state: Vec<u8, A> = Vec::try_with_capacity_in(n, alloc).map_err(|_| reserve("the chain's marks", n))?;
+    let mut state = LinearGuard::new(
+        cap::Vec::<u8>::try_with_capacity(n)
+            .map_err(|cause| TelemetryError::reservation::<u8>("the chain's marks", cause))?,
+        move |v| v.drop_with(alloc),
+    );
     for _ in 0..n {
         value.push(0);
         best.push((0, Back::Nothing));
         state.push(0);
     }
     // The walk's stack: a task and the next of its waits to look at.
-    let mut stack: Vec<(u32, usize, usize), A> = Vec::try_with_capacity_in(n, alloc).map_err(|_| reserve("the chain's walk", n.saturating_mul(size_of::<(u32, usize, usize)>())))?;
-    for root in 0..n {
+    let mut stack = LinearGuard::new(
+        cap::Vec::<(u32, usize, usize)>::try_with_capacity(n)
+            .map_err(|cause| TelemetryError::reservation::<(u32, usize, usize)>("the chain's walk", cause))?,
+        move |v| v.drop_with(alloc),
+    );
+    for root_id in 0..task_count {
+        let root = idx(root_id);
         if state[root] != 0 {
             continue;
         }
         let (first, end) = runs(tasks[root].task);
         state[root] = 1;
-        stack.push((root as u32, first, end));
+        stack.push((root_id, first, end));
         while let Some(&(at, next, end)) = stack.last() {
-            let at = at as usize;
+            let at = idx(at);
             if next < end {
-                let wi = by_waiter[next] as usize;
-                let wait = &waits[wi];
+                let wi = by_waiter[next];
+                let wait = &waits[idx(wi)];
                 let worth = match wait.target {
                     Target::Task(id) => match find(id) {
-                        Some(j) => match state[j] {
-                            2 => Some((value[j], Back::Task(j as u32))),
+                        Some(j) => match state[idx(j)] {
+                            2 => Some((value[idx(j)], Back::Task(j))),
                             1 => return Err(TelemetryError::ChainCycle { task: id }),
                             _ => {
                                 let (f, e) = runs(id);
-                                state[j] = 1;
-                                stack.push((j as u32, f, e));
+                                state[idx(j)] = 1;
+                                stack.push((j, f, e));
                                 continue;
                             }
                         },
-                        None => Some((wait.ns(), Back::Wait(wi as u32))),
+                        None => Some((wait.ns(), Back::Wait(wi))),
                     },
-                    Target::Thing { .. } => Some((wait.ns(), Back::Wait(wi as u32))),
+                    Target::Thing { .. } => Some((wait.ns(), Back::Wait(wi))),
                 };
                 let is_first = next == runs(tasks[at].task).0;
                 if let Some(frame) = stack.last_mut() {
@@ -323,15 +361,15 @@ pub fn longest_chain<A: Allocator + Copy>(
     loop {
         let then = match best[at].1 {
             Back::Nothing => Then::Nothing,
-            Back::Task(j) => Then::Task(tasks[j as usize].task),
-            Back::Wait(wi) => Then::Wait { on: waits[wi as usize].on, ns: waits[wi as usize].ns() },
+            Back::Task(j) => Then::Task(tasks[idx(j)].task),
+            Back::Wait(wi) => Then::Wait { on: waits[idx(wi)].on, ns: waits[idx(wi)].ns() },
         };
-        if (len as usize) < CHAIN_SHOWN {
-            links[len as usize] = Some(Link { task: tasks[at].task, name: tasks[at].name, own_ns: tasks[at].own_ns, value_ns: value[at], then });
+        if idx(len) < CHAIN_SHOWN {
+            links[idx(len)] = Some(Link { task: tasks[at].task, name: tasks[at].name, own_ns: tasks[at].own_ns, value_ns: value[at], then });
         }
         len += 1;
         match best[at].1 {
-            Back::Task(j) if (len as usize) <= n => at = j as usize,
+            Back::Task(j) if idx(len) <= n => at = idx(j),
             Back::Nothing | Back::Wait(_) | Back::Task(_) => break,
         }
     }

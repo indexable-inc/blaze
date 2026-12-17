@@ -17,7 +17,7 @@
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_own::{AllocFailure, String, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, String, Vec, cap};
 
 const METHOD_COUNT: usize = 9;
 
@@ -451,8 +451,10 @@ impl<T, A: Allocator + Copy> Router<T, A> {
         }
 
         // Phase 1: Validate pattern syntax completely before mutating the trie.
-        let mut parsed: Vec<PatternSeg<'_>, A> = Vec::new_in(self.alloc);
-        parse_pattern(pattern, &mut parsed)?;
+        let erased = Erased::new(self.alloc);
+        let scratch = erased.handle();
+        let mut parsed = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with(scratch));
+        with alloc = scratch { parse_pattern(pattern, &mut parsed) }?;
 
         // Phase 2: Read-only conflict and duplicate validation along any existing prefix.
         if !self.nodes.is_empty() {
@@ -672,16 +674,18 @@ impl<T, A: Allocator + Copy> Router<T, A> {
             PathTail::More(trimmed)
         };
 
-        let mut stack: Vec<SearchFrame<'p>, A> = Vec::new_in(alloc);
+        let erased = Erased::new(alloc);
+        let scratch = erased.handle();
+        let mut stack = LinearGuard::new(cap::Vec::<SearchFrame<'p>>::new(), move |v| v.drop_with(scratch));
         let mut params: Vec<(&'r str, &'p str), A> = Vec::new_in(alloc);
-        stack
-            .try_push(SearchFrame {
+        with alloc = scratch {
+            stack.try_push(SearchFrame {
                 node_idx: 0,
                 tail: initial_tail,
                 params_len: 0,
                 stage: BranchStage::First,
             })
-            .map_err(|r| r.why)?;
+        }.map_err(|r| r.why)?;
 
         loop {
             let Some(&frame) = stack.last() else {
@@ -747,14 +751,14 @@ impl<T, A: Allocator + Copy> Router<T, A> {
                                 .as_slice()
                                 .binary_search_by(|e| e.segment.as_str().cmp(seg)) {
                                 if let Some(edge) = node.statics.get(edge_pos) {
-                                    stack
-                                        .try_push(SearchFrame {
+                                    with alloc = scratch {
+                                        stack.try_push(SearchFrame {
                                             node_idx: edge.child,
                                             tail: next_tail,
                                             params_len: params.len(),
                                             stage: BranchStage::First,
                                         })
-                                        .map_err(|r| r.why)?;
+                                    }.map_err(|r| r.why)?;
                                 }
                             }
                         }
@@ -764,14 +768,14 @@ impl<T, A: Allocator + Copy> Router<T, A> {
                                     params
                                         .try_push((p_edge.name.as_str(), seg))
                                         .map_err(|r| r.why)?;
-                                    stack
-                                        .try_push(SearchFrame {
+                                    with alloc = scratch {
+                                        stack.try_push(SearchFrame {
                                             node_idx: p_edge.child,
                                             tail: next_tail,
                                             params_len: params.len(),
                                             stage: BranchStage::First,
                                         })
-                                        .map_err(|r| r.why)?;
+                                    }.map_err(|r| r.why)?;
                                 }
                             }
                         }
@@ -887,10 +891,10 @@ fn split_next_segment(rest: &str) -> (&str, PathTail<'_>) {
     }
 }
 
-fn parse_pattern<'a, A: Allocator>(
+fn parse_pattern<'a>(
     pattern: &'a str,
-    out: &mut Vec<PatternSeg<'a>, A>,
-) -> Result<(), RouterError> {
+    out: &mut cap::Vec<PatternSeg<'a>>,
+) -> Result<(), RouterError> using alloc: Alloc<'_> {
     let Some(rest) = pattern.strip_prefix('/') else {
         return Err(RouterError::MissingLeadingSlash);
     };
@@ -930,7 +934,7 @@ mod tests {
     use core::cmp::Ordering;
 
     use blaze_own::testing::heap;
-    use blaze_own::{String as OwnString, Vec as OwnVec, format_in};
+    use blaze_own::{DropWith, Erased, LinearGuard, String as OwnString, Vec as OwnVec, cap, format_in};
     use blaze_sim::{Broke, Config, Tape};
 
     use super::{Method, MethodSet, PatternSeg, RouteOutcome, Router, RouterError, parse_pattern};
@@ -1205,8 +1209,11 @@ mod tests {
     ) -> Option<(OwnVec<MatchRankSeg, A>, OwnVec<(&'r str, &'p str), A>)> {
         let clean = super::strip_query_and_fragment(path);
         let trimmed = clean.strip_prefix('/')?;
-        let mut pat_segs: OwnVec<PatternSeg<'r>, A> = OwnVec::new_in(alloc);
-        if parse_pattern(pattern, &mut pat_segs).is_err() {
+        let erased = Erased::new(alloc);
+        let scratch = erased.handle();
+        let mut pat_segs = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with(scratch));
+        let parsed = with alloc = scratch { parse_pattern(pattern, &mut pat_segs) };
+        if parsed.is_err() {
             return None;
         }
 

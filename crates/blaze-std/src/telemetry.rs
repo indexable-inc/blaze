@@ -97,6 +97,8 @@ use core::fmt;
 
 use blaze_own::planted::Plants;
 
+use crate::safety::IntNarrowExt;
+
 pub mod advise;
 mod brief;
 mod chain;
@@ -391,7 +393,7 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
     /// The open in `slot`, taken out of the table when it is of the kind asked (a span, or a
     /// task); otherwise left as it is.
     fn take_open(&mut self, slot: Slot, span: bool) -> Option<Opened> {
-        let held = self.opens.get_mut(slot.0 as usize)?;
+        let held = self.opens.get_mut(crate::int::idx(slot.0))?;
         let kind_asked = match held {
             Some(Opened::Span { .. }) => span,
             Some(Opened::Task { .. }) => !span,
@@ -401,8 +403,9 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
     }
 
     /// A free slot of the open table, or `None` (counted) when it is full or not kept.
-    fn free_slot(&mut self) -> Option<usize> {
-        let free = self.opens.iter().position(Option::is_none);
+    fn free_slot(&mut self) -> Option<(usize, Slot)> {
+        let free = self.opens.iter().position(Option::is_none)
+            .and_then(|index| index.try_u32().map(|id| (index, Slot(id))));
         if free.is_none() {
             self.unrecorded = self.unrecorded.saturating_add(1);
         }
@@ -417,13 +420,13 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
             return None;
         }
         self.seen(wall_ns);
-        let free = self.free_slot()?;
+        let (free, slot) = self.free_slot()?;
         let open = self.open(parent, name, wall_ns, at);
         let path = open.path;
         self.open_seq = self.open_seq.saturating_add(1);
         let seq = self.open_seq;
         self.opens[free] = Some(Opened::Span { seq, open, nested: Brief::ZERO });
-        Some((Slot(free as u32), path))
+        Some((slot, path))
     }
 
     /// The span of `slot` closed at `wall_ns`, `now` its snapshot: its row takes one close,
@@ -461,12 +464,12 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
             None
         } else {
             let task = (u64::from(self.worker) << 40) | self.serial;
-            self.free_slot().map(|free| {
+            self.free_slot().map(|(free, slot)| {
                 self.open_seq = self.open_seq.saturating_add(1);
                 let seq = self.open_seq;
                 let below = self.current.replace(Current { task, waited: 0 });
                 self.opens[free] = Some(Opened::Task { seq, task, name, start: wall_ns, at, path: *path, nested: Brief::ZERO, below });
-                Slot(free as u32)
+                slot
             })
         };
         Begun { name, start: wall_ns, slot }

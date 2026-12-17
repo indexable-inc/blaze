@@ -358,7 +358,10 @@ fn per_worker_slots_sum_exactly_after_must_overlap_writers() {
         assert!(ended.iter().all(Result::is_ok), "the writers: {ended:?}");
         joined.expect("their scope");
     }
-    let all = slots.take_all();
+    let storage = blaze_own::Erased::new(TestHeap);
+    let alloc = storage.handle();
+    let all = with alloc = alloc { slots.take_all() };
+    let all = blaze_own::LinearGuard::new(all, move |v| blaze_own::DropWith::drop_with(v, alloc));
     assert_eq!(all.iter().sum::<u64>(), 3 * ADDS, "every add, in some worker's slot: {:?}", &all[..]);
     assert!(slots.iter().all(|slot| *slot == 0), "take_all leaves each slot its default");
     drop(cx);

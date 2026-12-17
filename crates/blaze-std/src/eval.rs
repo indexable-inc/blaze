@@ -93,6 +93,7 @@
 //! - A point that calls itself, directly or through others: its body would hold its own
 //!   [`Point`] as a constant, which code identity refuses (`hir_ty_identity::SELF_READ`).
 
+use crate::int::Int;
 use blaze_own::{Box, Vec};
 use core::alloc::AllocError;
 use core::{any::Any, cell::Cell, fmt};
@@ -292,7 +293,7 @@ impl KeyWriter {
 
     /// How many elements or bytes follow, at one width on every target.
     pub fn count(&mut self, count: usize) {
-        self.bytes(&(count as u64).to_le_bytes());
+        self.bytes(&count.widen_to::<u64>().to_le_bytes());
     }
 
     /// The last element of a tuple.
@@ -348,14 +349,14 @@ impl EvalKey for u8 {
 /// As a `u64`, so a key is the same on a 32-bit and a 64-bit target.
 impl EvalKey for usize {
     fn write_key(&self, into: &mut KeyWriter) {
-        into.bytes(&(*self as u64).to_le_bytes());
+        into.bytes(&(*self).widen_to::<u64>().to_le_bytes());
     }
 }
 
 /// As an `i64`, as `usize` is a `u64`.
 impl EvalKey for isize {
     fn write_key(&self, into: &mut KeyWriter) {
-        into.bytes(&(*self as i64).to_le_bytes());
+        into.bytes(&(*self).widen_to::<i64>().to_le_bytes());
     }
 }
 
@@ -1048,7 +1049,7 @@ impl Memo {
     /// the young.
     fn rotate(&self, kept: &mut Generations) {
         let dropped = kept.old.empty();
-        self.evicted.set(self.evicted.get().saturating_add(dropped as u64));
+        self.evicted.set(self.evicted.get().saturating_add(dropped.widen_to::<u64>()));
         core::mem::swap(&mut kept.young, &mut kept.old);
     }
 }

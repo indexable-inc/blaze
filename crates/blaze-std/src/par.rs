@@ -38,7 +38,7 @@
 //!   the chunks run on the pool's workers. Each left half is a task that cuts its own half in
 //!   a scope of its own (a scope is its thread's), so the tree of halves is a tree of scopes.
 
-use blaze_own::Vec;
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use core::{
     convert::Infallible,
     fmt,
@@ -231,7 +231,8 @@ pub fn for_each_weighted<D: Split + Send>(
     }
     // Partition `data` into contiguous weighted slices, then sort heaviest-first (LPT) so long
     // runs start immediately. Uses `cx.frame()` so scratch dies with the task.
-    let mut chunks: Vec<(u64, Option<D>), &blaze_mem::Frame> = Vec::new_in(cx.frame());
+    let alloc = Alloc::of(cx.frame());
+    let mut chunks = LinearGuard::new(Vec::<(u64, Option<D>)>::new(), move |v| v.drop_with(alloc));
     let mut rest = data;
     let mut i = 0usize;
     while i < len {
@@ -247,11 +248,11 @@ pub fn for_each_weighted<D: Split + Send>(
         }
         let (head, tail) = rest.split(take);
         rest = tail;
-        chunks.push((sum, Some(head)));
+        with alloc = alloc { chunks.push((sum, Some(head))); }
         i += take;
     }
     // Longest processing time first; ties keep original order (deterministic).
-    chunks.sort_by(|a, b| b.0.cmp(&a.0));
+    chunks.as_mut_slice().sort_by(|a, b| b.0.cmp(&a.0));
     run_chunks(cx, scope, chunks.as_mut_slice(), scratch, &work)
 }
 
@@ -408,7 +409,7 @@ fn dispatch_groups<G: Send>(
             let mid = groups.len() / 2;
             let (left, right) = groups.split_at_mut(mid);
             // Reduce before narrowing so large group indices keep their cluster.
-            let target_cluster = (base as u128 % u128::from(cluster_count)) as u32;
+            let target_cluster = crate::int::Cast::<usize, u32>::truncate(base % crate::int::idx(cluster_count));
             let task = scope.may_overlap_in_group(target_cluster, "bstd.par.by_group", scratch, move |wcx| {
                 let res = match wcx.scope_with(|inner| dispatch_groups(wcx, inner, left, base, cluster_count, scratch, work)) {
                     Ok(res) => res,

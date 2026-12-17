@@ -17,7 +17,7 @@ use core::fmt;
 
 use blaze_data::Value;
 use blaze_memchr::memmem;
-use blaze_own::{AllocFailure, String, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, String, Vec, cap};
 
 /// Bounds enforced while compiling and rendering untrusted templates.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -204,7 +204,9 @@ impl<'a, A: Allocator + Copy> Template<'a, A> {
         }
 
         let mut nodes: Vec<Node<'a>, A> = Vec::new_in(alloc);
-        let mut open_sections: Vec<OpenSection<'a>, A> = Vec::new_in(alloc);
+        let scratch = Erased::new(alloc);
+        let grant = scratch.handle();
+        let mut open_sections = LinearGuard::new(cap::Vec::<OpenSection<'a>>::new(), move |v| v.drop_with(grant));
         let mut pos = 0usize;
 
         while pos < src.len() {
@@ -277,9 +279,8 @@ impl<'a, A: Allocator + Copy> Template<'a, A> {
                         Node::SectionStart { key, inverted, end_idx: 0 },
                         limits.most_nodes,
                     )?;
-                    open_sections
-                        .try_push(OpenSection { key, start_idx, offset: tag_start })
-                        .map_err(|r| TemplateError::Alloc(r.why))?;
+                    let section = OpenSection { key, start_idx, offset: tag_start };
+                    with alloc = grant { open_sections.try_push(section) }.map_err(|r| TemplateError::Alloc(r.why))?;
                 }
                 b'/' => {
                     let key = trimmed.get(1..).unwrap_or("").trim();
@@ -334,7 +335,8 @@ impl<'a, A: Allocator + Copy> Template<'a, A> {
         out: &mut W,
         alloc: A,
     ) -> Result<(), TemplateError> {
-        self.render_into_planted(data, limits, out, alloc, false)
+        let scratch = Erased::new(alloc);
+        with alloc = scratch.handle() { self.render_into_planted(data, limits, out, false) }
     }
 
     fn render_into_planted<W: fmt::Write>(
@@ -342,12 +344,11 @@ impl<'a, A: Allocator + Copy> Template<'a, A> {
         data: &Value<A>,
         limits: TemplateLimits,
         out: &mut W,
-        alloc: A,
         plant_skip_html_escape: bool,
-    ) -> Result<(), TemplateError> {
-        let mut contexts: Vec<&Value<A>, A> = Vec::new_in(alloc);
+    ) -> Result<(), TemplateError> using alloc: Alloc<'_> {
+        let mut contexts = LinearGuard::new(cap::Vec::<&Value<A>>::new(), move |v| v.drop_with(alloc));
         contexts.try_push(data).map_err(|r| TemplateError::Alloc(r.why))?;
-        let mut frames: Vec<Frame<'_, A>, A> = Vec::new_in(alloc);
+        let mut frames = LinearGuard::new(cap::Vec::<Frame<'_, A>>::new(), move |v| v.drop_with(alloc));
 
         let mut bw = BoundedWriter {
             inner: out,
@@ -504,9 +505,11 @@ impl<'a, A: Allocator + Copy> Template<'a, A> {
     ) -> Result<String<A>, TemplateError> {
         let mut out = String::new_in(alloc);
         let mut sink = TryStringSink { buf: &mut out, alloc_err: None };
-        if let Err(err) =
-            self.render_into_planted(data, limits, &mut sink, alloc, plant_skip_html_escape)
-        {
+        let scratch = Erased::new(alloc);
+        let result = with alloc = scratch.handle() {
+            self.render_into_planted(data, limits, &mut sink, plant_skip_html_escape)
+        };
+        if let Err(err) = result {
             if err == TemplateError::Fmt {
                 if let Some(alloc_err) = sink.alloc_err {
                     return Err(TemplateError::Alloc(alloc_err));

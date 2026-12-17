@@ -2,6 +2,7 @@
 //! (`const fn` O(1) discriminant bitsets, O(log log N) safeguarded interpolation search over
 //! uniform digests, native SIMD byte scans, and a portable SIMD prefix sum).
 
+use crate::int::Int;
 use core::cmp::Ordering;
 use core::simd::Simd;
 
@@ -113,9 +114,10 @@ pub fn interp_search_by_prefix<T>(
             if hi_p == lo_p {
                 lo + span / 2
             } else {
-                let num = u128::from(target_prefix - lo_p) * u128::from((span - 1) as u64);
+                let num = u128::from(target_prefix - lo_p) * (span - 1).widen_to::<u128>();
                 let den = u128::from(hi_p - lo_p);
-                let guess = lo + (num / den) as usize;
+                // The target lies between the endpoints, so the quotient is at most span - 1.
+                let guess = lo + (num / den).truncate_to::<usize>();
                 guess.clamp(lo, hi - 1)
             }
         };

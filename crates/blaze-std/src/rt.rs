@@ -497,7 +497,7 @@ pub(crate) mod pool {
                     }
                     let _ = blaze_mem::chunks::set_thread_node(machine::numa_node(cpu));
                 }
-                blaze_mem::frame::size_shelf(blaze_mem::frame::ShelfSize::for_threads(mine.workers() as usize));
+                blaze_mem::frame::size_shelf(blaze_mem::frame::ShelfSize::for_threads(crate::int::idx(mine.workers())));
                 mine.work(at);
             });
         // The handle is dropped: the thread is detached, and a stop waits on the workers'
@@ -621,23 +621,23 @@ mod machine {
     pub(super) fn read() -> Result<Topology, TopologyError> {
         let mask = blaze_sys::linux::host::sched_getaffinity(0).map_err(|errno| failed("sched_getaffinity", errno))?;
         // A core at or past the set's 1024 is in no set (`CpuSet::contains`).
-        let allowed = |cpu: u32| mask.contains(cpu as usize);
+        let allowed = |cpu: u32| mask.contains(crate::int::idx(cpu));
         let online = std::fs::read_to_string("/sys/devices/system/cpu/online").map_err(|error| failed("/sys/devices/system/cpu/online", error))?;
         let online = cpu_list(&online).map_err(|why| failed("/sys/devices/system/cpu/online", why))?;
         let mut groups: StdVec<StdVec<u32>> = StdVec::new();
         let mut seen = blaze_sys::linux::host::CpuSet::EMPTY;
         for cpu in online.into_iter().filter(|&cpu| allowed(cpu)) {
-            if seen.contains(cpu as usize) {
+            if seen.contains(crate::int::idx(cpu)) {
                 continue;
             }
             let shared = last_level(cpu)?;
             let node = numa_node(cpu);
             let group: StdVec<u32> = shared
                 .into_iter()
-                .filter(|&it| allowed(it) && !seen.contains(it as usize) && numa_node(it) == node)
+                .filter(|&it| allowed(it) && !seen.contains(crate::int::idx(it)) && numa_node(it) == node)
                 .collect();
             for &member in &group {
-                seen.insert(member as usize);
+                seen.insert(crate::int::idx(member));
             }
             if !group.is_empty() {
                 groups.push(group);
@@ -715,7 +715,7 @@ mod machine {
     #[cfg(target_os = "linux")]
     pub(super) fn place(cpu: u32, _class: Class) -> Result<(), String> {
         let mut mask = blaze_sys::linux::host::CpuSet::EMPTY;
-        if !mask.insert(cpu as usize) {
+        if !mask.insert(crate::int::idx(cpu)) {
             return Err(format!("core {cpu} is past cpu_set_t's 1024"));
         }
         // 0 is this thread.
@@ -1096,7 +1096,7 @@ pub(crate) fn process_id() -> u32 {
     #[cfg(unix)]
     {
         // A process id is never negative (`getpid` cannot fail): the bits as they are.
-        blaze_sys::posix::thread::getpid() as u32
+        u32::from_ne_bytes(blaze_sys::posix::thread::getpid().to_ne_bytes())
     }
     #[cfg(windows)]
     {

@@ -10,9 +10,10 @@
 
 use core::{alloc::Allocator, fmt};
 
+use crate::int::idx;
 use blaze_meter::{Bytes, CALLS, Call, Cells, Grouped, Ns, Process, Tally, WaitRow, Waited};
 use blaze_own::{
-    Vec,
+    Alloc, Vec, cap,
     planted::{NoPlant, Planted},
 };
 
@@ -136,15 +137,23 @@ pub struct Report<A: Allocator + Copy> {
     alloc: A,
 }
 
+impl TelemetryError {
+    // A growth request may round up. Report the refused layout, or the full
+    // requested size when the element count itself overflowed.
+    pub(super) fn reservation<T>(what: &'static str, cause: blaze_own::AllocFailure) -> Self {
+        Self::Reserve { what, bytes: crate::mem::allocation_bytes::<T>(cause) }
+    }
+}
+
 fn grow<T, A: Allocator>(rows: &mut Vec<T, A>, more: usize, what: &'static str) -> Result<(), TelemetryError> {
-    rows.try_reserve(more).map_err(|_| TelemetryError::Reserve { what, bytes: more.saturating_mul(size_of::<T>()) })
+    rows.try_reserve(more).map_err(|cause| TelemetryError::reservation::<T>(what, cause))
 }
 
 impl<A: Allocator + Copy> Report<A> {
     /// An empty report; its scratch and rows are in `alloc` (the exit's).
     pub fn new(opts: ReportOpts, alloc: A) -> Result<Report<A>, TelemetryError> {
-        let most = opts.most_workers as usize;
-        let mut merged = Vec::try_with_capacity_in(most, alloc).map_err(|_| TelemetryError::Reserve { what: "the report's merge marks", bytes: most })?;
+        let most = idx(opts.most_workers);
+        let mut merged = Vec::try_with_capacity_in(most, alloc).map_err(|cause| TelemetryError::reservation::<bool>("the report's merge marks", cause))?;
         for _ in 0..most {
             merged.push(false);
         }
@@ -195,7 +204,7 @@ impl<A: Allocator + Copy> Report<A> {
         if cell.level() != self.level {
             return Err(TelemetryError::LevelDiffers { cell: cell.level(), report: self.level });
         }
-        let Some(mark) = self.merged.get_mut(worker as usize) else {
+        let Some(mark) = self.merged.get_mut(idx(worker)) else {
             return Err(TelemetryError::WorkerPastMost { worker, most: self.most_workers });
         };
         if *mark && !plant.has(TelemetryPlant::MergedTwice) {
@@ -423,10 +432,10 @@ impl<A: Allocator + Copy> Report<A> {
     }
 
     /// The last [`DEPTH_SAMPLES`] ready-queue samples of all workers, by time then worker.
-    pub fn depth_samples(&self, into: &mut Vec<DepthSample, A>) -> Result<(), TelemetryError> {
+    pub fn depth_samples(&self, into: &mut cap::Vec<DepthSample>) -> Result<(), TelemetryError> using alloc: Alloc<'_> {
         into.clear();
         let all: usize = self.workers.iter().fold(0usize, |sum, row| sum.saturating_add(row.pool.samples().count()));
-        grow(into, all, "the report's depth samples")?;
+        into.try_reserve(all).map_err(|cause| TelemetryError::reservation::<DepthSample>("the report's depth samples", cause))?;
         for row in self.workers.iter() {
             for sample in row.pool.samples() {
                 into.push(*sample);
@@ -435,7 +444,8 @@ impl<A: Allocator + Copy> Report<A> {
         into.sort_unstable_by(|a, b| a.at_ns.cmp(&b.at_ns).then(a.worker.cmp(&b.worker)));
         if into.len() > DEPTH_SAMPLES {
             let drop = into.len() - DEPTH_SAMPLES;
-            into.drain(..drop);
+            into.as_mut_slice().copy_within(drop.., 0);
+            into.truncate(DEPTH_SAMPLES);
         }
         Ok(())
     }
@@ -594,11 +604,11 @@ impl<A: Allocator + Copy> fmt::Display for Report<A> {
         writeln!(f, "used: {}", Fields(&totals))?;
         // Effects, syncs on their own line after the rest.
         for pass in [false, true] {
-            for call in Call::ALL {
+            for (at, call) in Call::ALL.into_iter().enumerate() {
                 if (call == Call::Fsync) != pass {
                     continue;
                 }
-                let row = &self.effects[call as usize];
+                let row = &self.effects[at];
                 if row.count == 0 {
                     continue;
                 }
@@ -607,7 +617,7 @@ impl<A: Allocator + Copy> fmt::Display for Report<A> {
                 if row.bytes > 0 {
                     write!(f, " {}", Bytes(row.bytes))?;
                 }
-                write!(f, "{}", Shape(&self.effect_dists[call as usize]))?;
+                write!(f, "{}", Shape(&self.effect_dists[at]))?;
                 writeln!(f)?;
             }
         }
@@ -633,7 +643,7 @@ impl<A: Allocator + Copy> fmt::Display for Report<A> {
                     Then::Wait { on, ns } => write!(f, " <- wait `{on}` {}", Ns(ns))?,
                 }
             }
-            if chain.len as usize > chain.links.len() {
+            if idx(chain.len) > chain.links.len() {
                 write!(f, " … ({} links)", chain.len)?;
             }
             if chain.partial.tasks_past > 0 || chain.partial.waits_past > 0 {

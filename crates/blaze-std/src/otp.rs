@@ -609,7 +609,11 @@ pub mod pem {
 
         let mut blocks = Vec::new_in(alloc);
         let mut current: Option<(String<A>, usize)> = None;
-        let mut b64_buf: Vec<u8, A> = Vec::new_in(alloc);
+        let storage = blaze_own::Erased::new(alloc);
+        let scratch = storage.handle();
+        let mut b64_buf = blaze_own::LinearGuard::new(blaze_own::cap::Vec::<u8>::new(), move |v| {
+            blaze_own::DropWith::drop_with(v, scratch)
+        });
 
         for (zero_idx, raw_line) in input.split('\n').enumerate() {
             let line_no = zero_idx.saturating_add(1);
@@ -638,7 +642,7 @@ pub mod pem {
                 } else {
                     for &b in line.as_bytes() {
                         if !matches!(b, b' ' | b'\t' | b'\r') {
-                            b64_buf.try_push(b).map_err(|r| PemError::Alloc(r.why))?;
+                            with alloc = scratch { b64_buf.try_push(b) }.map_err(|r| PemError::Alloc(r.why))?;
                         }
                     }
                     current = Some((open_label, start_line));
@@ -778,6 +782,8 @@ impl TotpConfig {
 /// Why an HOTP, TOTP, or `otpauth://` URI operation failed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum OtpError {
+    /// Formatting the provisioning URI failed.
+    Format(fmt::Error),
     /// Shared secret slice was empty.
     EmptySecret,
     /// Digit count was outside the supported range `6..=8`.
@@ -795,6 +801,7 @@ crate::enum_from!(OtpError { Alloc(AllocFailure) });
 impl fmt::Display for OtpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            OtpError::Format(error) => write!(f, "bstd::otp: cannot format provisioning URI ({error})"),
             OtpError::EmptySecret => f.write_str("bstd::otp: shared secret must not be empty"),
             OtpError::InvalidDigits { digits } => {
                 write!(f, "bstd::otp: digit count {digits} is outside 6..=8")
@@ -975,7 +982,7 @@ pub fn format_otpauth_uri_in<A: Allocator + Copy>(
     if let Some(alloc_err) = writer.err {
         return Err(OtpError::Alloc(alloc_err));
     }
-    let _ = write_res;
+    write_res.map_err(OtpError::Format)?;
     Ok(out)
 }
 

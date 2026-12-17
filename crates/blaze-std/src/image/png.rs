@@ -7,9 +7,10 @@
 use core::alloc::Allocator;
 
 use blaze_deflate::{Crc32 as Crc, Level, ZlibInto};
-use blaze_own::Vec;
+use blaze_own::{DropWith, Erased, LinearGuard, Vec, cap};
 
 use super::{ChunkName, Color, Depth, Image, ImageError, Limits, decode_bytes, row_bytes};
+use crate::int::{self, Cast};
 
 pub(crate) const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
@@ -52,7 +53,7 @@ impl<'a> Chunks<'a> {
         if len > CHUNK_MOST {
             return Err(ImageError::ChunkTooLong { chunk: name, at, len });
         }
-        let end = 8 + len as usize;
+        let end = 8 + int::idx(len);
         let (Some(data), Some(crc)) = (rest.get(8..end), rest.get(end..end + 4)) else {
             return Err(ImageError::Truncated { what: "a chunk's data and CRC", at });
         };
@@ -81,7 +82,7 @@ fn header(chunk: &Chunk<'_>) -> Result<Header, ImageError> {
     }
     let d = chunk.data;
     if d.len() != 13 {
-        return Err(ImageError::Header { field: "length", value: d.len() as u32 });
+        return Err(ImageError::Header { field: "length", value: Cast::<usize, u32>::truncate(d.len()) });
     }
     let width = u32::from_be_bytes([d[0], d[1], d[2], d[3]]);
     let height = u32::from_be_bytes([d[4], d[5], d[6], d[7]]);
@@ -183,23 +184,24 @@ pub(crate) fn decode<A: Allocator>(bytes: &[u8], alloc: A, limits: Limits) -> Re
         return Err(ImageError::Limit { limit: "height", asked: u64::from(height), most: u64::from(limits.height) });
     }
     let asked = decode_bytes(width, height, color, depth);
-    if asked > limits.bytes as u64 {
-        return Err(ImageError::Limit { limit: "bytes", asked, most: limits.bytes as u64 });
+    let most = Cast::<usize, u64>::widen(limits.bytes);
+    if asked > most {
+        return Err(ImageError::Limit { limit: "bytes", asked, most });
     }
     // Within `limits.bytes`, which is a usize: these fit.
     let stride = row_bytes(width, color, depth).ok_or(ImageError::Limit {
         limit: "bytes",
         asked,
-        most: limits.bytes as u64,
+        most,
     })?;
-    let raw = asked as usize;
+    let raw = Cast::<u64, usize>::truncate(asked);
     let after_ihdr = chunks.at;
     let mut idats = idat_count(bytes, after_ihdr, color)?;
 
     // The one allocation: the rows with their filter bytes. The stream is inflated straight
     // into it, and one that would write past it is refused there.
     let mut buf: Vec<u8, A> = zeroed(raw, alloc, "the image's rows")?;
-    let limits = blaze_deflate::Limits { most_out: raw as u64, most_ratio: blaze_deflate::MAX_RATIO, most_header: 0 };
+    let limits = blaze_deflate::Limits { most_out: asked, most_ratio: blaze_deflate::MAX_RATIO, most_header: 0 };
     let mut inflate = ZlibInto::new(limits);
     let mut chunks = Chunks { bytes, at: after_ihdr };
     // Bytes after the stream's end are ignored, as libpng does (it warns of them).
@@ -214,17 +216,17 @@ pub(crate) fn decode<A: Allocator>(bytes: &[u8], alloc: A, limits: Limits) -> Re
         }
     }
     inflate.finish().map_err(ImageError::Inflate)?;
-    if inflate.written() != raw as u64 {
-        return Err(ImageError::DataSize { expected: raw as u64, got: inflate.written() });
+    if inflate.written() != asked {
+        return Err(ImageError::DataSize { expected: asked, got: inflate.written() });
     }
-    let bpp = (color.channels() * depth.bytes()) as usize;
+    let bpp = int::idx(color.channels() * depth.bytes());
     unfilter(&mut buf, height, stride, bpp)?;
     // Drop each row's filter byte, in place: row r moves from r * (stride + 1) + 1 to r * stride.
-    for r in 0..height as usize {
+    for r in 0..int::idx(height) {
         let from = r * (stride + 1) + 1;
         buf.copy_within(from..from + stride, r * stride);
     }
-    buf.truncate(height as usize * stride);
+    buf.truncate(int::idx(height) * stride);
     Image::new(width, height, color, depth, buf)
 }
 
@@ -243,7 +245,7 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
 
 /// Undo each row's filter in place; each row is its filter byte, then `stride` bytes.
 fn unfilter(buf: &mut [u8], height: u32, stride: usize, bpp: usize) -> Result<(), ImageError> {
-    for r in 0..height as usize {
+    for r in 0..int::idx(height) {
         let start = r * (stride + 1);
         let kind = buf[start];
         let (before, rest) = buf.split_at_mut(start + 1);
@@ -268,7 +270,7 @@ fn unfilter(buf: &mut [u8], height: u32, stride: usize, bpp: usize) -> Result<()
                 for i in 0..stride {
                     let a = if i >= bpp { u16::from(cur[i - bpp]) } else { 0 };
                     let b = up.map_or(0, |up| u16::from(up[i]));
-                    cur[i] = cur[i].wrapping_add(((a + b) / 2) as u8);
+                    cur[i] = cur[i].wrapping_add(Cast::<u16, u8>::truncate((a + b) / 2));
                 }
             }
             4 => {
@@ -279,7 +281,7 @@ fn unfilter(buf: &mut [u8], height: u32, stride: usize, bpp: usize) -> Result<()
                     cur[i] = cur[i].wrapping_add(paeth(a, b, c));
                 }
             }
-            other => return Err(ImageError::Filter { row: r as u32, kind: other }),
+            other => return Err(ImageError::Filter { row: Cast::<usize, u32>::truncate(r), kind: other }),
         }
     }
     Ok(())
@@ -295,7 +297,7 @@ fn filtered(kind: u8, row: &[u8], up: Option<&[u8]>, i: usize, bpp: usize) -> u8
         0 => x,
         1 => x.wrapping_sub(a),
         2 => x.wrapping_sub(b),
-        3 => x.wrapping_sub(((u16::from(a) + u16::from(b)) / 2) as u8),
+        3 => x.wrapping_sub(Cast::<u16, u8>::truncate((u16::from(a) + u16::from(b)) / 2)),
         _ => x.wrapping_sub(paeth(a, b, c)),
     }
 }
@@ -306,7 +308,7 @@ fn pick_filter(row: &[u8], up: Option<&[u8]>, bpp: usize) -> u8 {
     let mut best = (u64::MAX, 0u8);
     for kind in 0..5u8 {
         let cost: u64 =
-            (0..row.len()).map(|i| u64::from((filtered(kind, row, up, i, bpp) as i8).unsigned_abs())).sum();
+            (0..row.len()).map(|i| u64::from(i8::from_ne_bytes([filtered(kind, row, up, i, bpp)]).unsigned_abs())).sum();
         if cost < best.0 {
             best = (cost, kind);
         }
@@ -326,14 +328,14 @@ fn color_type(color: Color) -> u8 {
 /// `len` zeroed bytes in `alloc`, its failure named `what`.
 fn zeroed<A: Allocator>(len: usize, alloc: A, what: &'static str) -> Result<Vec<u8, A>, ImageError> {
     let mut v = Vec::new_in(alloc);
-    v.try_reserve_exact(len).map_err(|_| ImageError::OutOfMemory { what, asked: len })?;
+    v.try_reserve_exact(len).map_err(|error| ImageError::OutOfMemory { what, asked: crate::mem::allocation_bytes::<u8>(error) })?;
     v.resize(len, 0);
     Ok(v)
 }
 
 /// A chunk: its length, name, data and CRC, onto `out` (whose room is reserved).
 fn chunk<A: Allocator>(out: &mut Vec<u8, A>, name: ChunkName, data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(&Cast::<usize, u32>::truncate(data.len()).to_be_bytes());
     out.extend_from_slice(&name.0);
     out.extend_from_slice(data);
     let mut sum = Crc::new();
@@ -347,34 +349,40 @@ fn chunk<A: Allocator>(out: &mut Vec<u8, A>, name: ChunkName, data: &[u8]) {
 pub(crate) fn encode<A: Allocator + Clone, B: Allocator>(image: &Image<B>, alloc: A) -> Result<Vec<u8, A>, ImageError> {
     let (width, height) = (image.width(), image.height());
     let stride = image.stride();
-    let bpp = (image.color().channels() * image.depth().bytes()) as usize;
-    let rows = height as usize;
+    let bpp = int::idx(image.color().channels() * image.depth().bytes());
+    let rows = int::idx(height);
     let raw_len = rows.checked_mul(stride + 1).ok_or(ImageError::OutOfMemory {
         what: "the filtered rows",
         asked: usize::MAX,
     })?;
-    let mut raw: Vec<u8, A> = Vec::new_in(alloc.clone());
-    raw.try_reserve_exact(raw_len)
-        .map_err(|_| ImageError::OutOfMemory { what: "the filtered rows", asked: raw_len })?;
-    let pixels = image.pixels();
-    for r in 0..rows {
-        let row = &pixels[r * stride..(r + 1) * stride];
-        let up = if r == 0 { None } else { Some(&pixels[(r - 1) * stride..r * stride]) };
-        let kind = pick_filter(row, up, bpp);
-        raw.push(kind);
-        for i in 0..stride {
-            raw.push(filtered(kind, row, up, i, bpp));
-        }
-    }
-    let mut z = Vec::new_in(alloc.clone());
-    blaze_deflate::zlib(&raw, Level::Fast, alloc.clone(), &mut z)
-        .map_err(ImageError::Deflate)?;
-    drop(raw);
+    let z = {
+        let erased = Erased::new(&alloc);
+        let scratch = erased.handle();
+        let raw = with alloc = scratch { cap::Vec::<u8>::try_with_capacity(raw_len) }
+            .map_err(|error| ImageError::OutOfMemory { what: "the filtered rows", asked: crate::mem::allocation_bytes::<u8>(error) })?;
+        let mut raw = LinearGuard::new(raw, move |v| v.drop_with(scratch));
+        let pixels = image.pixels();
+        with alloc = scratch {
+            for r in 0..rows {
+                let row = &pixels[r * stride..(r + 1) * stride];
+                let up = if r == 0 { None } else { Some(&pixels[(r - 1) * stride..r * stride]) };
+                let kind = pick_filter(row, up, bpp);
+                raw.push(kind);
+                for i in 0..stride {
+                    raw.push(filtered(kind, row, up, i, bpp));
+                }
+            }
+        };
+        let mut z = Vec::new_in(alloc.clone());
+        blaze_deflate::zlib(raw.as_slice(), Level::Fast, alloc.clone(), &mut z)
+            .map_err(ImageError::Deflate)?;
+        z
+    };
 
     let idats = crate::chunks_for(z.len(), IDAT_MOST).max(1);
     let most = 8 + 25 + z.len() + 12 * idats + 12;
     let mut out = Vec::new_in(alloc);
-    out.try_reserve_exact(most).map_err(|_| ImageError::OutOfMemory { what: "the PNG", asked: most })?;
+    out.try_reserve_exact(most).map_err(|error| ImageError::OutOfMemory { what: "the PNG", asked: crate::mem::allocation_bytes::<u8>(error) })?;
     out.extend_from_slice(&SIGNATURE);
     let mut ihdr = [0u8; 13];
     ihdr[0..4].copy_from_slice(&width.to_be_bytes());

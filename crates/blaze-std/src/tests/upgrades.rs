@@ -114,8 +114,9 @@ fn resolver_uses_effect_resolve_and_simhost_override_and_lookup_into() {
     });
 
     let hp = HostPort::new("multi.example", 443).expect("valid host:port");
-    let mut out = blaze_own::Vec::new_in(cx.frame());
-    let n = resolver.lookup_into(&cx, &hp, &mut out).expect("resolves via Effect::Resolve");
+    let alloc = blaze_own::Alloc::of(cx.frame());
+    let mut out = blaze_own::LinearGuard::new(blaze_own::cap::Vec::new(), move |v| blaze_own::DropWith::drop_with(v, alloc));
+    let n = with alloc = alloc { resolver.lookup_into(&cx, &hp, &mut out) }.expect("resolves via Effect::Resolve");
     assert_eq!(n, 2);
     assert_eq!(out.as_slice(), &[SocketAddr::new(ip1, 443), SocketAddr::new(ip2, 443)]);
     assert_eq!(resolver.lookup(&cx, &hp).expect("first addr"), SocketAddr::new(ip1, 443));

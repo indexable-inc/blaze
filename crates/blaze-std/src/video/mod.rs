@@ -301,13 +301,13 @@ pub struct EncoderConfig {
 impl EncoderConfig {
     fn check(&self) -> Result<(), VideoError> {
         let refuse = |field, why| Err(VideoError::Config { field, why });
-        if self.width < 2 || self.width % 2 != 0 || self.width > i32::MAX as u32 {
+        if self.width < 2 || self.width % 2 != 0 || i32::try_from(self.width).is_err() {
             return refuse("width", "is not even and in 2..=2^31 - 1");
         }
-        if self.height < 2 || self.height % 2 != 0 || self.height > i32::MAX as u32 {
+        if self.height < 2 || self.height % 2 != 0 || i32::try_from(self.height).is_err() {
             return refuse("height", "is not even and in 2..=2^31 - 1");
         }
-        if self.timescale == 0 || self.timescale > i32::MAX as u32 {
+        if self.timescale == 0 || i32::try_from(self.timescale).is_err() {
             return refuse("timescale", "is not in 1..=2^31 - 1");
         }
         if !(self.fps.is_finite() && self.fps > 0.0) {
@@ -316,7 +316,7 @@ impl EncoderConfig {
         if !(0.0..=1.0).contains(&self.quality) {
             return refuse("quality", "is not in 0..=1");
         }
-        if self.keyframe_every == 0 || self.keyframe_every > i32::MAX as u32 {
+        if self.keyframe_every == 0 || i32::try_from(self.keyframe_every).is_err() {
             return refuse("keyframe_every", "is not in 1..=2^31 - 1");
         }
         Ok(())

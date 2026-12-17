@@ -9,6 +9,8 @@ use core::{alloc::Allocator, fmt};
 
 use blaze_cbor::{Decoder, Event, Limits, array, boolean, int, null, text, uint};
 use blaze_data::Int;
+use crate::int::{Cast, idx};
+use crate::safety::IntNarrowExt;
 use blaze_meter::{Bytes, Grouped, Ns};
 use blaze_own::{String, Vec, format_in};
 
@@ -371,7 +373,7 @@ pub fn decode_frame_prefix(buf: &[u8]) -> Result<(&[u8], &[u8]), RpcError> {
     if buf.len() < 4 {
         return Err(RpcError::TruncatedHeader);
     }
-    let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    let len = idx(u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]));
     if len == 0 {
         return Err(RpcError::EmptyFrame);
     }
@@ -432,11 +434,11 @@ fn write_custom_metric<A: Allocator, B: Allocator>(out: &mut Vec<u8, B>, m: &Cus
 
 fn write_custom_snapshot<A: Allocator, B: Allocator>(out: &mut Vec<u8, B>, snap: &CustomSnapshot<A>) {
     array(out, 5);
-    array(out, snap.metrics.len() as u64);
+    array(out, Cast::<usize, u64>::widen(snap.metrics.len()));
     for metric in snap.metrics.iter() {
         write_custom_metric(out, metric);
     }
-    array(out, snap.marks.len() as u64);
+    array(out, Cast::<usize, u64>::widen(snap.marks.len()));
     for mark in snap.marks.iter() {
         array(out, 3);
         uint(out, mark.at_ns);
@@ -454,7 +456,7 @@ fn write_profile_summary<A: Allocator, B: Allocator>(out: &mut Vec<u8, B>, summa
     uint(out, summary.cpu_ns);
     uint(out, u64::from(summary.workers));
 
-    array(out, summary.top_spans.len() as u64);
+    array(out, Cast::<usize, u64>::widen(summary.top_spans.len()));
     for s in summary.top_spans.iter() {
         array(out, 4);
         text(out, s.path.as_str());
@@ -463,7 +465,7 @@ fn write_profile_summary<A: Allocator, B: Allocator>(out: &mut Vec<u8, B>, summa
         uint(out, s.wall_most_ns);
     }
 
-    array(out, summary.top_waits.len() as u64);
+    array(out, Cast::<usize, u64>::widen(summary.top_waits.len()));
     for w in summary.top_waits.iter() {
         array(out, 6);
         text(out, w.name.as_str());
@@ -474,7 +476,7 @@ fn write_profile_summary<A: Allocator, B: Allocator>(out: &mut Vec<u8, B>, summa
         uint(out, w.max_ns);
     }
 
-    array(out, summary.effects.len() as u64);
+    array(out, Cast::<usize, u64>::widen(summary.effects.len()));
     for e in summary.effects.iter() {
         array(out, 6);
         text(out, e.kind.as_str());
@@ -485,7 +487,7 @@ fn write_profile_summary<A: Allocator, B: Allocator>(out: &mut Vec<u8, B>, summa
         uint(out, e.max_ns);
     }
 
-    array(out, summary.top_sites.len() as u64);
+    array(out, Cast::<usize, u64>::widen(summary.top_sites.len()));
     for s in summary.top_sites.iter() {
         array(out, 3);
         text(out, s.site.as_str());
@@ -498,7 +500,7 @@ fn write_profile_summary<A: Allocator, B: Allocator>(out: &mut Vec<u8, B>, summa
 }
 
 fn write_advice_list<A: Allocator, B: Allocator>(out: &mut Vec<u8, B>, items: &[Advice<A>]) {
-    array(out, items.len() as u64);
+    array(out, Cast::<usize, u64>::widen(items.len()));
     for item in items {
         array(out, 6);
         uint(out, item.severity.code());
@@ -627,7 +629,7 @@ pub fn encode_response_in<A: Allocator, B: Allocator>(resp: &RpcResponse<A>, all
             array(&mut out, 3);
             uint(&mut out, RPC_VERSION);
             uint(&mut out, 3);
-            array(&mut out, items.len() as u64);
+            array(&mut out, Cast::<usize, u64>::widen(items.len()));
             for item in items.iter() {
                 array(&mut out, 6);
                 uint(&mut out, item.id);
@@ -884,10 +886,10 @@ fn read_opt_dist<A: Allocator>(d: &mut CborDec<'_, A>) -> Result<Option<Dist>, R
         let idx = d.u64()?;
         let count = d.u64()?;
         d.end_array()?;
-        if idx >= BUCKETS as u64 {
+        if idx >= Cast::<usize, u64>::widen(BUCKETS) {
             return Err(RpcError::InvalidValue { what: "Dist bucket index" });
         }
-        buckets[idx as usize] = count;
+        buckets[Cast::<u64, usize>::truncate(idx)] = count;
     }
     d.end_array()?;
     Ok(Some(Dist::from_buckets(buckets)))
@@ -1358,7 +1360,7 @@ fn write_json_str(out: &mut impl fmt::Write, s: &str) -> fmt::Result {
             '\n' => out.write_str("\\n")?,
             '\r' => out.write_str("\\r")?,
             '\t' => out.write_str("\\t")?,
-            c if (c as u32) < 0x20 => write!(out, "\\u{:04x}", c as u32)?,
+            c if u32::from(c) < 0x20 => write!(out, "\\u{:04x}", u32::from(c))?,
             c => out.write_char(c)?,
         }
     }
@@ -1614,8 +1616,8 @@ impl<A: Allocator + Copy> RpcAgent<A> {
                 level: self.control.level(),
                 sampler_enabled: self.control.sampler_enabled(),
                 generation: self.control.generation(),
-                custom_metrics: self.recorder.metric_count() as u32,
-                snapshots_kept: self.history.len() as u32,
+                custom_metrics: self.recorder.metric_count().trunc_u32(),
+                snapshots_kept: self.history.len().trunc_u32(),
             }),
             RpcRequest::SetProfiling { enabled, level, sampler } => {
                 let generation = self.control.set(enabled, level, sampler);
@@ -1651,7 +1653,7 @@ impl<A: Allocator + Copy> RpcAgent<A> {
                 RpcResponse::Snapshot(snap)
             }
             RpcRequest::ListSnapshots { limit } => {
-                let cap = (limit as usize).min(self.history.len());
+                let cap = idx(limit).min(self.history.len());
                 let mut items = Vec::with_capacity_in(cap, self.alloc);
                 if cap > 0 {
                     let split = if self.history.len() < MAX_HISTORY { 0 } else { self.history_head };

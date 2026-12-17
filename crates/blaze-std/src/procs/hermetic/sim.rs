@@ -19,6 +19,7 @@ use super::{
     Access, Event, Fault, FilesError, FilesOp, HermeticSpec, Port, ReportParser, ReportSpec, RootFiles, StartView,
     Stream, Usage,
 };
+use crate::int::{Int, idx};
 use crate::procs::Exit;
 
 /// The virtual time one act takes.
@@ -449,7 +450,7 @@ impl RootFiles for SimFiles<'_, '_, '_> {
         for (rest, content) in os.under(mount) {
             let Ok(path) = RelPath::from_bytes(rest, blaze_roots::Limits::SHIPPED.most_path) else { continue };
             if declared.admits_file(path) {
-                each(path, Digest(crate::digest::blake3(content)), content.len() as u64)?;
+                each(path, Digest(crate::digest::blake3(content)), content.len().widen_to::<u64>())?;
             }
         }
         Ok(())
@@ -464,7 +465,7 @@ impl RootFiles for SimFiles<'_, '_, '_> {
         }
         let os = self.os.borrow();
         Ok(match os.get(&full) {
-            Some(content) => Seen::File { digest: Digest(crate::digest::blake3(content)), len: content.len() as u64 },
+            Some(content) => Seen::File { digest: Digest(crate::digest::blake3(content)), len: content.len().widen_to::<u64>() },
             None => Seen::Absent,
         })
     }
@@ -479,7 +480,7 @@ impl RootFiles for SimFiles<'_, '_, '_> {
         let os = self.os.borrow();
         // A report the program did not write is an empty one: it read nothing it reports.
         let content = os.get(&full).unwrap_or(&[]);
-        if content.len() > most as usize {
+        if content.len() > idx(most) {
             return Err(Fault::Files(FilesError { op: FilesOp::ReadOutput, root, code: 0 }));
         }
         into.try_extend_from_slice(content).map_err(|_| Fault::OutOfMemory)
@@ -491,7 +492,7 @@ impl RootFiles for SimFiles<'_, '_, '_> {
         for (rest, content) in os.under(mount) {
             let path = RelPath::from_bytes(rest, blaze_roots::Limits::SHIPPED.most_path)
                 .map_err(|_| Fault::Files(FilesError { op: FilesOp::ListOutput, root, code: 0 }))?;
-            each(path, Digest(crate::digest::blake3(content)), content.len() as u64)?;
+            each(path, Digest(crate::digest::blake3(content)), content.len().widen_to::<u64>())?;
         }
         Ok(())
     }
