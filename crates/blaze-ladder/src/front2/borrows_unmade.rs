@@ -68,6 +68,7 @@ pub enum WhyClass {
     ConstPath,
     NeedConst,
     Regions,
+    Infrastructure,
 }
 
 fn range_of(r: &Range) -> Option<(u32, u32)> {
@@ -102,6 +103,7 @@ impl HeadClass {
                     Why::ConstPath(_, r) => (WhyClass::ConstPath, range_of(r)),
                     Why::NeedConst(_, r) => (WhyClass::NeedConst, range_of(r)),
                     Why::Regions(_) => (WhyClass::Regions, None),
+                    Why::Infrastructure(_) => (WhyClass::Infrastructure, None),
                 };
                 HeadClass::Item { why, at }
             }

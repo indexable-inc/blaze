@@ -313,6 +313,10 @@ pub fn why_of<'n, 'a>(names: &'n Names<'n>, row: &LeftOut, alloc: Alloc<'a>) -> 
     }
     if let Front2Refusal::Lower(BodyError::Head { item, error: HeadError::Item(_, why) }) = &row.refusal {
         match why.as_ref() {
+            TyWhy::Infrastructure(cause) => {
+                block.line(format_args!("the item {}: {cause}", ItemShown::of_lib(names, *item)));
+                return block;
+            }
             TyWhy::Program(said, _) if said.contains("its head was refused") => {
                 with alloc = alloc {
                     member_head(names, *item, said, &mut block);

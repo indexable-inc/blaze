@@ -5,7 +5,7 @@
 //! - [`CheckedEffectFacts`]: implements [`blaze_effects::facts::EffectFacts`] over a body's
 //!   portable type table and a sans-IO [`EffectProvider`], mapping `#[blaze::pure]`,
 //!   `#[blaze::noalloc]`, `#[blaze::nopanic]`, `#[blaze::nonblocking]`, and `#[blaze::expect(..)]`
-//!   on both the owner function (`FnHead::effects`) and generic type parameters
+//!   on both the owner function (`FnHead::authority`) and generic type parameters
 //!   (`FnHead::effect_type_params`, resolved through `FnHead::inputs[arg] -> PNode::Param(ix)`).
 //! - [`check_body_effects_with_solver`]: skips unmarked legacy bodies with no bounded callees,
 //!   reports malformed attributes without silent fallback (rule 3), and otherwise scans, solves
@@ -36,13 +36,13 @@ const MAX_TYPE_UNWRAP_DEPTH: usize = 16;
 
 /// Effect contract summary extracted from one function's [`FnHead`](super::heads::FnHead).
 ///
-/// Carries the owner function's own effect declaration (`FnHead::effects`) and the effect bounds
+/// Carries the owner function's own effect declaration (`FnHead::authority`) and the effect bounds
 /// placed on its generic type parameters (`FnHead::effect_type_params`), together with the
 /// signature's input parameter types (`FnHead::inputs`) so [`EffectFacts::bound`] can resolve call
 /// argument `arg` to `PNode::Param(ix)` and look up `ix` in `param_effects`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FnEffectSummary<'a> {
-    /// Declared effect row on the function item itself (`FnHead::effects`).
+    /// Declared effect row on the function item itself (`FnHead::authority`).
     pub(crate) declared: ItemRow,
     /// Effect bounds declared on generic type parameters `(param_index, row)`
     /// (`FnHead::effect_type_params`).
@@ -189,7 +189,7 @@ impl EffectInst {
 /// A dependency not yet materialized that the driver must build before retrying effect checking.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum EffectNeed {
-    /// Function head summary (`FnHead::effects`, `effect_type_params`, `inputs`) for `ItemKey`.
+    /// Function head summary (`FnHead::authority`, `effect_type_params`, `inputs`) for `ItemKey`.
     Head(ItemKey),
     /// Verified body or cached effect summary for `EffectInst`.
     Body(EffectInst),

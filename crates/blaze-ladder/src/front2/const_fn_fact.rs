@@ -29,7 +29,7 @@ use std::format;
 use std::vec::Vec;
 
 use blaze_consteval::{Fact, FnKind};
-use blaze_driver::edition::UnitDriverConfig;
+use blaze_driver::edition::{CalleeEdition, CallerEdition, UnitDriverConfig};
 use blaze_driver::world_hooks::ConstCallDecision;
 use blaze_id::ItemKey as LibKey;
 use blaze_own::Alloc;
@@ -57,9 +57,9 @@ pub(super) fn call_decision<'n>(
     caller: ItemKey,
     callee: ItemKey,
 ) -> Option<ConstCallDecision> {
-    let caller_edition = unit_config(names, store.fns.get(&caller)?.module)?;
+    let caller_edition = CallerEdition::new(unit_config(names, store.fns.get(&caller)?.module)?);
     let head = store.fns.get(&callee)?;
-    let callee_edition = unit_config(names, head.module)?;
+    let callee_edition = CalleeEdition::new(unit_config(names, head.module)?);
     Some(caller_edition.const_eval_call_decision(callee_edition, head.front_function()))
 }
 

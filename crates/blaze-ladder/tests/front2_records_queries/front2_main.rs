@@ -535,7 +535,7 @@ impl<'n> WalkHooks<'n> for HisMain<'n> {
                     | Why::PatternType(_, r)
                     | Why::ConstPath(_, r)
                     | Why::NeedConst(_, r) => text.get(usize::try_from(r.start).must("source offset")..usize::try_from(r.end).must("source offset")),
-                    Why::Need(_) | Why::Regions(_) => None,
+                    Why::Need(_) | Why::Regions(_) | Why::Infrastructure(_) => None,
                 };
                 out.push_str(&format!("WORK LIST (one failure): the head of {}: {why:?}, at `{}`\n", shown(names, crate_names, k), at.unwrap_or("?")));
                 // The probe for a name that names nothing: the same text from the item's module,

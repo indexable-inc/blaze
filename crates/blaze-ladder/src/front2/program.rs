@@ -984,8 +984,7 @@ impl<'a, 'n> MakeState<'a, 'n> {
         let mut checked = OwnedVec::with_capacity_in(self.mains.len(), self.alloc);
         for m in self.mains.iter_mut() {
             let checked_res = if m.typeck.inline_fors.is_empty() {
-                let v = m.lowered.view();
-                let s = Spelling::of(&v).map_err(Front2Refusal::Spell)?;
+                let s = Spelling::of_body(m).map_err(Front2Refusal::Spell)?;
                 let scope = m.scope(&s);
                 check_body(records, m, &scope)
             } else {
@@ -1078,13 +1077,9 @@ impl<'a, 'n> MakeState<'a, 'n> {
         records: &mut Records<'_, 'n>,
         starts: Starts<'_>,
     ) -> Result<super::reach::Census<'n>, Front2Refusal> {
-        let mut lowered = OwnedVec::with_capacity_in(self.mains.len(), self.alloc);
-        for m in self.mains.iter() {
-            lowered.push_in(m.lowered.view());
-        }
         let mut spells = OwnedVec::with_capacity_in(self.mains.len(), self.alloc);
-        for v in lowered.iter() {
-            spells.push_in(Spelling::of(v).map_err(Front2Refusal::Spell)?);
+        for m in self.mains.iter() {
+            spells.push_in(Spelling::of_body(m).map_err(Front2Refusal::Spell)?);
         }
         let mut scopes = OwnedVec::with_capacity_in(self.mains.len(), self.alloc);
         for (m, s) in self.mains.iter().zip(spells.iter()) {

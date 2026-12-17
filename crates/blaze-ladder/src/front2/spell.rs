@@ -8,7 +8,7 @@ use std::boxed::Box;
 
 use blaze_hash::cap::Map;
 use blaze_id::ItemKey as LibKey;
-use blaze_zir::body::ZirBodyView;
+use blaze_zir::body::{TextAt, ZirBodyView};
 use blaze_zir::body::form::NameIdx;
 use blaze_own::Alloc;
 use blaze_typeck::Name;
@@ -56,22 +56,34 @@ impl<'b> Spelling<'b> {
         Self::of_in(view, Alloc::global())
     }
 
+    /// Attach the library key before a malformed lowering reaches a refusal cache.
+    pub(super) fn of_body(body: &'b super::body::Body<'_>) -> Result<Spelling<'b>, Why> {
+        Self::of_in_typed(&body.lowered.view(), Alloc::global(), body.item)
+    }
+
     /// Like [`Spelling::of`], allocating any overflow table in `alloc`.
     pub fn of_in(view: &ZirBodyView<'b>, alloc: Alloc<'static>) -> Result<Spelling<'b>, Why> {
+        Self::read(view, alloc, Why::from)
+    }
+
+    pub(super) fn of_in_typed(view: &ZirBodyView<'b>, alloc: Alloc<'static>, item: LibKey) -> Result<Spelling<'b>, Why> {
+        Self::read(view, alloc, |cause| Why::body_source(item, cause))
+    }
+
+    fn read(view: &ZirBodyView<'b>, alloc: Alloc<'static>, source: impl Fn(TextAt) -> Why) -> Result<Spelling<'b>, Why> {
+        let written = |i: usize| -> Result<Option<&'b str>, Why> {
+            let idx = blaze_own::blaze_int::len32(i)?;
+            let range = view.name_range(NameIdx(idx)).map_err(|row| source(TextAt::Row(row)))?;
+            let text = view.text_at(range).map_err(&source)?;
+            Ok((!text.is_empty()).then(|| text.strip_prefix("r#").unwrap_or(text)))
+        };
         if view.names.len() <= INLINE_CAP {
             let mut entries = [(Name(0), ""); INLINE_CAP];
             let mut len = 0usize;
-            for i in 0..view.names.len() {
-                let Ok(idx) = u32::try_from(i) else { break };
-                let n = NameIdx(idx);
-                let r = view.name_range(n)?;
-                let text = view.text_at(r)?;
-                if text.is_empty() {
-                    continue;
-                }
-                let text = text.strip_prefix("r#").unwrap_or(text);
+            for (i, &hash) in view.names.iter().enumerate() {
+                let Some(text) = written(i)? else { continue };
                 if let Some(slot) = entries.get_mut(len) {
-                    *slot = (Name(view.name(n)?), text);
+                    *slot = (Name(hash), text);
                     len += 1;
                 }
             }
@@ -80,18 +92,10 @@ impl<'b> Spelling<'b> {
         let mut by_name = with alloc = alloc {
             Covariant::new(Map::with_capacity(view.names.len()), alloc)
         };
-        for i in 0..view.names.len() {
-            let Ok(idx) = u32::try_from(i) else { break };
-            let n = NameIdx(idx);
-            let r = view.name_range(n)?;
-            let text = view.text_at(r)?;
-            if text.is_empty() {
-                continue;
-            }
-            let text = text.strip_prefix("r#").unwrap_or(text);
-            let name = Name(view.name(n)?);
+        for (i, &hash) in view.names.iter().enumerate() {
+            let Some(text) = written(i)? else { continue };
             with alloc = alloc {
-                by_name.insert(name, text);
+                by_name.insert(Name(hash), text);
             }
         }
         Ok(Spelling { entries: Entries::Map(by_name) })
@@ -136,7 +140,7 @@ pub enum ItemUnspelled {
 pub fn spell_in_item<'n, S: NamesSource<'n>>(names: S, item: LibKey, n: Name, alloc: Alloc<'static>) -> Result<Box<str>, ItemUnspelled> {
     let text = names.text_of(item).ok_or(ItemUnspelled::NoText(item))?.text;
     super::heads::with_lowered(names, item, text, |view| {
-        let spell = Spelling::of_in(view, alloc).map_err(ItemUnspelled::Names)?;
+        let spell = Spelling::of_in_typed(view, alloc, item).map_err(ItemUnspelled::Names)?;
         spell.get(n).map(Box::from).map_err(|u| ItemUnspelled::Absent(item, u))
     })
     .map_err(ItemUnspelled::Head)?

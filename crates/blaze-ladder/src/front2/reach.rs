@@ -467,7 +467,8 @@ fn check_failed(r: &Records<'_, '_>, e: &CheckFail) -> Reached {
                         Why::Resolve(_, at) => r.names.item_text(*lib).and_then(|t| t.text.get(usize::try_from(at.start).ok()?..usize::try_from(at.end).ok()?)),
                         Why::Need(_) | Why::Unsupported(..) | Why::UnsupportedIn(..) | Why::Program(..)
                         | Why::NoCheckerType(..) | Why::AssocNotFound(..) | Why::AssocAmbiguous(..) | Why::TwoPrincipals(..)
-                        | Why::TypeMacro(..) | Why::PatternType(..) | Why::ConstPath(..) | Why::NeedConst(..) | Why::Regions(_) => None,
+                        | Why::TypeMacro(..) | Why::PatternType(..) | Why::ConstPath(..) | Why::NeedConst(..)
+                        | Why::Regions(_) | Why::Infrastructure(_) => None,
                     };
                     match path {
                         Some(path) => {
@@ -755,11 +756,12 @@ pub fn reach_all<'n>(r: &mut Records<'_, 'n>, prepared: &Prepares<'n>, starts: V
             super::inline_for::expand_concrete_body(r, prepared, &mut body)
         };
         let view = body.lowered.view();
-        let spell = match Spelling::of(&view) {
+        let spell = match Spelling::of_in_typed(&view, Alloc::global(), body.item) {
             Ok(s) => s,
             Err(e) => {
                 let d = format!("{e:?}");
-                census.fns.push((k, Reached::Failed { class: Box::from("spelling"), detail: d.into_boxed_str(), refusal: None }));
+                let out = Reached::Failed { class: Box::from("spelling"), detail: d.into_boxed_str(), refusal: None };
+                census.fns.push((k, with_refusal(out, super::program::Front2Refusal::Spell(e))));
                 continue;
             }
         };

@@ -27,7 +27,7 @@ use core::fmt;
 use blaze_drive::Name;
 use blaze_drive::cells::Cell;
 use blaze_ladder::front2::consts::ConstFail;
-use blaze_ladder::front2::heads::{HeadError, Want};
+use blaze_ladder::front2::heads::{HeadError, Variant, Want};
 use blaze_ladder::front2::source::{NamesSource, Records};
 use blaze_ladder::front2::tables::head::{CellFailure, ConstRefused, FreezeError, FreezeFailure, HeadDone, MOST_MAKING, NotTheirs, SeededHeads, want_bytes};
 use blaze_ladder::front2::types::Why;
@@ -623,6 +623,7 @@ fn why_words(why: &Why, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         Why::ConstPath(what, _) => write!(f, "a constant expression in a type: `{what}`"),
         Why::NeedConst(..) => write!(f, "a constant its type names was not evaluated"),
         Why::Regions(why) => write!(f, "its lifetimes were refused: {why}"),
+        Why::Infrastructure(cause) => cause.fmt_reason(f),
     }
 }
 
@@ -643,34 +644,5 @@ fn const_words(fail: &ConstFail, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         | ConstFail::NotConstBlock { .. } | ConstFail::NotPromoted { .. } | ConstFail::Projection { .. }
         | ConstFail::SelectConst { .. } | ConstFail::UnstableConstFn { .. } | ConstFail::FnFact { .. }
         | ConstFail::Cycle { .. } => write!(f, "the evaluator refused ({})", Variant(fail)),
-    }
-}
-
-/// A value's variant name alone (its `Debug` up to its fields): no key, no offset.
-struct Variant<'v, T>(&'v T);
-
-impl<T: fmt::Debug> fmt::Display for Variant<'_, T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut name = VariantName { out: f, done: false };
-        fmt::write(&mut name, format_args!("{:?}", self.0))
-    }
-}
-
-/// A writer that passes on the first identifier it is given and drops the rest.
-struct VariantName<'w, 'f> {
-    out: &'w mut fmt::Formatter<'f>,
-    done: bool,
-}
-
-impl fmt::Write for VariantName<'_, '_> {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        if self.done {
-            return Ok(());
-        }
-        let end = text.find(|ch: char| !(ch.is_alphanumeric() || ch == '_')).unwrap_or(text.len());
-        if end < text.len() {
-            self.done = true;
-        }
-        self.out.write_str(&text[..end])
     }
 }

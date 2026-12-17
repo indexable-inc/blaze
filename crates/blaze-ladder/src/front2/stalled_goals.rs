@@ -348,7 +348,7 @@ pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
         return check(tc::CheckError::FutureWitness { reason: "no lowered async block supplied its captures and saved locals", at });
     };
     let lowered_view = body.lowered.view();
-    let spell = match Spelling::of(&lowered_view) {
+    let spell = match Spelling::of_body(body) {
         Ok(s) => s,
         Err(why) => return Decision::Refused(Refused::Spell(why)),
     };

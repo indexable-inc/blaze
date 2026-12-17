@@ -1,6 +1,6 @@
 //! Sans-IO front-end services shared by the CLI and embedders.
-//! Start with [`edition::UnitDriverConfig`] for the calling unit. Borrow
-//! [`world_hooks::FrontFunction`] from the defining unit's lowered head.
+//! [`edition::CallerEdition`] selects call policy. [`edition::CalleeEdition`]
+//! resolves the defining unit's guarantees from its [`world_hooks::FrontFunction`].
 #![no_std]
 #![feature(register_tool)]
 #![register_tool(blaze)]

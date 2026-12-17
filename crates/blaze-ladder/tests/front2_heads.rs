@@ -118,7 +118,7 @@ fn files_with(needle: &str) -> String {
 
 fn why_range(why: &Why) -> Option<Range> {
     match why {
-        Why::Need(_) | Why::Regions(_) => None,
+        Why::Need(_) | Why::Regions(_) | Why::Infrastructure(_) => None,
         Why::Unsupported(_, r)
         | Why::UnsupportedIn(_, _, r)
         | Why::Program(_, r)
@@ -153,6 +153,7 @@ fn why_refusal(base: blaze_id::ItemKey, why: &Why) -> Refusal {
         }
         Why::Need(_)
         | Why::Regions(_)
+        | Why::Infrastructure(_)
         | Why::UnsupportedIn(..)
         | Why::NoCheckerType(..)
         | Why::AssocNotFound(..)

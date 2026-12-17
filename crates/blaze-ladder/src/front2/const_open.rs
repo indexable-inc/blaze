@@ -78,10 +78,9 @@ pub(super) const MOST_FIRSTS: u32 = 1024;
 pub(super) fn needed_first(e: &ConstFail) -> Option<LibKey> {
     match e {
         ConstFail::Check { error: CheckFail::Const { key, error, .. }, .. } if matches!(**error, ConstFail::Nested { .. }) => Some(*key),
-        ConstFail::Body { error: BodyError::Convert { why: Some(Why::NeedConst(c, _)), .. }, .. } => Some(*c),
-        ConstFail::Body { error: BodyError::Head { error, .. }, .. } => error.need_const(),
         ConstFail::Body { error: BodyError::Const { item, error }, .. } if matches!(**error, ConstFail::Nested { .. }) => Some(*item),
-        ConstFail::RequiredBody { .. } | ConstFail::Body { .. } | ConstFail::Spelling { .. } | ConstFail::Check { .. }
+        ConstFail::Body { error, .. } => error.need_const(),
+        ConstFail::RequiredBody { .. } | ConstFail::Spelling { .. } | ConstFail::Check { .. }
         | ConstFail::Diag { .. } | ConstFail::Literal { .. } | ConstFail::MissingRecord { .. } | ConstFail::UnknownIntrinsic { .. }
         | ConstFail::Eval(..) | ConstFail::Try(..) | ConstFail::Purity { .. } | ConstFail::Steps { .. } | ConstFail::Nested { .. } | ConstFail::NotUsize { .. }
         | ConstFail::TooManyLengths { .. } | ConstFail::AdtRow { .. } | ConstFail::TraitConstNoSelf { .. }

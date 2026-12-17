@@ -2919,9 +2919,9 @@ fn gather_transitive_trait_heads<'n, 'a, S: NamesSource<'n>>(
         if let Some(lib) = r.keys.library_in(r.names, tk) {
             if matches!(r.names.detail_of(lib), Some(blaze_surface::ItemDetail::Trait)) {
                 noted(&mut g.unread, container_head(r, tk, lib, true));
-                if let Err(error) = r.store.ensure_assoc_regions(r.names, r.keys, lib) {
+                if let Err(error) = r.store.ensure_assoc_regions_checked(r.names, r.keys, lib) {
                     note_unread(&mut g.unread, FactUnread::Unmade {
-                        item: tk, why: AdtUnmade::Head(HeadClass::of(&super::heads::HeadError::rows(Want::Members(lib), error))),
+                        item: tk, why: AdtUnmade::Head(HeadClass::of(&error)),
                         what: "a trait's associated regions",
                     });
                 }

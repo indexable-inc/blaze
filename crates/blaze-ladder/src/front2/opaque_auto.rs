@@ -54,7 +54,7 @@ use blaze_typeck::{Checked, CoroutineFacts, Hidden, ItemKey, List, PNode, PTy, P
 
 use super::body::{Body, BodyError};
 use super::lower_made::{LowerTarget, lower_made};
-use super::check::{CheckFail, Records, item_shown};
+use super::check::{CheckFail, MakeFail, Records, item_shown};
 use super::exact_interior::{BlockInterior, Exacts, exact_interiors};
 use super::source::NamesSource;
 use super::spell::Spelling;
@@ -601,7 +601,7 @@ pub(crate) fn after_auto_gap<'n, S: NamesSource<'n>>(
             r.store.hidden.wanted = Some(opaque);
             return Ok(false);
         }
-        define(r, opaque).map_err(|f| into_check_fail(r, owner, f))?;
+        define(r, opaque).map_err(|f| f.at(r, owner))?;
     }
     if let Err(at) = leaks.binary_search(&opaque) {
         leaks.insert_shift_in(at, opaque);
@@ -611,30 +611,30 @@ pub(crate) fn after_auto_gap<'n, S: NamesSource<'n>>(
 
 /// Files the defining body of `opaque` (and of every opaque its check stops on first), by a
 /// work list.
-fn define<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, opaque: ItemKey) -> Result<(), HiddenFail> {
+fn define<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, opaque: ItemKey) -> Result<(), MakeFail> {
     define_with(r, opaque, false)
 }
 
 /// Files the defining body of `opaque` for post-analysis `Reveal::All` resolution (an instance's
 /// ground trait selection/normalization), resolving TAIT aliases to their `#[define_opaque(..)]`
 /// defining fn via `tait::defining_fn`.
-pub(crate) fn define_for_reveal<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, opaque: ItemKey) -> Result<(), HiddenFail> {
+pub(super) fn define_for_reveal<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, opaque: ItemKey) -> Result<(), MakeFail> {
     define_with(r, opaque, true)
 }
 
 /// Files `owner`'s checked closures and coroutines for post-analysis `Reveal::All` resolution
 /// (when a worker or warm-cache hit asks `closure(owner, ordinal)` or `coroutine(owner, ordinal)`
 /// before checking `owner` on that worker).
-pub(crate) fn define_owner_for_reveal<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, owner: ItemKey) -> Result<(), HiddenFail> {
+pub(super) fn define_owner_for_reveal<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, owner: ItemKey) -> Result<(), MakeFail> {
     if r.store.closures.has_owner(owner) && r.store.hidden.filed(owner) {
         return Ok(());
     }
     if r.store.hidden.defining.contains(&owner) {
-        return Err(HiddenFail::Cycle { opaque: owner, asked_by: owner, shown: shown(r, owner) });
+        return Err(MakeFail::Hidden(HiddenFail::Cycle { opaque: owner, asked_by: owner, shown: shown(r, owner) }));
     }
     let saved_defining_len = r.store.hidden.defining.len();
     r.store.hidden.push_defining(owner);
-    let mut got = Err(HiddenFail::TooMany { opaque: owner, most: MOST_DEFINES });
+    let mut got = Err(MakeFail::Hidden(HiddenFail::TooMany { opaque: owner, most: MOST_DEFINES }));
     for _ in 0..MOST_DEFINES {
         if r.store.closures.has_owner(owner) && r.store.hidden.filed(owner) {
             got = Ok(());
@@ -651,7 +651,7 @@ pub(crate) fn define_owner_for_reveal<'n, S: NamesSource<'n>>(r: &mut Records<'_
             }
             Ok(Err(why)) => match (r.store.hidden.cycle.take(), r.store.hidden.wanted.take()) {
                 (Some((o, asked_by)), _) => {
-                    got = Err(HiddenFail::Cycle { opaque: o, asked_by, shown: shown(r, asked_by) });
+                    got = Err(MakeFail::Hidden(HiddenFail::Cycle { opaque: o, asked_by, shown: shown(r, asked_by) }));
                     break;
                 }
                 (None, Some(w)) => {
@@ -663,7 +663,7 @@ pub(crate) fn define_owner_for_reveal<'n, S: NamesSource<'n>>(r: &mut Records<'_
                     r.store.hidden.push_defining(owner);
                 }
                 (None, None) => {
-                    got = Err(HiddenFail::Defining { opaque: owner, owner, shown: shown(r, owner), why });
+                    got = Err(MakeFail::Hidden(HiddenFail::Defining { opaque: owner, owner, shown: shown(r, owner), why }));
                     break;
                 }
             },
@@ -675,7 +675,7 @@ pub(crate) fn define_owner_for_reveal<'n, S: NamesSource<'n>>(r: &mut Records<'_
     got
 }
 
-fn define_with<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, opaque: ItemKey, allow_alias: bool) -> Result<(), HiddenFail> {
+fn define_with<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, opaque: ItemKey, allow_alias: bool) -> Result<(), MakeFail> {
     let got = define_work(r, opaque, allow_alias);
     r.store.hidden.defining.clear();
     r.store.hidden.wanted = None;
@@ -683,7 +683,7 @@ fn define_with<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, opaque: ItemK
     got
 }
 
-fn define_work<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, opaque: ItemKey, allow_alias: bool) -> Result<(), HiddenFail> {
+fn define_work<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, opaque: ItemKey, allow_alias: bool) -> Result<(), MakeFail> {
     let alloc = r.store.hidden.alloc;
     let mut stack = guard(CapVec::new(), alloc);
     with alloc = alloc {
@@ -711,13 +711,13 @@ fn definer_of<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, opaque: ItemKey, a
     Ok((filed, owner))
 }
 
-fn run<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, stack: &mut CapVec<ItemKey>, allow_alias: bool) -> Result<(), HiddenFail> using alloc: Alloc<'_> {
+fn run<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, stack: &mut CapVec<ItemKey>, allow_alias: bool) -> Result<(), MakeFail> using alloc: Alloc<'_> {
     for _ in 0..MOST_DEFINES {
         let Some(&opaque) = stack.last() else { return Ok(()) };
-        let (filed, owner) = definer_of(r, opaque, allow_alias)?;
+        let (filed, owner) = definer_of(r, opaque, allow_alias).map_err(MakeFail::Hidden)?;
         if r.store.hidden.filed(owner) {
             if !r.store.hidden.gives(owner, filed) {
-                return Err(HiddenFail::NoneGiven { opaque, owner, shown: shown(r, owner) });
+                return Err(MakeFail::Hidden(HiddenFail::NoneGiven { opaque, owner, shown: shown(r, owner) }));
             }
             stack.pop();
             continue;
@@ -734,28 +734,29 @@ fn run<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, stack: &mut CapVec<It
             // Filed by the check itself (body_reads.rs); a body that defines nothing files
             // nothing, which the top of the loop names.
             Ok(()) if r.store.hidden.filed(owner) => {}
-            Ok(()) => return Err(HiddenFail::NoneGiven { opaque, owner, shown: shown(r, owner) }),
+            Ok(()) => return Err(MakeFail::Hidden(HiddenFail::NoneGiven { opaque, owner, shown: shown(r, owner) })),
             // Two async fns that each ask an auto trait of the other's future in their own
             // bodies (`async fn ping() { spawn(pong()) }`, `async fn pong() { spawn(ping()) }`):
             // each defining body waits on the other's. rustc stops there with a query cycle
             // (E0391: `type_of` of an opaque needs its defining body's `typeck`); the Reference
             // states no answer. A typed gap naming the cycle, never an error, never a pass.
             Err(why) => match (r.store.hidden.cycle.take(), r.store.hidden.wanted.take()) {
-                (Some((o, asked_by)), _) => return Err(HiddenFail::Cycle { opaque: o, asked_by, shown: shown(r, asked_by) }),
+                (Some((o, asked_by)), _) => return Err(MakeFail::Hidden(HiddenFail::Cycle { opaque: o, asked_by, shown: shown(r, asked_by) })),
                 (None, Some(w)) => stack.push(w),
-                (None, None) => return Err(HiddenFail::Defining { opaque, owner, shown: shown(r, owner), why }),
+                (None, None) => return Err(MakeFail::Hidden(HiddenFail::Defining { opaque, owner, shown: shown(r, owner), why })),
             },
         }
     }
     let first = stack.first().copied().unwrap_or(ItemKey(0));
-    Err(HiddenFail::TooMany { opaque: first, most: MOST_DEFINES })
+    Err(MakeFail::Hidden(HiddenFail::TooMany { opaque: first, most: MOST_DEFINES }))
 }
 
 /// `owner`'s body lowered and checked (a clean check files itself: body_reads.rs), or its
 /// refusal as printed (`Ok(Err)`, read by the work list with `wanted`).
-fn check_defining<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, opaque: ItemKey, owner: ItemKey) -> Result<Result<(), Box<str>>, HiddenFail> {
+/// Infrastructure failures leave the work list before a pending opaque can mask them.
+fn check_defining<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, opaque: ItemKey, owner: ItemKey) -> Result<Result<(), Box<str>>, MakeFail> {
     let Some(prepared) = r.prepared() else {
-        return Err(HiddenFail::NoPrepares { opaque, owner, shown: shown(r, owner) });
+        return Err(MakeFail::Hidden(HiddenFail::NoPrepares { opaque, owner, shown: shown(r, owner) }));
     };
     // A head or a constant the lowering needs is made and the body lowered again (front2
     // lower_made.rs, the one home of that loop: rule 30). A raw lowering here printed the need
@@ -772,27 +773,29 @@ fn check_defining<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, opaque: It
         // A required trait fn's `impl Trait` that has no synthetic row (one in another's
         // bounds: front2 rpitit.rs; one at a place reveals its projection and never comes
         // here): no body defines it, so no check of one can reveal it.
-        Err(BodyError::NoBody(_)) => return Err(HiddenFail::TraitFnInBounds { opaque, owner, shown: shown(r, owner) }),
+        Err(BodyError::NoBody(_)) => return Err(MakeFail::Hidden(HiddenFail::TraitFnInBounds { opaque, owner, shown: shown(r, owner) })),
         Err(BodyError::Const { item, error }) if matches!(&*error, super::consts::ConstFail::Nested { .. }) => {
-            return Err(HiddenFail::NeedConst { key: item });
+            return Err(MakeFail::Hidden(HiddenFail::NeedConst { key: item }));
         }
-        Err(
-            BodyError::Convert { why: Some(super::types::Why::NeedConst(key, _)), .. }
-            | BodyError::Generics { why: super::types::Why::NeedConst(key, _), .. },
-        ) => return Err(HiddenFail::NeedConst { key }),
+        Err(BodyError::Generics { why: super::types::Why::NeedConst(key, _), .. }) => return Err(MakeFail::Hidden(HiddenFail::NeedConst { key })),
         Err(e) => {
-            if let BodyError::Head { error, .. } = &e {
-                if let Some(key) = error.need_const() {
-                    return Err(HiddenFail::NeedConst { key });
-                }
+            if let Some(error) = super::consts::body_infra_head_error(&e) {
+                return Err(MakeFail::Head(error));
+            }
+            if let Some(key) = e.need_const() {
+                return Err(MakeFail::Hidden(HiddenFail::NeedConst { key }));
             }
             return Ok(Err(format!("its body was not lowered: {e}").into_boxed_str()));
         }
     };
-    let view = lowered.lowered.view();
-    let spell = match Spelling::of(&view) {
+    let spell = match Spelling::of_body(&lowered) {
         Ok(s) => s,
-        Err(why) => return Ok(Err(format!("its body's names were not spelled: {why:?}").into_boxed_str())),
+        Err(why) => {
+            if let Some(error) = super::consts::why_infra_head_error(&why, lowered.item) {
+                return Err(MakeFail::Head(error));
+            }
+            return Ok(Err(format!("its body's names were not spelled: {why:?}").into_boxed_str()));
+        }
     };
     let scope = lowered.scope(&spell);
     // The check the command's own check of this body makes (`ProjectWorld::check`, which
@@ -817,9 +820,12 @@ fn check_defining<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, opaque: It
     match checked {
         Ok(()) => Ok(Ok(())),
         Err(CheckFail::Const { key, error, .. }) if matches!(&*error, super::consts::ConstFail::Nested { .. }) => {
-            Err(HiddenFail::NeedConst { key })
+            Err(MakeFail::Hidden(HiddenFail::NeedConst { key }))
         }
-        Err(e) => Ok(Err(format!("{e}").into_boxed_str())),
+        Err(e) => match super::consts::check_infra_head_error(&e) {
+            Some(error) => Err(MakeFail::Head(error)),
+            None => Ok(Err(format!("{e}").into_boxed_str())),
+        },
     }
 }
 
@@ -1242,7 +1248,7 @@ fn main() {}
                 consts: None,
             };
             let err = crate::must_err(super::define_for_reveal(&mut r, opaque), "without prepared macros, must fail");
-            assert!(matches!(err, super::HiddenFail::NoPrepares { .. }), "expected NoPrepares, got {err:?}");
+            assert!(matches!(err, super::MakeFail::Hidden(super::HiddenFail::NoPrepares { .. })), "expected NoPrepares, got {err:?}");
         }
         // With `store.prepared: Some(...)` restored and `consts: None` (simulating `const_at`),
         // `define_for_reveal` lowers and files `make_val`'s hidden type cleanly.
@@ -1318,6 +1324,6 @@ fn main() {}
             crate::must_err(super::define_for_reveal(&mut r, opaque), "must surface NeedConst when evaluating > 0")
         };
         world.store.maps.evaluating.set(0);
-        assert!(matches!(err, super::HiddenFail::NeedConst { .. }), "expected HiddenFail::NeedConst, got {err:?}");
+        assert!(matches!(err, super::MakeFail::Hidden(super::HiddenFail::NeedConst { .. })), "expected HiddenFail::NeedConst, got {err:?}");
     }
 }

@@ -10,6 +10,7 @@
 //!   `Checked` and reaching every newly discovered callee.
 
 use blaze_build::layout::{LayoutCx, LayoutFacts, Layouts, Missing, ReprAttrs, Tail, ValidRange};
+use blaze_driver::world_hooks::FnAuthority;
 use blaze_hash::cap::{Map, Set};
 use blaze_ids::Hasher;
 use blaze_scope::body_macros::Prepares;
@@ -24,9 +25,9 @@ use blaze_zir::body::Pat;
 
 use crate::guarded::{Covariant, format_into};
 
-use super::body::{Body, lower_body_with_text};
+use super::body::{Body, BodyError, lower_body_with_text};
 use super::check::{CheckFail, Records, check_body, check_rounds_probe, check_rounds_strict, resolve_instance_full};
-use super::heads::{FnHead, Want};
+use super::heads::{FnHead, HeadError, Want};
 use super::heads_regions::{Scope as RegionScope, Src};
 use super::preds::Preds;
 use super::reach::{Census, First, reach};
@@ -482,7 +483,12 @@ impl AdtSpelling {
 }
 
 type SharedSpelling = Rc<AdtSpelling, Alloc<'static>>;
-type SpellingsByHead = Map<ItemKey, Result<SharedSpelling, EnumRenderError>>;
+type SpellingsByHead = Map<ItemKey, SharedSpelling>;
+
+enum AdtReadError {
+    Head(HeadError),
+    Render(&'static str),
+}
 
 pub(in crate::front2) struct InlineForSpellings {
     // The first lookup binds the cache to the head store's long-lived allocator.
@@ -768,16 +774,6 @@ fn parse_tag_attr_str<'a>(args: &str, alloc: Alloc<'a>) -> Option<Covariant<'a, 
 /// Typed failure while extracting or rendering an enum `inline for` / `variants::<E>()` site.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EnumRenderError {
-    AdtLoadFailed,
-    AdtUnavailable,
-    NotAnEnum,
-    NoLibraryKey,
-    NoSourceText,
-    HeadLowerFailed,
-    SpellVariantNames,
-    UnspelledVariantName,
-    FieldRangeOutOfBounds,
-    UnspelledFieldName,
     ReadRecordPat,
     DecodeRecordField,
     ReadRecordFieldName,
@@ -798,16 +794,6 @@ enum EnumRenderError {
 impl EnumRenderError {
     const fn message(self) -> &'static str {
         match self {
-            EnumRenderError::AdtLoadFailed => "enum definition could not be loaded",
-            EnumRenderError::AdtUnavailable => "enum definition is not available",
-            EnumRenderError::NotAnEnum => "expected an enum type",
-            EnumRenderError::NoLibraryKey => "enum has no library key for variant spellings",
-            EnumRenderError::NoSourceText => "enum has no source text",
-            EnumRenderError::HeadLowerFailed => "enum head did not lower",
-            EnumRenderError::SpellVariantNames => "enum variant names could not be spelled",
-            EnumRenderError::UnspelledVariantName => "enum variant name is unspelled",
-            EnumRenderError::FieldRangeOutOfBounds => "enum variant field range is out of bounds",
-            EnumRenderError::UnspelledFieldName => "enum struct variant field name is unspelled",
             EnumRenderError::ReadRecordPat => "could not read enum inline for record pattern",
             EnumRenderError::DecodeRecordField => "could not decode enum inline for record pattern field",
             EnumRenderError::ReadRecordFieldName => "could not read enum inline for record pattern field name",
@@ -840,10 +826,10 @@ fn adt_spelling<'n, S: NamesSource<'n>>(
     local: &mut InlineForSpellings,
     adt_key: ItemKey,
     is_enum: bool,
-) -> Result<SharedSpelling, EnumRenderError> {
-    let lib = r.keys.library_in(r.names, adt_key).ok_or(EnumRenderError::NoLibraryKey)?;
-    let text = r.names.text_of(lib).ok_or(EnumRenderError::NoSourceText)?.text;
-    head_spelling(r, local, adt_key, lib, text, is_enum, r.store.tys.alloc())
+) -> Result<SharedSpelling, AdtReadError> {
+    let lib = r.keys.library_in(r.names, adt_key).ok_or(AdtReadError::Render("ADT has no library key for spellings"))?;
+    let text = r.names.text_of(lib).ok_or(AdtReadError::Head(HeadError::NoText(lib)))?.text;
+    head_spelling(r, local, adt_key, lib, text, is_enum, r.store.tys.alloc()).map_err(AdtReadError::Head)
 }
 
 fn head_spelling<'n, S: NamesSource<'n>>(
@@ -854,7 +840,7 @@ fn head_spelling<'n, S: NamesSource<'n>>(
     text: &'n str,
     is_enum: bool,
     alloc: Alloc<'static>,
-) -> Result<SharedSpelling, EnumRenderError> {
+) -> Result<SharedSpelling, HeadError> {
     let mut scoped = ACTIVE_SPELLINGS.borrow_mut();
     let cache = scoped.as_mut().unwrap_or(local);
     let by_head = cache.by_head.get_or_insert_with(|| with alloc = alloc {
@@ -873,19 +859,17 @@ fn head_spelling<'n, S: NamesSource<'n>>(
                 }
                 #[cfg(test)]
                 tests::count(tests::Work::HeadHit);
-                entry.get().clone()
+                Ok(entry.get().clone())
             }
             blaze_hash::cap::Entry::Vacant(entry) => {
                 #[cfg(test)]
                 tests::count(tests::Work::Head);
-                let spelling = super::heads::with_lowered(r.names, lib, text, |view| {
-                    let spell = Spelling::of_in(view, r.store.work_alloc())
-                        .map_err(|_| EnumRenderError::SpellVariantNames)?;
+                let spelling = super::heads::with_lowered(r.names, lib, text, |view| -> Result<SharedSpelling, HeadError> {
+                    let spell = Spelling::of_in_typed(view, r.store.work_alloc(), lib)
+                        .map_err(|why| HeadError::item(lib, why))?;
                     let mut names = Covariant::new(Map::with_capacity(view.names.len()), alloc);
-                    for i in 0..view.names.len() {
-                        let Ok(i) = u32::try_from(i) else { break };
-                        let name = tc::Name(view.name(blaze_zir::body::form::NameIdx(i))
-                            .map_err(|_| EnumRenderError::SpellVariantNames)?);
+                    for &hash in view.names.iter() {
+                        let name = tc::Name(hash);
                         if let Ok(text) = spell.get(name) {
                             names.insert(name, Covariant::new(String::from_str(text), alloc));
                         }
@@ -915,11 +899,9 @@ fn head_spelling<'n, S: NamesSource<'n>>(
                         }
                     }
                     Ok(Rc::new_in(AdtSpelling { names, tags }, alloc))
-                })
-                .map_err(|_| EnumRenderError::HeadLowerFailed)
-                .and_then(|spelling| spelling);
+                })??;
                 entry.insert(spelling.clone());
-                spelling
+                Ok(spelling)
             }
         }
     }
@@ -931,20 +913,18 @@ fn extract_enum_variants<'n, 'a, S: NamesSource<'n>>(
     spellings: &mut InlineForSpellings,
     adt_key: ItemKey,
     alloc: Alloc<'a>,
-) -> Result<Covariant<'a, Vec<EnumVariantSpec<'a>>>, EnumRenderError> {
+) -> Result<Covariant<'a, Vec<EnumVariantSpec<'a>>>, AdtReadError> {
     with alloc = alloc {
         if !r.store.adts.contains_key(&adt_key) {
             if let Some(lib) = r.keys.library_in(r.names, adt_key) {
-                if r.store.ensure(r.names, r.keys, Want::Adt(lib)).is_err() {
-                    return Err(EnumRenderError::AdtLoadFailed);
-                }
+                r.store.ensure(r.names, r.keys, Want::Adt(lib)).map_err(AdtReadError::Head)?;
             }
         }
         let Some(adt) = r.store.adts.get(&adt_key) else {
-            return Err(EnumRenderError::AdtUnavailable);
+            return Err(AdtReadError::Render("enum definition is not available"));
         };
         if adt.kind != tc::AdtKind::Enum {
-            return Err(EnumRenderError::NotAnEnum);
+            return Err(AdtReadError::Render("expected an enum type"));
         }
         if adt.variants.is_empty() {
             return Ok(Covariant::new(Vec::new(), alloc));
@@ -954,13 +934,13 @@ fn extract_enum_variants<'n, 'a, S: NamesSource<'n>>(
             Covariant::new(Vec::with_capacity(adt.variants.len()), alloc);
         for (vi, v) in adt.variants.iter().enumerate() {
             let Some(v_text) = head_spell.get(v.name) else {
-                return Err(EnumRenderError::UnspelledVariantName);
+                return Err(AdtReadError::Render("enum variant name is unspelled"));
             };
             let name = Covariant::new(String::from_str(v_text), alloc);
             let tag = head_spell.tags.as_slice().get(vi).and_then(Option::as_ref)
                 .map(|s| Covariant::new(String::from_str(s.as_str()), alloc));
             let Some(adt_fields) = adt.fields.as_slice().get(v.fields.range()) else {
-                return Err(EnumRenderError::FieldRangeOutOfBounds);
+                return Err(AdtReadError::Render("enum variant field range is out of bounds"));
             };
             let mut fields: Covariant<'a, Vec<Covariant<'a, String>>> = Covariant::new(Vec::with_capacity(adt_fields.len()), alloc);
             match v.ctor {
@@ -975,7 +955,7 @@ fn extract_enum_variants<'n, 'a, S: NamesSource<'n>>(
                 tc::CtorKind::Braces => {
                     for f in adt_fields {
                         let Some(f_text) = head_spell.get(f.name) else {
-                            return Err(EnumRenderError::UnspelledFieldName);
+                            return Err(AdtReadError::Render("enum struct variant field name is unspelled"));
                         };
                         let f_name = Covariant::new(String::from_str(f_text), alloc);
                         fields.push(f_name);
@@ -994,11 +974,12 @@ fn spell_enum_prefix<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     spellings: &mut InlineForSpellings,
     body: &Body<'n>,
+    spell: &Spelling<'_>,
     probe_tys: PTys<'_>,
     inner_ty: PTy,
     adt_key: ItemKey,
     alloc: Alloc<'a>,
-) -> Option<EnumPrefix<'a>> {
+) -> Result<Option<EnumPrefix<'a>>, HeadError> {
     with alloc = alloc {
         // 1. Inside a monomorphized generic body, prefer the in-scope type parameter name (or `Self`)
         //    so private, block-local, and cross-crate enums resolve cleanly via `<E>::Variant`
@@ -1042,27 +1023,33 @@ fn spell_enum_prefix<'n, 'a, S: NamesSource<'n>>(
             }
             if self_matches {
                 let s = Covariant::new(String::from_str("Self"), alloc);
-                return Some(EnumPrefix::Anchored(s));
+                return Ok(Some(EnumPrefix::Anchored(s)));
             }
             if let Some(param_name) = matched_param {
-                let view = body.lowered.view();
-                if let Ok(spell) = Spelling::of(&view) {
-                    if let Ok(text) = spell.get(param_name) {
-                        let s = Covariant::new(String::from_str(text), alloc);
-                        return Some(EnumPrefix::Anchored(s));
-                    }
+                if let Ok(text) = spell.get(param_name) {
+                    let s = Covariant::new(String::from_str(text), alloc);
+                    return Ok(Some(EnumPrefix::Anchored(s)));
                 }
                 if let Some((lib, text)) = orig_lib_text {
-                    if let Ok(spell) = head_spelling(r, spellings, *orig_key, lib, text, false, r.store.tys.alloc()) {
-                        if let Some(p_text) = spell.get(param_name) {
-                            let s = Covariant::new(String::from_str(p_text), alloc);
-                            return Some(EnumPrefix::Anchored(s));
-                        }
+                    let head = head_spelling(r, spellings, *orig_key, lib, text, false, r.store.tys.alloc())?;
+                    if let Some(p_text) = head.get(param_name) {
+                        let s = Covariant::new(String::from_str(p_text), alloc);
+                        return Ok(Some(EnumPrefix::Anchored(s)));
                     }
                 }
             }
         }
+        Ok(concrete_enum_prefix(r, body, adt_key, alloc))
+    }
+}
 
+fn concrete_enum_prefix<'n, 'a, S: NamesSource<'n>>(
+    r: &Records<'_, 'n, S>,
+    body: &Body<'n>,
+    adt_key: ItemKey,
+    alloc: Alloc<'a>,
+) -> Option<EnumPrefix<'a>> {
+    with alloc = alloc {
         // 2. Concrete enum: use bare name if block-local, else `crate::...::Enum` (same crate)
         //    or `::krate::...::Enum` (external crate).
         let lib = r.keys.library_in(r.names, adt_key)?;
@@ -1103,6 +1090,7 @@ fn spell_enum_prefix<'n, 'a, S: NamesSource<'n>>(
 
 /// Classification of an `inline for` iterable's type.
 enum IterKind<'a> {
+    Head(HeadError),
     /// Depends on a generic type parameter (`T`, `&T`, `&mut T`): defer to monomorphic specialization.
     Generic,
     /// Concrete record, tuple, or single-variant struct (optionally behind `&` or `&mut`).
@@ -1685,8 +1673,8 @@ fn extract_adt_fields<'n, 'a, S: NamesSource<'n>>(
     with alloc = alloc {
         if !r.store.adts.contains_key(&adt_key) {
             if let Some(lib) = r.keys.library_in(r.names, adt_key) {
-                if r.store.ensure(r.names, r.keys, Want::Adt(lib)).is_err() {
-                    return IterKind::NotIterable("struct definition could not be loaded");
+                if let Err(error) = r.store.ensure(r.names, r.keys, Want::Adt(lib)) {
+                    return IterKind::Head(error);
                 }
             }
         }
@@ -1709,7 +1697,8 @@ fn extract_adt_fields<'n, 'a, S: NamesSource<'n>>(
         if adt.kind == tc::AdtKind::Enum {
             return match extract_enum_variants(r, spellings, adt_key, alloc) {
                 Ok(variants) => IterKind::Enum { adt: adt_key, inner_ty: inner, variants },
-                Err(why) => IterKind::NotIterable(why.message()),
+                Err(AdtReadError::Head(error)) => IterKind::Head(error),
+                Err(AdtReadError::Render(why)) => IterKind::NotIterable(why),
             };
         }
         if adt.kind != tc::AdtKind::Struct {
@@ -1751,16 +1740,8 @@ fn extract_adt_fields<'n, 'a, S: NamesSource<'n>>(
             tc::CtorKind::Braces => {
                 let head_spell = match adt_spelling(r, spellings, adt_key, false) {
                     Ok(spell) => spell,
-                    Err(EnumRenderError::NoLibraryKey) => {
-                        return IterKind::NotIterable("named struct has no library key for field spellings");
-                    }
-                    Err(EnumRenderError::NoSourceText) => {
-                        return IterKind::NotIterable("named struct has no source text");
-                    }
-                    Err(EnumRenderError::HeadLowerFailed) => {
-                        return IterKind::NotIterable("named struct head did not lower");
-                    }
-                    Err(_) => return IterKind::NotIterable("named struct field names could not be spelled"),
+                    Err(AdtReadError::Head(error)) => return IterKind::Head(error),
+                    Err(AdtReadError::Render(why)) => return IterKind::NotIterable(why),
                 };
                 let mut fields: Covariant<'a, Vec<FieldSpec<'a>>> =
                     Covariant::new(Vec::with_capacity(adt_fields.len()), alloc);
@@ -3068,6 +3049,29 @@ fn retain_outermost_sites<T: Copy>(sites: &mut Vec<(T, usize, usize)>) using all
     sites.retain_mut(|_| flags.next() == Some(&true));
 }
 
+fn body_spelling<'b>(owner: ItemKey, body: &'b Body<'_>) -> Result<Spelling<'b>, CheckFail> {
+    Spelling::of_body(body).map_err(|why| CheckFail::Head { owner, error: HeadError::item(body.item, why) })
+}
+
+// Constant evaluation may cache ordinary expansion refusals, but must retry broken metadata.
+fn lowering_failure(owner: ItemKey, error: BodyError, why: &'static str) -> CheckFail {
+    match super::consts::body_infra_head_error(&error) {
+        Some(error) => CheckFail::Head { owner, error },
+        None => CheckFail::InlineFor { owner, at: tc::Range { start: 0, end: 0 }, why },
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn expanded_body_preserves_infrastructure_failures() {
+    let owner = ItemKey(7);
+    let item = super::anon::need_key(owner);
+    let failure = lowering_failure(owner, BodyError::NoText(item), "expanded body");
+    assert!(matches!(super::consts::check_infra_head_error(&failure), Some(super::heads::HeadError::NoText(key)) if key == item));
+    let ordinary = lowering_failure(owner, BodyError::NoBody(owner), "expanded body");
+    assert!(matches!(ordinary, CheckFail::InlineFor { .. }));
+}
+
 /// Iteratively unrolls concrete loops in place. Generic loops remain for specialization.
 pub fn expand_concrete_body<'n, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
@@ -3082,13 +3086,8 @@ pub fn expand_concrete_body<'n, S: NamesSource<'n>>(
                 break;
             }
             r.store.inline_for_ran = true;
+            let spell = body_spelling(body.owner, body)?;
             let probe = {
-                let view = body.lowered.view();
-                let spell = Spelling::of(&view).map_err(|_| CheckFail::InlineFor {
-                    owner: body.owner,
-                    at: tc::Range { start: 0, end: 0 },
-                    why: "could not spell names in body containing inline for",
-                })?;
                 let scope = body.scope(&spell);
                 check_rounds_probe(r, body, &scope)?
             };
@@ -3123,16 +3122,9 @@ pub fn expand_concrete_body<'n, S: NamesSource<'n>>(
                                 at: body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default(),
                                 why: "inline for iterable expression has no recorded type",
                             })?;
-                        let field_res = {
-                            let view = body.lowered.view();
-                            let spell = Spelling::of(&view).map_err(|_| CheckFail::InlineFor {
-                                owner: body.owner,
-                                at: body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default(),
-                                why: "could not spell names for inline for expansion",
-                            })?;
-                            extract_fields(r, &mut spellings, probe_tys, iter_ty, &spell, alloc)
-                        };
+                        let field_res = extract_fields(r, &mut spellings, probe_tys, iter_ty, &spell, alloc);
                         match field_res {
+                            IterKind::Head(error) => return Err(CheckFail::Head { owner: body.owner, error }),
                             IterKind::Generic => {
                                 any_generic = true;
                             }
@@ -3141,8 +3133,8 @@ pub fn expand_concrete_body<'n, S: NamesSource<'n>>(
                                 return Err(CheckFail::InlineFor { owner: body.owner, at, why });
                             }
                             IterKind::Enum { adt, inner_ty, variants } => {
-                                let Some(prefix) =
-                                    spell_enum_prefix(r, &mut spellings, body, probe_tys, inner_ty, adt, alloc)
+                                let Some(prefix) = spell_enum_prefix(r, &mut spellings, body, &spell, probe_tys, inner_ty, adt, alloc)
+                                    .map_err(|error| CheckFail::Head { owner: body.owner, error })?
                                 else {
                                     let at = body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default();
                                     return Err(CheckFail::InlineFor {
@@ -3203,19 +3195,12 @@ pub fn expand_concrete_body<'n, S: NamesSource<'n>>(
                                 at: body.typeck.expr_ranges.get(rhs.ix()).copied().unwrap_or_default(),
                                 why: "zip_fields right expression has no recorded type",
                             })?;
-                        let (lhs_res, rhs_res) = {
-                            let view = body.lowered.view();
-                            let spell = Spelling::of(&view).map_err(|_| CheckFail::InlineFor {
-                                owner: body.owner,
-                                at: body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default(),
-                                why: "could not spell names for zip_fields expansion",
-                            })?;
-                            (
-                                extract_fields(r, &mut spellings, probe_tys, lhs_ty, &spell, alloc),
-                                extract_fields(r, &mut spellings, probe_tys, rhs_ty, &spell, alloc),
-                            )
-                        };
+                        let lhs_res = extract_fields(r, &mut spellings, probe_tys, lhs_ty, &spell, alloc);
+                        let rhs_res = extract_fields(r, &mut spellings, probe_tys, rhs_ty, &spell, alloc);
                         match (lhs_res, rhs_res) {
+                            (IterKind::Head(error), _) | (_, IterKind::Head(error)) => {
+                                return Err(CheckFail::Head { owner: body.owner, error });
+                            }
                             (IterKind::NotIterable(why), _) => {
                                 let at = body.typeck.expr_ranges.get(lhs.ix()).copied().unwrap_or_default();
                                 return Err(CheckFail::InlineFor { owner: body.owner, at, why });
@@ -3281,12 +3266,13 @@ pub fn expand_concrete_body<'n, S: NamesSource<'n>>(
                                 any_generic = true;
                             }
                             Some(PNode::Adt(adt_key, _)) => {
-                                let variants = extract_enum_variants(r, &mut spellings, adt_key, alloc).map_err(|why| {
-                                    CheckFail::InlineFor {
+                                let variants = extract_enum_variants(r, &mut spellings, adt_key, alloc).map_err(|error| match error {
+                                    AdtReadError::Head(error) => CheckFail::Head { owner: body.owner, error },
+                                    AdtReadError::Render(why) => CheckFail::InlineFor {
                                         owner: body.owner,
                                         at: body.typeck.expr_ranges.get(site.iter.ix()).copied().unwrap_or_default(),
-                                        why: why.message(),
-                                    }
+                                        why,
+                                    },
                                 })?;
                                 let view = body.lowered.view();
                                 let replacement =
@@ -3341,11 +3327,6 @@ pub fn expand_concrete_body<'n, S: NamesSource<'n>>(
                                 at: body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default(),
                                 why: why.message(),
                             })?;
-                            let spell = Spelling::of(&view).map_err(|_| CheckFail::InlineFor {
-                                owner: body.owner,
-                                at: body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default(),
-                                why: "could not spell names for fields::<T>() expansion",
-                            })?;
                             let body_tys = body.tys.view(&r.store.tys).map_err(|error| {
                                 CheckFail::Check { owner: body.owner, error }
                             })?;
@@ -3379,6 +3360,7 @@ pub fn expand_concrete_body<'n, S: NamesSource<'n>>(
                             }
                         };
                         match field_res {
+                            IterKind::Head(error) => return Err(CheckFail::Head { owner: body.owner, error }),
                             IterKind::Generic => {
                                 any_generic = true;
                             }
@@ -3410,6 +3392,7 @@ pub fn expand_concrete_body<'n, S: NamesSource<'n>>(
                     }
                 }
             }
+            drop(spell);
             if rewrites.is_empty() {
                 if any_generic {
                     check_for_fields_generic_bodies(r, prepared, body, &probe, &top_sites)?;
@@ -3454,11 +3437,7 @@ pub fn expand_concrete_body<'n, S: NamesSource<'n>>(
                 subst_ref,
                 None,
             )
-            .map_err(|_| CheckFail::InlineFor {
-                owner: body.owner,
-                at: tc::Range { start: 0, end: 0 },
-                why: "re-lowering expanded inline for body failed",
-            })?;
+            .map_err(|error| lowering_failure(body.owner, error, "re-lowering expanded inline for body failed"))?;
             *body = new_body;
         }
         Ok(())
@@ -3474,12 +3453,7 @@ pub fn unroll_concrete_body<'n, S: NamesSource<'n>>(
     body: &mut Body<'n>,
 ) -> Result<Checked<'static>, CheckFail> {
     expand_concrete_body(r, prepared, body)?;
-    let view = body.lowered.view();
-    let spell = Spelling::of(&view).map_err(|_| CheckFail::InlineFor {
-        owner: body.owner,
-        at: tc::Range { start: 0, end: 0 },
-        why: "could not spell names in expanded body",
-    })?;
+    let spell = body_spelling(body.owner, body)?;
     let scope = body.scope(&spell);
     check_body(r, body, &scope)
 }
@@ -3806,8 +3780,7 @@ fn check_for_fields_generic_bodies<'n, S: NamesSource<'n>>(
                 const_unstable: orig_head.const_unstable.as_ref().map(super::heads::Unstable::copy_owned),
                 allow_const_fn_unstable: OwnedVec::with_capacity_in(orig_head.allow_const_fn_unstable.len(), head_alloc),
                 cost: orig_head.cost,
-                effects: orig_head.effects,
-                open_effect_base: orig_head.open_effect_base,
+                authority: FnAuthority::inherit_from(&orig_head.authority),
                 linear_type_params: orig_head.linear_type_params,
                 consumes_params: orig_head.consumes_params,
                 param_views: OwnedVec::new_in(alloc),
@@ -3818,8 +3791,6 @@ fn check_for_fields_generic_bodies<'n, S: NamesSource<'n>>(
                 input_names: OwnedVec::from_slice_in(&orig_head.input_names, head_alloc),
                 positional_opt_out: OwnedVec::from_slice_in(&orig_head.positional_opt_out, head_alloc),
                 output: orig_head.output,
-                using_params: OwnedVec::with_capacity_in(orig_head.using_params.len(), head_alloc),
-                explicit_empty_using: orig_head.explicit_empty_using,
                 return_regions: OwnedVec::with_capacity_in(orig_head.return_regions.len(), head_alloc),
                 param_regions: OwnedVec::with_capacity_in(orig_head.param_regions.len(), head_alloc),
                 has_body: true,
@@ -3834,7 +3805,6 @@ fn check_for_fields_generic_bodies<'n, S: NamesSource<'n>>(
             head.effect_type_params.extend_from_slice_in(&orig_head.effect_type_params);
             head.legacy_const_generics.extend_from_slice_in(&orig_head.legacy_const_generics);
             head.inputs.extend_from_slice_in(&orig_head.inputs);
-            head.using_params.extend_from_slice_in(&orig_head.using_params);
             head.return_regions.extend_from_slice_in(&orig_head.return_regions);
             head.param_regions.extend_from_slice_in(&orig_head.param_regions);
             head.params.extend_from_slice_in(&orig_head.params);
@@ -3910,25 +3880,11 @@ fn check_for_fields_generic_bodies<'n, S: NamesSource<'n>>(
             None,
         );
         let res = match shadow_lower {
-            Ok(shadow_body) => {
-                let shadow_view = shadow_body.lowered.view();
-                match Spelling::of(&shadow_view) {
-                    Ok(spell) => {
-                        let shadow_scope = shadow_body.scope(&spell);
-                        check_rounds_strict(r, &shadow_body, &shadow_scope).map(|_| ())
-                    }
-                    Err(_) => Err(CheckFail::InlineFor {
-                        owner,
-                        at: tc::Range { start: 0, end: 0 },
-                        why: "could not spell names in for-fields checked body",
-                    }),
-                }
-            }
-            Err(_) => Err(CheckFail::InlineFor {
-                owner,
-                at: tc::Range { start: 0, end: 0 },
-                why: "lowering for-fields definition-checked body failed",
+            Ok(shadow_body) => body_spelling(owner, &shadow_body).and_then(|spell| {
+                let shadow_scope = shadow_body.scope(&spell);
+                check_rounds_strict(r, &shadow_body, &shadow_scope).map(|_| ())
             }),
+            Err(error) => Err(lowering_failure(owner, error, "lowering for-fields definition-checked body failed")),
         };
 
         r.store.fns.restore_override(shadow, prev_fn);
@@ -4195,21 +4151,12 @@ fn check_enum_generic_bodies<'n, S: NamesSource<'n>>(
             None,
             None,
         )
-        .map_err(|_| CheckFail::InlineFor {
-            owner,
-            at: tc::Range { start: 0, end: 0 },
-            why: "lowering enum definition-checked body failed",
-        })?;
+        .map_err(|error| lowering_failure(owner, error, "lowering enum definition-checked body failed"))?;
         // If other non-enum generic `inline for` loops remain in the same function, defer strict check.
         if !shadow_body.typeck.inline_fors.is_empty() {
             return Ok(());
         }
-        let shadow_view = shadow_body.lowered.view();
-        let spell = Spelling::of(&shadow_view).map_err(|_| CheckFail::InlineFor {
-            owner,
-            at: tc::Range { start: 0, end: 0 },
-            why: "could not spell names in enum definition-checked body",
-        })?;
+        let spell = body_spelling(owner, &shadow_body)?;
         let shadow_scope = shadow_body.scope(&spell);
         match check_rounds_strict(r, &shadow_body, &shadow_scope) {
             Ok(_) => Ok(()),
@@ -4423,7 +4370,7 @@ fn install_spec_head<'n, S: NamesSource<'n>>(
         return Ok(lib);
     }
     let (lib, text, text_prefix, container, self_param, header, c_variadic, qualifiers, cost,
-        effects, open_effect_base, module, raw_inputs, input_names, positional_opt_out, using_params, explicit_empty_using,
+        authority, module, raw_inputs, input_names, positional_opt_out,
         fn_ptr_effects, raw_output, raw_self) = {
         let Some(orig) = r.store.fns.get(&orig_key) else {
             return Err(CheckFail::InlineFor {
@@ -4445,14 +4392,11 @@ fn install_spec_head<'n, S: NamesSource<'n>>(
             orig.c_variadic,
             orig.qualifiers,
             orig.cost,
-            orig.effects,
-            orig.open_effect_base,
+            FnAuthority::inherit_from(&orig.authority),
             orig.module,
             raw_inputs,
             OwnedVec::from_slice_in(&orig.input_names, alloc),
             OwnedVec::from_slice_in(&orig.positional_opt_out, alloc),
-            OwnedVec::from_slice_in(&orig.using_params, alloc),
-            orig.explicit_empty_using,
             OwnedVec::from_slice_in(&orig.fn_ptr_effects, alloc),
             orig.output,
             orig.self_,
@@ -4474,8 +4418,7 @@ fn install_spec_head<'n, S: NamesSource<'n>>(
         const_unstable: None,
         allow_const_fn_unstable: OwnedVec::new_in(alloc),
         cost,
-        effects,
-        open_effect_base,
+        authority,
         linear_type_params: 0,
         consumes_params: 0,
         param_views: OwnedVec::new_in(alloc),
@@ -4486,8 +4429,6 @@ fn install_spec_head<'n, S: NamesSource<'n>>(
         input_names,
         positional_opt_out,
         output: raw_output,
-        using_params,
-        explicit_empty_using,
         return_regions: OwnedVec::new_in(alloc),
         param_regions: OwnedVec::new_in(alloc),
         has_body: true,
@@ -4594,11 +4535,7 @@ fn specialize_one_imported<'n, S: NamesSource<'n>>(
         Some((orig_key, args)),
         None,
     )
-    .map_err(|_| CheckFail::InlineFor {
-        owner: orig_key,
-        at: tc::Range { start: 0, end: 0 },
-        why: "lowering specialized generic inline for body failed",
-    })?;
+    .map_err(|error| lowering_failure(orig_key, error, "lowering specialized generic inline for body failed"))?;
     let mut spec_checked = unroll_concrete_body(r, prepared, &mut spec_body)?;
     if !super::program::publish_exec(&mut spec_body, &mut spec_checked, alloc)? {
         return Err(CheckFail::InlineFor {
@@ -4842,12 +4779,7 @@ pub fn specialize_generic_inline_fors<'n>(
                         specialize_one_imported(r, prepared, callee, args)?;
                     // Reach every newly discovered callee from the specialized unrolled body.
                     let sub_census = {
-                        let view = spec_body.lowered.view();
-                        let spell = Spelling::of(&view).map_err(|_| CheckFail::InlineFor {
-                            owner: callee,
-                            at: tc::Range { start: 0, end: 0 },
-                            why: "spelling specialized inline for body failed",
-                        })?;
+                        let spell = body_spelling(callee, &spec_body)?;
                         let scope = spec_body.scope(&spell);
                         reach(
                             r,

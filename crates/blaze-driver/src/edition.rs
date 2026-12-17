@@ -16,6 +16,36 @@ pub struct UnitDriverConfig {
     blaze: Option<BlazeEdition>,
 }
 
+/// Selects the policy at the call site.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug)]
+pub struct CallerEdition(UnitDriverConfig);
+
+impl CallerEdition {
+    pub const fn new(config: UnitDriverConfig) -> Self {
+        Self(config)
+    }
+
+    pub const fn config(self) -> UnitDriverConfig {
+        self.0
+    }
+}
+
+/// Resolves guarantees in the defining unit.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug)]
+pub struct CalleeEdition(UnitDriverConfig);
+
+impl CalleeEdition {
+    pub const fn new(config: UnitDriverConfig) -> Self {
+        Self(config)
+    }
+
+    pub const fn config(self) -> UnitDriverConfig {
+        self.0
+    }
+}
+
 impl UnitDriverConfig {
     pub const fn new(blaze: Option<BlazeEdition>) -> Self {
         Self { blaze }

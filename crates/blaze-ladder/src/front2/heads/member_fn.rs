@@ -144,14 +144,14 @@ impl<'n> Store<'n> {
         };
         let alloc = self.tys.alloc();
         let ms = with alloc = alloc { members(names, impl_) }
-            .map_err(|e| Why::Program(format!("{e}").into_boxed_str(), whole))?;
+            .map_err(super::HeadError::lowering_why)?;
         for m in ms.0.iter() {
             if !matches!(m.detail, ItemDetail::Fn { .. }) || m.name != name {
                 continue;
             }
             names.read_member_signature(m.lib, m.written_by);
             let Some(low) = self.lower_member_frame(names, impl_, m, lowered)
-                .map_err(|e| Why::Program(format!("{e}").into_boxed_str(), whole))? else { continue };
+                .map_err(super::HeadError::lowering_why)? else { continue };
             return self.selected_member_fn(names, keys, impl_, fn_, m, &low.low.view());
         }
         // Kotlin-grade trait delegation (`impl Trait for Wrapper by self.inner { ... }` / `;`):
@@ -171,7 +171,7 @@ impl<'n> Store<'n> {
                 };
                 if let Some(trait_lib) = trait_lib {
                     let trait_ms = with alloc = alloc { members(names, trait_lib) }
-                        .map_err(|e| Why::Program(format!("{e}").into_boxed_str(), whole))?;
+                        .map_err(super::HeadError::lowering_why)?;
                     for tm in trait_ms.0.iter() {
                         if !matches!(tm.detail, ItemDetail::Fn { .. }) || tm.name != name {
                             continue;
@@ -193,7 +193,7 @@ impl<'n> Store<'n> {
                             text_inline: true,
                         };
                         let Some(low) = self.lower_member_frame(names, impl_, &synth_member, lowered)
-                            .map_err(|e| Why::Program(format!("{e}").into_boxed_str(), whole))? else { continue };
+                            .map_err(super::HeadError::lowering_why)? else { continue };
                         return self.selected_member_fn(names, keys, impl_, fn_, &synth_member, &low.low.view());
                     }
                 }

@@ -341,7 +341,7 @@ pub(super) fn visit_labels(
                 let label = zir.call_arg_label(node)?;
                 let at = zir.site(zir.name_range(label.name)?)?;
                 let invalid = Why::Unsupported("invalid named argument index", at);
-                let slot = usize::try_from(label.arg_index).map_err(|_| Why::Unsupported("argument index overflow", at))?;
+                let slot = blaze_own::blaze_int::idx(label.arg_index);
                 let Some(&expr) = typed.expr_lists.get(args.range()).and_then(|ids| ids.get(slot)) else {
                     return Err(invalid);
                 };
@@ -3190,6 +3190,7 @@ fn shown_args(v: tc::PTys<'_>, args: tc::List) -> Box<str> {
 }
 
 /// A fill's failure, before the loop names the body.
+#[derive(Debug)]
 pub(super) enum MakeFail {
     Head(HeadError),
     Buckets(Unfilled),
@@ -3209,7 +3210,7 @@ impl From<AdmitError> for MakeFail {
 }
 
 impl MakeFail {
-    fn at<'n, S: NamesSource<'n>>(self, r: &Records<'_, 'n, S>, owner: ItemKey) -> CheckFail {
+    pub(super) fn at<'n, S: NamesSource<'n>>(self, r: &Records<'_, 'n, S>, owner: ItemKey) -> CheckFail {
         match self {
             MakeFail::Head(error) => CheckFail::Head { owner, error },
             MakeFail::Buckets(error) => CheckFail::Buckets { owner, error },
@@ -3336,6 +3337,14 @@ fn eval_len_inner<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey)
         }
         Err(e) => (Err(e), Vec::new_in(r.store.tys.alloc())),
     };
+    // Check the primary request before staging or publishing sibling results.
+    let value = match value {
+        Err(e) if e.infra_head_error().is_some() => {
+            r.consts = Some((consts, prepared));
+            return Err(e);
+        }
+        other => other,
+    };
     // The other anonymous constants asked with it (an enum's other discriminants) are
     // evaluated in the same round.
     // An ANONYMOUS constant the evaluator refuses is not this caller's failure: its refusal
@@ -3381,7 +3390,7 @@ fn eval_len_inner<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey)
         r.store.maps.anon_failed.insert(o, why);
     }
     let value = match value {
-        Err(e) if anonymous(c) && e.infra_head_error().is_none() => {
+        Err(e) if anonymous(c) => {
             r.store.maps.anon_failed.insert(c, format!("{e}").into_boxed_str());
             return Ok(());
         }
@@ -3473,8 +3482,8 @@ fn make_once<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,fill: Fill) -> R
         Fill::InferredOutput(_) => Ok(()),
         Fill::ConstValue(key) => eval_len(r, key).map_err(|error| MakeFail::Const(key, error)),
         Fill::ConstHolds(cond, digest) => eval_where_const(r, cond, digest),
-        Fill::DefineOpaque(opaque) => super::opaque_auto::define_for_reveal(r, opaque).map_err(MakeFail::Hidden),
-        Fill::OwnerBody(owner) => super::opaque_auto::define_owner_for_reveal(r, owner).map_err(MakeFail::Hidden),
+        Fill::DefineOpaque(opaque) => super::opaque_auto::define_for_reveal(r, opaque),
+        Fill::OwnerBody(owner) => super::opaque_auto::define_owner_for_reveal(r, owner),
     }
 }
 
@@ -3559,22 +3568,24 @@ fn resolve_inferred_outputs<'n, S: NamesSource<'n>>(
             };
             let mut lowered = match super::lower_made::lower_made(r, prepared, target) {
                 Ok(l) => l,
-                Err(_) => {
+                Err(fail) => {
+                    if let Some(error) = super::consts::body_infra_head_error(&fail) {
+                        return Err(InferredErr::Fail(CheckFail::Head { owner: cur, error }));
+                    }
                     return Err(InferredErr::Gap(Gap::InferredOutputFailed { item: cur, why: "body could not be lowered" }));
                 }
             };
-            if !lowered.typeck.inline_fors.is_empty()
-                && super::inline_for::expand_concrete_body(r, prepared, &mut lowered).is_err()
-            {
-                return Err(InferredErr::Gap(Gap::InferredOutputFailed { item: cur, why: "inline for expansion failed" }));
+            if !lowered.typeck.inline_fors.is_empty() {
+                if let Err(fail) = super::inline_for::expand_concrete_body(r, prepared, &mut lowered) {
+                    if super::consts::check_infra_head_error(&fail).is_some() {
+                        return Err(InferredErr::Fail(fail));
+                    }
+                    return Err(InferredErr::Gap(Gap::InferredOutputFailed { item: cur, why: "inline for expansion failed" }));
+                }
             }
             let view = lowered.lowered.view();
-            let spell = match Spelling::of_in(&view, alloc) {
-                Ok(s) => s,
-                Err(_) => {
-                    return Err(InferredErr::Gap(Gap::InferredOutputFailed { item: cur, why: "body names could not be spelled" }));
-                }
-            };
+            let spell = Spelling::of_in_typed(&view, alloc, lowered.item)
+                .map_err(|why| InferredErr::Fail(CheckFail::Head { owner: cur, error: HeadError::item(lowered.item, why) }))?;
             let scope = lowered.scope(&spell);
             match check_rounds_as(r, &lowered, &scope, None, None, super::stalled_goals::Stalls::Gap, None) {
                 Ok(_done) => {
@@ -3584,6 +3595,9 @@ fn resolve_inferred_outputs<'n, S: NamesSource<'n>>(
                     stack.pop();
                 }
                 Err(fail) => {
+                    if super::consts::check_infra_head_error(&fail).is_some() {
+                        return Err(InferredErr::Fail(fail));
+                    }
                     if let Some((a, b)) = r.store.inferred_output_cycle.take() {
                         return Err(InferredErr::Gap(Gap::InferredOutputCycle { owner: a, callee: b }));
                     }
