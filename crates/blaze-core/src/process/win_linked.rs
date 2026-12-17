@@ -73,7 +73,7 @@ impl DeadlinePipe {
         match peek_pipe_available(self.handle.handle()) {
             Ok(n) => Ok(n != 0),
             Err(err) if matches!(err.code(), ERROR_BROKEN_PIPE | ERROR_HANDLE_EOF) => Ok(true),
-            Err(err) => Err(ChannelError::Os { op: ChannelOp::Wait, os: err.code() as i32 }),
+            Err(err) => Err(ChannelError::Os { op: ChannelOp::Wait, os: i32::from_ne_bytes(err.code().to_ne_bytes()) }),
         }
     }
 
@@ -271,8 +271,8 @@ impl LinkedChild {
 
     fn read_exit_code(&self) -> Result<Exit, LinkError> {
         self.final_exit_code()
-            .map(|code| Exit::Exited(code as i32))
-            .map_err(|err| self.error(LinkOp::Reap, err.code() as i32))
+            .map(|code| Exit::Exited(i32::from_ne_bytes(code.to_ne_bytes())))
+            .map_err(|err| self.error(LinkOp::Reap, i32::from_ne_bytes(err.code().to_ne_bytes())))
     }
 
     fn error(&self, op: LinkOp, os: i32) -> LinkError {
@@ -521,7 +521,7 @@ pub fn start_served_test(
             name.to_str().is_none_or(|s| matches!(s.to_uppercase().as_str(), "LOCALAPPDATA" | "TEMP" | "TMP"))
         })
     {
-        return Err(refuse_command(&command, LinkOp::Spawn, ERROR_INVALID_PARAMETER as i32));
+        return Err(refuse_command(&command, LinkOp::Spawn, i32::from_ne_bytes(ERROR_INVALID_PARAMETER.to_ne_bytes())));
     }
     // CreateProcessW requires LOCALAPPDATA in the explicit environment to construct the
     // package-local LOCALAPPDATA, TEMP and TMP. Never copy the parent's environment here.
@@ -539,11 +539,11 @@ fn served(
     validate_command(&command)?;
     for (name, _) in &command.env {
         if name.to_str().is_none_or(|s| s.to_uppercase() == WINDOWS_CHANNEL_VAR) {
-            return Err(refuse_command(&command, LinkOp::Spawn, ERROR_INVALID_PARAMETER as i32));
+            return Err(refuse_command(&command, LinkOp::Spawn, i32::from_ne_bytes(ERROR_INVALID_PARAMETER.to_ne_bytes())));
         }
     }
     let (parent, ends, token) = pair(PIPE_BUF)
-        .map_err(|why| refuse_command(&command, LinkOp::NoPipe, why.code() as i32))?;
+        .map_err(|why| refuse_command(&command, LinkOp::NoPipe, i32::from_ne_bytes(why.code().to_ne_bytes())))?;
     command.env.push((OsString::from(WINDOWS_CHANNEL_VAR), token));
     let started = start_with(&command, link, Some(ends), launch)?;
     Ok((started, parent))
