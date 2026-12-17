@@ -50,7 +50,7 @@ pub(crate) fn signature_cell(entry: Name) -> Cell {
 
 fn named_cell(domain: &'static str, name: Name) -> Cell {
     let digest = blaze_ids::Hasher::new(domain).update(&[name.kind as u8]).id(&name.subject).finish();
-    Cell(digest.0[..16].try_into().expect("a digest holds sixteen bytes"))
+    Cell(digest.fingerprint().0.to_le_bytes())
 }
 
 /// A named associated item can have only a member row, which has no grain chain. Its
@@ -68,7 +68,13 @@ fn item_cells<'a, A: core::alloc::Allocator + Copy>(
     defines: &mut SVec<'a, (Cell, ContentId)>,
     scratch: A,
 ) {
-    item_cells_in(file, view, defines, 0, scratch);
+    item_cells_in(file, view, defines, 0, scratch).expect("item index fits in an outline");
+}
+
+fn member_owner(view: blaze_surface::FileItemsView<'_>, entry: &blaze_surface::FileItem<'_>) -> Option<blaze_surface::ItemIndex> {
+    use blaze_surface::ItemKind;
+    let up = entry.item.parent?;
+    (!entry.name.is_empty() && matches!(view.item(up)?.kind(), ItemKind::Trait | ItemKind::Impl)).then_some(up)
 }
 
 fn item_cells_in<'a, A: core::alloc::Allocator + Copy>(
@@ -77,24 +83,21 @@ fn item_cells_in<'a, A: core::alloc::Allocator + Copy>(
     defines: &mut SVec<'a, (Cell, ContentId)>,
     member_hint: usize,
     scratch: A,
-) {
-    use blaze_surface::{ItemIndex, ItemKind};
+) -> Result<(), core::num::TryFromIntError> {
+    use blaze_surface::ItemIndex;
     let mut groups = blaze_own::Vec::with_capacity_in(member_hint, scratch);
     let mut last_owner: Option<(ItemIndex, Name)> = None;
     for (index, entry) in view.items().enumerate() {
-        let at = ItemIndex(u32::try_from(index).unwrap_or(u32::MAX));
+        let at = ItemIndex(u32::try_from(index)?);
         let item = &entry.item;
         let name = file.entry_from_chain(crate::signature::stored_chain(view, at));
         let signature = crate::signature::stored_signature(view, at, item);
         defines.push((definition_cell(name), item.hash));
         defines.push((signature_cell(name), signature));
-        if !entry.name.is_empty()
-            && let Some(up) = item.parent
-            && view.item(up).is_some_and(|owner| matches!(owner.kind(), ItemKind::Trait | ItemKind::Impl))
-        {
+        if let Some(up) = member_owner(view, &entry) {
             let owner = match last_owner {
                 Some((cached_up, cached_name)) if cached_up == up => cached_name,
-                _ => {
+                Some(_) | None => {
                     let computed = file.entry_from_chain(crate::signature::stored_chain(view, up));
                     last_owner = Some((up, computed));
                     computed
@@ -118,6 +121,7 @@ fn item_cells_in<'a, A: core::alloc::Allocator + Copy>(
             defines.push((signature_cell(first.0), head.finish()));
         }
     }
+    Ok(())
 }
 
 const HEADS_DOMAIN: &str = "blaze-cli engine outline heads 1";
@@ -158,9 +162,12 @@ pub(crate) const DATA: Cell = Cell([5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 /// The surface digest an outline record lists (its `Surface` part's source), or `None` for a
 /// record with no surface (a data file).
 pub(crate) fn surface_of<A: core::alloc::Allocator + Copy>(record: &Record<A>) -> Option<ContentId> {
-    record.parts.iter().find_map(|part| match (part.name.kind, part.locate) {
-        (blaze_drive::Kind::Surface, blaze_drive::Locate::Source(source)) => Some(source),
-        _ => None,
+    record.parts.iter().find_map(|part| {
+        if let (blaze_drive::Kind::Surface, blaze_drive::Locate::Source(source)) = (part.name.kind, part.locate) {
+            Some(source)
+        } else {
+            None
+        }
     })
 }
 
@@ -289,30 +296,27 @@ impl Tasks<'_, '_> {
             .filter(|part| matches!(part.name.kind, blaze_drive::Kind::Signature | blaze_drive::Kind::BodyCheck))
             .count();
         let mut defines = if let Some(surface) = surface_of(record) {
-            let view = record.file_items().unwrap_or_else(|error| panic!("outline {:?} has no item payload: {error:?}", record.name))
-                .unwrap_or_else(|error| panic!("outline {:?} has an invalid item payload: {error:?}", record.name));
-            let member_count = view
-                .items()
-                .filter(|entry| {
-                    !entry.name.is_empty()
-                        && entry
-                            .item
-                            .parent
-                            .is_some_and(|up| view.item(up).is_some_and(|owner| matches!(owner.kind(), blaze_surface::ItemKind::Trait | blaze_surface::ItemKind::Impl)))
-                })
-                .count();
-            let cap = 4usize
-                .saturating_add(view.len().saturating_mul(2))
-                .saturating_add(member_count.saturating_mul(2))
-                .saturating_add(part_cells);
+            let Ok(view) = outline_items(record) else { return failed(task, alloc) };
+            let member_count = view.items().filter(|entry| member_owner(view, entry).is_some()).count();
+            let Some(cap) = view.len().checked_add(member_count)
+                .and_then(|count| count.checked_mul(2))
+                .and_then(|count| count.checked_add(4))
+                .and_then(|count| count.checked_add(part_cells))
+            else {
+                return failed(task, alloc);
+            };
             let mut defines = SVec::with_capacity_in(cap, alloc);
             defines.push((WHOLE, record.out));
             defines.push((SURFACE, surface));
             defines.push((DATA, view.file()));
-            item_cells_in(crate::signature::SignatureFile::new(&outlined.path), view, &mut defines, member_count, scratch);
+            let file = crate::signature::SignatureFile::new(&outlined.path);
+            if item_cells_in(file, view, &mut defines, member_count, scratch).is_err() {
+                return failed(task, alloc);
+            }
             defines
         } else {
-            let mut defines = SVec::with_capacity_in(2usize.saturating_add(part_cells), alloc);
+            let Some(cap) = part_cells.checked_add(2) else { return failed(task, alloc) };
+            let mut defines = SVec::with_capacity_in(cap, alloc);
             defines.push((WHOLE, record.out));
             defines
         };
@@ -320,7 +324,7 @@ impl Tasks<'_, '_> {
         for part in &record.parts {
             if matches!(part.name.kind, blaze_drive::Kind::Signature | blaze_drive::Kind::BodyCheck) {
                 let blaze_drive::Locate::Source(digest) = part.locate else {
-                    panic!("outline {:?} has no source digest for item part {:?}", record.name, part.name);
+                    return failed(task, alloc);
                 };
                 if part.name.kind == blaze_drive::Kind::Signature {
                     heads_hasher.update(&part.name.subject.0).update(&digest.0);
@@ -332,18 +336,17 @@ impl Tasks<'_, '_> {
         if defines.len() > 1 {
             defines.sort_unstable_by_key(|(cell, _)| *cell);
         }
-        if let Some(pair) = defines.windows(2).find(|pair| matches!(pair, [a, b] if a.0 == b.0))
-            && let Some((dup, _)) = pair.first()
-        {
-            panic!("outline {:?} defines item cell {:?} twice", record.name, dup);
+        if defines.windows(2).any(|pair| matches!(pair, [a, b] if a.0 == b.0)) {
+            return failed(task, alloc);
         }
+        let Ok(findings) = u32::try_from(record.findings.len()) else { return failed(task, alloc) };
         Done {
             name: task.planned.name,
             key: task.key,
             out: record.out,
             defines,
             reads: SVec::new_in(alloc),
-            findings: u32::try_from(record.findings.len()).unwrap_or(u32::MAX),
+            findings,
             failed: false,
         }
     }

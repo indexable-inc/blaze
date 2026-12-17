@@ -275,7 +275,7 @@ impl HotBundleWalkPolicy<'_> {
                     opt_tier: OptTier::FastDev,
                 };
             }
-            if crate_name.is_some_and(|c| self.is_fallback_hot_crate(c)) {
+            if crate_name.map_or(false, |c| self.is_fallback_hot_crate(c)) {
                 return HotRowDecision::CompileHot {
                     reason: HotReason::FallbackHotCrateDepth,
                     opt_tier: OptTier::FastDev,

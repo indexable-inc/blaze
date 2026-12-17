@@ -172,10 +172,9 @@ pub(crate) fn write_short_path(mod_path: Option<&str>, name: Option<&str>, max_b
         (Some(m), Some(n)) => {
             if m.len().saturating_add(2).saturating_add(n.len()) <= max_bytes {
                 let _ = write!(out, "{m}::{n}");
-            } else if let Some(last) = m.rsplit("::").next()
-                && !last.is_empty()
-                && last.len().saturating_add(2).saturating_add(n.len()) <= max_bytes
-            {
+            } else if let Some(last) = m.rsplit("::").next().filter(|last| {
+                !last.is_empty() && last.len().saturating_add(2).saturating_add(n.len()) <= max_bytes
+            }) {
                 let _ = write!(out, "{last}::{n}");
             } else {
                 let _ = out.write_str(n);
@@ -262,7 +261,7 @@ impl<'a> ProgressReporter<'a> {
         if !self.is_active() {
             return;
         }
-        if self.last_emit_ms.is_some_and(|last| now_ms.saturating_sub(last) < RUN_EVERY_MS) {
+        if self.last_emit_ms.map_or(false, |last| now_ms.saturating_sub(last) < RUN_EVERY_MS) {
             return;
         }
         self.last_emit_ms = Some(now_ms);

@@ -61,7 +61,7 @@ fn shown_head<'t>(item: &Item, text: &'t str) -> &'t str {
 /// `at`'s whole length when it does not close, 0 when `at` is no attribute.
 fn attribute_len(at: &str) -> usize {
     let open = if at.starts_with("#![") { 2 } else if at.starts_with("#[") { 1 } else { return 0 };
-    let mut depth = 0u32;
+    let mut depth = 0usize;
     for (offset, byte) in at.bytes().enumerate().skip(open) {
         match byte {
             b'[' => depth += 1,

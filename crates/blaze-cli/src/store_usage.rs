@@ -290,7 +290,7 @@ pub(crate) fn prune_to_top<'a>(root: &mut UsageNode<'a>, max_rows: usize, alloc:
         if used_rows >= limit {
             break;
         }
-        let mut best_id: Option<usize> = None;
+        let mut best_id: Option<(usize, usize)> = None;
         for id in 1..n {
             if kept[id] {
                 continue;
@@ -301,25 +301,24 @@ pub(crate) fn prune_to_top<'a>(root: &mut UsageNode<'a>, max_rows: usize, alloc:
             }
             let better = match best_id {
                 None => true,
-                Some(prev) => {
+                Some((prev, _)) => {
                     flat[id].bytes > flat[prev].bytes
                         || (flat[id].bytes == flat[prev].bytes
                             && flat[id].path_order < flat[prev].path_order)
                 }
             };
             if better {
-                best_id = Some(id);
+                best_id = Some((id, p));
             }
         }
-        let Some(chosen) = best_id else { break };
-        let parent = flat[chosen].parent.expect("non-root has parent");
+        let Some((chosen, parent)) = best_id else { break };
         let already_kept = kept_children_of[parent];
         let total_siblings = flat[parent].child_count;
         // Keeping the first child of a parent that has >= 2 siblings reserves 1 extra row for a
         // potential `(other)` summary unless we later keep all remaining siblings (which frees the
         // `(other)` slot!).
         let delta = if total_siblings <= 1 {
-            1isize
+            1usize
         } else if already_kept == 0 {
             // 1 for `chosen` + 1 reserved for `(other)`
             2
@@ -330,12 +329,12 @@ pub(crate) fn prune_to_top<'a>(root: &mut UsageNode<'a>, max_rows: usize, alloc:
             1
         };
 
-        if delta > 0 && used_rows + (delta as usize) > limit {
+        if delta > limit - used_rows {
             // If we only had 1 slot left and this parent has 0 kept children, skip expanding this
             // parent further unless there is another candidate with delta <= limit - used_rows.
             // Check if any zero-delta or 1-delta candidate exists.
             let remaining = limit - used_rows;
-            let mut alt: Option<usize> = None;
+            let mut alt: Option<(usize, usize, usize)> = None;
             for id in 1..n {
                 if kept[id] {
                     continue;
@@ -358,26 +357,14 @@ pub(crate) fn prune_to_top<'a>(root: &mut UsageNode<'a>, max_rows: usize, alloc:
                 if d <= remaining {
                     let better = match alt {
                         None => true,
-                        Some(prev) => flat[id].bytes > flat[prev].bytes,
+                        Some((prev, _, _)) => flat[id].bytes > flat[prev].bytes,
                     };
                     if better {
-                        alt = Some(id);
+                        alt = Some((id, p, d));
                     }
                 }
             }
-            let Some(alt_id) = alt else { break };
-            let ap = flat[alt_id].parent.expect("non-root");
-            let ak = kept_children_of[ap];
-            let ts = flat[ap].child_count;
-            let d: usize = if ts <= 1 {
-                1
-            } else if ak == 0 {
-                2
-            } else if ak + 1 == ts {
-                0
-            } else {
-                1
-            };
+            let Some((alt_id, ap, d)) = alt else { break };
             kept[alt_id] = true;
             kept_children_of[ap] += 1;
             used_rows += d;
@@ -387,7 +374,7 @@ pub(crate) fn prune_to_top<'a>(root: &mut UsageNode<'a>, max_rows: usize, alloc:
         kept[chosen] = true;
         kept_children_of[parent] += 1;
         if delta > 0 {
-            used_rows += delta as usize;
+            used_rows += delta;
         }
     }
 
@@ -1378,7 +1365,7 @@ fn scan_active_format_dir(
 
         // Retired manifest logs (any `manifests-<hex>` other than the active slot's log).
         if let Some(log_id) = name.strip_prefix("manifests-").and_then(|hex| u64::from_str_radix(hex, 16).ok()) {
-            if manifest.as_ref().is_some_and(|(log, _)| *log != log_id) {
+            if manifest.as_ref().map_or(false, |(log, _)| *log != log_id) {
                 scan.reclaimable_bytes = scan.reclaimable_bytes.saturating_add(len);
             } else {
                 scan.buckets[RecordBucket::Index as usize].bytes =
@@ -1391,7 +1378,7 @@ fn scan_active_format_dir(
         if let Some(seg_id) = name.strip_prefix("seg-").filter(|_| plain::store_leaf(name))
             .and_then(|hex| u64::from_str_radix(hex, 16).ok())
         {
-            let is_retired = manifest.as_ref().is_some_and(|(_, active)| active.binary_search(&seg_id).is_err());
+            let is_retired = manifest.as_ref().map_or(false, |(_, active)| active.binary_search(&seg_id).is_err());
             if is_retired {
                 scan.retired_segments += 1;
                 scan.reclaimable_bytes = scan.reclaimable_bytes.saturating_add(len);
@@ -1473,7 +1460,7 @@ fn inspect_segment_index(
     while done_entries < total_entries {
         let batch = (total_entries - done_entries).min(CHUNK_ENTRIES);
         let want_bytes = batch * ENTRY;
-        let offset = desc.index_at + (done_entries * ENTRY) as u64;
+        let offset = desc.index_at + (done_entries as u64) * ENTRY as u64;
         idx_buf.clear();
         let read_ok = home
             .read_range_confined(cx, seg_path, offset, want_bytes, idx_buf)
@@ -2131,7 +2118,7 @@ pub(crate) fn run(
         return crate::print_help(cx, Some("store"), out);
     };
 
-    if parsed.positional(0).is_some_and(|action| action != "usage") {
+    if parsed.positional(0).map_or(false, |action| action != "usage") {
         return Err(CliError::Usage(
             "`blaze store` supports usage visualization (`blaze store [-d N] [--by hybrid|kind|path|crate] [--json]`) or `blaze store publish <folder> --signer <key file>`",
         ));

@@ -44,15 +44,16 @@ use crate::engine_check::EngineCheckError;
 /// `reach`: which member units reach each file (engine_body_plan.rs `Reach`, D191), made once a
 /// request by engine_bodies.rs `BodiesStage::plan_reach`: a body's row is planned at each unit
 /// that reaches its file; `None` (no crate list) plans each body's base row alone.
-pub(crate) fn file_tasks<'h>(outlined: &[crate::engine_tasks::Outlined<'_>], skipped: &[Name], external: &[Name], heads: bool, rules: Option<&blaze_lint::RuleSet>, reach: Option<&crate::engine_body_plan::Reach>, alloc: blaze_own::SharedAlloc<'h>, into: &mut SVec<'h, blaze_engine::Planned>) {
+pub(crate) fn file_tasks<'h>(outlined: &[crate::engine_tasks::Outlined<'_>], skipped: &[Name], external: &[Name], heads: bool, rules: Option<&blaze_lint::RuleSet>, reach: Option<&crate::engine_body_plan::Reach>, alloc: blaze_own::SharedAlloc<'h>, into: &mut SVec<'h, blaze_engine::Planned>) -> Result<(), EngineCheckError> {
     for one in outlined.iter() {
         into.push(blaze_engine::Planned { name: one.name, phase: blaze_engine::Phase::new(blaze_engine::Stage::Outlines, 0), source: one.outline_source, file: one.name });
     }
-    into.extend(crate::engine_bodies::plan_views::<blaze_drive::view::Production>(outlined, skipped, external, reach, alloc));
+    into.extend(crate::engine_bodies::plan_views::<blaze_drive::view::Production>(outlined, skipped, external, reach, alloc)?);
     if heads {
         into.extend(crate::engine_heads::plan_items(outlined, external, alloc));
     }
     into.extend(crate::engine_lints::plan(outlined, external, rules, alloc));
+    Ok(())
 }
 
 /// The driver a `check` runs an edit on (D187). Chosen once per request, before any task is
@@ -146,13 +147,18 @@ pub(crate) fn dirty_rows<'f>(
     followed: &crate::sweep::Followed<'_>,
     marked: Option<&[bool]>,
     frame: &'f bstd::mem::Frame,
-) -> (bool, Option<blaze_own::Vec<usize, &'f bstd::mem::Frame>>) {
+) -> Result<(bool, Option<blaze_own::Vec<usize, &'f bstd::mem::Frame>>), CliError> {
     use crate::sweep::{FACT_MOUNT, LeafKind};
     let rows = &followed.now;
+    if followed.was.len() != rows.rows.len() {
+        return Err(CliError::Text { what: "the sweep's previous and current leaf counts differ" });
+    }
     let Some(marks) = marked else {
-        return (followed.layout_moved || (0..rows.rows.len()).any(|at| followed.changed(at)), None);
+        return Ok((followed.layout_moved || (0..rows.rows.len()).any(|at| followed.changed(at)), None));
     };
-    assert_eq!(marks.len(), rows.rows.len());
+    if marks.len() != rows.rows.len() {
+        return Err(CliError::Text { what: "the journal mark count differs from the sweep's leaf count" });
+    }
     let mut ids = blaze_own::Vec::new_in(frame);
     for (kind, prefix) in [(LeafKind::MacroFiles, ""), (LeafKind::ScriptFile, FACT_MOUNT), (LeafKind::DepProbes, "")] {
         let start = rows.rows.partition_point(|leaf| (leaf.kind, rows.path(leaf)) < (kind, prefix));
@@ -166,7 +172,7 @@ pub(crate) fn dirty_rows<'f>(
         }
     }
     ids.extend(marks.iter().enumerate().filter_map(|(at, &marked)| (marked && followed.changed(at)).then_some(at)));
-    (followed.layout_moved || !ids.is_empty(), Some(ids))
+    Ok((followed.layout_moved || !ids.is_empty(), Some(ids)))
 }
 
 /// Row IDs belong to exactly one sweep. Journal candidates may include unchanged rows.
@@ -451,7 +457,12 @@ impl PhasesWhy {
                 blaze_drive::Kind::Signature => "the edit enters a Signature task (not on the ready path yet)",
                 blaze_drive::Kind::CrateScope => "the edit enters a CrateScope task (not on the ready path yet)",
                 blaze_drive::Kind::ImplBucket => "the edit enters an ImplBucket task (not on the ready path yet)",
-                _ => "the edit enters a task kind not on the ready path yet",
+                blaze_drive::Kind::Units | blaze_drive::Kind::UnitGraph | blaze_drive::Kind::Fetch
+                | blaze_drive::Kind::FileItems | blaze_drive::Kind::ModuleScope | blaze_drive::Kind::Group
+                | blaze_drive::Kind::Expansion | blaze_drive::Kind::BodyCheck | blaze_drive::Kind::Code
+                | blaze_drive::Kind::Test | blaze_drive::Kind::MacroModule | blaze_drive::Kind::Surface
+                | blaze_drive::Kind::Owners | blaze_drive::Kind::Script | blaze_drive::Kind::Links
+                | blaze_drive::Kind::Native | blaze_drive::Kind::Given | blaze_drive::Kind::Lint => "the edit enters a task kind not on the ready path yet",
             },
             PhasesWhy::ModuleTree => "an edited file's module tree moved",
             PhasesWhy::Members => "no members record over today's unit graph holds every member unit",
@@ -578,7 +589,7 @@ pub(crate) fn cold_candidates<'a>(
 pub(crate) fn decide_ready(forced: Option<Driver>, refused: ReadyRefused) -> Result<PhasesWhy, crate::engine_check::EngineCheckError> {
     match (forced, refused.not_ready_edit()) {
         (None, Some(why)) => Ok(why),
-        _ => Err(crate::engine_check::EngineCheckError::ReadyRefused(refused)),
+        (Some(_), _) | (None, None) => Err(crate::engine_check::EngineCheckError::ReadyRefused(refused)),
     }
 }
 
@@ -612,7 +623,7 @@ pub(crate) fn wakes_script(
                 let Some(tasks) = stored.task_table().map_err(crate::engine_answer::page_error)? else { continue };
                 row.read_of_gen(&change.id, tasks).0.is_some()
             } else {
-                row.read_of(&change.id).0.is_some_and(|digest| digest != change.now)
+                row.read_of(&change.id).0.map_or(false, |digest| digest != change.now)
             };
             if enters {
                 return Ok(true);
@@ -660,7 +671,7 @@ fn sparse_feed_visits_only_supplied_questions_and_retains_always_followed_facts(
         was.push((0, old));
     }
     let followed = Followed { now, was, layout_moved: false, looks: Default::default() };
-    let (moved, ids) = dirty_rows(&followed, Some(&[false, true, true, true]), &frame);
+    let (moved, ids) = dirty_rows(&followed, Some(&[false, true, true, true]), &frame).expect("one mark per leaf");
     assert!(moved);
     let ids = ids.expect("journal");
     assert_eq!(ids.as_slice(), &[0, 2, 3]);
@@ -985,19 +996,20 @@ pub(crate) fn wake<'a>(
         let record_key = stored.record_on(row_page, file).map_err(crate::engine_answer::page_error)?.ok_or(EngineCheckError::ReadyHost { task: file, what: "an edited file whose stored outline row names no record (engine_ready_edit.rs `wake`)" })?;
         let held = store.get(cx, record_key)?.ok_or(EngineCheckError::OutlineBack(crate::engine_store::OutlineBack::Missing { name: file, key: record_key }))?;
         let old = crate::engine_store::outline_from(file, record_key, held.bytes, alloc).map_err(EngineCheckError::OutlineBack)?;
-        if let Ok(new_record) = &outlined[at].made
-            && let (Ok(old_bytes), Ok(new_bytes)) = (old.payload_bytes(), new_record.payload_bytes())
-            && !old_bytes.is_empty()
-            && !new_bytes.is_empty()
-            && let (Ok(old_view), Ok(new_view)) = (
-                blaze_surface::FileItemsView::read(old_bytes),
-                blaze_surface::FileItemsView::read(new_bytes),
-            )
-        {
-            let cutoff = with alloc = alloc.local() {
-                blaze_zir::fingerprint::verify_file_items_cutoff(old_view, new_view)
-            };
-            woke.zir_cutoff.merge(cutoff);
+        if let Ok(new_record) = &outlined[at].made {
+            if let (Ok(old_bytes), Ok(new_bytes)) = (old.payload_bytes(), new_record.payload_bytes()) {
+                if !old_bytes.is_empty() && !new_bytes.is_empty() {
+                    if let (Ok(old_view), Ok(new_view)) = (
+                        blaze_surface::FileItemsView::read(old_bytes),
+                        blaze_surface::FileItemsView::read(new_bytes),
+                    ) {
+                        let cutoff = with alloc = alloc.local() {
+                            blaze_zir::fingerprint::verify_file_items_cutoff(old_view, new_view)
+                        };
+                        woke.zir_cutoff.merge(cutoff);
+                    }
+                }
+            }
         }
         let new_parts: &[Part] = match &outlined[at].made {
             Ok(record) => &record.parts,

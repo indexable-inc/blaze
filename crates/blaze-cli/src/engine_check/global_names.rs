@@ -97,10 +97,14 @@ impl Fresh {
     pub(crate) fn seal(
         key: Key, head: &[u8], payload: &[u8], extras: &crate::work::Extras,
     ) -> Result<Self, CliError> {
-        let mut record = Vec::with_capacity_in(head.len() + payload.len(), Global);
+        let len = head.len().checked_add(payload.len()).filter(|&n| isize::try_from(n).is_ok())
+            .ok_or(CliError::Text { what: "global Names record exceeds the address space" })?;
+        let mut record = Vec::with_capacity_in(len, Global);
         record.extend_from_slice(head);
         record.extend_from_slice(payload);
-        let mut rows = Vec::with_capacity_in(1 + extras.records.len(), Global);
+        let count = extras.records.len().checked_add(1)
+            .ok_or(CliError::Text { what: "global Names record count overflow" })?;
+        let mut rows = Vec::with_capacity_in(count, Global);
         rows.push(item(key.0, &record));
         for (id, bytes) in extras.records.iter() {
             rows.push(item(*id, bytes));

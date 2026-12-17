@@ -886,10 +886,7 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
         }
 
         // 3. Serve complete frames from `inbox`.
-        if !conn.dead
-            && !conn.inbox.is_empty()
-            && let (Some(bin_id), Some(session)) = (conn.bin_id, conn.session.as_mut())
-        {
+        if let (false, false, Some(bin_id), Some(session)) = (conn.dead, conn.inbox.is_empty(), conn.bin_id, conn.session.as_mut()) {
             // A peer that shook hands before its binary's code failed for another test is not
             // served again either: the binary is diagnosed once, never made again (rule 3).
             if self.unservable.contains(&bin_id) {
@@ -917,7 +914,16 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
                 ) {
                     Ok((0, _)) => break,
                     Ok((taken, stop)) => {
-                        let left = conn.inbox.len().saturating_sub(taken);
+                        let Some(left) = conn.inbox.len().checked_sub(taken) else {
+                            conn.dead = true;
+                            let (pkg, bin) = backend.bin_names(bin_id);
+                            return Err(BinServeError {
+                                owner: conn.owner,
+                                package: owned_text(pkg, tables),
+                                bin: owned_text(bin, tables),
+                                why: BinServeWhy::Protocol("peer consumed more bytes than its inbox held"),
+                            });
+                        };
                         conn.inbox.copy_within(taken.., 0);
                         conn.inbox.truncate(left);
                         progress = true;
@@ -953,7 +959,7 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
     fn reap_dead_with(&mut self, mut on_reap: impl FnMut(Option<usize>, &mut S)) {
         let mut i = 0;
         while i < self.conns.len() {
-            if self.conns.get(i).is_some_and(|c| c.dead) {
+            if self.conns.get(i).map_or(false, |c| c.dead) {
                 let mut dead = self.conns.remove_swap(i);
                 if let Some(session) = dead.session.as_mut() {
                     on_reap(dead.bin_id, session);
@@ -1033,9 +1039,7 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
                             *keep_detail = Some(owned_text(detail.as_str(), self.tables));
                         }
                     }
-                } else if let Err(why) = conn.keep
-                    && keep.is_ok()
-                {
+                } else if let (Err(why), true) = (conn.keep, keep.is_ok()) {
                     *keep = Err(why);
                     if let Some(detail) = conn.keep_detail.as_ref() {
                         *keep_detail = Some(owned_text(detail.as_str(), self.tables));
@@ -1050,12 +1054,10 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
         }
         let mut i = 0;
         while i < self.evidence.len() {
-            let matches = self.evidence.get(i).is_some_and(|ev| ev.suite == suite && ev.row == row);
+            let matches = self.evidence.get(i).map_or(false, |ev| ev.suite == suite && ev.row == row);
             if matches {
                 let mut ev = self.evidence.remove_swap(i);
-                if let Err(why) = ev.keep
-                    && keep.is_ok()
-                {
+                if let (Err(why), true) = (ev.keep, keep.is_ok()) {
                     *keep = Err(why);
                     if keep_detail.is_none() {
                         *keep_detail = ev.keep_detail.take();
@@ -1079,11 +1081,12 @@ fn release_session_parked(
     bin_id: Option<usize>,
     session: &mut RealSession<'_, '_, '_, '_>,
 ) {
-    if let (Some(bin_id), Some(park)) = (bin_id, session.parked.take())
-        && !park.peer
-        && let Some(bin) = bins.get(bin_id)
-        && let Ok(mut sc) = bin.suite_cache.try_borrow_mut()
-    {
+    let (Some(bin_id), Some(park)) = (bin_id, session.parked.take()) else { return };
+    if park.peer {
+        return;
+    }
+    let Some(bin) = bins.get(bin_id) else { return };
+    if let Ok(mut sc) = bin.suite_cache.try_borrow_mut() {
         sc.release_in_flight(park.row, park.epoch, park.private_retry);
     }
 }
@@ -1152,7 +1155,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinBackend<'a> for RealBackend<'_, 'a, 'h, 'm, 'p, 
         };
         let eager_native = bin
             .native
-            .is_some_and(|send| send.load_mode == crate::engine_native::NativeLoadMode::Eager);
+            .map_or(false, |send| send.load_mode == crate::engine_native::NativeLoadMode::Eager);
         if eager_native {
             let detail = format_covariant(self.tables, format_args!("{}: eager native image", bin.bin_name));
             *keep_detail = Some(detail);
@@ -1299,10 +1302,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinBackend<'a> for RealBackend<'_, 'a, 'h, 'm, 'p, 
             let answer = resolver.requested.take();
             (served, answer)
         };
-        if was_keep_ok
-            && keep.is_err()
-            && let Some(raw) = keep_detail.as_ref()
-        {
+        if let (true, true, Some(raw)) = (was_keep_ok, keep.is_err(), keep_detail.as_ref()) {
             let prefixed = format_covariant(self.tables, format_args!("{}: {}", bin.bin_name, raw.as_str()));
             *keep_detail = Some(prefixed);
         }
@@ -1585,9 +1585,9 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             }
 
             #[cfg(target_os = "macos")]
-            if let Some(send) = bin.native
-                && !natives.iter().any(|existing: &crate::engine_native::NativeSend<'_>| existing.hex == send.hex)
-            {
+            if let Some(send) = bin.native.filter(|send| {
+                !natives.iter().any(|existing: &crate::engine_native::NativeSend<'_>| existing.hex == send.hex)
+            }) {
                 with alloc = alloc {
                     natives.push(send);
                 }
@@ -1717,7 +1717,10 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             }
         }
         if !toolchain_keys.is_empty() {
-            let tc = toolchain_id.expect("only a verified binary contributes toolchain code keys");
+            let tc = toolchain_id.ok_or(DriveError::CacheStore {
+                what: "pinning binary stub toolchain code root",
+                why: crate::test_cache::CacheError::Corrupt("toolchain code keys have no toolchain identity"),
+            })?;
             toolchain_keys.sort_unstable();
             dedup_sorted(&mut toolchain_keys);
             crate::store::roots::keep_toolchain(lent, tc, toolchain_keys.as_slice(), &[]).map_err(|e| {
@@ -1799,9 +1802,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                     (p, h, d, img.generation)
                 })
             };
-            if let Some((img_path, _, _, _)) = active_boot
-                && !boot_images.contains(&img_path)
-            {
+            if let Some((img_path, _, _, _)) = active_boot.filter(|(path, _, _, _)| !boot_images.contains(path)) {
                 with alloc = row_alloc {
                     boot_images.push(img_path);
                 }
@@ -2032,7 +2033,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                 }
             } else {
                 let answer_res = bin_pool.pool.answer(child, |producer, reply| {
-                    let cross_suite = producer.is_some_and(|s| s != suite_id);
+                    let cross_suite = producer.map_or(false, |s| s != suite_id);
                     match reply {
                         Reply::Made(made) => {
                             let entry = made.entry.as_slice();
@@ -2208,7 +2209,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                         }
                     }
                 }
-                if self.proto.conn(idx).is_some_and(|c| !c.dead)
+                if self.proto.conn(idx).map_or(false, |c| !c.dead)
                     && !self.proto.pending_out(idx).is_empty()
                 {
                     progress |= flush_peer(&mut self.proto, idx);
@@ -2392,7 +2393,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                             }
                         }
                     }
-                    if self.proto.conn(idx).is_some_and(|c| !c.dead)
+                    if self.proto.conn(idx).map_or(false, |c| !c.dead)
                         && !self.proto.pending_out(idx).is_empty()
                         && flush_peer(&mut self.proto, idx)
                     {
@@ -2408,9 +2409,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             let bins_ref = self.bins.as_slice();
             self.proto.reap_dead_with(|bin_id, session| {
                 release_session_parked(bins_ref, bin_id, session);
-                if let Some(id) = bin_id
-                    && !reaped_bins.contains(&id)
-                {
+                if let Some(id) = bin_id.filter(|id| !reaped_bins.contains(id)) {
                     with alloc = self.alloc {
                         reaped_bins.push(id);
                     }

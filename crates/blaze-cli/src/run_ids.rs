@@ -611,11 +611,12 @@ impl<'a> ProofSlots<'a> {
             return slot;
         }
         let fact = body_fact(check);
-        if let Some(all) = self.all.get()
-            && let Ok(at) = all.binary_search_by_key(&fact, |slot| slot.fact)
-            && let Some(&slot) = all.get(at)
-        {
-            return slot;
+        if let Some(all) = self.all.get() {
+            if let Ok(at) = all.binary_search_by_key(&fact, |slot| slot.fact) {
+                if let Some(&slot) = all.get(at) {
+                    return slot;
+                }
+            }
         }
         let slot: &'a Slot = self.bump.alloc_val(Slot { fact, check, proof: core::cell::OnceCell::new() });
         with alloc = self.bump.alloc() {
@@ -747,6 +748,7 @@ pub(crate) enum SyncWalkError {
     NotWalked { name: Name },
     ViewOfAnotherUnit { check: Name, unit: [u8; 8], covered: [u8; 8] },
     Task(bstd::task::TaskError),
+    Table(TableError),
 }
 
 impl From<bstd::task::TaskError> for SyncWalkError {
@@ -776,6 +778,7 @@ impl SyncWalkError {
             SyncWalkError::ViewOfAnotherUnit { check, unit, covered } => {
                 RunIdsError::ViewOfAnotherUnit { check, unit, covered }
             }
+            SyncWalkError::Table(why) => RunIdsError::Table(why),
             SyncWalkError::Task(why) => RunIdsError::AnswerStore { name: Name::units(), why: CliError::Pool(why) },
         }
     }
@@ -961,7 +964,7 @@ impl PartialOrd for UnitRoot {
 pub(crate) fn unit_roots_scoped<'n, 'a>(list: &CrateList<'n>, scoped: Option<&crate::engine_check::ScopedUnits>, alloc: Alloc<'a>) -> Result<Scratch<'a, UnitRoot>, RunIdsError<'n>> {
     let mut units: Scratch<'a, UnitRoot> = with alloc = alloc { Scratch::new() };
     for at in 0..CrateGraph::len(list) {
-        if !list.member(at) || scoped.is_some_and(|s| !s.allows(at)) {
+        if !list.member(at) || scoped.map_or(false, |s| !s.allows(at)) {
             continue;
         }
         let root = list.root(at);
@@ -1148,11 +1151,10 @@ impl<'a> CutCache<'a> {
     fn new(edges: &[Edge], alloc: Alloc<'a>) -> Self {
         let mut parents: Scratch<'a, (Name, Name)> = with alloc = alloc { Scratch::new() };
         for edge in edges.iter().copied() {
-            if let Edge::Part { parent, child } = edge
-                && parent.kind == Kind::FileItems
-                && matches!(child.kind, Kind::BodyCheck | Kind::FileItems)
-            {
-                with alloc = alloc { parents.push((child, parent)); }
+            if let Edge::Part { parent, child } = edge {
+                if parent.kind == Kind::FileItems && matches!(child.kind, Kind::BodyCheck | Kind::FileItems) {
+                    with alloc = alloc { parents.push((child, parent)); }
+                }
             }
         }
         parents.sort_unstable();
@@ -1185,11 +1187,14 @@ impl<'a> CutCache<'a> {
                     Kind::FileItems if !matches!(part.locate, blaze_drive::Locate::File { edition: blaze_drive::record::DATA_FILE }) => {
                         with alloc = alloc { file_parts.push((part.name, part.place)); }
                     }
-                    _ => {}
+                    Kind::Units | Kind::FileItems | Kind::Signature
+                    | Kind::UnitGraph | Kind::Fetch | Kind::ModuleScope | Kind::Group | Kind::Expansion
+                    | Kind::ImplBucket | Kind::Code | Kind::Test | Kind::CrateScope | Kind::MacroModule
+                    | Kind::Surface | Kind::Owners | Kind::Script | Kind::Links | Kind::Native | Kind::Given | Kind::Lint => {}
                 },
                 Seen::Payload(bytes) => {
                     if let Ok(view) = blaze_surface::FileItemsView::read(bytes) {
-                        cuts = Some(crate::engine_plan_cfg::cuts_of_view(file, &view, blaze_expand::Edition::E2024, alloc));
+                        cuts = Some(crate::engine_plan_cfg::cuts_of_view(&view, blaze_expand::Edition::E2024, alloc));
                     }
                 }
             }
@@ -1222,7 +1227,7 @@ impl<'a> CutCache<'a> {
             if !fresh { continue; }
             self.load_with(cur, opener)?;
             let Some(info) = self.files.0.get(&cur) else { continue };
-            if info.cuts.as_ref().is_some_and(|c| c.own.cuts(test_atom)) {
+            if info.cuts.as_ref().map_or(false, |c| c.own.cuts(test_atom)) {
                 continue;
             }
             if cur == target {
@@ -1230,7 +1235,7 @@ impl<'a> CutCache<'a> {
             }
             for &(child, place) in info.file_parts.iter() {
                 if ancestors.contains(&child)
-                    && !info.cuts.as_ref().is_some_and(|c| c.of(place).cuts(test_atom))
+                    && !info.cuts.as_ref().map_or(false, |c| c.of(place).cuts(test_atom))
                 {
                     with alloc = self.alloc { stack.push(child); }
                 }
@@ -1473,7 +1478,9 @@ pub(crate) fn workspace_of_scoped<'a>(cx: &Cx, answer: &mut dyn Answer, tool: To
                         checks.push(name);
                     }
                 }
-                _ => {}
+                Kind::UnitGraph | Kind::Fetch | Kind::ModuleScope | Kind::Group | Kind::Expansion
+                | Kind::ImplBucket | Kind::Code | Kind::Test | Kind::CrateScope | Kind::MacroModule
+                | Kind::Surface | Kind::Owners | Kind::Script | Kind::Links | Kind::Native | Kind::Given | Kind::Lint => {}
             };
             let known = answer.open(cx, parent, &mut |seen| {
                 if let Seen::Part(part) = seen {
@@ -1668,19 +1675,21 @@ pub(crate) fn workspace_of_scoped_sync<'a>(
                         for &parent in &frontier_slice[slot.start..slot.end] {
                             slot.edges.push(Edge::Walked(parent));
                             let known = answer.open(parent, &mut |seen| {
-                                if let Seen::Part(part) = seen
-                                    && !matches!(part.locate, blaze_drive::Locate::File { edition: blaze_drive::record::DATA_FILE })
-                                {
-                                    match part.name.kind {
-                                        Kind::Units | Kind::FileItems => {
-                                            slot.edges.push(Edge::of_pair((parent, part.name)));
-                                            slot.next.push(part.name);
+                                if let Seen::Part(part) = seen {
+                                    if !matches!(part.locate, blaze_drive::Locate::File { edition: blaze_drive::record::DATA_FILE }) {
+                                        match part.name.kind {
+                                            Kind::Units | Kind::FileItems => {
+                                                slot.edges.push(Edge::of_pair((parent, part.name)));
+                                                slot.next.push(part.name);
+                                            }
+                                            Kind::BodyCheck | Kind::Signature => {
+                                                slot.edges.push(Edge::of_pair((parent, part.name)));
+                                                slot.checks.push(part.name);
+                                            }
+                                            Kind::UnitGraph | Kind::Fetch | Kind::ModuleScope | Kind::Group | Kind::Expansion
+                                            | Kind::ImplBucket | Kind::Code | Kind::Test | Kind::CrateScope | Kind::MacroModule
+                                            | Kind::Surface | Kind::Owners | Kind::Script | Kind::Links | Kind::Native | Kind::Given | Kind::Lint => {}
                                         }
-                                        Kind::BodyCheck | Kind::Signature => {
-                                            slot.edges.push(Edge::of_pair((parent, part.name)));
-                                            slot.checks.push(part.name);
-                                        }
-                                        _ => {}
                                     }
                                 }
                                 Ok(())
@@ -1706,23 +1715,25 @@ pub(crate) fn workspace_of_scoped_sync<'a>(
                 with alloc = alloc { edges.push(Edge::Walked(parent)); }
                 let known = answer
                     .open(parent, &mut |seen| {
-                        if let Seen::Part(part) = seen
-                            && !matches!(part.locate, blaze_drive::Locate::File { edition: blaze_drive::record::DATA_FILE })
-                        {
-                            match part.name.kind {
-                                Kind::Units | Kind::FileItems => {
-                                    with alloc = alloc {
-                                        edges.push(Edge::of_pair((parent, part.name)));
-                                        next.push(part.name);
+                        if let Seen::Part(part) = seen {
+                            if !matches!(part.locate, blaze_drive::Locate::File { edition: blaze_drive::record::DATA_FILE }) {
+                                match part.name.kind {
+                                    Kind::Units | Kind::FileItems => {
+                                        with alloc = alloc {
+                                            edges.push(Edge::of_pair((parent, part.name)));
+                                            next.push(part.name);
+                                        }
                                     }
-                                }
-                                Kind::BodyCheck | Kind::Signature => {
-                                    with alloc = alloc {
-                                        edges.push(Edge::of_pair((parent, part.name)));
-                                        checks.push(part.name);
+                                    Kind::BodyCheck | Kind::Signature => {
+                                        with alloc = alloc {
+                                            edges.push(Edge::of_pair((parent, part.name)));
+                                            checks.push(part.name);
+                                        }
                                     }
+                                    Kind::UnitGraph | Kind::Fetch | Kind::ModuleScope | Kind::Group | Kind::Expansion
+                                    | Kind::ImplBucket | Kind::Code | Kind::Test | Kind::CrateScope | Kind::MacroModule
+                                    | Kind::Surface | Kind::Owners | Kind::Script | Kind::Links | Kind::Native | Kind::Given | Kind::Lint => {}
                                 }
-                                _ => {}
                             }
                         }
                         Ok(())
@@ -2004,21 +2015,23 @@ pub(crate) fn workspace_of_delta<'a>(
                         checks.push(name);
                     }
                 }
-                _ => {}
+                Kind::UnitGraph | Kind::Fetch | Kind::ModuleScope | Kind::Group | Kind::Expansion
+                | Kind::ImplBucket | Kind::Code | Kind::Test | Kind::CrateScope | Kind::MacroModule
+                | Kind::Surface | Kind::Owners | Kind::Script | Kind::Links | Kind::Native | Kind::Given | Kind::Lint => {}
             };
-            if reuse.unchanged(parent)
-                && let Some(children) = previous.children(parent)
-            {
-                for name in children {
-                    child(name, &mut edges);
+            if reuse.unchanged(parent) {
+                if let Some(children) = previous.children(parent) {
+                    for name in children {
+                        child(name, &mut edges);
+                    }
+                    continue;
                 }
-                continue;
             }
             let known = answer.open(cx, parent, &mut |seen| {
-                if let Seen::Part(part) = seen
-                    && !matches!(part.locate, blaze_drive::Locate::File { edition: blaze_drive::record::DATA_FILE })
-                {
-                    child(part.name, &mut edges);
+                if let Seen::Part(part) = seen {
+                    if !matches!(part.locate, blaze_drive::Locate::File { edition: blaze_drive::record::DATA_FILE }) {
+                        child(part.name, &mut edges);
+                    }
                 }
                 Ok(())
             })?;
@@ -2106,10 +2119,10 @@ pub(crate) fn workspace_of_delta<'a>(
         let prev_edges = previous.all_edges(alloc);
         let mut prev_plain_checks: Scratch<'a, Name> = with alloc = alloc { Scratch::new() };
         for edge in prev_edges.iter().copied() {
-            if let Edge::Part { child, .. } = edge
-                && matches!(child.kind, Kind::BodyCheck | Kind::Signature)
-            {
-                with alloc = alloc { prev_plain_checks.push(child); }
+            if let Edge::Part { child, .. } = edge {
+                if matches!(child.kind, Kind::BodyCheck | Kind::Signature) {
+                    with alloc = alloc { prev_plain_checks.push(child); }
+                }
             }
         }
         prev_plain_checks.sort_unstable();
@@ -2915,7 +2928,7 @@ pub(crate) enum TableError {
     /// Another form's table or shard: made again by the next walk, never read.
     Version { found: u32 },
     /// A count above [`MOST_ROWS`] or [`SHARD_COUNT`].
-    TooMany { what: &'static str, count: u32 },
+    TooMany { what: &'static str, count: u64 },
     /// The bytes are not exactly the header and the rows its counts say (truncated or padded).
     Size { expected: u64, found: usize },
     /// Header or directory bytes that must be zero are not.
@@ -3188,14 +3201,15 @@ fn verify_shard<'a>(raw: &'a [u8], dir: &ShardDirRow) -> Result<VerifiedShard<'a
     if body_count != dir.body_count || edge_count != dir.edge_count {
         return Err(TableError::ShardHeader { bucket, what: "counts do not match directory" });
     }
-    let bodies_len = (body_count as usize).saturating_mul(BODY_ROW);
-    let edges_len = (edge_count as usize).saturating_mul(EDGE);
-    let expected = (SHARD_HEADER + bodies_len + edges_len) as u64;
+    let bodies_len = u64::from(body_count) * BODY_ROW as u64;
+    let expected = SHARD_HEADER as u64 + bodies_len + u64::from(edge_count) * EDGE as u64;
     if expected != raw.len() as u64 {
         return Err(TableError::Size { expected, found: raw.len() });
     }
-    let bodies = &raw[SHARD_HEADER..SHARD_HEADER + bodies_len];
-    let edges = &raw[SHARD_HEADER + bodies_len..];
+    let bodies_end = usize::try_from(SHARD_HEADER as u64 + bodies_len)
+        .map_err(|_| TableError::Size { expected, found: raw.len() })?;
+    let bodies = &raw[SHARD_HEADER..bodies_end];
+    let edges = &raw[bodies_end..];
 
     let mut prev_item: Option<ItemKey> = None;
     for (i, row) in bodies.chunks_exact(BODY_ROW).enumerate() {
@@ -3204,8 +3218,10 @@ fn verify_shard<'a>(raw: &'a [u8], dir: &ShardDirRow) -> Result<VerifiedShard<'a
         if body_bucket(item) != bucket {
             return Err(TableError::ShardBucketMismatch { bucket, at: i });
         }
-        if let Some(prev) = prev_item && prev >= item {
-            return Err(TableError::Unsorted { what: "body rows", at: i });
+        if let Some(prev) = prev_item {
+            if prev >= item {
+                return Err(TableError::Unsorted { what: "body rows", at: i });
+            }
         }
         prev_item = Some(item);
         if check_kind(row[48]).is_none() {
@@ -3221,13 +3237,23 @@ fn verify_shard<'a>(raw: &'a [u8], dir: &ShardDirRow) -> Result<VerifiedShard<'a
         if edge_bucket(e.parent()) != bucket {
             return Err(TableError::ShardBucketMismatch { bucket, at: i });
         }
-        if let Some(prev) = prev_edge && prev >= e {
-            return Err(TableError::Unsorted { what: "edges", at: i });
+        if let Some(prev) = prev_edge {
+            if prev >= e {
+                return Err(TableError::Unsorted { what: "edges", at: i });
+            }
         }
         prev_edge = Some(e);
     }
 
     Ok(VerifiedShard { bucket, raw, bodies, edges })
+}
+
+/// Use the manifest reader's count bound for new tables and incremental merges.
+fn table_count(count: u64, what: &'static str) -> Result<u32, TableError> {
+    if count > u64::from(MOST_ROWS) {
+        return Err(TableError::TooMany { what, count });
+    }
+    u32::try_from(count).map_err(|_| TableError::TooMany { what, count })
 }
 
 /// Encodes one canonical `BZRC` v1 shard into `alloc` and returns `(ShardDirRow, raw_bytes)`.
@@ -3237,15 +3263,22 @@ fn encode_shard_bytes<A: core::alloc::Allocator>(
     edges: &[Edge],
     page_mask: [u64; 8],
     alloc: A,
-) -> (ShardDirRow, Vec<u8, A>) {
-    let total = SHARD_HEADER + bodies.len() * BODY_ROW + edges.len() * EDGE;
+) -> Result<(ShardDirRow, Vec<u8, A>), TableError> {
+    let body_count = table_count(bodies.len() as u64, "body rows")?;
+    let edge_count = table_count(edges.len() as u64, "edges")?;
+    let total = SHARD_HEADER as u64 + u64::from(body_count) * BODY_ROW as u64 + u64::from(edge_count) * EDGE as u64;
+    let byte_len = u32::try_from(total).map_err(|_| TableError::ShardHeader { bucket, what: "byte length exceeds u32" })?;
+    let total = usize::try_from(byte_len).map_err(|_| TableError::ShardHeader { bucket, what: "byte length exceeds usize" })?;
+    if total > isize::MAX as usize {
+        return Err(TableError::ShardHeader { bucket, what: "byte length exceeds allocation limit" });
+    }
     let mut buf: Vec<u8, A> = Vec::with_capacity_in(total, alloc);
     buf.extend_from_slice(&SHARD_MAGIC);
     buf.extend_from_slice(&SHARD_VERSION.to_le_bytes());
     buf.push(bucket);
     buf.extend_from_slice(&[0u8; 3]);
-    buf.extend_from_slice(&(bodies.len() as u32).to_le_bytes());
-    buf.extend_from_slice(&(edges.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&body_count.to_le_bytes());
+    buf.extend_from_slice(&edge_count.to_le_bytes());
     buf.extend_from_slice(&0u32.to_le_bytes());
     for row in bodies {
         put_body_row(&mut buf, row);
@@ -3256,13 +3289,13 @@ fn encode_shard_bytes<A: core::alloc::Allocator>(
     let key = Key(ContentId::of(SHARD_KEY_DOMAIN, buf.as_slice()));
     let dir = ShardDirRow {
         bucket,
-        body_count: u32::try_from(bodies.len()).unwrap_or(u32::MAX),
-        edge_count: u32::try_from(edges.len()).unwrap_or(u32::MAX),
-        byte_len: u32::try_from(buf.len()).unwrap_or(u32::MAX),
+        body_count,
+        edge_count,
+        byte_len,
         key,
         page_mask,
     };
-    (dir, buf)
+    Ok((dir, buf))
 }
 
 /// Encodes one canonical `BZRC` v1 shard into `bump` and returns `(ShardDirRow, VerifiedShard)`.
@@ -3272,8 +3305,8 @@ fn encode_shard_in<'a>(
     edges: &[Edge],
     page_mask: [u64; 8],
     bump: Bump<'a>,
-) -> (ShardDirRow, VerifiedShard<'a>) {
-    let (dir, buf) = encode_shard_bytes(bucket, bodies, edges, page_mask, bump);
+) -> Result<(ShardDirRow, VerifiedShard<'a>), TableError> {
+    let (dir, buf) = encode_shard_bytes(bucket, bodies, edges, page_mask, bump)?;
     let raw: &'a [u8] = buf.into_bump_slice();
     let bodies_end = SHARD_HEADER + bodies.len() * BODY_ROW;
     let verified = VerifiedShard {
@@ -3282,7 +3315,7 @@ fn encode_shard_in<'a>(
         bodies: &raw[SHARD_HEADER..bodies_end],
         edges: &raw[bodies_end..],
     };
-    (dir, verified)
+    Ok((dir, verified))
 }
 
 /// Backing store for lazily mounting `BZRC` v1 radix shards.
@@ -3778,7 +3811,7 @@ fn partition_into_shards<'a>(
     page_bits: u8,
     previous: Option<&RunIds<'_>>,
     bump: Bump<'a>,
-) -> Result<(&'a [CrateDigestRow], &'a [u8], &'a ShardTable<'a>, [u64; 4]), bstd::task::TaskError> {
+) -> Result<(&'a [CrateDigestRow], &'a [u8], &'a ShardTable<'a>, [u64; 4]), SyncWalkError> {
     const PAR_ALLOC: blaze_mem::Kept = blaze_mem::Kept(blaze_mem::Tag::Store);
     let alloc = bump.alloc();
     // Initialize one CrateDigestRow per workspace crate, sorted by prefix (same order as `crate_rows`).
@@ -3861,14 +3894,15 @@ fn partition_into_shards<'a>(
             grain,
             "run ids: parallel shard encode",
             bstd::mem::TASK_FRAME,
-            || Ok::<(), bstd::task::TaskError>(()),
+            || Ok::<(), SyncWalkError>(()),
             |_wcx, _base, slots, ()| {
                 for slot in slots.iter_mut() {
                     slot.bodies.sort_unstable_by_key(|r| r.item);
                     slot.edges.sort_unstable();
                     slot.edges.dedup();
                     let mask = compute_shard_page_mask(slot.bodies.as_slice(), slot.edges.as_slice(), page_bits);
-                    let (d, raw) = encode_shard_bytes(slot.bucket, slot.bodies.as_slice(), slot.edges.as_slice(), mask, PAR_ALLOC);
+                    let (d, raw) = encode_shard_bytes(slot.bucket, slot.bodies.as_slice(), slot.edges.as_slice(), mask, PAR_ALLOC)
+                        .map_err(SyncWalkError::Table)?;
                     let bodies_end = SHARD_HEADER + slot.bodies.len() * BODY_ROW;
                     // Bodies are sorted by `item` (whose high 8 bytes are crate prefix), so rows
                     // of one crate prefix are contiguous: one binary search per distinct crate.
@@ -3877,14 +3911,14 @@ fn partition_into_shards<'a>(
                         let mut prefix = [0u8; 8];
                         prefix.copy_from_slice(&row_bytes[..8]);
                         let term = body_row_acc_term(row_bytes);
-                        if let Some((_, cur_pref, ref mut count, ref mut acc)) = cur
-                            && cur_pref == prefix
-                        {
-                            *count = count.wrapping_add(1);
-                            for k in 0..4 {
-                                acc[k] = acc[k].wrapping_add(term[k]);
+                        if let Some((_, cur_pref, ref mut count, ref mut acc)) = cur {
+                            if cur_pref == prefix {
+                                *count = count.wrapping_add(1);
+                                for k in 0..4 {
+                                    acc[k] = acc[k].wrapping_add(term[k]);
+                                }
+                                continue;
                             }
-                            continue;
                         }
                         if let Some((at, _, count, acc)) = cur.take() {
                             slot.digest_terms.push((at, count, acc));
@@ -3922,7 +3956,7 @@ fn partition_into_shards<'a>(
             };
             let unchanged_in_prev = previous
                 .and_then(|prev| prev.shards.dir_row(w.bucket))
-                .is_some_and(|prev_dir| prev_dir.key == w.dir.key);
+                .map_or(false, |prev_dir| prev_dir.key == w.dir.key);
             if !unchanged_in_prev {
                 set_bucket_bit(&mut dirty_mask, w.bucket);
             }
@@ -3962,7 +3996,7 @@ fn partition_into_shards<'a>(
             es.sort_unstable();
             dedup_sorted(es);
             let mask = compute_shard_page_mask(bs.as_slice(), es.as_slice(), page_bits);
-            let (d, v) = encode_shard_in(b as u8, bs.as_slice(), es.as_slice(), mask, bump);
+            let (d, v) = encode_shard_in(b as u8, bs.as_slice(), es.as_slice(), mask, bump).map_err(SyncWalkError::Table)?;
             // Fold canonical BODY_ROW bytes into per-crate additive multiset digest.
             for row_bytes in v.bodies.chunks_exact(BODY_ROW) {
                 let mut prefix = [0u8; 8];
@@ -3973,7 +4007,7 @@ fn partition_into_shards<'a>(
             }
             let unchanged_in_prev = previous
                 .and_then(|prev| prev.shards.dir_row(b as u8))
-                .is_some_and(|prev_dir| prev_dir.key == d.key);
+                .map_or(false, |prev_dir| prev_dir.key == d.key);
             if !unchanged_in_prev {
                 set_bucket_bit(&mut dirty_mask, b as u8);
             }
@@ -4030,12 +4064,10 @@ fn parse_manifest<'a>(bytes: &'a [u8], bump: Bump<'a>) -> Result<ParsedManifest<
         (total_edges, "edges"),
         (n_crate_digests, "crate digest rows"),
     ] {
-        if count > MOST_ROWS {
-            return Err(TableError::TooMany { what, count });
-        }
+        table_count(u64::from(count), what)?;
     }
     if n_shards as usize > SHARD_COUNT {
-        return Err(TableError::TooMany { what: "radix shards", count: n_shards });
+        return Err(TableError::TooMany { what: "radix shards", count: u64::from(n_shards) });
     }
     if bytes[32..40] != [0; 8] || bytes[106..112] != [0; 6] {
         return Err(TableError::Padding);
@@ -4052,7 +4084,7 @@ fn parse_manifest<'a>(bytes: &'a [u8], bump: Bump<'a>) -> Result<ParsedManifest<
     let digests_len = (n_crate_digests as usize).saturating_mul(CRATE_DIGEST_ROW);
     let dir_len = (n_shards as usize).saturating_mul(SHARD_DIR_ROW);
     let today_len = (n_today as usize).saturating_mul(READ);
-    let manifest_len = (HEADER + crates_len + digests_len + dir_len + today_len) as u64;
+    let manifest_len = HEADER as u64 + crates_len as u64 + digests_len as u64 + dir_len as u64 + today_len as u64;
     if (bytes.len() as u64) < manifest_len {
         return Err(TableError::Size { expected: manifest_len, found: bytes.len() });
     }
@@ -4083,7 +4115,7 @@ fn parse_manifest<'a>(bytes: &'a [u8], bump: Bump<'a>) -> Result<ParsedManifest<
     let mut crate_digests: Vec<CrateDigestRow, Bump<'a>> = Vec::with_capacity_in(n_crate_digests as usize, bump);
     for (i, row) in crate_digest_bytes.chunks_exact(CRATE_DIGEST_ROW).enumerate() {
         let decoded = CrateDigestRow::decode(row).ok_or(TableError::Padding)?;
-        if crate_digests.last().is_some_and(|prev| prev.prefix >= decoded.prefix) {
+        if crate_digests.last().map_or(false, |prev| prev.prefix >= decoded.prefix) {
             return Err(TableError::Unsorted { what: "crate digest rows", at: i });
         }
         crate_digests.push(decoded);
@@ -4095,7 +4127,7 @@ fn parse_manifest<'a>(bytes: &'a [u8], bump: Bump<'a>) -> Result<ParsedManifest<
     let mut sum_shard_bytes: u64 = 0;
     for (i, row) in dir_bytes.chunks_exact(SHARD_DIR_ROW).enumerate() {
         let decoded = ShardDirRow::decode(row).ok_or(TableError::Padding)?;
-        if dir.last().is_some_and(|prev| prev.bucket >= decoded.bucket) {
+        if dir.last().map_or(false, |prev| prev.bucket >= decoded.bucket) {
             return Err(TableError::Unsorted { what: "shard directory", at: i });
         }
         if decoded.body_count == 0 && decoded.edge_count == 0 {
@@ -4336,10 +4368,9 @@ impl<'a> RunIds<'a> {
 
         // Bloom-pruned O(dirty shards) fast path: requires matching non-zero `page_bits` and
         // unchanged workspace crate set.
-        if same_workspace_crates
-            && let Some((page_bits, changed_mask)) = mask_info
-            && page_bits > 0
-            && previous.page_bits == page_bits
+        if let Some((page_bits, changed_mask)) = mask_info.filter(|&(bits, _)| {
+            same_workspace_crates && bits > 0 && previous.page_bits == bits
+        })
         {
             let roots_unchanged = match from {
                 WalkFrom::Workspace => reuse.unchanged(Name::units()),
@@ -4435,10 +4466,10 @@ impl<'a> RunIds<'a> {
                         }
                         let shard = previous.shards.mount_slot(slot_idx).map_err(RunIdsError::Table)?;
                         for e_bytes in shard.edges.chunks_exact(EDGE) {
-                            if let Edge::Part { child, .. } = edge_verified(e_bytes)
-                                && matches!(child.kind, Kind::BodyCheck | Kind::Signature)
-                            {
-                                with alloc = alloc { plain_edge_checks.push(child); }
+                            if let Edge::Part { child, .. } = edge_verified(e_bytes) {
+                                if matches!(child.kind, Kind::BodyCheck | Kind::Signature) {
+                                    with alloc = alloc { plain_edge_checks.push(child); }
+                                }
                             }
                         }
                     }
@@ -4560,7 +4591,8 @@ impl<'a> RunIds<'a> {
                                     with alloc = alloc { pre_verified.push(None); }
                                 } else {
                                     // No external snapshot provided: copy raw shard bytes into `bump` (no re-encoding).
-                                    let prev_slot = previous.shards.slot_index(b as u8).expect("dir_row implies slot_index");
+                                    let prev_slot = previous.shards.slot_index(d.bucket)
+                                        .ok_or(RunIdsError::Table(TableError::MissingShard { bucket: d.bucket, key: d.key }))?;
                                     let shard = previous.shards.mount_slot(prev_slot).map_err(RunIdsError::Table)?;
                                     let copied: &'a [u8] = bump.alloc_slice_copy(shard.raw);
                                     let v = verify_shard(copied, &d).map_err(RunIdsError::Table)?;
@@ -4604,7 +4636,7 @@ impl<'a> RunIds<'a> {
                             continue;
                         }
                         let mask = compute_shard_page_mask(merged_bodies.as_slice(), kept_edges.as_slice(), page_bits);
-                        let (d, v) = encode_shard_in(b as u8, merged_bodies.as_slice(), kept_edges.as_slice(), mask, bump);
+                        let (d, v) = encode_shard_in(b as u8, merged_bodies.as_slice(), kept_edges.as_slice(), mask, bump).map_err(RunIdsError::Table)?;
                         // Add newly inserted rows to `crate_digests`.
                         for row_bytes in v.bodies.chunks_exact(BODY_ROW) {
                             if !reuse.unchanged(row_check(row_bytes)) {
@@ -4627,7 +4659,11 @@ impl<'a> RunIds<'a> {
                         }
                     }
 
-                    if total_bodies > u64::from(most.bodies) {
+                    let total_bodies = table_count(total_bodies, "body rows").map_err(RunIdsError::Table)?;
+                    let total_edges = table_count(total_edges, "edges").map_err(RunIdsError::Table)?;
+                    table_count(rows.len() as u64, "crate rows").map_err(RunIdsError::Table)?;
+                    table_count(facts.len() as u64, "today rows").map_err(RunIdsError::Table)?;
+                    if total_bodies > most.bodies {
                         return Err(RunIdsError::TooManyBodies {
                             krate: "<delta>",
                             rows: total_bodies as usize,
@@ -4681,8 +4717,8 @@ impl<'a> RunIds<'a> {
                         producers,
                         page_bits,
                         locked_reads_checkout,
-                        total_bodies: total_bodies as u32,
-                        total_edges: total_edges as u32,
+                        total_bodies,
+                        total_edges,
                         crates: crate_bytes.into_bump_slice(),
                         grains: grains.into_bump_slice(),
                         crate_digests: digest_slice,
@@ -4733,10 +4769,10 @@ impl<'a> RunIds<'a> {
             let mut per: Scratch<'a, usize> = with alloc = alloc { Scratch::with_capacity(rows.len()) };
             with alloc = alloc { per.resize(rows.len(), 0); }
             for body in workspace {
-                if let Ok(at) = rows.binary_search_by_key(&prefix_of(body.item), |row| row.prefix)
-                    && let Some(slot) = per.get_mut(at)
-                {
-                    *slot += 1;
+                if let Ok(at) = rows.binary_search_by_key(&prefix_of(body.item), |row| row.prefix) {
+                    if let Some(slot) = per.get_mut(at) {
+                        *slot += 1;
+                    }
                 }
             }
             let (at, most_rows) = per.iter().copied().enumerate().max_by_key(|(_, count)| *count).unwrap_or((0, 0));
@@ -4777,11 +4813,11 @@ impl<'a> RunIds<'a> {
                         None => return Err(RunIdsError::NotWalked { name: body.check }),
                     },
                 };
-                if let (Checked::Absent(Missing::NotToday { .. }), Some(previous)) = (checked, previous)
-                    && let Some(row) = previous.body(item)
-                {
-                    with alloc = alloc { bodies.push(BodyRow { item, key: row.key, checked: row.checked, check: body.check, text: body.text, file: body.file }); }
-                    continue;
+                if let (Checked::Absent(Missing::NotToday { .. }), Some(previous)) = (checked, previous) {
+                    if let Some(row) = previous.body(item) {
+                        with alloc = alloc { bodies.push(BodyRow { item, key: row.key, checked: row.checked, check: body.check, text: body.text, file: body.file }); }
+                        continue;
+                    }
                 }
                 with alloc = alloc { bodies.push(BodyRow { item, key, checked, check: body.check, text: body.text, file: body.file }); }
             }
@@ -4796,6 +4832,10 @@ impl<'a> RunIds<'a> {
         tree.sort_unstable();
         dedup_sorted(&mut tree);
 
+        let total_bodies = table_count(bodies.len() as u64, "body rows").map_err(RunIdsError::Table)?;
+        let total_edges = table_count(tree.len() as u64, "edges").map_err(RunIdsError::Table)?;
+        table_count(rows.len() as u64, "crate rows").map_err(RunIdsError::Table)?;
+        table_count(facts.len() as u64, "today rows").map_err(RunIdsError::Table)?;
         let mut crate_bytes: Vec<u8, Bump<'a>> = Vec::with_capacity_in(rows.len() * CRATE_ROW, bump);
         let mut grains: Vec<GrainTag, Bump<'a>> = Vec::with_capacity_in(rows.len(), bump);
         for row in rows.iter() {
@@ -4805,7 +4845,7 @@ impl<'a> RunIds<'a> {
 
         let (crate_digests, crate_digest_bytes, shards, dirty_mask) =
             partition_into_shards(cx, rows.as_slice(), bodies.as_slice(), tree.as_slice(), page_bits, previous, bump)
-                .map_err(|why| RunIdsError::AnswerStore { name: Name::units(), why: CliError::Pool(why) })?;
+                .map_err(SyncWalkError::into_run_ids)?;
 
         Ok(RunIds {
             toolchain,
@@ -4813,8 +4853,8 @@ impl<'a> RunIds<'a> {
             producers,
             page_bits,
             locked_reads_checkout,
-            total_bodies: u32::try_from(bodies.len()).unwrap_or(u32::MAX),
-            total_edges: u32::try_from(tree.len()).unwrap_or(u32::MAX),
+            total_bodies,
+            total_edges,
             crates: crate_bytes.into_bump_slice(),
             grains: grains.into_bump_slice(),
             crate_digests,
@@ -4902,7 +4942,7 @@ impl<'a> RunIds<'a> {
             + self.today.len() * READ) as u64
     }
 
-    /// Total bytes across the `BZRM` manifest plus all `BZRC` shards ([`RunIds::write`]'s length).
+    /// Total bytes across the `BZRM` manifest plus all `BZRC` shards (the bundled record's length).
     pub(crate) fn table_bytes(&self) -> u64 {
         let shard_bytes: u64 = self.shards.dir().iter().map(|d| u64::from(d.byte_len)).sum();
         self.manifest_bytes().saturating_add(shard_bytes)
@@ -4975,6 +5015,7 @@ impl<'a> RunIds<'a> {
         with alloc = alloc {
             out.extend_from_slice(&TABLE_MAGIC);
             out.extend_from_slice(&TABLE_VERSION.to_le_bytes());
+            // Constructors and the manifest reader bound each count by MOST_ROWS.
             let counts = [
                 self.crates.len() / CRATE_ROW,
                 self.total_bodies as usize,
@@ -5013,6 +5054,7 @@ impl<'a> RunIds<'a> {
     /// (`flags = 1`) in `alloc`. Equal tables write byte-identical output (Rule 25).
     /// Note: [`RunIds::put`] writes the thin external manifest (`flags = 0`) + ONLY dirty `BZRC`
     /// shards to CAS!
+    #[cfg(test)]
     pub(crate) fn write<'b>(&self, alloc: Alloc<'b>) -> Scratch<'b, u8> {
         let mut out = self.encode_manifest_with_flags(MANIFEST_FLAG_BUNDLED, alloc);
         for slot_idx in 0..self.shards.dir().len() {
@@ -5205,11 +5247,10 @@ impl<'a> RunIds<'a> {
         let changed = oracle.changed_page_mask().filter(|(bits, _)| self.page_bits == *bits && other.page_bits == *bits);
         let mut rows = with alloc = alloc { Scratch::new() };
         for (slot, dir) in self.shards.dir().iter().enumerate() {
-            if let Some((_, changed)) = changed
-                && other.shards.dir_row(dir.bucket).is_some_and(|prior| prior.key == dir.key)
-                && dir.page_mask.iter().zip(changed).all(|(&pages, edited)| pages & edited == 0)
-            {
-                continue;
+            if let Some((_, changed)) = changed {
+                if other.shards.dir_row(dir.bucket).map_or(false, |prior| prior.key == dir.key) && dir.page_mask.iter().zip(changed).all(|(&pages, edited)| pages & edited == 0) {
+                    continue;
+                }
             }
             let shard = self.shards.mount_slot(slot)?;
             for bytes in shard.bodies.chunks_exact(BODY_ROW) {
@@ -5482,11 +5523,11 @@ fn build_crate_rows<'n, 'a, C: CrateTable<'n> + ?Sized>(
     facts.push(toolchain_read);
 
     let n = crates.len();
-    let unit_graph_ok = reuse.is_some_and(|oracle| oracle.unit_graph_unchanged());
-    let reuse_locked = previous.is_some_and(|prev| !prev.locked_reads_checkout)
+    let unit_graph_ok = reuse.map_or(false, |oracle| oracle.unit_graph_unchanged());
+    let reuse_locked = previous.map_or(false, |prev| !prev.locked_reads_checkout)
         && unit_graph_ok
         && (0..n).all(|at| {
-            if scoped.is_some_and(|s| !s.allows(at)) {
+            if scoped.map_or(false, |s| !s.allows(at)) {
                 return true;
             }
             match crates.place(at) {
@@ -5505,7 +5546,7 @@ fn build_crate_rows<'n, 'a, C: CrateTable<'n> + ?Sized>(
     };
     let mut rows: Scratch<'a, CrateRow> = with alloc = alloc { Scratch::with_capacity(n) };
     for at in 0..n {
-        if scoped.is_some_and(|s| !s.allows(at)) {
+        if scoped.map_or(false, |s| !s.allows(at)) {
             continue;
         }
         let key = crates.key(at);
@@ -5539,7 +5580,7 @@ fn build_crate_rows<'n, 'a, C: CrateTable<'n> + ?Sized>(
                 let today = || answer.out(scope)
                     .map(|out| out.map(|id| Read { fact: fact_of(scope), digest: id.0 }))
                     .map_err(|why| RunIdsError::EngineAnswer { name: scope, why });
-                let read = if previous.is_some() && reuse.is_some_and(|oracle| oracle.unchanged(scope)) {
+                let read = if previous.is_some() && reuse.map_or(false, |oracle| oracle.unchanged(scope)) {
                     match prior() {
                         Some(read) => read,
                         None => today()?,
@@ -5624,7 +5665,7 @@ fn locked_digests<'n, 'a, C: CrateTable<'n> + ?Sized>(
     // (row, nearest locked/checkout-dep requester for errors, its dependencies pushed)
     let mut stack: Scratch<'a, (usize, usize, bool)> = with alloc = alloc { Scratch::new() };
     for root in 0..n {
-        if scoped.is_some_and(|s| !s.allows(root))
+        if scoped.map_or(false, |s| !s.allows(root))
             || !matches!(crates.place(root), Place::Fetched { .. } | Place::CheckoutDep)
             || state.get(root).copied() == Some(DONE)
         {

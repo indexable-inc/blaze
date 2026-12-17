@@ -299,21 +299,21 @@ pub(crate) fn make<'n>(records: &'n Records<'n>, texts: Option<&ExpansionTexts<'
     // module (counted only when the blocks were told apart, as before).
     let mut uncovered = 0u32;
     let mut named = Covariant::new(Vec::new(), alloc);
-    if let Ok(blocks) = blocks.as_ref()
-        && written.iter().any(|w| w.top.is_err())
-    {
-        let mut block_keys = with alloc = alloc {
-            let mut keys = Scratch::with_capacity(blocks.len());
-            keys.extend_from_iter(blocks.iter().map(|one| one.key));
-            keys
-        };
-        block_keys.sort_unstable();
-        for w in written.iter().filter(|w| w.top.is_err()) {
-            let key = covered::body_key(records, w.listed.body);
-            if !key.is_some_and(|key| block_keys.binary_search(&key).is_ok()) {
-                uncovered = uncovered.saturating_add(1);
-                if named.len() < MOST_UNCOVERED_NAMED {
-                    with alloc = alloc { named.push(kept_text(frame, format_args!("{}", covered::written_label(records, w)))); }
+    if let Ok(blocks) = blocks.as_ref() {
+        if written.iter().any(|w| w.top.is_err()) {
+            let mut block_keys = with alloc = alloc {
+                let mut keys = Scratch::with_capacity(blocks.len());
+                keys.extend_from_iter(blocks.iter().map(|one| one.key));
+                keys
+            };
+            block_keys.sort_unstable();
+            for w in written.iter().filter(|w| w.top.is_err()) {
+                let key = covered::body_key(records, w.listed.body);
+                if !key.map_or(false, |key| block_keys.binary_search(&key).is_ok()) {
+                    uncovered = uncovered.saturating_add(1);
+                    if named.len() < MOST_UNCOVERED_NAMED {
+                        with alloc = alloc { named.push(kept_text(frame, format_args!("{}", covered::written_label(records, w)))); }
+                    }
                 }
             }
         }
@@ -342,27 +342,26 @@ pub(crate) fn make<'n>(records: &'n Records<'n>, texts: Option<&ExpansionTexts<'
         // run `walk_up` when at least one exists and `texts` is present, and read impl/trait
         // member keys straight from `items.members` (zero `member_now` file/text proofs).
         for idx in 0..items.items() {
-            if let Ok(Some(id)) = items.identity_at(idx)
-                && matches!(id.kind, blaze_surface::ItemKind::Function | blaze_surface::ItemKind::Const | blaze_surface::ItemKind::Static)
-                && let Some(blaze_scope::resolve::At::Expansion(exp)) = id.at
-            {
-                with alloc = alloc { block_locals.push((exp, id.key)); }
+            if let Ok(Some(id)) = items.identity_at(idx) {
+                if matches!(id.kind, blaze_surface::ItemKind::Function | blaze_surface::ItemKind::Const | blaze_surface::ItemKind::Static) {
+                    if let Some(blaze_scope::resolve::At::Expansion(exp)) = id.at {
+                        with alloc = alloc { block_locals.push((exp, id.key)); }
+                    }
+                }
             }
         }
-        if let Some(texts) = texts
-            && !block_locals.is_empty()
-        {
+        if let Some(texts) = texts.filter(|_| !block_locals.is_empty()) {
             let krate = items.key();
             let mut stop_blocks = with alloc = alloc {
                 let mut keys = Scratch::with_capacity(items.items());
                 for idx in 0..items.items() {
                     if let Ok(Some(id)) = items.identity_at(idx) {
                         keys.push(covered::block_key(krate, id.key));
-                        if matches!(id.kind, blaze_surface::ItemKind::Impl | blaze_surface::ItemKind::Trait)
-                            && let Ok(Some(members)) = items.members(id.key)
-                        {
-                            for m in members.iter().flatten() {
-                                keys.push(covered::block_key(krate, m.key));
+                        if matches!(id.kind, blaze_surface::ItemKind::Impl | blaze_surface::ItemKind::Trait) {
+                            if let Ok(Some(members)) = items.members(id.key) {
+                                for m in members.iter().flatten() {
+                                    keys.push(covered::block_key(krate, m.key));
+                                }
                             }
                         }
                     }
@@ -375,10 +374,10 @@ pub(crate) fn make<'n>(records: &'n Records<'n>, texts: Option<&ExpansionTexts<'
             let direct_len = block_locals.len();
             for i in 0..direct_len {
                 let (exp, key) = block_locals[i];
-                if !stop(exp)
-                    && let Ok(covered::Up::Stopped(block)) = covered::walk_up(texts, exp, &mut |_, _| {}, &stop)
-                {
-                    with alloc = alloc { block_locals.push((block, key)); }
+                if !stop(exp) {
+                    if let Ok(covered::Up::Stopped(block)) = covered::walk_up(texts, exp, &mut |_, _| {}, &stop) {
+                        with alloc = alloc { block_locals.push((block, key)); }
+                    }
                 }
             }
         }

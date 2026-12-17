@@ -363,7 +363,7 @@ impl<'b> TestsDeltaCache<'b> {
             if bytes.get(base + 72..base + 80) != Some([0u8; 8].as_slice()) {
                 return None;
             }
-            if prev_key.is_some_and(|prev| prev >= (scope_at, crate_key)) {
+            if prev_key.map_or(false, |prev| prev >= (scope_at, crate_key)) {
                 return None;
             }
             prev_key = Some((scope_at, crate_key));
@@ -438,12 +438,18 @@ impl<'b> TestsDeltaCache<'b> {
             }
         }
         sorted.truncate(kept);
+        if sorted.len() > MOST_ROWS {
+            return None;
+        }
         let count_u32 = u32::try_from(sorted.len()).ok()?;
         let dir_end = TEST_INVENTORY_HEADER.checked_add(sorted.len().checked_mul(TEST_INVENTORY_ENTRY)?)?;
         let mut total = dir_end;
         for &(_, _, slice) in sorted.iter() {
             let padded = slice.len().checked_add(TEST_INVENTORY_ALIGN - 1)? & !(TEST_INVENTORY_ALIGN - 1);
             total = total.checked_add(padded)?;
+        }
+        if total > isize::MAX as usize {
+            return None;
         }
         with alloc = alloc {
             let mut out = Scratch::with_capacity(total);
@@ -657,7 +663,8 @@ fn encode<'f>(graph: Input, rows: &[(usize, Input)], frame: &'f Frame, scratch: 
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&graph.at.0.0);
     out.extend_from_slice(&graph.out.0);
-    out.extend_from_slice(&(sorted.len() as u32).to_le_bytes());
+    let count = u32::try_from(sorted.len()).map_err(|_| RunNamesError::Form(FormError::Rows { count: sorted.len() }))?;
+    out.extend_from_slice(&count.to_le_bytes());
     for (row, (at, input)) in sorted.iter().enumerate() {
         if row > 0 && sorted[row - 1].0 == *at {
             return Err(RunNamesError::Form(FormError::Unsorted { row }));
@@ -956,7 +963,10 @@ pub(crate) fn unit_member_sig<'a>(unit: &'a blaze_unit_graph::Unit<'_>) -> Optio
         test: unit.cfg.iter().any(|c| c.name == "test" && c.value.is_none()),
         bin: match &unit.kind {
             blaze_unit_graph::UnitKind::Bin(name) => Some(name.as_str()),
-            _ => None,
+            blaze_unit_graph::UnitKind::Lib | blaze_unit_graph::UnitKind::ProcMacro
+            | blaze_unit_graph::UnitKind::BuildScript | blaze_unit_graph::UnitKind::Test { .. }
+            | blaze_unit_graph::UnitKind::IntegrationTest(_) | blaze_unit_graph::UnitKind::Example(_)
+            | blaze_unit_graph::UnitKind::Bench(_) => None,
         },
         test_or_bench: matches!(
             unit.kind,
@@ -980,7 +990,9 @@ pub(crate) fn scanned_unit_member_sig<'a>(unit: &blaze_unit_graph::record::Scann
         test: unit.has_test_cfg,
         bin: match unit.kind {
             ScannedKind::Bin(name) => Some(name),
-            _ => None,
+            ScannedKind::Lib | ScannedKind::ProcMacro | ScannedKind::BuildScript
+            | ScannedKind::Test { .. } | ScannedKind::IntegrationTest { .. }
+            | ScannedKind::Example { .. } | ScannedKind::Bench { .. } => None,
         },
         test_or_bench: matches!(unit.kind, ScannedKind::IntegrationTest { .. } | ScannedKind::Bench { .. }),
         proc_macro: matches!(unit.kind, ScannedKind::ProcMacro),
@@ -1158,7 +1170,7 @@ pub(crate) fn program_row<'f, 'm>(
             Some(first) if first != at => {
                 return Err(RunNamesError::TwoProgramCrates { root: std::boxed::Box::from(program_root), first: CrateGraph::name(&list, first), second: CrateGraph::name(&list, at) });
             }
-            _ => owner = Some(at),
+            Some(_) | None => owner = Some(at),
         }
     }
     owner.ok_or_else(|| RunNamesError::NoProgramCrate { root: std::boxed::Box::from(program_root) })
@@ -1170,12 +1182,15 @@ fn test_map(
     alloc: Alloc<'static>,
 ) -> Result<Scratch<'static, u8>, RunNamesError> {
     let world = names.made().ok_or_else(|| RunNamesError::WorldNotMade)?.world();
-    let mut bytes = with alloc = alloc { Scratch::with_capacity(world.crate_of_unit.len() * 4) };
+    let capacity = world.crate_of_unit.len().checked_mul(4)
+        .ok_or(RunNamesError::TestMap { unit: world.crate_of_unit.len(), why: "unit map byte length overflows usize" })?;
+    let mut bytes = with alloc = alloc { Scratch::with_capacity(capacity) };
     for (unit, krate) in world.crate_of_unit.iter().enumerate() {
         let row = match krate {
             None => u32::MAX,
             Some(at) => {
-                let key = world.crates[*at as usize].input.key;
+                let index = usize::try_from(*at).map_err(|_| RunNamesError::TestMap { unit, why: "its crate index exceeds usize" })?;
+                let key = world.crates.get(index).ok_or(RunNamesError::TestMap { unit, why: "its crate index is outside the world" })?.input.key;
                 let row = list.find(key).ok_or_else(|| RunNamesError::TestMap { unit, why: "the world's crate key is absent from its crate list" })?;
                 u32::try_from(row).map_err(|_| RunNamesError::TestMap { unit, why: "its crate index exceeds u32" })?
             }
@@ -1197,7 +1212,7 @@ fn scanned_test_target<'a>(unit: &blaze_unit_graph::record::ScannedUnit<'a>) -> 
         ScannedKind::IntegrationTest { name, harness, test, required_features_met } => ("test", name, harness, test, required_features_met),
         ScannedKind::Example { name, harness, test, required_features_met } => ("example", name, harness, test, required_features_met),
         ScannedKind::Bench { name, harness, test, required_features_met } => ("bench", name, harness, test, required_features_met),
-        _ => return None,
+        ScannedKind::Lib | ScannedKind::ProcMacro | ScannedKind::BuildScript | ScannedKind::Bin(_) => return None,
     };
     (test && met).then_some((kind, name, harness))
 }
@@ -1338,7 +1353,7 @@ fn tests_of<'s, 'f: 's, 'm: 's, 'c: 's>(
     for unit in units.iter() {
         let index = unit.index;
         let Some((kind, target_name, harness)) = scanned_test_target(unit) else { continue };
-        if bin.is_some_and(|bin| kind != "bin" || target_name != bin) {
+        if bin.map_or(false, |bin| kind != "bin" || target_name != bin) {
             continue;
         }
         // run_package::test_packages orders the selection by package name.
@@ -1366,7 +1381,7 @@ fn tests_of<'s, 'f: 's, 'm: 's, 'c: 's>(
             return Err(RunNamesError::TestMap { unit: index, why: "the selected target has no member crate at its mapped index" });
         }
         if !target_roots.is_empty()
-            && !list.root(at).strip_prefix("/0/").is_some_and(|r| target_roots.binary_search(&r).is_ok())
+            && !list.root(at).strip_prefix("/0/").map_or(false, |r| target_roots.binary_search(&r).is_ok())
         {
             continue;
         }

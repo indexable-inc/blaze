@@ -174,7 +174,10 @@ pub(crate) fn is_snapshot_hash_name(name: &str) -> bool {
 }
 
 fn parse_hash_name(name: &str) -> Option<ShortHash> {
-    is_snapshot_hash_name(name).then(|| name.as_bytes().try_into().expect("validated hash length"))
+    if !is_snapshot_hash_name(name) {
+        return None;
+    }
+    name.as_bytes().try_into().ok()
 }
 
 fn read_link_hash(dir: &Path, name: &str) -> Result<Option<ShortHash>, BinShelfError> {
@@ -298,7 +301,7 @@ fn decode_generations(path: &Path, bytes: &[u8], alloc: Alloc<'_>) -> Result<Vec
         let value = bstd::json::read_in(line, bstd::json::Limits::SHIPPED, alloc)
             .map_err(|e| invalid(e.to_string()))?;
         let generation = GenerationRecord::from_json(&value).map_err(|e| invalid(String::from(e)))?;
-        if gens.last().is_some_and(|last: &GenerationRecord| last.gen_id >= generation.gen_id) {
+        if gens.last().map_or(false, |last: &GenerationRecord| last.gen_id >= generation.gen_id) {
             return Err(invalid(String::from("generation IDs must be strictly increasing")));
         }
         gens.push(generation);
@@ -699,10 +702,10 @@ fn promote_generation(root: &ShelfRoot, opts: PromoteOpts<'_>, alloc: Alloc<'_>)
         Err(e) => return Err(io_err("checking snapshot", &snapshot, e)),
     };
     if exists && current == Some(short_hash) {
-        let latest = gens.iter().rposition(|generation| generation.short_hash == short_hash);
-        if let Some(index) = latest.filter(|&i| {
-            gens[i].verified == opts.verified && gens[i].pinned == opts.pinned
-                && gens[i].fact_shim_blake3 == fact_shim_blake3
+        let latest = gens.iter().enumerate().rev().find(|(_, generation)| generation.short_hash == short_hash);
+        if let Some((index, _)) = latest.filter(|(_, generation)| {
+            generation.verified == opts.verified && generation.pinned == opts.pinned
+                && generation.fact_shim_blake3 == fact_shim_blake3
         }) {
             activate(root, &short_hash, current.as_ref(), SwitchFault::None)?;
             return Ok(PromoteOutcome { generation: gens.remove(index), already_present: true });
@@ -747,7 +750,8 @@ fn switch_generation(root: &ShelfRoot, selector: Option<&str>, fault: SwitchFaul
         Some(selector) => resolve_selector(&gens, selector)?,
         None => select_rollback_target(&gens, current.as_ref()).ok_or(BinShelfError::NoRollbackTarget)?,
     };
-    let index = gens.binary_search_by_key(&generation.gen_id, |entry| entry.gen_id).expect("selected generation is in history");
+    let index = gens.binary_search_by_key(&generation.gen_id, |entry| entry.gen_id)
+        .map_err(|_| BinShelfError::GenerationNotFound(std::format!("{}", generation.gen_id)))?;
     let snapshot = root.snapshot(generation.hash());
     match fs::symlink_metadata(&snapshot) {
         Ok(meta) if meta.is_dir() => {}
@@ -848,7 +852,7 @@ fn resolve_canonical_blaze<'a>(
         if let (Some(std::path::Component::Normal(hash_os)), Some(std::path::Component::Normal(leaf_os)), None) =
             (comps.next(), comps.next(), comps.next())
         {
-            if hash_os.to_str().is_some_and(is_snapshot_hash_name) && leaf_os == BLAZE_BIN {
+            if hash_os.to_str().map_or(false, is_snapshot_hash_name) && leaf_os == BLAZE_BIN {
                 if let Some(s) = active_path.to_str() {
                     return copy(s);
                 }
@@ -860,7 +864,7 @@ fn resolve_canonical_blaze<'a>(
     // under `<store_home>/.blaze/bins/<hash>/blaze`, pin to the immutable snapshot.
     if let Ok(bytes) = std::fs::read(active_path) {
         let hash = snapshot_hash_of_bytes(&bytes);
-        let hash_str = core::str::from_utf8(&hash).expect("ASCII hex");
+        let hash_str = hash_str(&hash);
         let cas_bin = canonical_bins.join(hash_str).join(BLAZE_BIN);
         if cas_bin.is_file() {
             if let Some(s) = cas_bin.to_str() {
@@ -962,7 +966,7 @@ pub(crate) fn run_self_command(
     let action = match path {
         ["blaze", "self"] => {
             let command = BLAZE_APP.subcommands.iter().find(|sub| sub.name == "self")
-                .expect("self is in the Blaze CLI specification");
+                .ok_or(CliError::Usage("missing blaze self command specification"))?;
             return help(command.spec, path);
         }
         ["blaze", "self", action] => *action,
@@ -1059,7 +1063,7 @@ pub(crate) fn run_self_command(
             let blaze = Path::new(positionals.first().copied().ok_or_else(|| CliError::Usage("self promote requires BLAZE_BIN"))?);
             let sibling = blaze.with_file_name(LAUNCHER_BIN);
             let launcher = parsed.opt("launcher").map(Path::new).or_else(|| {
-                (blaze.file_name().is_some_and(|name| name == BLAZE_BIN) && sibling.is_file()).then_some(sibling.as_path())
+                (blaze.file_name().map_or(false, |name| name == BLAZE_BIN) && sibling.is_file()).then_some(sibling.as_path())
             });
             let source_tag;
             let src_rev = match parsed.opt("src-rev").or(option_env!("BLAZE_GIT_SHA").filter(|sha| !sha.is_empty())) {
@@ -1113,7 +1117,7 @@ pub(crate) fn run_self_command(
                     "GEN", "HASH", "VERSION", "SRC_REV", "VERIFIED"
                 ))?;
                 for generation in &gens {
-                    let marker = if active.is_some_and(|a| a.gen_id == generation.gen_id) { "*" } else { "" };
+                    let marker = if active.map_or(false, |a| a.gen_id == generation.gen_id) { "*" } else { "" };
                     let verified = if generation.verified { "yes" } else { "no" };
                     out.line(cx, format_args!(
                         "{:<id_width$}  {}  {:<version_width$}  {:<rev_width$}  {:<8}  {marker}",
@@ -1148,7 +1152,7 @@ pub(crate) fn run_self_command(
                     ("dry_run", Value::Bool(dry_run)),
                     ("retained_hashes", json_hashes(&result.retained_hashes, alloc)),
                     ("evicted_hashes", json_hashes(&result.evicted_hashes, alloc)),
-                    ("evicted_generations", json_number(u64::try_from(result.evicted_generations).expect("generation count fits u64"))),
+                    ("evicted_generations", json_number(u64::try_from(result.evicted_generations).map_err(|_| CliError::Usage("evicted generation count exceeds u64"))?)),
                 ], alloc))
             } else {
                 let verb = if dry_run { "Would remove" } else { "Removed" };

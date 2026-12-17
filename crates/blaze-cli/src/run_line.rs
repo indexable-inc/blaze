@@ -296,9 +296,10 @@ fn write_started_lines(
     let mut lines = crate::guarded::guard(blaze_own::cap::String::new(), alloc);
     let mut buf = crate::grant_spec::TryStringWriter::new(&mut lines);
     let mut command = crate::guarded::guard(blaze_own::cap::String::new(), alloc);
+    use blaze_report::palette::Depth;
     let caps = match terminal.depth() {
-        blaze_report::palette::Depth::None => blaze_report::frame::Caps::LINES,
-        _ => blaze_report::frame::Caps::ANSI,
+        Depth::None => blaze_report::frame::Caps::LINES,
+        Depth::Ansi16 | Depth::Ansi256 | Depth::True => blaze_report::frame::Caps::ANSI,
     };
     with alloc = alloc { blaze_report::frame::code(&mut command.0, launch.cmd.as_str(), caps); }
     let pkg = launch.package.as_str();
@@ -481,8 +482,8 @@ impl CoreLoadSampler {
     fn new() -> Self {
         let mut prev_ticks = [blaze_sys::CoreTicks::ZERO; blaze_sys::MAX_CORES];
         let (prev_count, has_prev) = match blaze_sys::sample_per_core_ticks(&mut prev_ticks) {
-            Ok(n) if n > 0 => (n, true),
-            _ => (0, false),
+            Ok(n) => (n, n > 0),
+            Err(_) => (0, false),
         };
         Self {
             prev_ticks,
@@ -518,9 +519,7 @@ impl CoreLoadSampler {
         }
 
         let mut curr = [blaze_sys::CoreTicks::ZERO; blaze_sys::MAX_CORES];
-        if let Ok(n) = blaze_sys::sample_per_core_ticks(&mut curr)
-            && n > 0
-        {
+        if let Ok(n @ 1..) = blaze_sys::sample_per_core_ticks(&mut curr) {
             if self.has_prev && self.prev_count == n {
                 let mut pcts = [0u8; blaze_sys::MAX_CORES];
                 let got = blaze_sys::compute_per_core_pct(&self.prev_ticks[..n], &curr[..n], &mut pcts);
@@ -563,9 +562,7 @@ impl Line<'_> {
         let mut shared = self.shared.lock();
         while !shared.core.is_over() {
             let now = self.now_ms();
-            if let Some(sampler) = &mut sampler
-                && sampler.is_due(now)
-            {
+            if let Some(sampler) = sampler.as_mut().filter(|sample| sample.is_due(now)) {
                 let workers = shared.core.worker_counts();
                 drop(shared);
                 let sampled = sampler.sample(now, workers);
@@ -651,7 +648,7 @@ impl Watch for Watching<'_, '_> {
             shared.emit_started(self.cx, now);
         }
         // The ticker is woken only when the event moved its next time earlier.
-        if shared.core.next_ms().is_some_and(|at| before.is_none_or(|was| at < was)) {
+        if shared.core.next_ms().map_or(false, |at| before.map_or(true, |was| at < was)) {
             self.line.woken.notify_one();
         }
     }

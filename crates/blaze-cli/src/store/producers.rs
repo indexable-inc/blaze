@@ -113,7 +113,8 @@ pub(super) fn kind_of(bytes: &[u8]) -> u8 {
 
 /// Bytes of a table of `producers` entries, padded to 8.
 pub(super) fn table_len(producers: u32) -> u64 {
-    (u64::from(producers) * ENTRY as u64).next_multiple_of(8)
+    // Even u32::MAX entries of 34 bytes plus seven pad bytes fit in u64.
+    u64::from(producers) * ENTRY as u64 + pad(producers as usize) as u64
 }
 
 /// The table of a pack whose records all have one tool (a seal: one command, one tool): each
@@ -161,13 +162,13 @@ impl OneTool {
                 push(&Producer { kind, tool }.entry())?;
             }
         }
-        push(&[0u8; 8][..pad(self.count())])
+        push(&[0u8; 8][..pad(usize::from(self.count))])
     }
 }
 
 /// Zero bytes after a table of `producers` entries.
-pub(super) fn pad(producers: u32) -> usize {
-    (table_len(producers) - u64::from(producers) * ENTRY as u64) as usize
+pub(super) fn pad(producers: usize) -> usize {
+    (8 - ((producers % 8) * ENTRY % 8)) % 8
 }
 
 /// A table's bytes from its sorted entries, pad included, each piece handed to `push`.
@@ -175,7 +176,7 @@ pub(super) fn write_table<E>(table: &[Producer], push: &mut dyn FnMut(&[u8]) -> 
     for producer in table {
         push(&producer.entry())?;
     }
-    push(&[0u8; 8][..pad(table.len() as u32)])
+    push(&[0u8; 8][..pad(table.len())])
 }
 
 /// Why a pack, or its producer table, was refused: by name, never read around.
@@ -217,8 +218,9 @@ impl Pack {
     /// removed the pack since the open (its records are in that merge's pack); a table that does
     /// not hold is refused by name.
     pub(super) fn producers(&self, cx: &Cx, scratch: &Frame, folder: &'static str, pack: u64, heap: SharedAlloc<'static>) -> Result<Option<Vec<Producer, SharedAlloc<'static>>>, CliError> {
-        let entries = self.producers as usize;
-        let len = table_len(self.producers) as usize;
+        let oversized = |_| pack_refused(PackError::BadTable { folder, pack, why: "producer table exceeds address space" });
+        let entries = usize::try_from(self.producers).map_err(oversized)?;
+        let len = usize::try_from(table_len(self.producers)).map_err(oversized)?;
         let mut table: Vec<Producer, SharedAlloc<'static>> = Vec::try_with_capacity_in(entries, heap).map_err(|_| pack_refused(PackError::NoRoom { folder, what: "a pack's producer table", entries }))?;
         let mut bytes = Bytes::new_in(scratch, "a pack's producer table");
         let read = self.file.read_at(cx, self.table_at, len, &mut bytes);
@@ -234,7 +236,7 @@ impl Pack {
             let mut tool = [0u8; 32];
             tool.copy_from_slice(&entry[2..]);
             let producer = Producer { kind: u16::from_le_bytes([entry[0], entry[1]]), tool };
-            if table.last().is_some_and(|last| *last >= producer) {
+            if table.last().map_or(false, |last| *last >= producer) {
                 return Err(pack_refused(PackError::BadTable { folder, pack, why: "its entries are not sorted without repeats" }));
             }
             // Within the capacity reserved above: nothing allocated.
@@ -255,8 +257,11 @@ const NAME_DOMAIN: &str = "blaze-cli pack index";
 /// `footer` is its last [`FOOTER`] bytes, `len` its length. Reads its index and footer once
 /// (one positioned read) when the footer's numbers meet its length; never a record.
 pub(super) fn old_or_torn(cx: &Cx, file: &File<ReadOnly>, len: u64, footer: &[u8], folder: &'static str, number: u64, scratch: &Frame) -> Untaken {
+    if footer.len() != FOOTER {
+        return Untaken::Refused;
+    }
     let word = le_u32(&footer[4..]);
-    let at_index = len - FOOTER as u64;
+    let Some(at_index) = len.checked_sub(FOOTER as u64) else { return Untaken::Refused };
     // A format 3 pack with its word torn: format 3's numbers (count u32, producers u32, index
     // offset) meet the length, and its index and footer, the word set back to 3, digest to its
     // name. The digest is streamed in pieces; BLAKE3's derive-key mode hashes pieces as the
@@ -264,8 +269,8 @@ pub(super) fn old_or_torn(cx: &Cx, file: &File<ReadOnly>, len: u64, footer: &[u8
     // agree, since a torn word must be refused there).
     let rows3 = u64::from(le_u32(&footer[8..])).checked_mul(ROW as u64);
     let index3 = le_u64(&footer[16..]);
-    if rows3.is_some_and(|rows| index3.checked_add(rows) == Some(at_index)) {
-        let rows = (at_index - index3) as usize;
+    if rows3.map_or(false, |rows| index3.checked_add(rows) == Some(at_index)) {
+        let Ok(rows) = usize::try_from(at_index - index3) else { return Untaken::Refused };
         let mut index = Bytes::new_in(scratch, "a pack's index, to tell a torn word from an old pack");
         match file.read_at(cx, index3, rows, &mut index) {
             Ok(_) if index.len() == rows => {}
@@ -285,13 +290,13 @@ pub(super) fn old_or_torn(cx: &Cx, file: &File<ReadOnly>, len: u64, footer: &[u8
         2 => {
             let rows2 = le_u64(&footer[8..]).checked_mul(ROW as u64);
             let index2 = le_u64(&footer[16..]);
-            if !rows2.is_some_and(|rows| index2.checked_add(rows) == Some(at_index)) {
+            if !rows2.map_or(false, |rows| index2.checked_add(rows) == Some(at_index)) {
                 return Untaken::Refused;
             }
-            let Ok(rows) = usize::try_from(at_index - index2) else { return Untaken::Refused };
+            let Ok(size) = usize::try_from(len - index2) else { return Untaken::Refused };
             let mut index = Bytes::new_in(scratch, "an old pack's index, to check its name");
-            match file.read_at(cx, index2, rows + FOOTER, &mut index) {
-                Ok(_) if index.len() == rows + FOOTER => {}
+            match file.read_at(cx, index2, size, &mut index) {
+                Ok(_) if index.len() == size => {}
                 Ok(_) => return Untaken::Refused,
                 Err(error) => return Untaken::from(error),
             }
@@ -332,7 +337,10 @@ impl PackStore {
                 Ok(None) => continue,
                 Err(error) => return Err(error),
             };
-            let index = pack.producer_of[at] as usize;
+            let Some(&producer) = pack.producer_of.get(at) else {
+                return Err(pack_refused(PackError::BadTable { folder: self.folder, pack: *number, why: "missing producer index" }));
+            };
+            let index = usize::from(producer);
             return match table.get(index) {
                 Some(producer) => Ok(Some(*producer)),
                 None => Err(pack_refused(PackError::BadTable { folder: self.folder, pack: *number, why: "a row names an entry past its end" })),
@@ -347,7 +355,7 @@ impl PackStore {
     pub(crate) fn old_note(&self) -> Option<(usize, u64)> {
         let bytes = self.old.iter().map(|old| match old {
             PackError::OldFormat { bytes, .. } => *bytes,
-            _ => 0,
+            PackError::BadTable { .. } | PackError::TooManyProducers { .. } | PackError::TooManyRows { .. } | PackError::NoRoom { .. } => 0,
         });
         match self.old.len() {
             0 => None,

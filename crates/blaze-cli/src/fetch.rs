@@ -399,7 +399,8 @@ pub(crate) fn run<'b>(
     let Some(at) = fetch_task::unit_of(&lockfile.index, name) else {
         return Ok(Did::Failed(TaskFailure { name, why: Why::Refused { what: "a `Fetch` name no unit of the lock has", rule: "fetch_task::unit_of" } }));
     };
-    let unit = &lockfile.units[at as usize];
+    let index = usize::try_from(at).map_err(|_| CliError::Text { what: "fetch index exceeds address space" })?;
+    let unit = lockfile.units.get(index).ok_or(CliError::Text { what: "fetch index outside lockfile units" })?;
     // The sources store, where every place's record is looked for and written.
     let root: &Dir<ReadWrite> = match &mut lockfile.sources {
         Some(sources) => &*sources,
@@ -524,7 +525,7 @@ fn record_path(key: &ContentId) -> Result<Path, CliError> {
 /// (rule 74: checked once, never on each read).
 pub(crate) fn holds(cx: &Cx, root: &Dir<ReadWrite>, key: &ContentId) -> Result<bool, CliError> {
     let path = record_path(key)?;
-    Ok(root.stat(cx, &path)?.is_some_and(|meta| !meta.dir))
+    Ok(root.stat(cx, &path)?.map_or(false, |meta| !meta.dir))
 }
 
 /// Whether the sources store `root` ([`sources_dir`]) holds `unit`'s record whole: read and
@@ -1254,13 +1255,10 @@ fn open_cargo_home_dir(
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let Some(slash) = trimmed.rfind(['/', '\\']) else {
+    let Some((parent, leaf)) = trimmed.rsplit_once(['/', '\\']) else {
         return Ok(None);
     };
-    let (parent, leaf) = match trimmed.split_at_checked(slash) {
-        Some((head, tail)) => (if head.is_empty() { "/" } else { head }, tail.strip_prefix(['/', '\\']).unwrap_or("")),
-        None => return Ok(None),
-    };
+    let parent = if parent.is_empty() { "/" } else { parent };
     if leaf.is_empty() {
         return Ok(None);
     }

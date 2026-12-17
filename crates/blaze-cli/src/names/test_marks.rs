@@ -76,10 +76,7 @@ fn finding(c: &CrateNames<'_>, key: blaze_id::ItemKey, why: Option<&str>) -> Unr
             let file = *c.files.get(loc.file as usize)?;
             let item = crate::work::item_holding(&file.outline, loc.offset)?;
             let from = loc.offset.saturating_sub(item.range.start);
-            let range = match find_word(item.range.of(file.text), name, from as usize) {
-                Some(start) => (start as u32, (start + name.len()) as u32),
-                None => (from, from),
-            };
+            let range = find_word(item.range.of(file.text), name, from as usize).unwrap_or((from, from));
             Some((file, item, range))
         }
     });

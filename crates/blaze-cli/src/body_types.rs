@@ -125,19 +125,18 @@ const TREES_REFUSED: &str = "the heap refused the room for the crate list's tree
 impl Kept {
     pub(crate) fn scopes(&mut self, graph: ContentId) -> &WorkspaceScopeCell {
         let slot = &mut self.scopes;
-        if slot.as_ref().is_none_or(|(out, _)| *out != graph) {
-            *slot = Some((graph, WorkspaceScopeCell::new()));
+        let pair = slot.get_or_insert_with(|| (graph, WorkspaceScopeCell::new()));
+        if pair.0 != graph {
+            *pair = (graph, WorkspaceScopeCell::new());
         }
-        &slot.as_ref().expect("scope cache for this graph").1
+        &pair.1
     }
 
     /// The crate list of the `UnitGraph` input `graph`, read and opened once a command (its
     /// bytes copied out of `scratch` into `Global`, named: the command's own lifetime). `None`:
     /// the graph's world could not be made (its record says why).
     pub(crate) fn list(&mut self, cx: &Cx, store: &mut dyn Store<'_>, graph: &Input, scratch: &Frame) -> Result<Option<CrateList<'static>>, CliError> {
-        if let Some((out, list)) = self.list
-            && out == graph.out
-        {
+        if let Some((_, list)) = self.list.filter(|(out, _)| *out == graph.out) {
             return Ok(list);
         }
         let read = crate::work::payload(cx, store, graph, scratch)?;
@@ -154,9 +153,7 @@ impl Kept {
     /// command on `env.heap` without mapping any pack up front; each pack is mapped and verified
     /// at its first read.
     pub(crate) fn lazy_trees(&mut self, env: &crate::fetch::FetchEnv<'_>, graph: ContentId, list: CrateList<'static>) -> Result<LazyTreesHeld, &'static str> {
-        if let Some((out, trees)) = self.lazy_trees
-            && out == graph
-        {
+        if let Some((_, trees)) = self.lazy_trees.filter(|(out, _)| *out == graph) {
             return trees;
         }
         let trees = (|| {
@@ -181,9 +178,7 @@ impl Kept {
         if packs.trees_len() != list.trees() {
             return;
         }
-        if let Some((out, Ok(_))) = self.lazy_trees
-            && out == graph
-        {
+        if let Some((_, Ok(_))) = self.lazy_trees.filter(|(out, _)| *out == graph) {
             return;
         }
         if let Ok(corrected) = corrected_of(list, heap) {
@@ -230,10 +225,13 @@ impl CachedCheckout {
         if let Err(error) = crate::sweep::read_checkout_file(cx, root, inner, &mut raw) {
             return match error {
                 crate::work::Unread::Path(_) | crate::work::Unread::Text(_) | crate::work::Unread::Changed => CachedCheckout::Absent,
-                crate::work::Unread::Fs(error) => match error.kind {
-                    bstd::fs::FsKind::NotFound | bstd::fs::FsKind::IsADirectory | bstd::fs::FsKind::NotADirectory => CachedCheckout::Absent,
-                    _ => CachedCheckout::FsError(error),
-                },
+                crate::work::Unread::Fs(error) => {
+                    if matches!(error.kind, bstd::fs::FsKind::NotFound | bstd::fs::FsKind::IsADirectory | bstd::fs::FsKind::NotADirectory) {
+                        CachedCheckout::Absent
+                    } else {
+                        CachedCheckout::FsError(error)
+                    }
+                }
             };
         }
         let slice = raw.as_slice();
@@ -764,10 +762,10 @@ fn map_pack_in_dir(
     // Kept for the command: every body reads the pack's files in place.
     let mapping: &'static blaze_core::Mapping = blaze_own::Box::leak_static(blaze_own::Box::new_in(mapping, heap.alloc()));
     let bytes = mapping.bytes();
-    if let PackOrigin::Shelf { digest } = row.origin
-        && bytes.get(bytes.len().saturating_sub(32)..) != Some(&digest[..])
-    {
-        return Err(kept(bstd::mem::format_in!(scratch, "{at}: the shelf's file is not the pack of its name (its footer is another digest)").as_str()));
+    if let PackOrigin::Shelf { digest } = row.origin {
+        if bytes.get(bytes.len().saturating_sub(32)..) != Some(&digest[..]) {
+            return Err(kept(bstd::mem::format_in!(scratch, "{at}: the shelf's file is not the pack of its name (its footer is another digest)").as_str()));
+        }
     }
     let view = PackView::open_verified(bytes).map_err(|e| kept(bstd::mem::format_in!(scratch, "{at} is no pack: {}", blaze_text::Shown(e)).as_str()))?;
     if view.tree().0 != row.files {
@@ -877,9 +875,7 @@ impl<'n> SharedTrees<'n> {
                 Some(pack)
             }
             None => {
-                if let Some(why) = self.packs.refused()
-                    && self.seen.refused.get().is_none()
-                {
+                if let Some(why) = self.packs.refused().filter(|_| self.seen.refused.get().is_none()) {
                     self.seen.refused.set(Some(why));
                 }
                 None

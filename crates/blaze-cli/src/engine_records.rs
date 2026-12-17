@@ -250,7 +250,7 @@ impl<'r> EngineRecords<'r> {
     /// record gone from the store ([`LoadError::NotInStore`]), the error a refusal then names.
     #[expect(clippy::too_many_arguments, reason = "the read's handles, each named")]
     pub(crate) fn scope_records(&mut self, cx: &Cx, store: &mut dyn Store<'r>, input: &Input, key: CrateItemKey, krate: &str, alloc: Alloc<'r>) -> Result<CrateRecords<'r>, ReadError> {
-        if self.unreadable.is_some_and(|planted| planted == krate) {
+        if self.unreadable.map_or(false, |planted| planted == krate) {
             return Err(LoadError::NotInStore { name: input.name, at: input.at }.into());
         }
         self.records(cx, store, input, key, alloc)

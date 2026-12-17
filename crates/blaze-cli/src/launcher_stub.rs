@@ -118,22 +118,12 @@ pub(crate) fn encode_patched_slot(slot: &mut [u8], payload: &[u8]) -> Result<(),
         return Err("stub configuration exceeds 16 KiB embedded slot capacity");
     }
     let len_u32 = u32::try_from(payload.len()).map_err(|_| "stub configuration length exceeds u32")?;
-    if let Some(dst) = slot.get_mut(..16) {
-        dst.copy_from_slice(STUB_SLOT_MAGIC);
-    }
-    if let Some(dst) = slot.get_mut(16..32) {
-        dst.copy_from_slice(STUB_SLOT_PATCHED);
-    }
-    if let Some(dst) = slot.get_mut(32..36) {
-        dst.copy_from_slice(&len_u32.to_le_bytes());
-    }
-    let payload_end = STUB_SLOT_HEADER + payload.len();
-    if let Some(dst) = slot.get_mut(STUB_SLOT_HEADER..payload_end) {
-        dst.copy_from_slice(payload);
-    }
-    if let Some(rest) = slot.get_mut(payload_end..) {
-        rest.fill(0);
-    }
+    let payload_end = STUB_SLOT_HEADER.checked_add(payload.len()).ok_or("slot payload length overflow")?;
+    slot.get_mut(..16).ok_or("short slot magic")?.copy_from_slice(STUB_SLOT_MAGIC);
+    slot.get_mut(16..32).ok_or("short slot tag")?.copy_from_slice(STUB_SLOT_PATCHED);
+    slot.get_mut(32..36).ok_or("short slot length")?.copy_from_slice(&len_u32.to_le_bytes());
+    slot.get_mut(STUB_SLOT_HEADER..payload_end).ok_or("short slot payload")?.copy_from_slice(payload);
+    slot.get_mut(payload_end..).ok_or("short slot padding")?.fill(0);
     Ok(())
 }
 
@@ -229,6 +219,9 @@ pub(crate) fn inspect_macho_fast_resign(
 
     let (sig_off, sig_size) = sig_cmd.ok_or("launcher Mach-O has no LC_CODE_SIGNATURE")?;
     let sig_end = sig_off.checked_add(sig_size).ok_or("LC_CODE_SIGNATURE bounds overflow")?;
+    if sig_off < cmds_end {
+        return Err("LC_CODE_SIGNATURE overlaps Mach-O load commands");
+    }
     if sig_end > bytes.len() {
         return Err("LC_CODE_SIGNATURE extends past EOF");
     }
@@ -330,8 +323,9 @@ pub(crate) fn resign_macho_after_patch(
             let dst_off = hashes_start
                 .checked_add(p.checked_mul(blaze_export::sign::HASH).ok_or("hash slot overflow")?)
                 .ok_or("hash dst overflow")?;
+            let dst_end = dst_off.checked_add(blaze_export::sign::HASH).ok_or("hash slot overflow")?;
             let dst = bytes
-                .get_mut(dst_off..dst_off + blaze_export::sign::HASH)
+                .get_mut(dst_off..dst_end)
                 .ok_or("hash slot out of bounds")?;
             dst.copy_from_slice(&digest);
         }
@@ -392,22 +386,22 @@ pub(crate) fn resign_macho_after_patch(
     let new_sig_len_u64 = blaze_export::sign::len("blaze-launcher", sig_off_u64);
     let new_sig_u32 = u32::try_from(new_sig_len_u64).map_err(|_| "new signature size exceeds u32")?;
     let new_file_len = sig_off_u64.checked_add(new_sig_len_u64).ok_or("new file size overflow")?;
-    usize::try_from(new_file_len).map_err(|_| "new file size exceeds usize")?;
+    isize::try_from(new_file_len).map_err(|_| "new file size exceeds allocation limit")?;
     let new_linkedit_filesize = new_file_len
         .checked_sub(linkedit_fileoff)
         .ok_or("__LINKEDIT fileoff exceeds file size")?;
-    let new_linkedit_vmsize = new_linkedit_filesize.next_multiple_of(ARM64_PAGE);
-    if let Some(dst) = bytes.get_mut(sig_cmd_off + 12..sig_cmd_off + 16) {
-        dst.copy_from_slice(&new_sig_u32.to_le_bytes());
-    }
-    if let Some(dst) = bytes.get_mut(linkedit_off + 32..linkedit_off + 40) {
-        dst.copy_from_slice(&new_linkedit_vmsize.to_le_bytes());
-    }
-    if let Some(dst) = bytes.get_mut(linkedit_off + 48..linkedit_off + 56) {
-        dst.copy_from_slice(&new_linkedit_filesize.to_le_bytes());
-    }
+    let new_linkedit_vmsize = new_linkedit_filesize.checked_add(ARM64_PAGE - 1)
+        .ok_or("__LINKEDIT page rounding overflow")? & !(ARM64_PAGE - 1);
+    bytes.get_mut(sig_cmd_off + 12..sig_cmd_off + 16).ok_or("truncated LC_CODE_SIGNATURE size")?
+        .copy_from_slice(&new_sig_u32.to_le_bytes());
+    bytes.get_mut(linkedit_off + 32..linkedit_off + 40).ok_or("truncated __LINKEDIT vmsize")?
+        .copy_from_slice(&new_linkedit_vmsize.to_le_bytes());
+    bytes.get_mut(linkedit_off + 48..linkedit_off + 56).ok_or("truncated __LINKEDIT filesize")?
+        .copy_from_slice(&new_linkedit_filesize.to_le_bytes());
     bytes.truncate(sig_off);
-    blaze_export::sign::sign(bytes, "blaze-launcher", text_len, true);
+    if !blaze_export::sign::sign(bytes, "blaze-launcher", text_len, true) {
+        return Err("could not append launcher Mach-O signature");
+    }
     Ok(())
 }
 
@@ -484,11 +478,12 @@ impl LauncherGeometry {
     }
 
     pub(crate) fn matches(&self, digest: &[u8; 32], bytes: &[u8]) -> bool {
-        if self.launcher_digest != *digest || self.size != bytes.len() as u64 {
+        if self.launcher_digest != *digest || u64::try_from(bytes.len()) != Ok(self.size) {
             return false;
         }
         let Ok(off) = usize::try_from(self.slot_off) else { return false };
-        let Some(slot) = bytes.get(off..off.saturating_add(STUB_SLOT_SIZE)) else { return false };
+        let Some(end) = off.checked_add(STUB_SLOT_SIZE) else { return false };
+        let Some(slot) = bytes.get(off..end) else { return false };
         slot[..32] == blaze_launch::STUB_SLOT_UNPATCHED_HEADER && slot[32..36] == [0; 4]
     }
 
@@ -538,8 +533,8 @@ fn pread_exact(fd: blaze_sys::Fd, mut dst: &mut [u8], mut at: u64) -> Result<(),
         match pread(fd, dst, at) {
             Ok(0) => return Err(Errno::Io),
             Ok(n) => {
-                at = at.saturating_add(n as u64);
-                dst = &mut dst[n..];
+                at = at.checked_add(u64::try_from(n).map_err(|_| Errno::Io)?).ok_or(Errno::Io)?;
+                dst = dst.get_mut(n..).ok_or(Errno::Io)?;
             }
             Err(Errno::Intr) => continue,
             Err(errno) => return Err(errno),
@@ -557,8 +552,8 @@ fn pwrite_all(fd: blaze_sys::Fd, mut src: &[u8], mut at: u64) -> Result<(), blaz
         match pwrite(fd, src, at) {
             Ok(0) => return Err(Errno::Io),
             Ok(n) => {
-                at = at.saturating_add(n as u64);
-                src = &src[n..];
+                at = at.checked_add(u64::try_from(n).map_err(|_| Errno::Io)?).ok_or(Errno::Io)?;
+                src = src.get(n..).ok_or(Errno::Io)?;
             }
             Err(Errno::Intr) => continue,
             Err(errno) => return Err(errno),
@@ -608,7 +603,8 @@ impl<'a> ExpectedLauncher<'a> {
             let buf = &mut scratch[..chunk.len()];
             pread_exact(fd, buf, at)?;
             hasher.update(buf);
-            at += chunk.len() as u64;
+            at = at.checked_add(u64::try_from(chunk.len()).map_err(|_| blaze_sys::Errno::Io)?)
+                .ok_or(blaze_sys::Errno::Io)?;
         }
         if hasher.finalize() == self.digest {
             Ok(OutputProbe::Identical)
@@ -826,11 +822,11 @@ fn copy_file_streaming(from_path: &str, to_path: &str) -> Result<(), ClonePatchE
         match read(src.fd(), &mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                let mut slice = &buf[..n];
+                let mut slice = buf.get(..n).ok_or(ClonePatchError::Copy(Errno::Io))?;
                 while !slice.is_empty() {
                     match write(dst.fd(), slice) {
                         Ok(0) => return Err(ClonePatchError::Copy(Errno::Io)),
-                        Ok(w) => slice = &slice[w..],
+                        Ok(w) => slice = slice.get(w..).ok_or(ClonePatchError::Copy(Errno::Io))?,
                         Err(Errno::Intr) => continue,
                         Err(e) => return Err(ClonePatchError::Copy(e)),
                     }
@@ -851,6 +847,9 @@ fn write_macho_delta(
     expected: &ExpectedLauncher<'_>,
 ) -> Result<(), ClonePatchError> {
     let page = u64::from(geom.page_size);
+    if !page.is_power_of_two() || !(1024..=65536).contains(&page) {
+        return Err(ClonePatchError::Slot("invalid Mach-O hash page size"));
+    }
     let end = geom.slot_off.checked_add(STUB_SLOT_SIZE as u64)
         .ok_or(ClonePatchError::Slot("slot end overflow"))?;
     let hash_offset = |index: u64| {
@@ -862,7 +861,8 @@ fn write_macho_delta(
     let from = hash_offset(geom.slot_off / page)?;
     let to = hash_offset((end - 1) / page + 1)?;
     let hashes = expected.bytes.get(from..to).ok_or(ClonePatchError::Slot("hash table out of bounds"))?;
-    pwrite_all(fd, hashes, from as u64).map_err(ClonePatchError::WriteHashes)
+    let offset = u64::try_from(from).map_err(|_| ClonePatchError::Slot("hash offset exceeds u64"))?;
+    pwrite_all(fd, hashes, offset).map_err(ClonePatchError::WriteHashes)
 }
 
 #[cfg(any(target_os = "linux", test))]

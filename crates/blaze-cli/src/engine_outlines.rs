@@ -799,10 +799,10 @@ impl KahnScheduler {
             deps_offsets.push(deps_items.len());
             row.clear();
             for dep in edges_of(u) {
-                if dep < count
-                    && let Ok(dep_u32) = u32::try_from(dep)
-                {
-                    row.push(dep_u32);
+                if dep < count {
+                    if let Ok(dep_u32) = u32::try_from(dep) {
+                        row.push(dep_u32);
+                    }
                 }
             }
             row.sort_unstable();
@@ -812,10 +812,10 @@ impl KahnScheduler {
                 *slot = u32::try_from(row.len()).unwrap_or(u32::MAX);
             }
             for &dep_u32 in row.iter() {
-                if let Ok(dep) = usize::try_from(dep_u32)
-                    && let Some(slot) = rev_deg.get_mut(dep)
-                {
-                    *slot = slot.saturating_add(1);
+                if let Ok(dep) = usize::try_from(dep_u32) {
+                    if let Some(slot) = rev_deg.get_mut(dep) {
+                        *slot = slot.saturating_add(1);
+                    }
                 }
             }
             total_edges = total_edges.saturating_add(row.len());
@@ -840,12 +840,13 @@ impl KahnScheduler {
             let from = deps_offsets.get(u).copied().unwrap_or(0);
             let to = deps_offsets.get(u.saturating_add(1)).copied().unwrap_or(from);
             for &dep_u32 in deps_items.get(from..to).unwrap_or(&[]) {
-                if let Ok(dep) = usize::try_from(dep_u32)
-                    && let Some(pos) = cursor.get_mut(dep)
-                    && let Some(dst) = dependents_items.get_mut(*pos)
-                {
-                    *dst = u_u32;
-                    *pos = pos.saturating_add(1);
+                if let Ok(dep) = usize::try_from(dep_u32) {
+                    if let Some(pos) = cursor.get_mut(dep) {
+                        if let Some(dst) = dependents_items.get_mut(*pos) {
+                            *dst = u_u32;
+                            *pos = pos.saturating_add(1);
+                        }
+                    }
                 }
             }
         }
@@ -855,10 +856,10 @@ impl KahnScheduler {
         rem.extend_from_slice(&in_deg);
         let mut topo: Vec<u32, Global> = Vec::with_capacity_in(count, Global);
         for u in 0..count {
-            if rem.get(u).copied().unwrap_or(0) == 0
-                && let Ok(u_u32) = u32::try_from(u)
-            {
-                topo.push(u_u32);
+            if rem.get(u).copied().unwrap_or(0) == 0 {
+                if let Ok(u_u32) = u32::try_from(u) {
+                    topo.push(u_u32);
+                }
             }
         }
         let mut head = 0usize;
@@ -897,11 +898,11 @@ impl KahnScheduler {
             let mut max_child_height = 0u64;
             let mut max_child_chain = 0u32;
             for &v_u32 in children {
-                if let Ok(v) = usize::try_from(v_u32)
-                    && let Some(pv) = priorities.get(v)
-                {
-                    max_child_height = max_child_height.max(pv.critical_height);
-                    max_child_chain = max_child_chain.max(pv.chain_height);
+                if let Ok(v) = usize::try_from(v_u32) {
+                    if let Some(pv) = priorities.get(v) {
+                        max_child_height = max_child_height.max(pv.critical_height);
+                        max_child_chain = max_child_chain.max(pv.chain_height);
+                    }
                 }
             }
             if let Some(pu) = priorities.get_mut(u) {
@@ -920,10 +921,10 @@ impl KahnScheduler {
         for u in 0..count {
             let deg = in_deg.get(u).copied().unwrap_or(0);
             remaining_deps.push(AtomicU32::new(deg));
-            if deg == 0
-                && let Some(&prio) = priorities.get(u)
-            {
-                ready.push(prio);
+            if deg == 0 {
+                if let Some(&prio) = priorities.get(u) {
+                    ready.push(prio);
+                }
             }
         }
 
@@ -984,11 +985,11 @@ impl KahnScheduler {
             if let Some(counter) = self.remaining_deps.get(child) {
                 let prev = counter.fetch_sub(1, Ordering::AcqRel);
                 debug_assert!(prev > 0, "KahnScheduler: dependent remaining_deps underflow for node {child}");
-                if prev == 1
-                    && let Some(&prio) = self.priorities.get(child)
-                {
-                    self.ready.push(prio);
-                    woken = woken.saturating_add(1);
+                if prev == 1 {
+                    if let Some(&prio) = self.priorities.get(child) {
+                        self.ready.push(prio);
+                        woken = woken.saturating_add(1);
+                    }
                 }
             }
         }

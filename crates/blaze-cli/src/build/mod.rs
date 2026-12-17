@@ -308,11 +308,10 @@ pub(crate) fn command(
 
     let mut session = crate::multi_target::Session::new(flags.multi_target_count(), heap, clock);
     let result: Result<Status, CliError> = (|| {
-        for index in 0..flags.targets().len() {
+        for (index, &target) in flags.targets.as_slice().iter().enumerate() {
             if index > 0 {
                 phases.reset();
             }
-            let target = flags.targets()[index];
             flags.active_target = Some(target);
             let mode = select_build_mode(target, flags.jit, flags.aot_experimental, flags.release)?;
             let _target = session.enter_target(index);
@@ -1255,7 +1254,7 @@ fn export_program_core<'f>(
     let root_count = walk.len();
 
     let lto_machine = export_lto_machine(isa);
-    let lto_producer = crate::producers::lto_producer_id(&builder);
+    let lto_producer = crate::producers::lto_producer_id(&builder).map_err(|what| CliError::Text { what })?;
     let lto_producer_digest = *lto_producer.as_bytes();
     let edge_recorder = WalkEdgeRecorder::load_in(
         lent,
@@ -1773,17 +1772,19 @@ fn export_program_core<'f>(
     });
     phases.top_compile = top_stats.filter(|t| !t.is_empty());
     let shared_front_stats = shared_front.stats();
+    let typed_misses = usize::try_from(shared_front_stats.typed_misses)
+        .map_err(|_| CliError::Text { what: "build typed miss count exceeds the host index range" })?;
     let (bodies_checked, bodies_skipped_unreachable) = if standing.defer_target_bodies {
         if matches!(standing.demand, crate::engine_check::CheckDemand::AllWorkspaceBodies) {
             let drained = completeness.claimed_and_typed.saturating_add(completeness.reused);
             let checked = (standing.bodies_checked as usize)
-                .saturating_add((shared_front_stats.typed_misses as usize).max(drained));
+                .saturating_add(typed_misses.max(drained));
             (checked, standing.bodies_skipped_unreachable as usize)
         } else {
             let target_skipped =
                 (standing.eager_target_bodies_skipped as usize).saturating_sub(walked_target_bodies);
             let checked = (standing.bodies_checked as usize)
-                .saturating_add((shared_front_stats.typed_misses as usize).max(walked_target_bodies));
+                .saturating_add(typed_misses.max(walked_target_bodies));
             (checked, (standing.bodies_skipped_unreachable as usize).saturating_add(target_skipped))
         }
     } else {

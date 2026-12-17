@@ -137,6 +137,7 @@ struct DaemonWarmState {
     started: Instant,
     requests: u64,
     idle: Duration,
+    command_error: Option<io::Error>,
 }
 
 impl DaemonWarmState {
@@ -148,7 +149,7 @@ impl DaemonWarmState {
         Ok(Self {
             store,
             coverage: Arc::new(Mutex::new(Coverage { dirty: DirtyWatchSet::default(), watcher: OsWatcher::new(os) })),
-            started: Instant::now(), requests: 0, idle,
+            started: Instant::now(), requests: 0, idle, command_error: None,
         })
     }
 
@@ -264,12 +265,12 @@ impl Output {
         let mut left = bytes.as_slice();
         let mut ready = [PollFd::new(Fd::new(socket.as_raw_fd()), PollEvents::OUT)];
         while !left.is_empty() {
-            if self.cancel.is_cancelled() || cx.is_some_and(|cx| cx.cancelled()) {
+            if self.cancel.is_cancelled() || cx.map_or(false, |cx| cx.cancelled()) {
                 return Err(io::ErrorKind::ConnectionAborted.into());
             }
             match socket.write(left) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                Ok(n) => left = &left[n..],
+                Ok(n) => left = left.get(n..).ok_or(io::ErrorKind::InvalidData)?,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     // Wake periodically for cancellation even if a half-closed
@@ -372,9 +373,15 @@ fn handle(
                         state.requests = state.requests.saturating_add(1);
                         ServerMsg::Exit { code }
                     }
-                    Err(e) if e.get_ref().is_some_and(|source| source.is::<Refused>()) =>
+                    Err(e) if e.get_ref().map_or(false, |source| source.is::<Refused>()) =>
                         ServerMsg::Error { message: REFUSED.into() },
-                    Err(e) => ServerMsg::Error { message: format!("blazed command failed: {e}") },
+                    Err(e) => {
+                        // A failed command may have left process-wide cwd or stdio attached.
+                        // Retire this generation even if sending the reply also fails.
+                        let message = format!("blazed command failed: {e}");
+                        state.command_error = Some(e);
+                        ServerMsg::Error { message }
+                    }
                 }
             })?;
             return Ok(false);
@@ -405,6 +412,9 @@ pub(super) fn serve(
                 let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     handle(cancel, &mut socket, endpoint, &mut state, &mut run)
                 })).map_err(|_| io::Error::other("blazed request panicked, discarding warm state"))?;
+                if let Some(error) = state.command_error.take() {
+                    return Err(error);
+                }
                 match handled {
                     Ok(true) => {
                         // An acknowledged stop permits immediate restart.

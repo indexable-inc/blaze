@@ -203,7 +203,7 @@ mod with_sandbox {
                 None => {
                     let built = self.build(cx, packs, krate);
                     let _ = slot.set(built);
-                    slot.get().expect("just set")
+                    slot.get().ok_or(CallerFailure::Build("proc-macro caller slot was not published"))?
                 }
             };
             got.as_ref().map_err(|CallerError(words)| CallerFailure::Build(words.0.as_str()))
@@ -481,7 +481,8 @@ mod with_sandbox {
                 continue;
             }
             let unit_id = unit;
-            let unit = &graph.units[unit.0 as usize];
+            let index = usize::try_from(unit.0).map_err(|_| MakeError::Trees("proc-macro unit index overflow"))?;
+            let unit = graph.units.get(index).ok_or(MakeError::Trees("proc-macro unit is outside the graph"))?;
             if check_elision && side.elided_macros.binary_search(&crate::macros::subject(unit)).is_ok()
             {
                 let name = unit.name.as_str();

@@ -132,20 +132,19 @@ impl<'a> Live<'a> {
 
     /// Entry `i`.
     #[must_use]
-    pub fn row(&self, i: usize) -> &Row {
-        &self.rows[i]
+    pub fn row(&self, i: usize) -> Option<&Row> {
+        self.rows.get(i)
     }
 
     /// Entry `i`'s binary path.
     #[must_use]
-    pub fn path(&self, i: usize) -> &str {
-        let start = if i == 0 {
-            0
-        } else {
-            usize::try_from(self.path_ends[i - 1]).expect("roster path start fits in usize")
+    pub fn path(&self, i: usize) -> Option<&str> {
+        let start = match i.checked_sub(1) {
+            None => 0,
+            Some(previous) => usize::try_from(*self.path_ends.get(previous)?).ok()?,
         };
-        let end = usize::try_from(self.path_ends[i]).expect("roster path end fits in usize");
-        core::str::from_utf8(&self.path_bytes[start..end]).expect("roster paths are UTF-8")
+        let end = usize::try_from(*self.path_ends.get(i)?).ok()?;
+        core::str::from_utf8(self.path_bytes.get(start..end)?).ok()
     }
 
     /// The build ids of the live entries, in the roster's order (an id twice when two live
@@ -364,8 +363,8 @@ fn read_head(cx: &Cx, fs: &Fs, entry: [u8; 16], exe: &str, into: &mut Bytes<'_>)
 /// An entry's file name: hex of BLAKE3(path)'s first 8 bytes.
 fn entry_name(exe: &str) -> [u8; 16] {
     let digest = blake3(exe.as_bytes());
-    let Some(first) = digest.first_chunk::<8>() else { unreachable!("a BLAKE3 digest is 32 bytes") };
-    blaze_hex::encode_array(first)
+    let [a, b, c, d, e, f, g, h, ..] = digest;
+    blaze_hex::encode_array(&[a, b, c, d, e, f, g, h])
 }
 
 /// `file` as an entry's name, when it is 16 lowercase hex digits.

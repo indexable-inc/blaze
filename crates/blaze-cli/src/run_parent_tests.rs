@@ -3087,7 +3087,7 @@ fn startup_cycle_checks_inlined_baselines_and_keeps_unavailable_targets_at_basel
     let lent = open(Sim::new(52, Faults::default()), cfg, alloc).expect("open opt store");
     let isa = builder().isa;
     let machine = portable_opt_machine(isa);
-    let producer = crate::producers::lto_producer_id(&builder());
+    let producer = crate::producers::lto_producer_id(&builder()).expect("LTO producer");
     let (calls, starts) = (Cell::new(0), Cell::new(0));
     let front = |id| TierUpFront::new(ToyFront { calls: &calls, starts: &starts, clean: true, root: A }, &lent, isa, machine, id, alloc);
     let mut store = MemoryStore::new_in(alloc);

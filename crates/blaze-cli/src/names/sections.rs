@@ -186,24 +186,25 @@ fn word(head: &[u8; HEAD], at: usize) -> u64 {
 /// items, tests, expansions, links) each at a 16-aligned place. A function of its arguments only: the same crate
 /// gives the same bytes on any machine.
 pub(crate) fn write(unresolved: u32, parts: [&[u8]; SECTIONS]) -> blaze_own::Vec<u8, Global> {
-    let mut places = [(0usize, 0usize); SECTIONS];
-    let mut end = HEAD;
-    for (place, part) in places.iter_mut().zip(parts) {
-        let at = end.next_multiple_of(ALIGN);
-        *place = (at, part.len());
-        end = at + part.len();
+    let capacity = parts.iter().try_fold(HEAD, |end, part| {
+        end.div_ceil(ALIGN).checked_mul(ALIGN)?.checked_add(part.len())
+    });
+    let mut payload = blaze_own::Vec::new_in(Global);
+    if let Some(size) = capacity {
+        payload.reserve_exact(size);
     }
-    let mut payload = blaze_own::Vec::with_capacity_in(end, Global);
     payload.extend_from_slice(&MAGIC);
     payload.extend_from_slice(&FORM.to_le_bytes());
     payload.extend_from_slice(&unresolved.to_le_bytes());
-    payload.resize(PLACES, 0);
-    for (at, len) in places {
-        payload.extend_from_slice(&(at as u64).to_le_bytes());
-        payload.extend_from_slice(&(len as u64).to_le_bytes());
-    }
-    for ((at, _), part) in places.iter().zip(parts) {
-        payload.resize(*at, 0);
+    payload.resize(HEAD, 0);
+    for (i, part) in parts.iter().enumerate() {
+        // The resident byte vector cannot exceed isize::MAX, so at most 15 bytes
+        // of padding fit in usize. Use the actual offset instead of summing lengths.
+        let at = payload.len().div_ceil(ALIGN) * ALIGN;
+        let slot = PLACES + 16 * i;
+        payload[slot..slot + 8].copy_from_slice(&(at as u64).to_le_bytes());
+        payload[slot + 8..slot + 16].copy_from_slice(&(part.len() as u64).to_le_bytes());
+        payload.resize(at, 0);
         payload.extend_from_slice(part);
     }
     payload
@@ -230,11 +231,12 @@ pub(crate) fn sections(payload: &[u8]) -> Result<Sections<'_>, SectionsError> {
     for (i, section) in Section::ALL.into_iter().enumerate() {
         let at = word(head, PLACES + 16 * i);
         let len = word(head, PLACES + 16 * i + 8);
-        let want = end.next_multiple_of(ALIGN as u64);
+        let overflow = SectionsError::Short { section, end: u64::MAX, len: payload.len() };
+        let want = end.div_ceil(ALIGN as u64).checked_mul(ALIGN as u64).ok_or(overflow)?;
         if at != want {
             return Err(SectionsError::Misplaced { section, at, want });
         }
-        let stop = at.saturating_add(len);
+        let stop = at.checked_add(len).ok_or(overflow)?;
         let range = usize::try_from(at).ok().zip(usize::try_from(stop).ok());
         let Some(bytes) = range.and_then(|(from, to)| payload.get(from..to)) else {
             return Err(SectionsError::Short { section, end: stop, len: payload.len() });

@@ -417,7 +417,7 @@ impl BuildTelemetry {
 pub(crate) fn live_rss_bytes() -> u64 {
     match blaze_meter::Process::now().most_resident {
         blaze_meter::Reading::Got(bytes) if bytes > 0 => bytes,
-        _ => blaze_mem::tag::snapshot().resident_committed(),
+        blaze_meter::Reading::Got(_) | blaze_meter::Reading::Unavailable(_) => blaze_mem::tag::snapshot().resident_committed(),
     }
 }
 

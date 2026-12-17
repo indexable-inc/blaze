@@ -410,11 +410,13 @@ pub(crate) struct ChildSent<'a> {
 enum Ignore {
     /// A static entry in an already-validated `ImageView` cannot fail decoding.
     BootImageStaticEntry,
+    CleanupDiagnostic,
 }
 
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
+            Ignore::CleanupDiagnostic => "a dropped waiter cannot return a stderr failure while reporting failed cleanup",
             Ignore::BootImageStaticEntry => "boot-image-static-entry: ImageView::read already verified every static entry row",
         }
     }
@@ -1331,7 +1333,7 @@ impl<'h> SuiteCache<'h> {
         cx: &Cx,
         watch: &dyn Watch,
     ) -> Result<(), ParentError> {
-        if !self.in_flight.get(&row).is_some_and(|flight| flight.epoch == epoch) {
+        if !self.in_flight.get(&row).map_or(false, |flight| flight.epoch == epoch) {
             return Ok(());
         }
         let Some(flight) = self.in_flight.remove(&row) else {
@@ -1386,7 +1388,7 @@ impl<'h> SuiteCache<'h> {
     /// Abandons an in-flight pooled row when a worker refuses it so the row returns cleanly to
     /// `How::Waiting` (refusals are never cached). Idempotent across multiple waiters.
     pub(crate) fn refused_in_flight(&mut self, row: usize, epoch: u64) -> Result<(), ParentError> {
-        if !self.in_flight.get(&row).is_some_and(|flight| flight.epoch == epoch) {
+        if !self.in_flight.get(&row).map_or(false, |flight| flight.epoch == epoch) {
             return Ok(());
         }
         let Some(flight) = self.in_flight.remove(&row) else {
@@ -1400,27 +1402,29 @@ impl<'h> SuiteCache<'h> {
     /// Releases one child's waiter count on `(row, epoch)` (e.g. on child drop, timeout, or late
     /// wake). Abandons the underlying `Walk` row only when the last waiter leaves.
     pub(crate) fn release_in_flight(&mut self, row: usize, epoch: u64, private_retry: bool) {
-        let drop_it = match self.in_flight.get_mut(&row) {
-            Some(flight) if flight.epoch == epoch => {
-                if private_retry {
-                    flight.private_active = false;
-                }
-                flight.waiters = flight.waiters.saturating_sub(1);
-                flight.waiters == 0
-            }
-            Some(_) | None => false,
-        };
-        if drop_it {
-            let flight = self.in_flight.remove(&row).expect("last waiter owns this in-flight row");
+        let blaze_hash::hash_map::Entry::Occupied(mut entry) = self.in_flight.entry(row) else { return };
+        let flight = entry.get_mut();
+        if flight.epoch != epoch {
+            return;
+        }
+        if private_retry {
+            flight.private_active = false;
+        }
+        flight.waiters = flight.waiters.saturating_sub(1);
+        if flight.waiters == 0 {
+            let flight = entry.remove();
             if let Err(why) = self.walk.abandon::<LadderRunError>(flight.pending) {
-                std::eprintln!("blaze: abandoning suite row {row} at epoch {epoch} failed: {why}");
+                use std::io::Write;
+                if let Err(error) = writeln!(std::io::stderr().lock(), "blaze: abandoning suite row {row} at epoch {epoch} failed: {why}") {
+                    bstd::error::ignored(error, Ignore::CleanupDiagnostic);
+                }
             }
         }
     }
 
     /// Whether `(row, epoch)` is still actively in flight on a worker.
     pub(crate) fn is_in_flight(&self, row: usize, epoch: u64) -> bool {
-        self.in_flight.get(&row).is_some_and(|flight| flight.epoch == epoch)
+        self.in_flight.get(&row).map_or(false, |flight| flight.epoch == epoch)
     }
 
     /// Gathers all unsent datums, transitive declares, named statics, inline byte slices,

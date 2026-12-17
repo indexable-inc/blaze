@@ -203,10 +203,14 @@ pub fn area_of(finding: &Print<'_>) -> Area {
 fn placed_in<'f>(path: &'f str, text: &str, read: blaze_ids::ContentId, grammar: Option<&blaze_zir::file_items::Outline<'_>>, place: u32, range: (u32, u32), message: &'f [u8], finding: &Print<'_>, frame: &'f Frame, scratch: &Frame) -> Result<Listed<'f>, CliError> {
     let area = area_of(finding);
     let code = code_of(area, finding.rule);
-    let start = place.saturating_add(range.0).min(text.len() as u32);
-    let end = place.saturating_add(range.1).clamp(start, text.len() as u32);
+    let len = u32::try_from(text.len()).map_err(|_| CliError::Text { what: "finding source exceeds 32-bit offsets" })?;
+    let start = place.saturating_add(range.0).min(len);
+    let end = place.saturating_add(range.1).clamp(start, len);
     let (item, item_end, chain) = crate::fix::item_in(grammar, text, start);
-    let id = Id::of(path.as_bytes(), chain, &text.as_bytes()[item as usize..item_end as usize], code, (start - item, end - item));
+    let bytes = text.as_bytes().get(item as usize..item_end as usize)
+        .ok_or(CliError::Text { what: "finding item lies outside its source" })?;
+    let relative = start.checked_sub(item).ok_or(CliError::Text { what: "finding starts before its item" })?;
+    let id = Id::of(path.as_bytes(), chain, bytes, code, (relative, end - item))?;
     let fix = match (area, finding.rule) {
         (Area::Cli, crate::units::TOOLCHAIN_NAMED) => {
             let name = core::str::from_utf8(message).map_err(|_| CliError::Text { what: "a finding's message is not UTF-8" })?;
@@ -218,7 +222,7 @@ fn placed_in<'f>(path: &'f str, text: &str, read: blaze_ids::ContentId, grammar:
             })
         }
         (Area::Cli, rule) => crate::lints::rule_of(rule).and_then(|lint| crate::lints::fix_at(lint, text, start, end, frame, scratch)),
-        _ => None,
+        (Area::Drive | Area::Ladder | Area::Types, _) => None,
     };
     Ok(Listed { path: Some(path), about: finding.name, read, area, rule: finding.rule, words: message, item, start, end, id, fix })
 }
@@ -226,12 +230,12 @@ fn placed_in<'f>(path: &'f str, text: &str, read: blaze_ids::ContentId, grammar:
 /// A finding of no file (or whose item is no longer in its file), listed at its name: its id
 /// is of the name. `one` holds the name's text while the id is made.
 /// `no_text` is the digest of no bytes, made once by the caller.
-fn unplaced<'f>(message: &'f [u8], finding: &Print<'_>, no_text: blaze_ids::ContentId, one: &Frame) -> Listed<'f> {
+fn unplaced<'f>(message: &'f [u8], finding: &Print<'_>, no_text: blaze_ids::ContentId, one: &Frame) -> Result<Listed<'f>, CliError> {
     let area = area_of(finding);
     let code = code_of(area, finding.rule);
     let about = format_in!(one, "{}", finding.name);
-    let id = Id::of(about.as_bytes(), 0, &[], code, (finding.start, finding.end));
-    Listed { path: None, about: finding.name, read: no_text, area, rule: finding.rule, words: message, item: 0, start: finding.start, end: finding.end, id, fix: None }
+    let id = Id::of(about.as_bytes(), 0, &[], code, (finding.start, finding.end))?;
+    Ok(Listed { path: None, about: finding.name, read: no_text, area, rule: finding.rule, words: message, item: 0, start: finding.start, end: finding.end, id, fix: None })
 }
 
 /// A finding only counted under its cause ([`Place::Counted`]): listed with its file's path and
@@ -600,6 +604,9 @@ pub(crate) fn list_some<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'_>]
 #[expect(clippy::too_many_arguments, reason = "the listing's inputs, each a different one")]
 pub(crate) fn place_listed<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'_>], wanted: &[Wanted<'f>], scratch: &mut Scratch, frame: &'f Frame, into: &mut [Listed<'f>], observe: impl Fn(&str, &[u8]) -> Result<(), CliError>, only: impl Fn(Option<&str>) -> bool) -> Result<(), CliError> {
     let no_text = crate::fix::text_id(&[]);
+    if prints.len() != wanted.len() || prints.len() != into.len() {
+        return Err(CliError::Text { what: "finding and placement counts differ" });
+    }
     let is_counted = |i: usize| matches!(wanted[i].place, Place::Counted);
     // The placed, by file (stable: a file's findings stay in the order they came), the
     // fileless first.
@@ -613,7 +620,7 @@ pub(crate) fn place_listed<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'
         at += run.len();
         let Some(path) = path else {
             for &i in run {
-                into[i] = unplaced(wanted[i].words, &prints[i], no_text, scratch.one());
+                into[i] = unplaced(wanted[i].words, &prints[i], no_text, scratch.one())?;
             }
             continue;
         };
@@ -630,7 +637,7 @@ pub(crate) fn place_listed<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'
                 for &i in run {
                     emptied(one);
                     let line_at = one.used();
-                    into[i] = unplaced(wanted[i].words, &prints[i], no_text, one);
+                    into[i] = unplaced(wanted[i].words, &prints[i], no_text, one)?;
                     held.saw(file, one, (file_at, line_at), bytes.len());
                 }
                 return Ok(());
@@ -663,7 +670,7 @@ pub(crate) fn place_listed<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'
                             tokens: None,
                         });
                         let OfEdition { outline, chains, tokens } = slot;
-                        let outline = outline.as_ref().or(grammar.as_ref()).expect("an outline of the edition: the file's grammar, or the edition's own made above");
+                        let outline = outline.as_ref().or(grammar.as_ref()).ok_or(CliError::Text { what: "missing edition outline for finding" })?;
                         match item_range(outline, chains, text, chain, many, file) {
                             None => None,
                             Some(range) => if let Place::Tokens(_, _, at) = wanted[i].place {
@@ -688,7 +695,7 @@ pub(crate) fn place_listed<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'
                                         .map_err(|_| too_long())?;
                                     *tokens = Some((keys, comments));
                                 }
-                                let (keys, comments) = tokens.as_ref().expect("the file's tokens in this edition, made above");
+                                let (keys, comments) = tokens.as_ref().ok_or(CliError::Text { what: "missing edition tokens for finding" })?;
                                 let file_tokens = parser::token_key::FileTokens { keys: keys.as_slice(), comments: comments.as_slice() };
                                 let item = range.get(text).ok_or_else(not_in_item)?;
                                 let item_tokens = file_tokens.item_range(range.start..range.end).ok_or_else(not_at_token)?;
@@ -709,7 +716,7 @@ pub(crate) fn place_listed<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'
                             tokens: None,
                         });
                         let OfEdition { outline, chains, .. } = slot;
-                        let outline = outline.as_ref().or(grammar.as_ref()).expect("an outline of the edition: the file's grammar, or the edition's own made above");
+                        let outline = outline.as_ref().or(grammar.as_ref()).ok_or(CliError::Text { what: "missing edition outline for finding" })?;
                         match chain {
                             Some(chain) => item_range(outline, chains, text, chain, many, file).and_then(|range| crate::lints::own_to_item(outline, Some(range.start), own)),
                             None => crate::lints::own_to_item(outline, None, own),
@@ -718,7 +725,7 @@ pub(crate) fn place_listed<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'
                 };
                 into[i] = match place {
                     Some((place, range)) => placed_in(path, text, read, grammar.as_ref(), place, range, wanted[i].words, &prints[i], frame, one)?,
-                    None => unplaced(wanted[i].words, &prints[i], no_text, one),
+                    None => unplaced(wanted[i].words, &prints[i], no_text, one)?,
                 };
                 held.saw(file, one, (file_at, line_at), text.len());
             }

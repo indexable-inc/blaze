@@ -5,7 +5,7 @@ use core::cell::RefCell;
 use core::ops::Bound::{Included, Unbounded};
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 pub(crate) use blaze_cas::lthash::LtHash;
 use blaze_git::Oid;
@@ -14,6 +14,7 @@ use blaze_own::{DropWith, Heap, LinearGuard};
 use blaze_zir::Edition;
 use bstd::fs::{Dir, Meta, ReadWrite};
 use bstd::mem::{Bytes, Frame};
+use bstd::sync::RwLock;
 
 use crate::sweep;
 
@@ -122,7 +123,8 @@ impl core::fmt::Display for SourceError {
                     }
                     blaze_zir::ParseError::Utf8(error) => write!(f, "{error}"),
                     blaze_zir::ParseError::TooLarge => f.write_str("file exceeds the parser size limit"),
-                    other => write!(f, "{other:?}"),
+                    blaze_zir::ParseError::Surface(_) | blaze_zir::ParseError::SurfaceRecord(_)
+                    | blaze_zir::ParseError::NotBody(_) | blaze_zir::ParseError::BadExpansion(_) => write!(f, "{error:?}"),
                 }
             }
         }
@@ -178,13 +180,17 @@ fn summarize_rust(
     );
     let view = file.view();
     let outline = view.outline();
-    if validate && let Some(error) = outline.errors().next() {
-        let message = outline.message(&error).expect("outline error has a message").to_owned();
-        return Err(SourceError::Syntax { crate_name: rust.crate_name.to_owned(), byte: error.range.start, message });
+    if validate {
+        if let Some(error) = outline.errors().next() {
+            let message = outline.message(&error).ok_or_else(|| SourceError::Syntax {
+                crate_name: rust.crate_name.to_owned(), byte: error.range.start, message: "missing outline diagnostic".to_owned(),
+            })?.to_owned();
+            return Err(SourceError::Syntax { crate_name: rust.crate_name.to_owned(), byte: error.range.start, message });
+        }
     }
     let mut summary = ItemSummary::new();
     for i in 0..file.item_count() {
-        if file.item_parent(i as u32).is_none() {
+        if file.item_parent(u32::try_from(i).map_err(|_| parse(blaze_zir::ParseError::TooLarge))?).is_none() {
             let key = (file.item_kind[i], view.item_name_text(i).to_owned());
             summary.entry(key).or_default().push((view.item_sig_hash[i], view.item_body_hash[i]));
         }
@@ -280,13 +286,17 @@ impl WorkspaceOverlay {
             Ok(FileState { contribution: file_contribution(path, bytes, edition.is_some()), edition, items })
         }).transpose()?;
         // PACK files start with no item summary. Only parse one after a live edit touches it.
-        let base_items = match (old_state, old_bytes, inferred_rust_file(path)) {
-            (Some(FileState { items: None, edition: Some(edition), .. }), Some(old), Some(mut rust))
-                if !self.pending.contains_key(path) => {
-                    rust.edition = *edition;
-                    Some(summarize_rust(old, rust, heap, false)?)
-                }
-            _ => None,
+        let base_items = if let (Some(FileState { items: None, edition: Some(edition), .. }), Some(old), Some(mut rust)) =
+            (old_state, old_bytes, inferred_rust_file(path))
+        {
+            if self.pending.contains_key(path) {
+                None
+            } else {
+                rust.edition = *edition;
+                Some(summarize_rust(old, rust, heap, false)?)
+            }
+        } else {
+            None
         };
         let content_changed = old_state.map(|state| state.contribution) != after.as_ref().map(|state| state.contribution);
         let mut before = self.state.remove(path);
@@ -423,7 +433,7 @@ fn checkout_temporary(leaf: &str, expected: &[(String, bool)]) -> bool {
     let tracked_file = |name: &str| {
         expected.binary_search_by(|(entry, _)| entry.as_str().cmp(name)).is_ok_and(|i| !expected[i].1)
     };
-    tracked_file(stem) || stem.rsplit_once('.').is_some_and(|(name, nonce)| {
+    tracked_file(stem) || stem.rsplit_once('.').map_or(false, |(name, nonce)| {
         nonce.len() == 16 && nonce.bytes().all(|b| b.is_ascii_hexdigit()) && tracked_file(name)
     })
 }
@@ -496,7 +506,7 @@ impl SourceTree {
             remote_commit: None,
             remote_executables: BTreeSet::new(),
             base: index,
-            overlay: RwLock::new(OverlayHolder {
+            overlay: RwLock::new("checkout source overlay", OverlayHolder {
                 overlay,
                 entries: BTreeMap::new(),
             }),
@@ -602,34 +612,40 @@ impl SourceTree {
 
     /// Snapshot only the immutable result of PACK verification, before any live edits.
     /// Sorted paths include expanded links. One extent checksum covers data and metadata.
-    pub(crate) fn encode_verified(&self) -> Vec<u8> {
-        let guard = self.overlay.read().expect("source overlay lock");
-        assert!(guard.entries.is_empty(), "cannot cache a modified Git checkout");
+    pub(crate) fn encode_verified(&self) -> Result<Vec<u8>, &'static str> {
+        let guard = self.overlay.read();
+        if !guard.entries.is_empty() {
+            return Err("cannot cache a modified Git checkout");
+        }
+        let commit = self.remote_commit.ok_or("missing verified Git commit")?;
         let overlay = &guard.overlay;
-        let rows = overlay.files.iter().map(|(path, bytes)| {
-            VERIFIED_ROW + path.len() + bytes.len()
-        }).sum::<usize>();
-        let size = VERIFIED_HEADER + rows + 32;
-        let mut out = Vec::with_capacity(size);
+        let size = overlay.files.iter().try_fold(VERIFIED_HEADER + 32, |size, (path, bytes)| {
+            size.checked_add(VERIFIED_ROW)?.checked_add(path.len())?.checked_add(bytes.len())
+        }).ok_or("verified Git tree size overflow")?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(size).map_err(|_| "cannot reserve verified Git tree bytes")?;
         out.extend_from_slice(VERIFIED_TREE);
         out.extend_from_slice(sweep::FILE_DOMAIN.as_bytes());
         out.extend_from_slice(CONTRIBUTION_DOMAIN.as_bytes());
-        out.extend_from_slice(&self.remote_commit.expect("verified Git commit").0);
+        out.extend_from_slice(&commit.0);
         out.extend_from_slice(&overlay.root.to_bytes());
         for (path, bytes) in &overlay.files {
-            let len = u16::try_from(path.len()).expect("verified Git path fits TreeLimits");
+            let len = u16::try_from(path.len()).map_err(|_| "verified Git path too long")?;
             out.extend_from_slice(&len.to_le_bytes());
             out.extend_from_slice(path.as_bytes());
             out.push(u8::from(self.remote_executables.contains(path)));
-            out.extend_from_slice(&self.base.files[path].content_id.0);
-            out.extend_from_slice(&overlay.state[path].contribution);
-            out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            let meta = self.base.files.get(path).ok_or("missing verified Git file metadata")?;
+            let state = overlay.state.get(path).ok_or("missing verified Git file state")?;
+            out.extend_from_slice(&meta.content_id.0);
+            out.extend_from_slice(&state.contribution);
+            let size = u64::try_from(bytes.len()).map_err(|_| "verified Git file too large")?;
+            out.extend_from_slice(&size.to_le_bytes());
             out.extend_from_slice(bytes);
         }
         let checksum = blaze_blake3::hash(&out);
         out.extend_from_slice(&checksum);
         debug_assert_eq!(out.len(), size);
-        out
+        Ok(out)
     }
 
     /// Restore both digest domains and the accumulated root without opening the
@@ -661,7 +677,7 @@ impl SourceTree {
             let len = u16::from_le_bytes(rows.split_off(..2)?.try_into().ok()?);
             let path = core::str::from_utf8(rows.split_off(..usize::from(len))?).ok()?;
             if len > limits.most_path || files.len() >= limits.most_files as usize
-                || files.last_key_value().is_some_and(|(prev, _)| prev.as_str() >= path)
+                || files.last_key_value().map_or(false, |(prev, _)| prev.as_str() >= path)
                 || path.matches('/').count() > usize::from(limits.most_depth)
                 || path.contains(['\\', '\0'])
                 || path.split('/').any(|part| matches!(part, "" | "." | "..") || part.eq_ignore_ascii_case(".git"))
@@ -709,14 +725,12 @@ impl SourceTree {
         // Fs::home names the anchor relative to HOME on native drivers, and
         // beneath the simulated home prefix on the single simulation driver.
         let expected_anchor = format!("{}/pack-{commit}", crate::remote_checkout::REMOTE_CHECKOUTS);
-        if !anchor.strip_suffix(expected_anchor.as_str()).is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/')) {
+        if !anchor.strip_suffix(expected_anchor.as_str()).map_or(false, |prefix| prefix.is_empty() || prefix.ends_with('/')) {
             return Err(CliError::Changed { paths: anchor.to_owned() });
         }
         let home = root.world().need_fs()?.root();
         let lock = home.lock_exclusive(cx, &Path::new(&format!("{anchor}.lock"))?)?;
-        let guard = self.overlay.read().map_err(|error| CliError::Changed {
-            paths: format!("{anchor}: cannot read source overlay: {error}"),
-        })?;
+        let guard = self.overlay.read();
         if !guard.entries.is_empty() {
             return Err(CliError::Changed { paths: anchor.to_owned() });
         }
@@ -739,7 +753,7 @@ impl SourceTree {
                         // also be a second link to an already published file.
                         root.remove(cx, &Path::new(&join_rel(dir, leaf))?, Durable::No)?;
                     }
-                    _ => return Err(CliError::Changed { paths: format!("{folder}/{leaf}") }),
+                    Ok(_) | Err(_) => return Err(CliError::Changed { paths: format!("{folder}/{leaf}") }),
                 }
             }
             for (leaf, is_dir) in expected {
@@ -799,7 +813,7 @@ impl SourceTree {
     ) -> Result<LtHash, SourceError> {
         let norm = normalize_rel(path);
         let rust = inferred_rust_file(norm).map(|inferred| rust.unwrap_or(inferred));
-        let mut guard = self.overlay.write().expect("source overlay lock");
+        let mut guard = self.overlay.write();
         let before = guard.overlay.stats.hash_updates;
         let changed = guard.overlay.edit(norm, Some(bytes), rust, self.heap)?;
         let content_id = if changed {
@@ -825,7 +839,7 @@ impl SourceTree {
 
     pub(crate) fn try_mark_deleted(&self, path: &str) -> Result<(), SourceError> {
         let path = normalize_rel(path);
-        let mut guard = self.overlay.write().expect("source overlay lock");
+        let mut guard = self.overlay.write();
         let before = guard.overlay.stats.hash_updates;
         guard.overlay.edit(path, None, None, self.heap)?;
         if self.has_disk_backing || self.base.files.contains_key(path) {
@@ -861,7 +875,7 @@ impl SourceTree {
     /// Drain pending changes relative to the previous live observation boundary.
     pub(crate) fn drain_deltas(&self, mut emit: impl FnMut(FileDelta<'_>)) -> usize {
         let rows = {
-            let mut guard = self.overlay.write().expect("source overlay lock");
+            let mut guard = self.overlay.write();
             let before = guard.overlay.stats;
             let rows = guard.overlay.drain_delta();
             let after = guard.overlay.stats;
@@ -888,16 +902,12 @@ impl SourceTree {
     }
 
     pub(crate) fn workspace_lthash(&self) -> LtHash {
-        self.overlay.read().expect("source overlay lock").overlay.root.clone()
+        self.overlay.read().overlay.root.clone()
     }
 
     #[cfg(test)]
     pub(crate) fn overlay_stats(&self) -> OverlayStats {
-        self.overlay.read().expect("source overlay lock").overlay.stats
-    }
-
-    fn read_overlay(&self) -> std::sync::RwLockReadGuard<'_, OverlayHolder> {
-        self.overlay.read().expect("virtual checkout overlay lock poisoned")
+        self.overlay.read().overlay.stats
     }
 
     fn lookup_visible_file<'a>(
@@ -925,7 +935,7 @@ impl SourceTree {
             return Lookup::Miss;
         }
         let norm = normalize_rel(path);
-        let guard = self.read_overlay();
+        let guard = self.overlay.read();
 
         // A local tree answers only files supplied explicitly by a caller.
         match self.lookup_visible_file(&guard, norm) {
@@ -950,7 +960,7 @@ impl SourceTree {
             return Ok(Lookup::Miss);
         }
         let norm = normalize_rel(path);
-        let guard = self.read_overlay();
+        let guard = self.overlay.read();
 
         Ok(match self.lookup_visible_file(&guard, norm) {
             Lookup::Hit(Some((bytes, _))) => {
@@ -972,7 +982,7 @@ impl SourceTree {
             return Lookup::Miss;
         }
         let norm_dir = normalize_rel(dir);
-        let guard = self.read_overlay();
+        let guard = self.overlay.read();
 
         if self.has_disk_backing {
             self.stats.disk_fallbacks.fetch_add(1, Ordering::Relaxed);
@@ -1131,7 +1141,7 @@ impl SourceTree {
                 let root_marks = old_flags & sweep::ROOT_MARKS;
                 if root_marks != 0 {
                     // Need file bytes to compute `root_marks_gate_id`.
-                    let guard = self.read_overlay();
+                    let guard = self.overlay.read();
                     return match self.lookup_visible_file(&guard, normalize_rel(path)) {
                         Lookup::Hit(Some((bytes, meta))) => {
                             let id = crate::units::root_marks_gate_id(bytes);
@@ -1175,13 +1185,15 @@ impl SourceTree {
                 Lookup::Hit(None) => Lookup::Hit((sweep::ABSENT, None, ContentId([0; 32]))),
                 Lookup::Miss => Lookup::Miss,
             },
-            _ => Lookup::Miss,
+            sweep::LeafKind::HomeListing | sweep::LeafKind::MacroFiles | sweep::LeafKind::MacroFolder
+            | sweep::LeafKind::ScriptFile | sweep::LeafKind::ScriptListing | sweep::LeafKind::ScriptStat
+            | sweep::LeafKind::ScriptGit | sweep::LeafKind::DepProbes => Lookup::Miss,
         }
     }
 
     fn lookup_file_digest(&self, path: &str) -> Lookup<Option<(Option<sweep::Stamp>, ContentId)>> {
         let norm = normalize_rel(path);
-        let guard = self.read_overlay();
+        let guard = self.overlay.read();
         match self.lookup_visible_file(&guard, norm) {
             Lookup::Hit(Some((bytes, meta))) => {
                 let stamp = meta
@@ -1639,9 +1651,9 @@ mod tests {
         base.overlay.root = LtHash::zero();
         let tree = SourceTree::remote(base, commit, BTreeSet::from([path.to_owned()]), heap)
             .expect("valid remote paths");
-        let mut record = tree.encode_verified();
+        let mut record = tree.encode_verified().expect("encode verified tree");
         let restored = SourceTree::open_verified(commit, &record, heap).expect("verified snapshot");
-        assert_eq!(restored.encode_verified(), record);
+        assert_eq!(restored.encode_verified().expect("encode verified tree"), record);
         assert_eq!(restored.base.dirs, tree.base.dirs);
         assert!(SourceTree::open_verified(Oid([8; 20]), &record, heap).is_none());
         for end in 0..record.len() {
@@ -1732,7 +1744,7 @@ mod tests {
         }
 
         let tree = import("pkg/brew").expect("in-tree directory and file links");
-        let tree = SourceTree::open_verified(tree.remote_commit.unwrap(), &tree.encode_verified(), test_heap())
+        let tree = SourceTree::open_verified(tree.remote_commit.unwrap(), &tree.encode_verified().expect("encode verified tree"), test_heap())
             .expect("restore expanded Git links");
         assert!(!tree.has_disk_backing());
         let io = Io::simulated(SimWorld::new(1, Limits::USUAL));

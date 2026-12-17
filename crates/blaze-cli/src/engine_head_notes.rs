@@ -355,7 +355,10 @@ impl RootKind {
             FreezeFailure::Const { .. } => Self::Constant,
             FreezeFailure::NotACell { .. } | FreezeFailure::Read { .. } | FreezeFailure::OwnerScope { .. }
             | FreezeFailure::NotTheirs { why: NotTheirs::NoCell { .. } | NotTheirs::OtherUnits { .. }, .. } => Self::Engine,
-            _ => Self::Head,
+            FreezeFailure::Fill { .. } | FreezeFailure::NoWant { .. } | FreezeFailure::Head { .. }
+            | FreezeFailure::Record { .. } | FreezeFailure::TooBig { .. } | FreezeFailure::NoText { .. }
+            | FreezeFailure::TooDeep { .. } | FreezeFailure::Steps { .. } | FreezeFailure::Again { .. }
+            | FreezeFailure::NotTheirs { why: NotTheirs::Failed { .. }, .. } => Self::Head,
         }
     }
 }
@@ -419,10 +422,10 @@ pub(crate) fn cause_label<'n>(records: &'n Records<'n>, want: Want, g: Alloc<'st
     if let Want::MemberFn(owner, member) = want {
         let mut found = None;
         records.each_member(owner, &mut |row| {
-            if let (blaze_surface::ItemKind::Function, Some(name)) = (row.kind, row.name)
-                && member_key_of(checker_of(owner), MemberKind::Fn, name) == member
-            {
-                found = Some(row.key);
+            if let (blaze_surface::ItemKind::Function, Some(name)) = (row.kind, row.name) {
+                if member_key_of(checker_of(owner), MemberKind::Fn, name) == member {
+                    found = Some(row.key);
+                }
             }
         });
         let Some(item) = found else {

@@ -134,7 +134,7 @@ fn recoverable(endpoint: &Endpoint, error: &io::Error) -> bool {
     }
     // A crash after bind can leave an owned socket with the initial umask.
     // Only the server holding the endpoint lock may repair its permissions.
-    endpoint.socket.parent().is_some_and(|dir| verify_dir(dir).is_ok())
+    endpoint.socket.parent().map_or(false, |dir| verify_dir(dir).is_ok())
         && endpoint.socket.symlink_metadata().is_ok_and(|meta| {
             meta.file_type().is_socket() && owned(&meta).is_ok() && meta.mode() & 0o7777 != 0o600
         })
@@ -328,12 +328,13 @@ pub(super) fn try_run_via_daemon(args: &Args, version: &str) -> io::Result<Clien
         }
         argv.push(word.to_owned());
     }
-    let selected = match route(&argv[1..]) {
+    let Some((_, words)) = argv.split_first() else { return Ok(ClientDispatch::Direct) };
+    let selected = match route(words) {
         Ok(Some(selected)) => selected,
         Ok(None) => return Ok(ClientDispatch::Direct),
         Err(error) => return local(&error),
     };
-    if mode.as_deref().is_some_and(|value| !matches!(value.to_str(), Some("1" | "true" | "on"))) {
+    if mode.as_deref().map_or(false, |value| !matches!(value.to_str(), Some("1" | "true" | "on"))) {
         return local(&"invalid BLAZE_DAEMON");
     }
     let cancel = bstd::procs::CancelToken::active();

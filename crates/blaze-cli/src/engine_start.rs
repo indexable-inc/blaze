@@ -261,7 +261,7 @@ impl<'n> RunProcs<'n, '_> {
                     && blaze_proc_macro::comptime_patch::is_patched_crate(unit.name.as_str())
             }) {
                 let name = blaze_drive::Name::new(blaze_drive::Kind::MacroModule, crate::macros::subject(unit));
-                if (self.names)(name).is_some_and(|input| {
+                if (self.names)(name).map_or(false, |input| {
                     input.out == crate::macros::elided_module_out(unit.name.as_str(), unit.version.as_str())
                 }) {
                     elided_macros.push(name.subject);
@@ -407,12 +407,10 @@ pub(crate) fn command(
     if command != Command::Test && (flags.test_lib || flags.test_doc || !flags.test_targets.is_empty()) {
         return Err(CliError::Usage("--lib, --doc and --test are `blaze test`'s"));
     }
-    if command == Command::Run
-        && let Some(dir) = flags.dir
-        && let Some(resolved) =
-            crate::pkg_picker::resolve_tilde_query(cx, fs, env, out, err, dir, cx.frame(), heap)?
-    {
-        flags.dir = Some(resolved);
+    if let Some(dir) = flags.dir.filter(|_| command == Command::Run) {
+        if let Some(resolved) = crate::pkg_picker::resolve_tilde_query(cx, fs, env, out, err, dir, cx.frame(), heap)? {
+            flags.dir = Some(resolved);
+        }
     }
     let test_failure_policy = if command == Command::Test {
         let post_ff = flags.program.iter().any(|&w| w == "--fail-fast");
@@ -494,16 +492,12 @@ pub(crate) fn command(
     let store_bundle = flags.dir.filter(|raw| command == Command::Run && is_store_bundle_target(raw));
     // Existing paths retain precedence. A missing bare name can resolve through the profile
     // before checkout validation, which prevents walking up into an unrelated workspace.
-    if let Some(raw) = flags.dir
-        && store_bundle.is_none()
-        && !blaze_fetch::remote_spec::is_any_remote_spec(raw)
-        && !crate::single_file::is_script_arg(raw)
-    {
+    if let Some(raw) = flags.dir.filter(|raw| {
+        store_bundle.is_none() && !blaze_fetch::remote_spec::is_any_remote_spec(raw) && !crate::single_file::is_script_arg(raw)
+    }) {
         let checkout = crate::checkout::checkout(Some(raw), cx.frame())?;
-        let already_validated = if command == Command::Run
-            && !raw.contains(['/', '\\'])
-            && let crate::checkout::Checkout::Under(ref path) = checkout
-        {
+        let bare = command == Command::Run && !raw.contains(['/', '\\']);
+        let already_validated = if let (true, crate::checkout::Checkout::Under(path)) = (bare, &checkout) {
             match fs.root().stat(cx, path)? {
                 Some(meta) => meta.dir,
                 None if !from_source => {
@@ -633,7 +627,7 @@ pub(crate) fn command(
             ).map_err(|why| CliError::RemoteCheckout(blaze_own::Box::new_in(why, heap.alloc())))?;
             flags.github_commit = Some(commit);
             let hex = commit.hex();
-            let sha = core::str::from_utf8(&hex).expect("ASCII Git object id");
+            let sha = core::str::from_utf8(&hex).map_err(|_| CliError::Text { what: "invalid Git object id encoding" })?;
             if !from_source && flags.manifest_path.is_none() {
                 let resolved = Some(sha);
                 // Prefer a local verified envelope, then the already-fetched immutable source.
@@ -702,7 +696,7 @@ pub(crate) fn command(
                 }
                 let _ = cleanup?;
             }
-            let short = &sha[..7];
+            let short = sha.get(..7).ok_or(CliError::Text { what: "invalid abbreviated Git object id" })?;
             let label = bstd::mem::format_in!(cx.frame(), "Building {repo} ({short}) from source");
             status_out.remote_phase(label.as_str(), !cached_source);
         }
@@ -780,17 +774,17 @@ pub(crate) fn command(
             };
             // The GitHub anchor is private cache metadata. Skip writing timing text there
             // on ordinary runs. JIT records and the warm launch image are kept independently.
-            if (github.is_none() || flags.stats || flags.verbose)
-                && let Err(why) = write_start_profile(cx, root, phases, frame)
-            {
-                let said_as = if command == Command::Run { "run" } else { "test" };
-                return Err(first_of(cx, err, said_as, why, started));
+            if github.is_none() || flags.stats || flags.verbose {
+                if let Err(why) = write_start_profile(cx, root, phases, frame) {
+                    let said_as = if command == Command::Run { "run" } else { "test" };
+                    return Err(first_of(cx, err, said_as, why, started));
+                }
             }
-            if matches!(command, Command::Run | Command::Test) && flags.stats
-                && let Err(why) = phases.write_run_stats(cx, err)
-            {
-                let said_as = if command == Command::Run { "run" } else { "test" };
-                return Err(first_of(cx, err, said_as, why, started));
+            if matches!(command, Command::Run | Command::Test) && flags.stats {
+                if let Err(why) = phases.write_run_stats(cx, err) {
+                    let said_as = if command == Command::Run { "run" } else { "test" };
+                    return Err(first_of(cx, err, said_as, why, started));
+                }
             }
             started
         })
@@ -846,13 +840,12 @@ fn checking_target<'f>(
             return bstd::mem::format_in!(frame, "{trimmed}");
         }
     }
-    if let Some(env) = env
-        && let Ok(name) = bstd::env::VarName::new("PWD")
-        && let Ok(Some(pwd)) = env.get(&name)
-    {
-        let trimmed = pwd.trim_end_matches(['/', '\\']);
-        if let Some(base) = trimmed.rsplit(['/', '\\']).next().filter(|s| !s.is_empty()) {
-            return bstd::mem::format_in!(frame, "{base}");
+    if let (Some(env), Ok(name)) = (env, bstd::env::VarName::new("PWD")) {
+        if let Ok(Some(pwd)) = env.get(&name) {
+            let trimmed = pwd.trim_end_matches(['/', '\\']);
+            if let Some(base) = trimmed.rsplit(['/', '\\']).next().filter(|s| !s.is_empty()) {
+                return bstd::mem::format_in!(frame, "{base}");
+            }
         }
     }
     bstd::mem::format_in!(frame, "workspace")
@@ -1162,7 +1155,7 @@ impl PageReuseOracle<'_> {
         alloc: Alloc<'a>,
     ) -> crate::guarded::Scratch<'a, blaze_drive::Name> {
         let skipped = |place: Option<&blaze_engine::pages::FilePlace>| {
-            place.is_some_and(|p| (p.flags & crate::engine_check::PLACE_SKIPPED) != 0)
+            place.map_or(false, |p| (p.flags & crate::engine_check::PLACE_SKIPPED) != 0)
         };
         let mut diff = with alloc = alloc { crate::guarded::Scratch::new() };
         for (&file, place) in curr.places.iter() {
@@ -1669,7 +1662,7 @@ impl<'n> crate::run_ids::CrateTable<'n> for LazyDepCrateTable<'_, 'n> {
     fn place(&self, at: usize) -> crate::run_ids::Place {
         let place = crate::run_ids::CrateTable::place(self.list, at);
         if place == crate::run_ids::Place::Checkout
-            && self.eager_bodies.is_some_and(|eager| !eager.allows(at))
+            && self.eager_bodies.map_or(false, |eager| !eager.allows(at))
         {
             return crate::run_ids::Place::CheckoutDep;
         }
@@ -1777,17 +1770,13 @@ pub(crate) fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
     // `ShardDirRow::page_mask` without mounting or copying them.
     let mut cached_curr_root: Option<blaze_engine::pages::Root<'static>> = None;
     let mut prior_anchor = load_last_body_ids(lent, &last_ptr).map_err(CliError::Start)?;
-    if prior_anchor.is_none()
-        && let Some(ptr) = ws_ptr.as_ref()
-    {
+    if let Some(ptr) = ws_ptr.as_ref().filter(|_| prior_anchor.is_none()) {
         prior_anchor = load_last_body_ids(lent, ptr).map_err(CliError::Start)?;
     }
     if prior_anchor.is_none() && is_scoped && !standing.defer_target_bodies {
         let whole_last_ptr = body_ids_last_ptr(checkout_id, crate::engine_check::CheckScope::Whole, toolchain, &tools);
         prior_anchor = load_last_body_ids(lent, &whole_last_ptr).map_err(CliError::Start)?;
-        if prior_anchor.is_none()
-            && let Some(ws) = ws_anchor
-        {
+        if let Some(ws) = ws_anchor.filter(|_| prior_anchor.is_none()) {
             let whole_ws_ptr = body_ids_workspace_ptr(ws, crate::engine_check::CheckScope::Whole, toolchain, &tools);
             prior_anchor = load_last_body_ids(lent, &whole_ws_ptr).map_err(CliError::Start)?;
         }
@@ -1799,33 +1788,33 @@ pub(crate) fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
             Some(snap) => RunIds::read_with_snapshot(prev_bytes, snap, prev_bump),
             None => RunIds::read(prev_bytes, prev_bump),
         };
-        if let Ok(prev_ids) = prev_read
-            && prev_ids.matches_build(toolchain, &tools)
-        {
-            let (oracle, decoded_curr) = build_page_reuse_oracle(cx, &mut *standing.store, prev_root_id, standing.root, standing.heap.shared(), alloc)?;
-            cached_curr_root = decoded_curr;
-            if let Some(oracle) = oracle {
-                let mut answer = standing.answer();
-                let ids = RunIds::build_sharded_delta(
-                    cx,
-                    toolchain,
-                    &crate_table,
-                    scoped.as_ref(),
-                    &tools,
-                    &units,
-                    walk_from,
-                    &mut answer,
-                    &prev_ids,
-                    &oracle,
-                    snapshot,
-                    most,
-                    bump,
-                )
-                .map_err(refused)?;
-                drop(answer);
-                ids.put(cx, &mut *standing.store, cert, &tools, alloc).map_err(refused)?;
-                save_anchors(lent, &last_ptr, ws_ptr.as_ref(), standing.root, table_cas_key)?;
-                return Ok((reading(ids)?, cached_curr_root, blaze_cas::Key(table_cas_key.0)));
+        if let Ok(prev_ids) = prev_read {
+            if prev_ids.matches_build(toolchain, &tools) {
+                let (oracle, decoded_curr) = build_page_reuse_oracle(cx, &mut *standing.store, prev_root_id, standing.root, standing.heap.shared(), alloc)?;
+                cached_curr_root = decoded_curr;
+                if let Some(oracle) = oracle {
+                    let mut answer = standing.answer();
+                    let ids = RunIds::build_sharded_delta(
+                        cx,
+                        toolchain,
+                        &crate_table,
+                        scoped.as_ref(),
+                        &tools,
+                        &units,
+                        walk_from,
+                        &mut answer,
+                        &prev_ids,
+                        &oracle,
+                        snapshot,
+                        most,
+                        bump,
+                    )
+                    .map_err(refused)?;
+                    drop(answer);
+                    ids.put(cx, &mut *standing.store, cert, &tools, alloc).map_err(refused)?;
+                    save_anchors(lent, &last_ptr, ws_ptr.as_ref(), standing.root, table_cas_key)?;
+                    return Ok((reading(ids)?, cached_curr_root, blaze_cas::Key(table_cas_key.0)));
+                }
             }
         }
     }
@@ -1833,9 +1822,9 @@ pub(crate) fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
         cached_curr_root = decode_root_from_store(cx, &mut *standing.store, Key(standing.root), standing.heap.shared())?;
     }
     let page_bits = cached_curr_root.as_ref().map_or(0, |root| root.bits);
-    let walk = if let Some(snap) = snapshot
-        && let Some(sync_answer) = crate::engine_run_answer::SyncEngineAnswer::from_records(standing.records(), snap)
-    {
+    let walk = if let Some(sync_answer) = snapshot.and_then(|snap| {
+        crate::engine_run_answer::SyncEngineAnswer::from_records(standing.records(), snap)
+    }) {
         crate::run_ids::workspace_of_scoped_sync(cx, &sync_answer, body_tool, &units, walk_from, alloc).map_err(refused)?
     } else {
         let mut answer = standing.answer();
@@ -2073,7 +2062,7 @@ fn load_native_image_memo<'w, D: blaze_core::Driver>(
                 _ => return Ok(None),
             };
             let count_bytes: [u8; 4] = [lend.bytes[34], lend.bytes[35], lend.bytes[36], lend.bytes[37]];
-            let count = u32::from_le_bytes(count_bytes) as usize;
+            let Ok(count) = usize::try_from(u32::from_le_bytes(count_bytes)) else { return Ok(None) };
             if count > NATIVE_IMAGE_MEMO_MAX_WORDS {
                 return Ok(None);
             }
@@ -2090,15 +2079,10 @@ fn load_native_image_memo<'w, D: blaze_core::Driver>(
                 blaze_own::Vec::with_capacity_in(count, words_frame);
             let mut items: blaze_own::Vec<blaze_id::ItemKey, &'w bstd::mem::Frame> =
                 blaze_own::Vec::with_capacity_in(count, words_frame);
-            let mut pos = 38;
-            for _ in 0..count {
-                let mut sym = [0u8; 32];
-                sym.copy_from_slice(&lend.bytes[pos..pos + 32]);
-                let mut item = [0u8; 32];
-                item.copy_from_slice(&lend.bytes[pos + 32..pos + 64]);
-                words.push(blaze_launch::wire::run::Symbol(sym));
-                items.push(blaze_id::ItemKey(ContentId(item)));
-                pos += 64;
+            for pair in lend.bytes[38..].chunks_exact(64) {
+                let (Some(sym), Some(item)) = (pair.first_chunk::<32>(), pair.last_chunk::<32>()) else { return Ok(None) };
+                words.push(blaze_launch::wire::run::Symbol(*sym));
+                items.push(blaze_id::ItemKey(ContentId(*item)));
             }
             Ok(Some(DecodedNativeMemo {
                 key: image_key,
@@ -2321,13 +2305,13 @@ fn checkout_c_pkg_digest(checkout_root: &str, shown_from: &str, frame: &bstd::me
             if n == 0 {
                 break;
             }
-            let n_u64 = u64::try_from(n).unwrap_or(u64::MAX);
+            let n_u64 = u64::try_from(n).ok()?;
             total_bytes = total_bytes.saturating_add(n_u64);
             if total_bytes > CHECKOUT_C_MEMO_MAX_BYTES {
                 return None;
             }
             file_len = file_len.saturating_add(n_u64);
-            file_hasher.update(&buf[..n]);
+            file_hasher.update(buf.get(..n)?);
         }
         let file_digest = file_hasher.finish();
         pkg_hasher
@@ -3398,8 +3382,8 @@ pub(crate) fn run_tests_status(
     let answered = run_names::FromEngine { graph: standing.graph, names: standing.names };
     let (effective_bin, target_roots): (Option<&str>, &[&str]) = if let crate::engine_check::CheckScope::Test {
         bin: scope_bin, bin_roots, ..
-    } = standing.scope && !bin_roots.is_empty() {
-        (scope_bin, bin_roots)
+    } = standing.scope {
+        if bin_roots.is_empty() { (bin, &[]) } else { (scope_bin, bin_roots) }
     } else {
         (bin, &[])
     };
@@ -3611,7 +3595,7 @@ pub(crate) fn run_tests_status(
         }
         let bin_panic = blaze_ladder::panic_strategy::of_profile(profile);
         let mut bin_digests = with alloc = alloc { crate::guarded::Scratch::new() };
-        if expose_bins && let Some(ctx) = &digest_ctx {
+        if let Some(ctx) = digest_ctx.as_ref().filter(|_| expose_bins) {
             with alloc = alloc { bin_digests.reserve(inventory.bins.len()); }
             for (_, bin_unit) in inventory.bins.iter() {
                 let bin_builder = crate::run_parent::builder_for(bin_unit.edition.name(), overflow, bin_panic, producer, isa).map_err(parent)?;

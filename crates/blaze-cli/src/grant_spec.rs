@@ -12,7 +12,7 @@
 //! - [`GrantSpec::parse_shorthand`]: parses concise `--grant` CLI flags (`all`, `fs=ro:<path>`,
 //!   `fs=rw:<path>`, `fs-read=<path>`, `fs-write=<path>`, `net=<host>[:<port>]`, `env=<KEY>`,
 //!   `env=<PREFIX>*`, `env-write`, `proc=<prog>`, `time`, `time=<u64>`) directly into a spec.
-//! - [`GrantSpec::merge`]: combines multiple specs additively (`--grants` plus repeated
+//! - [`GrantSpec::try_merge`]: combines multiple specs additively (`--grants` plus repeated
 //!   `--grant` flags) so adding a grant never revokes a broader one.
 //! - [`GrantSpec::encode_wire`]: validates every entry and emits the exact `1:<tokens>` wire
 //!   header shared verbatim with `library/std` via [`wire`].
@@ -461,31 +461,8 @@ impl<'a> GrantSpec<'a> {
     /// Clock merge is monotone: [`TimeGrant::Live`] dominates [`TimeGrant::Fixed`]; two fixed
     /// timestamps take `other`'s timestamp.
     ///
-    /// Panics only if `self`'s allocator refuses memory (see [`GrantSpec::try_merge`] for the
-    /// fallible form).
-    pub fn merge(&mut self, other: &GrantSpec<'_>) {
-        self.all |= other.all;
-        self.allow_unsafe |= other.allow_unsafe;
-        self.fs_all_ro |= other.fs_all_ro;
-        self.fs_all_rw |= other.fs_all_rw;
-        self.fs_all_wo |= other.fs_all_wo;
-        self.net_all |= other.net_all;
-        self.env_all |= other.env_all;
-        self.env_write |= other.env_write;
-        self.proc_all |= other.proc_all;
-        merge_time(&mut self.time, other.time);
-
-        self.fs_ro.extend_unique(&other.fs_ro, usize::MAX).expect("grant merge allocation failed");
-        self.fs_rw.extend_unique(&other.fs_rw, usize::MAX).expect("grant merge allocation failed");
-        self.fs_wo.extend_unique(&other.fs_wo, usize::MAX).expect("grant merge allocation failed");
-        self.net.extend_unique(&other.net, usize::MAX).expect("grant merge allocation failed");
-        self.env.extend_unique(&other.env, usize::MAX).expect("grant merge allocation failed");
-        self.proc.extend_unique(&other.proc, usize::MAX).expect("grant merge allocation failed");
-    }
-
-    /// Fallible form of [`GrantSpec::merge`] that returns [`GrantSpecError::Alloc`] instead of
-    /// panicking if the allocator refuses memory, or [`GrantSpecError::LimitExceeded`] if a list
-    /// exceeds [`MAX_ARRAY_ITEMS`].
+    /// Returns [`GrantSpecError::Alloc`] on allocation failure or [`GrantSpecError::LimitExceeded`]
+    /// if a list exceeds [`MAX_ARRAY_ITEMS`].
     pub fn try_merge(&mut self, other: &GrantSpec<'_>) -> Result<(), GrantSpecError> {
         self.fs_ro.extend_unique(&other.fs_ro, MAX_ARRAY_ITEMS)?;
         self.fs_rw.extend_unique(&other.fs_rw, MAX_ARRAY_ITEMS)?;
@@ -953,6 +930,7 @@ impl fmt::Debug for GrantList<'_> {
     }
 }
 
+#[cfg(test)]
 impl core::ops::Index<usize> for GrantList<'_> {
     type Output = String;
 
@@ -1845,8 +1823,12 @@ fn parse_grants_reader<'a>(
                 limit: MAX_SPEC_BYTES,
             });
         }
+        let read = chunk.get(..n).ok_or_else(|| GrantSpecError::Io {
+            source: trunc_fixed(source),
+            detail: trunc_fixed("grants reader reported more bytes than requested"),
+        })?;
         with alloc = alloc {
-            buf.try_extend_from_slice(&chunk[..n]).map_err(|_| GrantSpecError::Alloc)?;
+            buf.try_extend_from_slice(read).map_err(|_| GrantSpecError::Alloc)?;
         }
     }
     let text = core::str::from_utf8(buf.as_slice()).map_err(|_| GrantSpecError::Io {
@@ -2264,7 +2246,7 @@ mod tests {
         cli.parse_shorthand("proc=git").expect("proc");
         cli.parse_shorthand("time").expect("live time dominates fixed");
 
-        base.merge(&cli);
+        base.try_merge(&cli).expect("merge");
         let wire_out = base.encode_wire(alloc()).expect("encode merged");
         assert_eq!(
             wire_out.0.as_str(),

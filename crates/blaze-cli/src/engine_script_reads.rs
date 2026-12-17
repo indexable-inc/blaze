@@ -546,7 +546,7 @@ pub(crate) fn now(
         true => None,
         false => crate::sweep::stat_checkout_entry(cx, root, path)?,
     };
-    let is_dir = path.is_empty() || meta.as_ref().is_some_and(|meta| meta.dir);
+    let is_dir = path.is_empty() || meta.as_ref().map_or(false, |meta| meta.dir);
     if !path.is_empty() && meta.is_none() {
         return Ok((0, None, NONE));
     }
@@ -556,7 +556,7 @@ pub(crate) fn now(
     });
     let proven = match (stamp, old) {
         (Some(now), Some((Some(was), id))) if now == was && id != NONE && id != NOT_A_FILE && id != NOT_A_FOLDER => Some(id),
-        _ => None,
+        (None, _) | (Some(_), None) | (Some(_), Some(_)) => None,
     };
     match (kind, proven) {
         // Answered above, before any stat of its rest (which is no path).
@@ -665,7 +665,7 @@ fn listing(cx: &Cx, root: &Dir<ReadWrite>, path: &str, frame: &Frame) -> Result<
                     joined.push('/');
                 }
                 joined.push_str(name);
-                root.stat(cx, &Path::new(joined.as_str())?)?.is_some_and(|meta| meta.dir)
+                root.stat(cx, &Path::new(joined.as_str())?)?.map_or(false, |meta| meta.dir)
             }
         };
         entries.push((name, is_dir));
@@ -1031,21 +1031,24 @@ fn read_coverage<'t, D: Driver, S: Sharing>(cx: &Cx, store: &mut CommandStore<'_
     }
     let malformed = NoCoverage::Malformed { bytes: bytes.len() };
     let Some(header) = bytes.get(..COVERAGE_HEADER) else { return Ok(Err(malformed)) };
-    let journal: [u8; 24] = header[4..28].try_into().expect("24 bytes");
-    let at = u64::from_le_bytes(header[28..36].try_into().expect("8 bytes"));
-    let count = u32::from_le_bytes(header[36..40].try_into().expect("4 bytes")) as usize;
+    let (Ok(journal), Ok(at), Ok(count)) = (header[4..28].try_into(), header[28..36].try_into(), header[36..40].try_into()) else {
+        return Ok(Err(malformed));
+    };
+    let at = u64::from_le_bytes(at);
+    let Ok(count) = usize::try_from(u32::from_le_bytes(count)) else { return Ok(Err(malformed)) };
     if count > MOST_KEPT || bytes.len() != COVERAGE_HEADER + count * COVERAGE_ENTRY {
         return Ok(Err(malformed));
     }
     let place = git::Gen { journal, at };
     let mut kept: Scratch<'t, (ContentId, git::StatusAnswer<'t>)> = with alloc = scratch { Scratch::with_capacity(count) };
     for entry in bytes[COVERAGE_HEADER..].chunks_exact(COVERAGE_ENTRY) {
-        let question = ContentId(entry[..32].try_into().expect("32 bytes"));
-        let digest = ContentId(entry[32..64].try_into().expect("32 bytes"));
-        let tree = git::Oid(entry[64..84].try_into().expect("20 bytes"));
+        let (Ok(question), Ok(digest), Ok(tree)) = (entry[..32].try_into(), entry[32..64].try_into(), entry[64..84].try_into()) else {
+            return Ok(Err(malformed));
+        };
+        let (question, digest, tree) = (ContentId(question), ContentId(digest), git::Oid(tree));
         let flags = entry[84];
         // Sorted, each once (as `keep` writes them): read by binary search.
-        if flags & !(UNTRACKED | ALL | TEXT_AUTO) != 0 || kept.last().is_some_and(|(last, _)| *last >= question) {
+        if flags & !(UNTRACKED | ALL | TEXT_AUTO) != 0 || kept.last().map_or(false, |(last, _)| *last >= question) {
             return Ok(Err(malformed));
         }
         let record = status_answer_key(digest);
@@ -1156,7 +1159,10 @@ impl<'t, 'f> CheckoutSweep<'t, 'f> {
             let (untracked, all) = match git::question(&words[..count]) {
                 git::Question::Status { untracked, all } => (untracked, all),
                 git::Question::Describe { dirty: true, .. } => (false, false),
-                _ => continue,
+                git::Question::Version | git::Question::InsideWorkTree | git::Question::Head | git::Question::GitDir
+                | git::Question::CommonDir | git::Question::Branch | git::Question::ShowCurrent | git::Question::SymbolicRef
+                | git::Question::Short { .. } | git::Question::Dirty | git::Question::Log(_) | git::Question::Other
+                | git::Question::Describe { dirty: false, .. } => continue,
             };
             if !relative(folder) {
                 return Err(CliError::Text { what: "a kept git row's folder is not relative to the granted tree" });
@@ -1173,10 +1179,10 @@ impl<'t, 'f> CheckoutSweep<'t, 'f> {
         let now = journal.now;
         let mut placed: blaze_own::Vec<(ContentId, ContentId, &git::StatusAnswer<'_>), &Frame> = blaze_own::Vec::new_in(frame);
         for key in asked.iter() {
-            if let Some((digest, StatusCell::Placed(answer))) = self.status.get(key)
-                && answer.place == now
-            {
-                placed.push((*key, *digest, answer));
+            if let Some((digest, StatusCell::Placed(answer))) = self.status.get(key) {
+                if answer.place == now {
+                    placed.push((*key, *digest, answer));
+                }
             }
         }
         if placed.is_empty() {
@@ -1318,7 +1324,7 @@ impl<'t, 'f> CheckoutSweep<'t, 'f> {
         if !matches!(kind, ReadKind::File | ReadKind::Stat | ReadKind::Listing) || !relative(path) {
             return false;
         }
-        self.tree.is_direct(path) || self.root_abs.is_some_and(|root| absent_direct(root, path))
+        self.tree.is_direct(path) || self.root_abs.map_or(false, |root| absent_direct(root, path))
     }
 
     pub(crate) fn row(&mut self, kind: ReadKind, path: &str) -> Result<(u8, Option<Stamp>, ContentId), CliError> {
@@ -1363,7 +1369,10 @@ impl<'t, 'f> CheckoutSweep<'t, 'f> {
                 Ok(self.status.get(&key).map_or(NONE, |(digest, _)| *digest))
             }
             git::Question::Describe { always, dirty: true } => self.describe_dirty(folder, always),
-            _ => Ok(script_sandbox::git_answer(&self.tree, folder, words, alloc).unwrap_or(NONE)),
+            git::Question::Version | git::Question::InsideWorkTree | git::Question::Head | git::Question::GitDir
+            | git::Question::CommonDir | git::Question::Branch | git::Question::ShowCurrent | git::Question::SymbolicRef
+            | git::Question::Short { .. } | git::Question::Dirty | git::Question::Log(_) | git::Question::Other
+            | git::Question::Describe { dirty: false, .. } => Ok(script_sandbox::git_answer(&self.tree, folder, words, alloc).unwrap_or(NONE)),
         }
     }
 }

@@ -630,7 +630,7 @@ impl<'v, 'a, 'm> RowsNext<'v, 'a, 'm> {
             match (was, now) {
                 (false, true) => previous.checked_add(1),
                 (true, false) => previous.checked_sub(1),
-                _ => Some(previous),
+                (true, true) | (false, false) => Some(previous),
             }.ok_or(LastError::CertificateCount { task, column, previous })
         };
         self.counts = Counts {
@@ -724,12 +724,18 @@ impl<'m> RowsNext<'_, '_, 'm> {
         owed: &blaze_engine::SMap<'_, Name, Planned>,
         other_cells: impl Iterator<Item = CellId>,
     ) -> Result<(), LastError> {
+        let remaining = |cap: u32, used: u32, what: &'static str| {
+            let exceeded = || AnswerError::Cap { what, cap: u64::from(cap) };
+            usize::try_from(cap.checked_sub(used).ok_or_else(exceeded)?).map_err(|_| exceeded())
+        };
+        let cell_room = remaining(blaze_answer::MAX_CELLS, self.last.cells(), "cell numbers")?;
+        let task_room = remaining(blaze_answer::MAX_TASKS, self.last.tasks(), "task ids")?;
         let mut cells = blaze_own::BTreeSet::new_in(self.alloc);
         let definitions = rows.clone().flat_map(|(name, row)| row.defines.iter().map(move |(cell, _)| CellId { of: *name, cell: *cell }));
         for id in definitions.chain(other_cells) {
             if self.last.cell(&id.of, &id.cell).is_none() {
                 cells.insert(id);
-                if cells.len() > (blaze_answer::MAX_CELLS - self.last.cells()) as usize {
+                if cells.len() > cell_room {
                     return Err(AnswerError::Cap { what: "cell numbers", cap: u64::from(blaze_answer::MAX_CELLS) }.into());
                 }
             }
@@ -740,7 +746,7 @@ impl<'m> RowsNext<'_, '_, 'm> {
         for name in made.chain(planned).chain(cells.iter().map(|id| id.of)) {
             if self.last.task(&name).is_none() {
                 tasks.insert(name);
-                if tasks.len() > (blaze_answer::MAX_TASKS - self.last.tasks()) as usize {
+                if tasks.len() > task_room {
                     return Err(AnswerError::Cap { what: "task ids", cap: u64::from(blaze_answer::MAX_TASKS) }.into());
                 }
             }
@@ -1029,7 +1035,7 @@ impl<'w, 'a> RowsFolded<'w, 'a> {
             if self.work.rows.contains_key(name) {
                 continue;
             }
-            let kept = self.last.view().task(name).filter(|task| view.is_owed(*task)).and_then(|task| view.row(task)).is_some_and(|row| {
+            let kept = self.last.view().task(name).filter(|task| view.is_owed(*task)).and_then(|task| view.row(task)).map_or(false, |row| {
                 stage_byte(planned.phase.stage) == row.stage() && planned.phase.wave == row.wave() && planned.source == row.source() && view.task(&planned.file) == Some(row.file())
             });
             if !kept {
@@ -1371,7 +1377,7 @@ impl<D: Driver, S: Sharing> AnswerSink for StoreSink<'_, '_, '_, '_, D, S> {
             // A portable segment may arrive before its local reach index. root_through
             // accepts index names, so check presence before publishing those names.
             let held = self.lent.get(&index).map_err(PublishError::Cas)?;
-            if !held.is_some_and(|held| held.namespace == Namespace::LOCAL && ReservedTag::Index.is(held.tag) &&held.bytes.len() % 32 == 0 && held.bytes.len() / 32 <= INDEX_KEYS_MOST) {
+            if !held.map_or(false, |held| held.namespace == Namespace::LOCAL && ReservedTag::Index.is(held.tag) &&held.bytes.len() % 32 == 0 && held.bytes.len() / 32 <= INDEX_KEYS_MOST) {
                 return Err(PublishError::RowsIndex { segment: Key(one.id), index: Key(index.0) });
             }
             indexes.push(index);

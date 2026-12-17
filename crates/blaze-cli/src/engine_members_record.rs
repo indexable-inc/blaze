@@ -926,7 +926,7 @@ impl<'r> View<'r> {
             let Some((at, offset, len)) = decode_dir_entry(dir_bytes, i) else {
                 return Err(MembersRefused::IndexBounds { at: entry_pos });
             };
-            if last_at.is_some_and(|before| before >= at) {
+            if last_at.map_or(false, |before| before >= at) {
                 return Err(MembersRefused::Order { at: entry_pos });
             }
             last_at = Some(at);
@@ -950,7 +950,7 @@ impl<'r> View<'r> {
         for i in 0..indexed.index_count {
             let entry_pos = indexed.index_start.saturating_add(i.saturating_mul(MEMBER_OFFSET_ENTRY));
             let entry = decode_member_offset_entry(index_bytes, i, indexed.index_start)?;
-            if prev_key.is_some_and(|prev| prev >= (entry.key, entry.at)) {
+            if prev_key.map_or(false, |prev| prev >= (entry.key, entry.at)) {
                 return Err(MembersRefused::Order { at: entry_pos });
             }
             prev_key = Some((entry.key, entry.at));
@@ -1024,10 +1024,10 @@ impl<'r> View<'r> {
             if self.index_bytes.get(off..off.saturating_add(NAME_LEN)) != Some(&needle[..]) {
                 break;
             }
-            if let Ok(entry) = decode_member_offset_entry(self.index_bytes, idx, self.index_start)
-                && let Some(m) = self.member(entry.at)
-            {
-                with alloc = alloc { out.push(m); }
+            if let Ok(entry) = decode_member_offset_entry(self.index_bytes, idx, self.index_start) {
+                if let Some(m) = self.member(entry.at) {
+                    with alloc = alloc { out.push(m); }
+                }
             }
             idx += 1;
         }

@@ -28,8 +28,6 @@
 //! `harness = false` target is given the same words as its own arguments ([`TestArgs::passed`]),
 //! which are in its result's key.
 
-#![cfg_attr(not(test), allow(dead_code, reason = "wired by the driver's lane: main.rs `command`'s test arm calls `parse` on the words after `--`"))]
-
 use blaze_own::Alloc;
 use blaze_run::Nanos;
 use blaze_run::plan::{Config, FailFast, Filter, Ignored};
@@ -76,11 +74,8 @@ impl<'w> TestTargetFilter<'w> {
     /// is asked (no `--lib`, no `--doc`, no `--test`, one `--bin`); `None` otherwise (where
     /// `bin_roots` carries the exact sorted target root paths).
     pub(crate) const fn single_bin(self) -> Option<&'w str> {
-        if !self.lib && !self.doc && self.tests.is_empty() && self.bins.len() == 1 {
-            Some(self.bins[0])
-        } else {
-            None
-        }
+        let [bin] = self.bins else { return None };
+        if !self.lib && !self.doc && self.tests.is_empty() { Some(*bin) } else { None }
     }
 
     /// Whether a Cargo test target `(kind, name)` (`"lib"`, `"bin"`, `"test"`, `"example"`,
@@ -120,15 +115,15 @@ pub(crate) fn parse_pre_dash_selection(
     args: &bstd::args::Args,
     frame: &bstd::mem::Frame,
 ) -> Result<Option<TestSelectionMode>, crate::CliError> {
-    if !args.each().take_while(|word| *word != "--").any(|word| matches!(word, "--affected" | "--all")) {
+    if !args.each().skip(2).take_while(|word| *word != "--").any(|word| matches!(word, "--affected" | "--all")) {
         return Ok(None);
     }
     let mut argv = blaze_own::Vec::with_capacity_in(args.len(), frame);
-    argv.extend(args.each());
+    argv.extend(args.each().skip(1).take_while(|word| *word != "--"));
     let erased = blaze_own::Erased::new(frame);
     let parsed = bstd::cli::parse_in(
         &blaze_cli_spec::blaze_app::BLAZE_APP,
-        argv.as_slice().get(1..).unwrap_or(&[]),
+        argv.as_slice(),
         erased.handle(),
     )
     .map_err(crate::parse_error_to_cli)?;
@@ -287,18 +282,12 @@ impl core::fmt::Display for TestArgsError<'_> {
 impl core::error::Error for TestArgsError<'_> {}
 
 /// A flag's value: `--flag=value` in one word, or `--flag value` in two.
-fn value<'w>(words: &'w [&'w str], at: &mut usize, word: &'w str, flag: &'static str) -> Result<Option<&'w str>, TestArgsError<'w>> {
+fn value<'w>(rest: &mut impl Iterator<Item = &'w str>, word: &'w str, flag: &'static str) -> Result<Option<&'w str>, TestArgsError<'w>> {
     if word == flag {
-        *at += 1;
-        return match words.get(*at - 1) {
-            Some(next) => Ok(Some(*next)),
-            None => Err(TestArgsError::MissingValue { flag }),
-        };
+        // An option-like filter must use `--skip=...` so it cannot hide another flag.
+        return rest.next().filter(|next| !next.starts_with('-')).map(Some).ok_or(TestArgsError::MissingValue { flag });
     }
-    match word.strip_prefix(flag).and_then(|rest| rest.strip_prefix('=')) {
-        Some(given) => Ok(Some(given)),
-        None => Ok(None),
-    }
+    Ok(word.strip_prefix(flag).and_then(|suffix| suffix.strip_prefix('=')))
 }
 
 /// `30`, `30s` (seconds) or `500ms`: at least one millisecond.
@@ -308,10 +297,10 @@ pub(crate) fn parse_deadline(text: &str) -> Option<Nanos> {
         (None, Some(digits)) => (digits, 1_000_000_000),
         (None, None) => (text, 1_000_000_000),
     };
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let n: u64 = digits.parse().ok()?;
+    let Ok(n) = digits.parse::<u64>() else { return None };
     let nanos = n.checked_mul(unit)?;
     (nanos > 0).then_some(Nanos(nanos))
 }
@@ -341,9 +330,8 @@ pub(crate) fn parse<'w, 'a>(words: &'w [&'w str], alloc: Alloc<'a>) -> Result<Te
     let mut format: Option<Format> = None;
     let mut threads: Option<u32> = None;
     let mut bound: Option<Nanos> = None;
-    let mut at = 0;
-    while let Some(word) = words.get(at).copied() {
-        at += 1;
+    let mut rest = words.iter().copied();
+    while let Some(word) = rest.next() {
         match word {
             "--exact" => exact = true,
             "--ignored" => only_ignored = true,
@@ -361,24 +349,27 @@ pub(crate) fn parse<'w, 'a>(words: &'w [&'w str], alloc: Alloc<'a>) -> Result<Te
                 None => filter = Some(word),
             },
             _ => {
-                if let Some(text) = value(words, &mut at, word, "--skip")? {
+                if let Some(text) = value(&mut rest, word, "--skip")? {
+                    if text.is_empty() {
+                        return Err(TestArgsError::MissingValue { flag: "--skip" });
+                    }
                     with alloc = alloc {
                         skip.push(text);
                     }
-                } else if let Some(text) = value(words, &mut at, word, "--format")? {
+                } else if let Some(text) = value(&mut rest, word, "--format")? {
                     let chosen = match text {
                         "json" => Format::Json,
                         "pretty" => Format::Text,
                         _ => return Err(TestArgsError::BadValue { flag: "--format", value: text, want: "`json` or `pretty`" }),
                     };
                     once(&mut format, chosen, "--format")?;
-                } else if let Some(text) = value(words, &mut at, word, "--test-threads")? {
+                } else if let Some(text) = value(&mut rest, word, "--test-threads")? {
                     let n = match text.parse::<u32>() {
                         Ok(n) if n > 0 && text.bytes().all(|b| b.is_ascii_digit()) => n,
-                        _ => return Err(TestArgsError::BadValue { flag: "--test-threads", value: text, want: "a count of at least 1" }),
+                        Ok(_) | Err(_) => return Err(TestArgsError::BadValue { flag: "--test-threads", value: text, want: "a count of at least 1" }),
                     };
                     once(&mut threads, n, "--test-threads")?;
-                } else if let Some(text) = value(words, &mut at, word, "--deadline")? {
+                } else if let Some(text) = value(&mut rest, word, "--deadline")? {
                     let Some(nanos) = parse_deadline(text) else {
                         return Err(TestArgsError::BadValue { flag: "--deadline", value: text, want: "a time of at least 1 ms: `30`, `30s` or `500ms`" });
                     };
@@ -407,9 +398,7 @@ pub(crate) fn parse<'w, 'a>(words: &'w [&'w str], alloc: Alloc<'a>) -> Result<Te
         (Some(text), false) => Filter::Substring(text),
         (Some(text), true) => Filter::Exact(text),
     };
-    if let (true, Some(n)) = (nocapture, threads)
-        && n > 1
-    {
+    if let (true, Some(n)) = (nocapture, threads.filter(|&n| n > 1)) {
         return Err(TestArgsError::NocaptureThreads { threads: n });
     }
     Ok(TestArgs {
@@ -452,17 +441,13 @@ pub(crate) fn apply_env<'w>(
         })?,
     };
     if mode == ProcessMode::One {
-        if let Some(n) = args.threads
-            && n > 1
-        {
+        if let Some(n) = args.threads.filter(|&n| n > 1) {
             return Err(TestArgsError::ProcessesOneThreads { threads: n });
         }
     }
     args.process_mode = mode;
-    args.explicit_process_mode = processes_env.is_some_and(|raw| !raw.is_empty());
-    if let Some(raw) = timeout_env
-        && !raw.is_empty()
-    {
+    args.explicit_process_mode = processes_env.map_or(false, |raw| !raw.is_empty());
+    if let Some(raw) = timeout_env.filter(|raw| !raw.is_empty()) {
         let nanos = parse_deadline(raw).ok_or(TestArgsError::BadEnv {
             var: "BLAZE_TEST_TIMEOUT",
             value: raw,

@@ -442,9 +442,7 @@ impl<'b> SlotHandle<'b> {
         let mut label = Label::EMPTY;
         make(&mut label);
         let mut held = slot.lock();
-        if let Some(entry) = held.as_mut()
-            && entry.ticket == self.ticket
-        {
+        if let Some(entry) = held.as_mut().filter(|entry| entry.ticket == self.ticket) {
             entry.label = label;
             entry.done = done;
             entry.total = total;
@@ -780,12 +778,12 @@ impl<'r> Board<'r> {
             if let Some(count) = counts.get_mut(k) {
                 *count = count.saturating_add(1);
             }
-            if let Some(row) = top.get_mut(k)
-                && let Some(at) = row.iter().position(|existing| existing.is_none_or(|e| one.from_ns < e.from_ns))
-            {
-                row.copy_within(at..blaze_screen::MAX_GROUP_ITEMS - 1, at + 1);
-                if let Some(cell) = row.get_mut(at) {
-                    *cell = Some(one);
+            if let Some(row) = top.get_mut(k) {
+                if let Some(at) = row.iter().position(|existing| existing.is_none_or(|e| one.from_ns < e.from_ns)) {
+                    row.copy_within(at..blaze_screen::MAX_GROUP_ITEMS - 1, at + 1);
+                    if let Some(cell) = row.get_mut(at) {
+                        *cell = Some(one);
+                    }
                 }
             }
         }
@@ -846,22 +844,19 @@ impl<'b> Running<'b> {
             match board.plant {
                 Plant::StopAfter { stage, done: at, by } if stage == self.stage && done == at => board.own.ask_stop(by),
                 Plant::StatusAfter { stage, done: at, by } if stage == self.stage && done == at => board.own.ask_status(by),
-                _ => {}
+                Plant::None | Plant::StopAfter { .. } | Plant::StatusAfter { .. } => {}
             }
         }
         // Cold path only: when a watched task finishes in >= SLOW_ITEM_MIN_NS (200 ms), pop its
         // slot once (so `Drop` skips a second lock) and record it in the `TOP_SLOWEST` ring.
-        if elapsed_ns >= SLOW_ITEM_MIN_NS
-            && let Some(slot_idx) = self.slot.take()
-            && let Some(slot) = board.slots.get(slot_idx)
-        {
-            let popped = slot.lock().take();
-            if let Some(one) = popped
-                && one.ticket == self.ticket
-            {
-                let label = one.label.as_str();
-                if !label.is_empty() {
-                    board.slowest.lock().record(one.kind, label, elapsed_ns / 1_000_000);
+        if elapsed_ns >= SLOW_ITEM_MIN_NS {
+            if let Some(slot) = self.slot.take().and_then(|idx| board.slots.get(idx)) {
+                let popped = slot.lock().take();
+                if let Some(one) = popped.filter(|one| one.ticket == self.ticket) {
+                    let label = one.label.as_str();
+                    if !label.is_empty() {
+                        board.slowest.lock().record(one.kind, label, elapsed_ns / 1_000_000);
+                    }
                 }
             }
         }
@@ -1092,7 +1087,7 @@ impl Watch {
                 self.next_line = now.saturating_add(every);
                 Act::Line
             }
-            _ => Act::Nothing,
+            Some(_) | None => Act::Nothing,
         }
     }
 }
@@ -1135,7 +1130,7 @@ fn check_progress_cap(board: &Board<'_>) -> u8 {
     if bodies_known == 0 {
         let mut highest = board.stage().map_or(0, Stage::index);
         for stage in Stage::ALL {
-            if board.counts.get(stage.index()).is_some_and(|c| c.known.load(Ordering::Acquire) > 0) {
+            if board.counts.get(stage.index()).map_or(false, |c| c.known.load(Ordering::Acquire) > 0) {
                 highest = highest.max(stage.index());
             }
         }
@@ -1277,16 +1272,18 @@ pub(crate) fn fill_dashboard_snapshot(
     // Update Blaze's own per-worker-slot sliding-window busy % on the cold snapshot path so
     // live saturation is always tracked even when OS CPU sampling is unavailable.
     let pool_slots = usize::from(out.total_workers.max(out.active_workers)).min(blaze_screen::MAX_WORKERS);
-    if pool_slots > 0 && let Some(mut duty) = board.worker_duty.try_lock() {
-        if !duty.initialized || out.elapsed_ms.saturating_sub(duty.last_sample_ms) >= WORKER_DUTY_SAMPLE_MS {
-            duty.tracker.record_active_count(usize::from(out.active_workers), pool_slots);
-            duty.last_sample_ms = out.elapsed_ms;
-            duty.initialized = true;
-        }
-        let mut wpcts = [0u8; blaze_screen::MAX_WORKERS];
-        let wn = usize::from(duty.tracker.write_pct(&mut wpcts)).min(blaze_screen::MAX_WORKERS);
-        if wn > 0 {
-            out.core_util.set_worker_busy_pct(&wpcts[..wn]);
+    if pool_slots > 0 {
+        if let Some(mut duty) = board.worker_duty.try_lock() {
+            if !duty.initialized || out.elapsed_ms.saturating_sub(duty.last_sample_ms) >= WORKER_DUTY_SAMPLE_MS {
+                duty.tracker.record_active_count(usize::from(out.active_workers), pool_slots);
+                duty.last_sample_ms = out.elapsed_ms;
+                duty.initialized = true;
+            }
+            let mut wpcts = [0u8; blaze_screen::MAX_WORKERS];
+            let wn = usize::from(duty.tracker.write_pct(&mut wpcts)).min(blaze_screen::MAX_WORKERS);
+            if wn > 0 {
+                out.core_util.set_worker_busy_pct(&wpcts[..wn]);
+            }
         }
     }
     if let Some((rss, peak)) = blaze_core::own_footprint() {
@@ -1529,9 +1526,7 @@ fn act_on(cx: &Cx, host: Option<&Host>, root: &Dir<ReadWrite>, err: &Out, board:
     if text.is_refused() {
         let _ = writeln!(text, "(the status passed {TEXT} bytes: cut here)");
     }
-    if let Heading::Stopped { .. } = heading
-        && err.is_terminal()
-    {
+    if matches!(heading, Heading::Stopped { .. }) && err.is_terminal() {
         // Leave alternate screen before writing the stopped status so the report lands on the
         // primary screen and remains visible after exit.
         _ = err.write_all(cx, blaze_screen::LEAVE_ALT_EMERGENCY).and_then(|()| err.flush(cx));

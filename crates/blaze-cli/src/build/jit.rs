@@ -75,7 +75,7 @@ impl crate::engine_check::EarlyEntry {
         symbol: [u8; 32],
         name: &[u8],
     ) -> Option<crate::engine_check::EarlyCode> {
-        if item == self.item && self.symbol.is_none_or(|entry| entry == symbol) {
+        if item == self.item && self.symbol.map_or(true, |entry| entry == symbol) {
             return self.bytes.take();
         }
         let mut calls = self.calls.lock();
@@ -138,6 +138,9 @@ impl crate::engine_check::EarlyJit {
 
     /// Each declaration and body probes once after publication. No front,
     /// loader, or maker is called with the order index locked.
+    /// The order map is append-only. The initial key is checked below and
+    /// `append` inserts every child before queueing it, so both lookups
+    /// retain their keys across the unlocked make.
     pub(crate) fn emit_call<'n>(
         &self,
         item: blaze_typeck::ItemKey,
@@ -1373,7 +1376,9 @@ fn prepare_jit_launcher_geometry(
         };
         let fresh = crate::launcher_stub::LauncherGeometry {
             size,
-            slot_off: u64::try_from(slot_offset).unwrap_or(0),
+            slot_off: u64::try_from(slot_offset).map_err(|why| {
+                LauncherPrefetchError::jit(format_args!("encoding launcher slot offset: {why}"), frame, shared)
+            })?,
             codesig_off,
             page_hashes_off,
             page_size,
@@ -1938,7 +1943,9 @@ pub(super) fn build_jit_program<'f>(
                 #[cfg(target_os = "macos")]
                 let owner = launcher.1.local();
                 let launcher_bytes = &mut launcher.0;
-                let slot_offset = geom.slot_off as usize;
+                let slot_offset = usize::try_from(geom.slot_off).map_err(|why| box_err(ExportCliError::JitLauncher {
+                    shown: owned_fmt(format_args!("launcher slot offset {}: {why}", geom.slot_off), frame, heap.alloc()),
+                }, heap))?;
                 crate::launcher_stub::patch_stub_slot(launcher_bytes.as_mut_slice(), slot_offset, manifest_text.as_bytes())
                     .map_err(|why| box_err(ExportCliError::JitLauncher {
                         shown: owned_fmt(format_args!("patching EMBEDDED_STUB_SLOT: {why}"), frame, heap.alloc()),

@@ -241,11 +241,11 @@ impl SdkHow {
                 Ask::Stale(Read::SelectLink) => "open checkout: the macOS SDK (xcrun started: xcode_select_link moved; recorded)",
                 Ask::Stale(Read::Xcrun) => "open checkout: the macOS SDK (xcrun started: another xcrun on PATH; recorded)",
                 Ask::Stale(Read::Answer | Read::AnswerParent) => "open checkout: the macOS SDK (xcrun started: the SDK folders moved; recorded)",
-                Ask::Stale(_) => "open checkout: the macOS SDK (xcrun started: a developer folder came or went; recorded)",
+                Ask::Stale(Read::XcodeDefault | Read::CommandLineTools) => "open checkout: the macOS SDK (xcrun started: a developer folder came or went; recorded)",
                 Ask::OtherInputs => "open checkout: the macOS SDK (xcrun started: the record of this key's name held another key; recorded)",
                 Ask::RecordUnread(_) => "open checkout: the macOS SDK (xcrun started: the record could not be read; recorded)",
                 Ask::OtherForm => "open checkout: the macOS SDK (xcrun started: a record of another form; recorded)",
-                _ => "open checkout: the macOS SDK (xcrun started; recorded)",
+                Ask::Always | Ask::NoHome | Ask::PathNotAbsolute | Ask::Unseen { .. } => "open checkout: the macOS SDK (xcrun started; recorded)",
             },
             SdkHow::Asked { why: Ask::Always, .. } => "open checkout: the macOS SDK (xcrun started: asked every command)",
             SdkHow::Asked { kept: Kept::XcrunFailed, .. } => "open checkout: the macOS SDK (xcrun started, and failed)",
@@ -379,10 +379,9 @@ fn key_of<P: Planted<SdkPlant>>(env: &XcrunEnv<'_>, plant: P, frame: &Frame) -> 
 /// The record's file name of `key` in [`ANSWERS`]: its first 16 bytes in hex (the record holds
 /// the whole key, checked on read).
 pub(crate) fn record_name(key: ContentId) -> Result<Path, PathError> {
-    let Some(first) = key.0.first_chunk::<16>() else { unreachable!("a content id is 32 bytes") };
-    let name: [u8; 32] = blaze_hex::encode_array(first);
-    // Hex digits are UTF-8.
-    Path::new(core::str::from_utf8(&name).unwrap_or_default())
+    let mut first = [0; 16];
+    first.copy_from_slice(&key.0[..16]);
+    Path::new(blaze_hex::encode_array_str(&first, &mut [0; 32]))
 }
 
 /// The folder of xcrun's recorded answers, `<HOME>/.blaze/sdk-answers`, through bstd: a
@@ -429,7 +428,7 @@ impl Answers {
 /// Whether every entry of `path` is absolute (which xcrun runs does not depend on the
 /// working folder).
 fn path_absolute(path: Option<&str>) -> bool {
-    path.is_some_and(|path| path.split(':').all(|entry| entry.starts_with('/')))
+    path.map_or(false, |path| path.split(':').all(|entry| entry.starts_with('/')))
 }
 
 /// One read's bytes appended to `out`: its tag, its length, then `payload`'s.
@@ -707,9 +706,7 @@ fn build_record_bytes<'f, M: Machine, P: Planted<SdkPlant>>(
         return Err(Kept::Moved(read));
     }
     // (2) the racy rule.
-    if let Some((ns, read)) = listed.newest
-        && ns >= wall_before
-    {
+    if let Some((_, read)) = listed.newest.filter(|(ns, _)| *ns >= wall_before) {
         return Err(Kept::Racy(read));
     }
     // (3) the folder is there.
@@ -1053,17 +1050,15 @@ pub(crate) fn resolve_darwin_sdk_on<'f, M: Machine>(
     native_fallback: impl FnOnce() -> (Result<Sdk<'f>, SdkRefused<'f>>, Option<&'static str>),
 ) -> (Result<Sdk<'f>, SdkRefused<'f>>, Option<&'static str>) {
     const DARWIN_TRIPLE: &str = "aarch64-apple-darwin";
-    let has_env_override = darwin_sysroot_env.is_some_and(|v| !v.trim_end_matches('/').is_empty());
+    let has_env_override = darwin_sysroot_env.map_or(false, |v| !v.trim_end_matches('/').is_empty());
     if host_is_macos && !has_env_override {
         return native_fallback();
     }
-    if !has_env_override
-        && let Some(home_dir) = home
-        && !home_dir.trim_end_matches('/').is_empty()
-        && let Err(err) = ensure_sysroot(home_dir)
-    {
-        let msg = crate::work::held_str(bstd::mem::format_in!(frame, "{err}").as_str(), frame);
-        return (Err(SdkRefused::Neither { xcrun: XcrunFailed::Failed { why: msg } }), None);
+    if let Some(home_dir) = home.filter(|dir| !has_env_override && !dir.trim_end_matches('/').is_empty()) {
+        if let Err(err) = ensure_sysroot(home_dir) {
+            let msg = crate::work::held_str(bstd::mem::format_in!(frame, "{err}").as_str(), frame);
+            return (Err(SdkRefused::Neither { xcrun: XcrunFailed::Failed { why: msg } }), None);
+        }
     }
     let erased = blaze_own::Erased::new(frame);
     let alloc = erased.handle();
@@ -1460,29 +1455,29 @@ fn resolve_nix_link_meta<'f, H: LinuxHostFs>(
             if lib_dir.is_none() {
                 lib_dir = first_lib_in_flags(libc_ld)?;
             }
-            if let Some(dyn_path) = nix_dynamic_linker_in_flags(libc_ld)
-                && host.has_file(dyn_path, frame)?
-            {
-                dynamic_linker = Some(crate::work::held_str(dyn_path, frame));
+            if let Some(dyn_path) = nix_dynamic_linker_in_flags(libc_ld) {
+                if host.has_file(dyn_path, frame)? {
+                    dynamic_linker = Some(crate::work::held_str(dyn_path, frame));
+                }
             }
             collect_rpaths(libc_ld);
         }
-        if dynamic_linker.is_none()
-            && let Some(dyn_text) = host.read_text(wrapper, "nix-support/dynamic-linker", frame)?
-        {
-            let trimmed = dyn_text.trim();
-            if trimmed.starts_with('/') && host.has_file(trimmed, frame)? {
-                dynamic_linker = Some(crate::work::held_str(trimmed, frame));
+        if dynamic_linker.is_none() {
+            if let Some(dyn_text) = host.read_text(wrapper, "nix-support/dynamic-linker", frame)? {
+                let trimmed = dyn_text.trim();
+                if trimmed.starts_with('/') && host.has_file(trimmed, frame)? {
+                    dynamic_linker = Some(crate::work::held_str(trimmed, frame));
+                }
             }
         }
-        if lib_dir.is_none()
-            && let Some(orig) = host.read_text(wrapper, "nix-support/orig-libc", frame)?
-        {
-            let trimmed = orig.trim().trim_end_matches('/');
-            if trimmed.starts_with('/') && trimmed.len() > 1 {
-                let candidate = bstd::mem::format_in!(frame, "{trimmed}/lib");
-                if has_libc_link_inputs(candidate.as_str())? {
-                    lib_dir = Some(crate::work::held_str(candidate.as_str(), frame));
+        if lib_dir.is_none() {
+            if let Some(orig) = host.read_text(wrapper, "nix-support/orig-libc", frame)? {
+                let trimmed = orig.trim().trim_end_matches('/');
+                if trimmed.starts_with('/') && trimmed.len() > 1 {
+                    let candidate = bstd::mem::format_in!(frame, "{trimmed}/lib");
+                    if has_libc_link_inputs(candidate.as_str())? {
+                        lib_dir = Some(crate::work::held_str(candidate.as_str(), frame));
+                    }
                 }
             }
         }
@@ -1492,27 +1487,28 @@ fn resolve_nix_link_meta<'f, H: LinuxHostFs>(
         if lib_dir.is_none() {
             lib_dir = first_lib_in_flags(ldflags)?;
         }
-        if dynamic_linker.is_none()
-            && let Some(dyn_path) = nix_dynamic_linker_in_flags(ldflags)
-            && host.has_file(dyn_path, frame)?
-        {
-            dynamic_linker = Some(crate::work::held_str(dyn_path, frame));
+        if dynamic_linker.is_none() {
+            if let Some(dyn_path) = nix_dynamic_linker_in_flags(ldflags) {
+                if host.has_file(dyn_path, frame)? {
+                    dynamic_linker = Some(crate::work::held_str(dyn_path, frame));
+                }
+            }
         }
         collect_rpaths(ldflags);
     }
 
-    if lib_dir.is_none()
-        && let Some(propagated) = host.read_text(sdk_dir, "nix-support/propagated-build-inputs", frame)?
-    {
-        for token in propagated.split_ascii_whitespace() {
-            let trimmed = token.trim_end_matches('/');
-            if !trimmed.starts_with('/') || trimmed.len() <= 1 {
-                continue;
-            }
-            let candidate = bstd::mem::format_in!(frame, "{trimmed}/lib");
-            if has_libc_link_inputs(candidate.as_str())? {
-                lib_dir = Some(crate::work::held_str(candidate.as_str(), frame));
-                break;
+    if lib_dir.is_none() {
+        if let Some(propagated) = host.read_text(sdk_dir, "nix-support/propagated-build-inputs", frame)? {
+            for token in propagated.split_ascii_whitespace() {
+                let trimmed = token.trim_end_matches('/');
+                if !trimmed.starts_with('/') || trimmed.len() <= 1 {
+                    continue;
+                }
+                let candidate = bstd::mem::format_in!(frame, "{trimmed}/lib");
+                if has_libc_link_inputs(candidate.as_str())? {
+                    lib_dir = Some(crate::work::held_str(candidate.as_str(), frame));
+                    break;
+                }
             }
         }
     }
@@ -1567,16 +1563,16 @@ pub(crate) fn resolve_linux_host_sysroot_on<'f, H: LinuxHostFs>(
     };
 
     // 2. `NIX_CFLAGS_COMPILE` (e.g. `nix develop` / Nix build shells).
-    if let Some(cflags) = env.nix_cflags_compile
-        && let Some(dir) = first_candidate(cflags)?
-    {
-        let meta = resolve_nix_link_meta(host, None, dir, env.nix_ldflags, frame)?;
-        return Ok(Some(LinuxHostSysroot {
-            dir,
-            lib_dir: meta.lib_dir,
-            dynamic_linker: meta.dynamic_linker,
-            rpaths: meta.rpaths,
-        }));
+    if let Some(cflags) = env.nix_cflags_compile {
+        if let Some(dir) = first_candidate(cflags)? {
+            let meta = resolve_nix_link_meta(host, None, dir, env.nix_ldflags, frame)?;
+            return Ok(Some(LinuxHostSysroot {
+                dir,
+                lib_dir: meta.lib_dir,
+                dynamic_linker: meta.dynamic_linker,
+                rpaths: meta.rpaths,
+            }));
+        }
     }
 
     // 3. NixOS wrapped C compiler on `PATH` (`<realpath(cc)>/../../nix-support/libc-cflags`).
@@ -2061,7 +2057,7 @@ impl AsyncSdk {
         heap: &'static blaze_own::Heap,
         frame: &Frame,
     ) -> AsyncSdk {
-        if sdkroot.is_some_and(|v| !v.is_empty()) || from != SdkFrom::Recorded {
+        if sdkroot.map_or(false, |v| !v.is_empty()) || from != SdkFrom::Recorded {
             return AsyncSdk { inner: AsyncSdkInner::Inline };
         }
         let shared_alloc = heap.shared();
@@ -2231,7 +2227,10 @@ impl AsyncSdk {
                 let (xcrun_res, settings_res, sysver_res, why, mut kept, pending_record) = {
                     let mut guard = shared.state.lock();
                     let AsyncSdkState::Ready(done) = &mut *guard else {
-                        unreachable!("checked Ready above");
+                        return (
+                            Err(SdkRefused::Neither { xcrun: XcrunFailed::Failed { why: "background SDK result disappeared" } }),
+                            SdkHow::Asked { why: Ask::NoRecord, kept: Kept::XcrunFailed },
+                        );
                     };
                     let xcrun_res: Result<&'f str, XcrunFailed<'f>> = match &done.xcrun {
                         Ok(s) => Ok(crate::work::held_str(s.as_str(), frame)),

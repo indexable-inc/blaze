@@ -101,7 +101,7 @@ struct StoreFacts {
 impl StoreFacts {
     fn corrupt(self) -> bool {
         self.head == Looked::Invalid || self.flip == Looked::Invalid
-            || self.verification.is_some_and(|scan| scan.corrupt_segments != 0 || scan.corrupt_records != 0)
+            || self.verification.map_or(false, |scan| scan.corrupt_segments != 0 || scan.corrupt_records != 0)
     }
 }
 
@@ -213,7 +213,7 @@ impl fmt::Display for Detail {
 
 fn devices_differ(devices: [Option<u64>; 3]) -> bool {
     let mut known = devices.into_iter().flatten();
-    known.next().is_some_and(|first| known.any(|device| device != first))
+    known.next().map_or(false, |first| known.any(|device| device != first))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -259,7 +259,7 @@ fn evaluate_doctor(snapshot: &DoctorSnapshot) -> DoctorReport {
         (Looked::Missing, _) | (_, Looked::Missing) =>
             (Warn, Text("The current store format directory is missing"), Some(TOOLCHAIN_WARM)),
         (Looked::Present, Looked::Present) => {
-            let unreadable = store.verification.is_some_and(|scan| scan.unreadable_segments != 0);
+            let unreadable = store.verification.map_or(false, |scan| scan.unreadable_segments != 0);
             let (status, remedy) = if store.corrupt() {
                 (Fail, Some(if store.custom_home { STORE_QUARANTINE } else { STORE_CLEAN }))
             } else if unreadable {
@@ -296,7 +296,7 @@ fn evaluate_doctor(snapshot: &DoctorSnapshot) -> DoctorReport {
     let detail = Detail::Devices(snapshot.devices);
     let mismatch = devices_differ(snapshot.devices);
     let [checkout, home, _] = snapshot.devices;
-    let (status, remedy) = if checkout.zip(home).is_some_and(|(checkout, home)| checkout != home) {
+    let (status, remedy) = if checkout.zip(home).map_or(false, |(checkout, home)| checkout != home) {
         (Warn, Some(HOME_ON_CHECKOUT_FS))
     } else if mismatch {
         (Warn, Some("TMPDIR=\"$PWD\" blaze doctor"))
@@ -318,13 +318,13 @@ fn evaluate_doctor(snapshot: &DoctorSnapshot) -> DoctorReport {
         (Warn, "Unix mode checks are unavailable on this host", Some("blaze doctor --json"))
     } else if snapshot.home_mode.is_none() {
         (Warn, "Blaze home mode could not be read", Some("ls -ld \"${BLAZE_HOME:-$HOME/.blaze}\""))
-    } else if snapshot.home_mode.is_some_and(|mode| mode & 0o002 != 0) {
+    } else if snapshot.home_mode.map_or(false, |mode| mode & 0o002 != 0) {
         (Fail, "Blaze home is world-writable", Some("chmod o-w \"${BLAZE_HOME:-$HOME/.blaze}\""))
     } else if snapshot.store_access == Some(false) {
         (Fail, "The store requires owner read, write and search access and must be protected from world writes", Some("ls -ld \"${BLAZE_HOME:-$HOME/.blaze}/store\""))
     } else if snapshot.bins_access == Some(false) {
         (Fail, "The bins directory requires owner read, write and search access and must be protected from world writes", Some("ls -ld \"${BLAZE_HOME:-$HOME/.blaze}/bins\""))
-    } else if snapshot.bins.active_mode.is_some_and(|mode| mode & 0o111 == 0) {
+    } else if snapshot.bins.active_mode.map_or(false, |mode| mode & 0o111 == 0) {
         (Fail, "The active Blaze binary has no execute bit", Some("chmod u+x \"${BLAZE_HOME:-$HOME/.blaze}/bins/current/blaze\""))
     } else {
         (Pass, "Home is protected and existing store and bins mode bits permit access", None)
@@ -345,14 +345,14 @@ fn verify_segment(bytes: &[u8], id: u64, counts: &mut Verification) {
     });
     if let Some((index_at, index)) = index {
         for raw in index.chunks_exact(ENTRY) {
-            let verified = Entry::decode(raw).ok().is_some_and(|entry| {
+            let verified = Entry::decode(raw).ok().map_or(false, |entry| {
                 let payload = || {
                     let at = usize::try_from(entry.at).ok()?;
                     let end = at.checked_add(usize::try_from(entry.len).ok()?)?;
                     (at >= HEADER && end <= index_at).then_some(())?;
                     bytes.get(at..end)
                 };
-                payload().is_some_and(|payload| plain::record_crc(&entry.key, entry.tag, payload) == entry.crc)
+                payload().map_or(false, |payload| plain::record_crc(&entry.key, entry.tag, payload) == entry.crc)
             });
             if verified {
                 counts.good_records += 1;
@@ -370,8 +370,8 @@ fn verify_segment(bytes: &[u8], id: u64, counts: &mut Verification) {
     }
 }
 
-fn store_facts(cx: &Cx, home: &Dir<ReadOnly>, now_ns: u64, verify: bool) -> StoreFacts {
-    let root = Path::new(STORE_ROOT).expect("store root is a relative path");
+fn store_facts(cx: &Cx, home: &Dir<ReadOnly>, now_ns: u64, verify: bool) -> Result<StoreFacts, CliError> {
+    let root = Path::new(STORE_ROOT)?;
     let mut facts = StoreFacts::default();
     facts.root = match home.entries_confined(cx, &root) {
         Ok(Some(_)) => Looked::Present,
@@ -379,15 +379,15 @@ fn store_facts(cx: &Cx, home: &Dir<ReadOnly>, now_ns: u64, verify: bool) -> Stor
         Err(_) => Looked::Invalid,
     };
     if facts.root != Looked::Present {
-        return facts;
+        return Ok(facts);
     }
-    let format = Path::new(STORE_DIR).expect("store format is a relative path");
+    let format = Path::new(STORE_DIR)?;
     let entries = match home.entries_confined(cx, &format) {
         Ok(Some(entries)) => entries,
-        Ok(None) => return facts,
+        Ok(None) => return Ok(facts),
         Err(_) => {
             facts.format = Looked::Invalid;
-            return facts;
+            return Ok(facts);
         }
     };
     facts.format = Looked::Present;
@@ -468,23 +468,23 @@ fn store_facts(cx: &Cx, home: &Dir<ReadOnly>, now_ns: u64, verify: bool) -> Stor
         }
     }
     facts.verification = verify.then_some(counts);
-    facts
+    Ok(facts)
 }
 
-fn bins_facts(cx: &Cx, home: &Dir<ReadOnly>, alloc: Alloc<'_>) -> BinsFacts {
-    let bins = Path::new(BINS).expect("bins is a relative path");
+fn bins_facts(cx: &Cx, home: &Dir<ReadOnly>, alloc: Alloc<'_>) -> Result<BinsFacts, CliError> {
+    let bins = Path::new(BINS)?;
     let mut facts = BinsFacts::default();
     let entries = match home.entries_confined(cx, &bins) {
         Ok(Some(entries)) => entries,
-        Ok(None) => return facts,
+        Ok(None) => return Ok(facts),
         Err(_) => {
             facts.directory = Looked::Invalid;
-            return facts;
+            return Ok(facts);
         }
     };
     facts.directory = Looked::Present;
     let frame = cx.frame();
-    let binary = Path::new(blaze_paths::BLAZE_BIN).expect("binary name is a relative path");
+    let binary = Path::new(blaze_paths::BLAZE_BIN)?;
     // The shelf's directory entries are sorted. Preserve that order for history lookups.
     let mut snapshots = Vec::new_in(frame);
     for (index, (hash, kind)) in entries.iter().enumerate() {
@@ -504,7 +504,7 @@ fn bins_facts(cx: &Cx, home: &Dir<ReadOnly>, alloc: Alloc<'_>) -> BinsFacts {
     let current_index = entries.find(BINS_CURRENT);
     let read = current_index.filter(|&index| entries.kind(index) == EntryKind::Link)
         .and_then(|index| entries.path(index).ok())
-        .is_some_and(|path| home.read_link(cx, &path, &mut link).is_ok());
+        .map_or(false, |path| home.read_link(cx, &path, &mut link).is_ok());
     // Activation writes a relative symlink with exactly one hash component.
     let current = if read {
         core::str::from_utf8(link.as_slice()).ok().filter(|hash| is_snapshot_hash_name(hash))
@@ -524,7 +524,7 @@ fn bins_facts(cx: &Cx, home: &Dir<ReadOnly>, alloc: Alloc<'_>) -> BinsFacts {
     if let Some(index) = entries.find(BINS_GENERATIONS) {
         let mut history = Bytes::new_in(frame, "doctor generation history");
         let read = entries.kind(index) == EntryKind::File && entries.path(index).ok()
-            .is_some_and(|path| home.read_all_confined(cx, &path, &mut history).is_ok());
+            .map_or(false, |path| home.read_all_confined(cx, &path, &mut history).is_ok());
         if read {
             let exists = |hash: &str| snapshots.binary_search_by(|&(name, _, _)| name.cmp(hash)).is_ok();
             let hashes = snapshots.iter().map(|&(hash, _, _)| hash);
@@ -547,12 +547,12 @@ fn bins_facts(cx: &Cx, home: &Dir<ReadOnly>, alloc: Alloc<'_>) -> BinsFacts {
             .and_then(|index| entries.path(index).ok())
             .filter(|path| home.read_link(cx, path, &mut link).is_ok())
             .and_then(|_| core::str::from_utf8(link.as_slice()).ok());
-        facts.invalid_previous = entries.find(BINS_PREVIOUS).is_some() && !previous.is_some_and(is_snapshot_hash_name);
+        facts.invalid_previous = entries.find(BINS_PREVIOUS).is_some() && !previous.map_or(false, is_snapshot_hash_name);
         snapshots.sort_unstable_by_key(|&(hash, _, modified)| core::cmp::Reverse((modified, hash)));
         facts.evictable = snapshots.iter().skip(DEFAULT_KEEP_RECENT)
             .filter(|&&(hash, _, _)| Some(hash) != current && Some(hash) != previous).count();
     }
-    facts
+    Ok(facts)
 }
 
 fn toolchain_facts(cx: &Cx, fs: &Fs, user_home: Option<&str>) -> Looked {
@@ -650,9 +650,9 @@ fn collect_doctor_snapshot(
     if let Some(home) = home {
         if let Ok(dir) = home.open_dir(cx, fs) {
             let dir = dir.read_only();
-            snapshot.store = store_facts(cx, &dir, clock.wall().as_ns(), verify);
+            snapshot.store = store_facts(cx, &dir, clock.wall().as_ns(), verify)?;
             snapshot.store.custom_home = matches!(home, HomeRoot::BlazeHome(_));
-            snapshot.bins = bins_facts(cx, &dir, alloc);
+            snapshot.bins = bins_facts(cx, &dir, alloc)?;
         } else {
             snapshot.store.root = Looked::Invalid;
             snapshot.bins.directory = Looked::Invalid;
@@ -666,7 +666,7 @@ fn collect_doctor_snapshot(
     Ok(snapshot)
 }
 
-fn render_doctor_human<'a>(report: &DoctorReport, caps: Caps, alloc: Alloc<'a>) -> blaze_ladder::Covariant<'a, blaze_own::cap::String> {
+fn render_doctor_human<'a>(report: &DoctorReport, caps: Caps, alloc: Alloc<'a>) -> Result<blaze_ladder::Covariant<'a, blaze_own::cap::String>, CliError> {
     let mut output = blaze_ladder::Covariant::new(blaze_own::cap::String::new(), alloc);
     let theme = Theme {
         depth: match caps.colour {
@@ -685,9 +685,10 @@ fn render_doctor_human<'a>(report: &DoctorReport, caps: Caps, alloc: Alloc<'a>) 
         }
         let (badge, token) = check.status.badge();
         let badge = theme.paint(token, badge);
-        writeln!(output, "{badge}  {}: {}", check.title, check.detail).expect("writing to an owned string");
+        writeln!(output, "{badge}  {}: {}", check.title, check.detail)
+            .map_err(|_| CliError::Text { what: "blaze doctor: could not format a diagnostic" })?;
     }
-    output
+    Ok(output)
 }
 
 fn json_object<'a, const N: usize>(entries: [(&str, Value<Alloc<'a>>); N], alloc: Alloc<'a>) -> Value<Alloc<'a>> {
@@ -710,7 +711,8 @@ fn render_doctor_json<'a>(report: &DoctorReport, alloc: Alloc<'a>) -> Result<Str
     let mut checks = Vec::new_in(alloc);
     for check in &report.checks {
         let mut detail = String::new_in(alloc);
-        write!(detail, "{}", check.detail).expect("writing to an owned string");
+        write!(detail, "{}", check.detail)
+            .map_err(|_| CliError::Text { what: "blaze doctor: could not format a diagnostic" })?;
         checks.push(json_object([
             ("id", label(check.id)),
             ("title", label(check.title)),
@@ -748,7 +750,7 @@ pub(crate) fn run(
         out.line(cx, json.as_str())?;
     } else {
         let caps = crate::print::report_caps(env, out, frame::Choice::Auto)?;
-        let text = render_doctor_human(&report, caps, alloc);
+        let text = render_doctor_human(&report, caps, alloc)?;
         out.write_all(cx, text.as_bytes())?;
     }
     Ok(report.status())
@@ -904,9 +906,9 @@ mod tests {
         let mut snapshot = healthy();
         snapshot.bins.evictable = 2;
         let report = evaluate_doctor(&snapshot);
-        let human = render_doctor_human(&report, Caps::FRAMES, alloc);
+        let human = render_doctor_human(&report, Caps::FRAMES, alloc).expect("render report");
         assert!(human.as_str().contains('╭') && human.as_str().contains(SHELF_GC));
-        let lines = render_doctor_human(&report, Caps::LINES, alloc);
+        let lines = render_doctor_human(&report, Caps::LINES, alloc).expect("render report");
         assert!(lines.as_str().contains(SHELF_GC));
         assert!(!lines.as_str().contains('\x1b') && !lines.as_str().contains('╭') && !lines.as_str().contains('│'));
         for remedy in [SHELF_GC, SHELF_LIST, STORE_CLEAN, STORE_VERIFY, TOOLCHAIN_WARM, "blaze gc --dry-run", "blaze doctor --json"] {

@@ -472,9 +472,8 @@ impl<'a> Lines<'a> {
         while reader.at < entries.len() {
             let from = reader.at;
             let is_told = matches!(entry(&mut reader)?, Entry::Note { class: Class::Told, .. });
-            if is_told == told
-                && let Some(slice) = entries.get(from..reader.at)
-            {
+            if is_told == told {
+                let slice = entries.get(from..reader.at).ok_or(LinesError::at(from, "invalid note range"))?;
                 self.block(name).extend_from_slice(slice);
             }
         }
@@ -507,9 +506,8 @@ impl<'a> Lines<'a> {
         while reader.at < entries.len() {
             let from = reader.at;
             let is_rule = matches!(entry(&mut reader)?, Entry::Finding { rule: r, .. } if predicate(r));
-            if is_rule == matching
-                && let Some(slice) = entries.get(from..reader.at)
-            {
+            if is_rule == matching {
+                let slice = entries.get(from..reader.at).ok_or(LinesError::at(from, "invalid finding range"))?;
                 self.block(name).extend_from_slice(slice);
             }
         }
@@ -635,7 +633,9 @@ impl<'m> Last<'m, '_> {
                         .map_err(|_| LinesError::at(reader.at, "a body's refusal note is not UTF-8"));
                 }
                 Entry::Noted { finding } => return Ok(Some(Refusal::Finding(finding))),
-                _ => {}
+                Entry::Note { class: Class::Waited | Class::Head | Class::Told | Class::Outside, .. }
+                | Entry::Finding { .. } | Entry::Placed { .. } | Entry::PlacedTokens { .. }
+                | Entry::PlacedOwn { .. } | Entry::View(_) => {}
             }
         }
         Ok(None)
@@ -710,7 +710,7 @@ impl<'m> Reader<'m> {
 
     fn sized(&mut self, what: &'static str) -> Result<&'m [u8], LinesError> {
         let len = self.read_u32(what)?;
-        self.take(len as usize, what)
+        self.take(usize::try_from(len).map_err(|_| LinesError::at(self.at, what))?, what)
     }
 }
 
@@ -738,9 +738,12 @@ fn entry<'m>(reader: &mut Reader<'m>) -> Result<Entry<'m>, LinesError> {
             let end = reader.read_u32("a finding's end")?;
             let path = match reader.read_u32("a finding's path length")? {
                 NO_PATH => None,
-                len => Some(reader.take(len as usize, "a finding's path")?),
+                len => {
+                    let size = usize::try_from(len).map_err(|_| LinesError::at(reader.at, "oversized finding path"))?;
+                    Some(reader.take(size, "a finding's path")?)
+                }
             };
-            if path.is_some_and(|path| core::str::from_utf8(path).is_err()) {
+            if path.map_or(false, |path| core::str::from_utf8(path).is_err()) {
                 return Err(LinesError::at(reader.at, "a finding's path is not UTF-8"));
             }
             let words = reader.sized("a finding's words")?;
@@ -895,7 +898,7 @@ fn decode_raw<'m, 'a>(bytes: &'m [u8], alloc: SharedAlloc<'a>) -> Result<Last<'m
         let mut subject = [0; 32];
         subject.copy_from_slice(reader.take(32, "a block's subject")?);
         let name = Name::new(kind, ContentId(subject));
-        if blocks.last().is_some_and(|(last, _)| *last >= name) {
+        if blocks.last().map_or(false, |(last, _)| *last >= name) {
             return Err(LinesError::at(at, "the blocks are not sorted by name, one each"));
         }
         let block = reader.sized("a block's entries")?;
@@ -955,7 +958,9 @@ pub(crate) fn not_checked_whole(block: &[u8]) -> Result<bool, LinesError> {
                     return Ok(true);
                 }
             }
-            _ => {}
+            Entry::Note { class: Class::Borrows | Class::Head | Class::Told | Class::Outside, .. }
+            | Entry::Finding { .. } | Entry::Placed { .. } | Entry::PlacedTokens { .. }
+            | Entry::PlacedOwn { .. } | Entry::View(_) => {}
         }
     }
     Ok(false)
@@ -1254,11 +1259,12 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
             // A note of a row at a view that another row of its body said already: said once
             // (the fold, [`ViewFold`]).
             if VF::FOLDS
-                && matches!(parsed, Entry::Noted { .. } | Entry::Note { .. })
-                && let Some(at) = view
-                && !said_once.insert((at.base, &block[from..reader.at]))
-            {
-                continue;
+                && matches!(parsed, Entry::Noted { .. } | Entry::Note { .. }) {
+                if let Some(at) = view {
+                    if !said_once.insert((at.base, &block[from..reader.at])) {
+                        continue;
+                    }
+                }
             }
             // A finding's rule, range and message, and where it is drawn: its file, its place and
             // the words drawn (the message but for its place pieces).
@@ -1400,12 +1406,12 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
             };
             let inside = match place {
                 print::Place::Tokens(_, _, at) => at.inside,
-                _ => None,
+                print::Place::Chain(..) | print::Place::At(_) | print::Place::Counted | print::Place::Own(..) => None,
             };
             // Unfolded (the control), a row at a view is its own line.
             let row = match (VF::FOLDS, view) {
                 (false, Some(_)) => Some(name),
-                _ => None,
+                (true, Some(_)) | (true, None) | (false, None) => None,
             };
             let what = Seen { path, at_item, rule, start, end, inside, words: kept, row };
             if let Some(&first) = seen.get(&what) {
@@ -1425,7 +1431,7 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
             wanted.push(print::Wanted { path, place, words: kept });
             match runs.last_mut() {
                 Some(run) if run.0 == path && run.2 == at => run.2 = at + 1,
-                _ => runs.push((path, at, at + 1)),
+                Some(_) | None => runs.push((path, at, at + 1)),
             }
         }
     }
@@ -1441,11 +1447,11 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
             continue;
         }
         let mut held: Vec<bool, &'f Frame> = Vec::new_in(frame);
-        held.resize(view.units as usize, false);
+        let unit_count = usize::try_from(view.units).map_err(|_| CliError::Text { what: "oversized view unit count" })?;
+        held.resize(unit_count, false);
         for row in one.iter() {
-            if let Some(flag) = held.get_mut(row.2 as usize) {
-                *flag = true;
-            }
+            let at = usize::try_from(row.2).map_err(|_| CliError::Text { what: "oversized view unit index" })?;
+            *held.get_mut(at).ok_or_else(|| CliError::Text { what: "inconsistent view unit count" })? = true;
         }
         if held.iter().all(|flag| *flag) {
             continue;
@@ -1513,7 +1519,7 @@ fn by_file<'f>(prints: &mut [Print<'_>], wanted: &mut [print::Wanted<'f>], runs:
     for (at, one) in wanted.iter().enumerate() {
         match runs.last_mut() {
             Some(run) if run.0 == one.path => run.2 = at + 1,
-            _ => runs.push((one.path, at, at + 1)),
+            Some(_) | None => runs.push((one.path, at, at + 1)),
         }
     }
 }
@@ -1971,11 +1977,12 @@ impl<'m> Rendered<'m> {
             let at = index.at;
             let tag = index.byte("a rendered row's tag")?;
             let key = index.digest("a rendered row's key")?;
-            let len = index.read_u32("a rendered row's length")? as usize;
+            let len = usize::try_from(index.read_u32("a rendered row's length")?)
+                .map_err(|_| LinesError::at(at, "oversized rendered row"))?;
             match tag {
                 ROW_BLOCK => {
                     let block = stream.take(len, "a block outside the rendered stream")?;
-                    if previous.blocks.insert(key, block).is_some_and(|was| was != block) {
+                    if previous.blocks.insert(key, block).map_or(false, |was| was != block) {
                         return Err(LinesError::at(index.at, "two different rendered blocks have the same input key"));
                     }
                 }
@@ -1989,8 +1996,9 @@ impl<'m> Rendered<'m> {
                     let drew = flag(index.byte("a file section's file mark")?, index.at, "a file section's file mark is neither 0 nor 1")?;
                     let mut n = || index.read_u32("a file section's counts");
                     let deltas = Deltas { failures: n()?, errors: n()?, warnings: n()?, notes: n()?, fixable: n()?, types: n()?, borrows: n()? };
-                    let count = index.read_u32("a file section's id count")? as usize;
-                    if count > MOST_BLOCKS || previous.ids.len() + count > MOST_BLOCKS {
+                    let count = usize::try_from(index.read_u32("a file section's id count")?)
+                        .map_err(|_| LinesError::at(at, "oversized file section id count"))?;
+                    if count > MOST_BLOCKS.saturating_sub(previous.ids.len()) {
                         return Err(LinesError::at(index.at, "too many ids in the rendered answer's sections"));
                     }
                     let from = previous.ids.len();
@@ -2036,28 +2044,30 @@ struct Drawn<'a> {
     index: SVec<'a, u8>,
     stream: SVec<'a, u8>,
     rows: usize,
+    section_ids: usize,
     reused: usize,
 }
 
 impl<'a> Drawn<'a> {
     fn new_in(alloc: SharedAlloc<'a>) -> Self {
-        Drawn { index: SVec::new_in(alloc), stream: SVec::new_in(alloc), rows: 0, reused: 0 }
+        Drawn { index: SVec::new_in(alloc), stream: SVec::new_in(alloc), rows: 0, section_ids: 0, reused: 0 }
     }
 
     /// Room for one more row of `bytes` (and `index` bytes of its index row).
-    fn room(&self, bytes: usize, index: usize) -> Result<(), CliError> {
-        if self.rows == MOST_BLOCKS || bytes > MOST_RENDER_BYTES - self.stream.len() || index > MOST_RENDER_BYTES - self.index.len() {
+    fn room(&self, bytes: usize, index: usize) -> Result<u32, CliError> {
+        if self.rows >= MOST_BLOCKS || bytes > MOST_RENDER_BYTES.saturating_sub(self.stream.len())
+            || index > MOST_RENDER_BYTES.saturating_sub(self.index.len()) {
             return Err(CliError::Text { what: "the ordered rendering exceeds the rendered answer's row or byte cap" });
         }
-        Ok(())
+        u32::try_from(bytes).map_err(|_| CliError::Text { what: "a rendered row exceeds 4 GiB" })
     }
 
     /// One drawing's row.
     fn append(&mut self, key: ContentId, bytes: &[u8]) -> Result<(), CliError> {
-        self.room(bytes.len(), 1 + 32 + 4)?;
+        let len = self.room(bytes.len(), 1 + 32 + 4)?;
         self.index.push(ROW_BLOCK);
         self.index.extend_from_slice(&key.0);
-        word(&mut self.index, bytes.len() as u32);
+        word(&mut self.index, len);
         self.stream.extend_from_slice(bytes);
         self.rows += 1;
         Ok(())
@@ -2065,20 +2075,23 @@ impl<'a> Drawn<'a> {
 
     /// One file section's row (module docs at [`RENDER_FORM`]).
     fn append_file(&mut self, key: ContentId, gap: bool, drew: bool, deltas: Deltas, ids: &[(crate::fix::Id, bool)], bytes: &[u8]) -> Result<(), CliError> {
-        let index = 1 + 32 + 4 + 2 + 7 * 4 + 4 + ids.len().saturating_mul(crate::fix::FULL + 2);
-        self.room(bytes.len(), index)?;
-        if ids.len() > MOST_BLOCKS {
-            return Err(CliError::Text { what: "a file section holds more ids than the rendered answer's cap" });
-        }
+        let section_ids = self.section_ids.checked_add(ids.len()).filter(|total| *total <= MOST_BLOCKS)
+            .ok_or_else(|| CliError::Text { what: "too many ids in the rendered answer's sections" })?;
+        let count = u32::try_from(ids.len()).map_err(|_| CliError::Text { what: "too many file section ids" })?;
+        let index = ids.len().checked_mul(crate::fix::FULL + 2)
+            .and_then(|n| n.checked_add(1 + 32 + 4 + 2 + 7 * 4 + 4))
+            .ok_or_else(|| CliError::Text { what: "file section index size overflow" })?;
+        let len = self.room(bytes.len(), index)?;
+        self.section_ids = section_ids;
         self.index.push(ROW_FILE);
         self.index.extend_from_slice(&key.0);
-        word(&mut self.index, bytes.len() as u32);
+        word(&mut self.index, len);
         self.index.push(u8::from(gap));
         self.index.push(u8::from(drew));
         for n in deltas.words() {
             word(&mut self.index, n);
         }
-        word(&mut self.index, ids.len() as u32);
+        word(&mut self.index, count);
         for &(id, fix) in ids {
             let (full, shown) = id.parts();
             self.index.extend_from_slice(&full);
@@ -2235,9 +2248,10 @@ fn next_entry_path<'m>(reader: &mut Reader<'m>) -> Result<Option<&'m str>, Lines
                             // place_pieces refuses with `CliError::Text` alone: its words become
                             // this error's, and the error itself goes to `ignored`.
                             Err(why) => {
-                                let what = match &why {
-                                    CliError::Text { what } => *what,
-                                    _ => "a finding's place pieces are malformed",
+                                let what = if let CliError::Text { what } = &why {
+                                    *what
+                                } else {
+                                    "a finding's place pieces are malformed"
                                 };
                                 bstd::error::ignored(why, Ignore::WordsCarried);
                                 Err(LinesError::at(reader.at, what))
@@ -2464,10 +2478,10 @@ impl<'p, 'm, 'a, 's, 'f> Files<'f, Capture<'m, 'a, 's, 'f>> for Sectioned<'p, 'm
         }
         // A file read anyway is drawn whole: its stored runs are drawn with it.
         for plan in plans.iter_mut() {
-            if let Plan::Stored { key, path, .. } = *plan
-                && read.contains(path)
-            {
-                *plan = Plan::Section(key);
+            if let Plan::Stored { key, path, .. } = *plan {
+                if read.contains(path) {
+                    *plan = Plan::Section(key);
+                }
             }
         }
         let first = shown.listed.len();
@@ -2582,7 +2596,8 @@ impl<'m, 'f> ViewSlot<'m, 'f> {
             blaze_report::frame::plain::View::Json => "json",
         };
         let name = bstd::mem::format_in!(frame, "{answer}.render.{view}");
-        let previous = if !fresh && shown.ready_to_replay() && let Some(keys) = local.root(name.as_str())? {
+        let root = if !fresh && shown.ready_to_replay() { local.root(name.as_str())? } else { None };
+        let previous = if let Some(keys) = root {
             let bytes = <[u8; 32]>::try_from(keys.bytes).map_err(|_| CliError::Text { what: "a rendered answer root must name exactly one record" })?;
             let key = Key(ContentId(bytes));
             let held = local.get(key)?.ok_or_else(|| CliError::Draw(print::DrawError::MissingRender(key)))?;
@@ -2642,6 +2657,15 @@ impl<'m, 'f> ViewSlot<'m, 'f> {
         &self, cx: &Cx, root: &Dir<ReadWrite>, store: &mut crate::store::CommandStore<'m, '_, D, S>,
         lines: &Lines<'a>, rows: &mut crate::sweep::Rows<'_>, shown: &mut print::Shown<'f>, frame: &'f Frame, out: &Out,
     ) -> Result<(Tally, (Key, SVec<'a, u8>)), CliError> {
+        // Every sized field lives inside its block. Check the complete blocks before
+        // decoding any provisional lengths, emitting diagnostics or publishing BEFC.
+        let oversized = || CliError::Text { what: "semantic lines exceed the record size limit" };
+        u32::try_from(lines.blocks.len()).map_err(|_| oversized())?;
+        let size = lines.blocks.values().try_fold(40usize, |size, block| {
+            u32::try_from(block.len()).map_err(|_| oversized())?;
+            size.checked_add(1 + 32 + 4).and_then(|n| n.checked_add(block.len())).ok_or_else(oversized)
+        })?;
+        isize::try_from(size).map_err(|_| oversized())?;
         let sources = Sources::new(frame);
         if !shown.ready_to_replay() {
             let mut tally = Tally::default();
@@ -2747,7 +2771,7 @@ impl<'m, 'f> ViewSlot<'m, 'f> {
         texts: Option<&Texts<'f>>,
     ) -> Result<(Tally, PendingRender<'a>), CliError> {
         let presentation = shown.presentation(&self.tools);
-        let old_form = self.previous.is_some_and(|old| old.old_form);
+        let old_form = self.previous.map_or(false, |old| old.old_form);
         // Validate the previous index even when the last diagnostic disappeared.
         let previous = match self.previous.filter(|old| !old.old_form && old.presentation == presentation) {
             Some(old) => old.previous(alloc).map_err(malformed)?,
@@ -2788,10 +2812,10 @@ impl<'m, 'f> ViewSlot<'m, 'f> {
                 header.extend_from_slice(id.as_str().as_bytes());
             }
         }
-        let len = (header.len() - fix_len - 4) as u32;
+        let len = u32::try_from(header.len() - fix_len - 4).map_err(|_| CliError::Text { what: "rendered fix ids exceed 4 GiB" })?;
         header[fix_len..fix_len + 4].copy_from_slice(&len.to_le_bytes());
         // The index's length (its rows are checked when an edit reads them: `previous`).
-        word(&mut header, len_of(&drawn.index));
+        word(&mut header, u32::try_from(drawn.index.len()).map_err(|_| CliError::Text { what: "rendered index exceeds 4 GiB" })?);
         Ok((tally, PendingRender { header, drawn, placement: sources.digest() }))
     }
 
@@ -2828,9 +2852,11 @@ impl PendingRender<'_> {
         if self.placement != lines.placement {
             return Err(CliError::Text { what: "the rendered blocks and semantic answer used different placement facts" });
         }
+        let size = u32::try_from(self.drawn.stream.len())
+            .map_err(|_| CliError::Text { what: "rendered answer exceeds 4 GiB" })?.to_le_bytes();
+        self.header.get_mut(4..36).ok_or_else(|| CliError::Text { what: "short rendered answer header" })?
+            .copy_from_slice(&lines.key.0.0);
         write_all(&self.drawn.stream)?;
-        self.header[4..36].copy_from_slice(&lines.key.0.0);
-        let size = (self.drawn.stream.len() as u32).to_le_bytes();
         let parts: [&[u8]; 4] = [&self.header, &self.drawn.index, &size, &self.drawn.stream];
         let mut hash = blaze_ids::Hasher::new("blaze-cli local rendered answer 1");
         for part in parts {

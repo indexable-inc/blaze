@@ -48,11 +48,12 @@ impl Id {
     /// The id of a finding: `about` its file (or, for one of no file, what it is about), `chain`
     /// its item's chain in the file, `item` the item's text, `code` the rule's name, and its range
     /// relative to the item's start.
-    pub(crate) fn of(about: &[u8], chain: u64, item: &[u8], code: &str, (start, end): (u32, u32)) -> Id {
+    pub(crate) fn of(about: &[u8], chain: u64, item: &[u8], code: &str, (start, end): (u32, u32)) -> Result<Id, CliError> {
+        let len = |size| u32::try_from(size).map_err(|_| CliError::Text { what: "finding id component exceeds 32-bit length" });
         let mut h = blaze_ids::Hasher::new(ID_DOMAIN);
-        h.update(&(about.len() as u32).to_le_bytes()).update(about).update(&chain.to_le_bytes());
-        h.update(&(item.len() as u32).to_le_bytes()).update(item);
-        h.update(&(code.len() as u32).to_le_bytes()).update(code.as_bytes());
+        h.update(&len(about.len())?.to_le_bytes()).update(about).update(&chain.to_le_bytes());
+        h.update(&len(item.len())?.to_le_bytes()).update(item);
+        h.update(&len(code.len())?.to_le_bytes()).update(code.as_bytes());
         h.update(&start.to_le_bytes()).update(&end.to_le_bytes());
         let digest = h.finish();
         let mut n = 0u128;
@@ -64,7 +65,7 @@ impl Id {
             *c = ALPHABET[(n % ALPHABET.len() as u128) as usize];
             n /= ALPHABET.len() as u128;
         }
-        Id { full, shown: SHORT as u8 }
+        Ok(Id { full, shown: SHORT as u8 })
     }
 
     /// The id of a finding never drawn: one only counted under its cause (print.rs
@@ -225,7 +226,9 @@ pub(crate) fn item_in(outline: Option<&blaze_zir::file_items::Outline<'_>>, text
             return (item.range.start, item.range.end, crate::work::item_chain(outline, item, text));
         }
     }
-    let bytes = text.as_bytes();
+    // Only offsets representable in a finding can delimit its line. The listing
+    // rejects larger files before placing a finding.
+    let bytes = &text.as_bytes()[..text.len().min(u32::MAX as usize)];
     let at = (at as usize).min(bytes.len());
     let start = bytes[..at].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
     let end = bytes[at..].iter().position(|&b| b == b'\n').map_or(bytes.len(), |i| at + i + 1);
@@ -423,12 +426,13 @@ pub(crate) fn apply<'f, 's, W: Writer>(cx: &Cx, root: &Dir<ReadWrite>, writer: &
         start = end;
     }
     let mut fixed = Vec::with_capacity_in(chosen.len(), frame);
-    let mut files = 0;
+    let files = u32::try_from(texts.len()).map_err(|_| CliError::Text { what: "too many files to fix" })?;
+    let mut texts = texts.iter().copied();
     let mut start = 0;
     while start < chosen.len() {
         let first = &listed[chosen[start]];
         let end = start + chosen[start..].iter().take_while(|&&at| listed[at].path == first.path).count();
-        let text = texts[files as usize];
+        let text = texts.next().ok_or(CliError::Text { what: "missing validated file for a fix" })?;
         let mut bytes: Vec<u8, &Frame> = Vec::with_capacity_in(text.len(), frame);
         let mut from = 0usize;
         for &at in chosen[start..end].iter() {
@@ -443,8 +447,8 @@ pub(crate) fn apply<'f, 's, W: Writer>(cx: &Cx, root: &Dir<ReadWrite>, writer: &
             fixed.push(listed[at].id);
         }
         bytes.extend_from_slice(&text[from..]);
-        writer.replace(cx, root, &Path::new(first.path.unwrap_or(""))?, &bytes)?;
-        files += 1;
+        let path = first.path.ok_or(CliError::Text { what: "missing validated path for a fix" })?;
+        writer.replace(cx, root, &Path::new(path)?, &bytes)?;
         start = end;
     }
     Ok(Ok(Applied { fixed, files }))
@@ -466,13 +470,10 @@ pub(crate) fn checker_findings<'f>(
     type_words: &dyn Fn(blaze_typeck::PTy) -> &'f str,
     alloc: Alloc<'_>,
     into: &mut Vec<Listed<'f>, &'f Frame>,
-) -> Result<(), blaze_typeck::suggest::PickError> {
-    use blaze_typeck::suggest::{Pick, Rules, pick};
-    let item_text = text.get(item as usize..item_end as usize).unwrap_or(&[]);
-    let words_of = |r: blaze_typeck::Range| -> &'f str {
-        let bytes = text.get((item + r.start) as usize..(item + r.end) as usize).unwrap_or(&[]);
-        core::str::from_utf8(bytes).unwrap_or("")
-    };
+) -> Result<(), CliError> {
+    use blaze_typeck::suggest::{Pick, PickError, Rules, pick};
+    let invalid = || CliError::Text { what: "checker suggestion lies outside its item" };
+    let item_text = text.get(item as usize..item_end as usize).ok_or_else(invalid)?;
     /// The item's text as `pick` reads names from it.
     struct ItemText<'t>(&'t [u8]);
     impl blaze_typeck::suggest::NameText for ItemText<'_> {
@@ -482,22 +483,28 @@ pub(crate) fn checker_findings<'f>(
     }
     let names = ItemText(item_text);
     for hole in suggests.holes.iter() {
-        let picked = pick(suggests, hole, &names, Rules::All, alloc)?;
+        let picked = pick(suggests, hole, &names, Rules::All, alloc)
+            .map_err(|PickError::NotInText(_)| invalid())?;
+        let written = item_text.get(hole.at.start as usize..hole.at.end as usize).ok_or_else(invalid)?;
+        let start = item.checked_add(hole.at.start).ok_or_else(invalid)?;
+        let end = item.checked_add(hole.at.end).ok_or_else(invalid)?;
         // `pick` trimmed the candidate to its name: `fix.from` is the bytes it inserts.
         let why = match picked {
             Pick::Unused(c) => Some((HelpKind::NeverUsed, Some(c.ty))),
             Pick::Spelled(_) => Some((HelpKind::SpelledAlike, None)),
             Pick::Nothing | Pick::Tied(..) => None,
         };
-        let fix = picked.fix(hole).zip(why).map(|(fix, (reason, ty))| {
-            let name = words_of(fix.from);
+        let fix = if let Some((fix, (reason, ty))) = picked.fix(hole).zip(why) {
+            let bytes = item_text.get(fix.from.start as usize..fix.from.end as usize).ok_or_else(invalid)?;
+            let name = core::str::from_utf8(bytes).map_err(|_| CliError::Text { what: "checker suggestion splits a UTF-8 character" })?;
             let (args, given) = match ty {
                 Some(ty) => ([name, type_words(ty)], 2),
                 None => ([name, ""], 1),
             };
-            Change { start: item + fix.at.start, end: item + fix.at.end, insert: name, reason, args, given }
-        });
-        let written = &text[(item + hole.at.start) as usize..(item + hole.at.end) as usize];
+            Some(Change { start, end, insert: name, reason, args, given })
+        } else {
+            None
+        };
         let code = "E0425";
         into.push(Listed {
             path: Some(path),
@@ -507,9 +514,9 @@ pub(crate) fn checker_findings<'f>(
             rule: 425,
             words: written,
             item,
-            start: item + hole.at.start,
-            end: item + hole.at.end,
-            id: Id::of(path.as_bytes(), chain, item_text, code, (hole.at.start, hole.at.end)),
+            start,
+            end,
+            id: Id::of(path.as_bytes(), chain, item_text, code, (hole.at.start, hole.at.end))?,
             fix,
         });
     }

@@ -559,8 +559,11 @@ where
         newly_ready.clear();
         // The table length was checked before spawning. Any bad edge must
         // abort the whole DAG via AbortOnDrop, even if all tasks are ready.
-        let start = usize::try_from(dependents_offsets[u]).map_err(|_| "export LTO DAG offset overflow")?;
-        let end = usize::try_from(dependents_offsets[u + 1]).map_err(|_| "export LTO DAG offset overflow")?;
+        let Some([start, end, ..]) = dependents_offsets.get(u..) else {
+            return Err("export LTO DAG missing dependency offsets");
+        };
+        let start = usize::try_from(*start).map_err(|_| "export LTO DAG offset overflow")?;
+        let end = usize::try_from(*end).map_err(|_| "export LTO DAG offset overflow")?;
         let deps = dependents.get(start..end).ok_or("export LTO DAG invalid edge range")?;
         for &v_u32 in deps {
             let v = usize::try_from(v_u32).map_err(|_| "export LTO DAG dependent id overflow")?;
@@ -731,11 +734,14 @@ impl blaze_ladder::run::make_one::export_lto::ExportLtoRunner for CliLtoRunner<'
         if node_count == 0 {
             return Ok(Vec::new_in(out_alloc));
         }
+        let edge_count = u32::try_from(dependents.len()).map_err(|_| ExportLtoSimplifyError::Refused {
+            inst: 0, what: "export LTO DAG edge count exceeds u32",
+        })?;
         if deps_count.len() != node_count
             || priorities.len() != node_count
-            || dependents_offsets.len() != node_count + 1
-            || dependents_offsets[0] != 0
-            || u32::try_from(dependents.len()) != Ok(dependents_offsets[node_count])
+            || dependents_offsets.len().checked_sub(1) != Some(node_count)
+            || dependents_offsets.first() != Some(&0)
+            || dependents_offsets.last() != Some(&edge_count)
         {
             return Err(ExportLtoSimplifyError::Refused { inst: 0, what: "export LTO DAG table length mismatch" });
         }
@@ -744,9 +750,7 @@ impl blaze_ladder::run::make_one::export_lto::ExportLtoRunner for CliLtoRunner<'
             // The sequential scheduler skips unusable edges. Ensure every
             // edge is needed to finish, so a skipped edge cannot yield success.
             let edges = deps_count.iter().try_fold(0u32, |sum, &degree| sum.checked_add(degree));
-            if edges != Some(dependents_offsets[node_count])
-                || dependents_offsets.windows(2).any(|pair| pair[0] > pair[1])
-            {
+            if edges != Some(edge_count) || !dependents_offsets.is_sorted() {
                 return Err(ExportLtoSimplifyError::Refused { inst: 0, what: "export LTO DAG inconsistent edges" });
             }
             return export_lto_run_dag_sequential(
@@ -1351,7 +1355,7 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
     fn put_batch(&self, items: &[(bool, [u8; 32], &[u8])]) {
         if items.is_empty()
             || self.io_error.borrow().is_some()
-            || self.sync_reader.as_ref().is_some_and(|r| r.fault.lock().is_some())
+            || self.sync_reader.as_ref().map_or(false, |r| r.fault.lock().is_some())
         {
             return;
         }
@@ -2718,7 +2722,7 @@ mod tests {
         use blaze_ladder::run::{OverflowChecks, Panic};
 
         assert_ne!(
-            crate::producers::lto_driver_source(),
+            crate::producers::lto_driver_source().expect("LTO producer"),
             [0u8; 32],
             "lto_driver_source() must be a non-zero binary-bound digest"
         );
@@ -2741,10 +2745,10 @@ mod tests {
         )
         .expect("builder v2");
 
-        let p_live_1 = crate::producers::lto_producer_id(&b1);
-        let p_live_2 = crate::producers::lto_producer_id(&b2);
+        let p_live_1 = crate::producers::lto_producer_id(&b1).expect("LTO producer");
+        let p_live_2 = crate::producers::lto_producer_id(&b2).expect("LTO producer");
         let p_alt_driver = LtoProducerId::derive(&b1, b"alt-lto-driver-source", env!("CARGO_PKG_VERSION").as_bytes());
-        let p_alt_ver = LtoProducerId::derive(&b1, &crate::producers::lto_driver_source(), b"0.99.0-next");
+        let p_alt_ver = LtoProducerId::derive(&b1, &crate::producers::lto_driver_source().expect("LTO producer"), b"0.99.0-next");
 
         assert_ne!(p_live_1, p_live_2, "different CodeBuilder producer MUST change HomeLtoCache LtoProducerId");
         assert_ne!(p_live_1, p_alt_driver, "different LTO driver source MUST change HomeLtoCache LtoProducerId");

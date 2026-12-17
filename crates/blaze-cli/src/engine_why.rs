@@ -130,7 +130,7 @@ fn find_target_row<'g, A: core::alloc::Allocator>(
     // 2. Prefix match for suffixed labels (`b/src/lib.rs::h (bodies ...)` or `a/src/lib.rs::f (head)`).
     if norm.contains("::") {
         if let Some(row) = graph.rows().iter().find(|r| {
-            r.label.as_str().strip_prefix(norm).is_some_and(|rest| rest.starts_with(' '))
+            r.label.as_str().strip_prefix(norm).map_or(false, |rest| rest.starts_with(' '))
         }) {
             return Some(row);
         }
@@ -143,7 +143,7 @@ fn find_target_row<'g, A: core::alloc::Allocator>(
             for row in graph.rows().iter() {
                 if row.label.as_str().strip_prefix(path)
                     .and_then(|rest| rest.strip_prefix("::"))
-                    .is_some_and(|item| item == leaf || item.strip_prefix(leaf).is_some_and(|tail| tail.starts_with(' ')))
+                    .map_or(false, |item| item == leaf || item.strip_prefix(leaf).map_or(false, |tail| tail.starts_with(' ')))
                 {
                     matched = Some(row);
                     count += 1;

@@ -400,11 +400,14 @@ fn capped_words(
 
 fn refused_byte(why: &RunError) -> u32 {
     use blaze_ladder::front2::program::Front2Refusal;
-    match why {
-        RunError::Build { range, .. } => range.map_or(0, |range| range.start),
-        RunError::NotBuilt { refusal, .. } => refused_byte(refusal),
-        RunError::Front2(Front2Refusal::Literal { range, .. }) => range.start,
-        _ => 0,
+    if let RunError::Build { range, .. } = why {
+        range.map_or(0, |range| range.start)
+    } else if let RunError::NotBuilt { refusal, .. } = why {
+        refused_byte(refusal)
+    } else if let RunError::Front2(Front2Refusal::Literal { range, .. }) = why {
+        range.start
+    } else {
+        0
     }
 }
 
@@ -417,12 +420,14 @@ pub(crate) fn cross_walk_error(
 ) -> CodeRefusal {
     let mut whole = true;
     let walk = capped_words(&why, alloc, &mut whole);
-    let cause = match &why {
-        WalkError::Make { why: RunError::Build { error, .. }, .. } => {
+    let cause = if let WalkError::Make { why, .. } = &why {
+        if let RunError::Build { error, .. } = why {
             Some(capped_words(error, alloc, &mut whole))
+        } else {
+            Some(capped_words(why, alloc, &mut whole))
         }
-        WalkError::Make { why, .. } => Some(capped_words(why, alloc, &mut whole)),
-        _ => None,
+    } else {
+        None
     };
     let at = if why.scope() == blaze_ladder::scope::Scope::Suite {
         None
@@ -437,7 +442,13 @@ pub(crate) fn cross_walk_error(
             | WalkError::NameTooLarge { tabled, .. }
             | WalkError::ArenaFull { tabled, .. }
             | WalkError::RecursionLimit { tabled, .. } => Some((*tabled, 0)),
-            _ => None,
+            WalkError::Making { .. }
+            | WalkError::NotBegun { .. }
+            | WalkError::TwoTabled { .. }
+            | WalkError::Store(_)
+            | WalkError::Entry { .. }
+            | WalkError::Unverified { .. }
+            | WalkError::Cap { .. } => None,
         }
     };
     CodeRefusal { at, cause, walk, instance: None, site: None, whole }
@@ -486,8 +497,7 @@ fn enrich_refusal_from_maker<'n, G, T>(
     if let Some(shown) = maker.instance_shown(tabled, name) {
         refusal.instance = Some(capped_words(&ShownInstance(&shown), alloc, &mut whole));
     }
-    if let Some((item, byte)) = refusal.at
-        && let Some((file, line, column)) = maker.site_shown(item, byte)
+    if let Some((file, line, column)) = refusal.at.and_then(|(item, byte)| maker.site_shown(item, byte))
     {
         refusal.site =
             Some(CrossedSite { file: capped_words(&file, alloc, &mut whole), line, column });
@@ -1346,7 +1356,7 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
     enrich_refusals: bool,
     heap: &'static Heap,
 ) -> EpochEnd<CompileRequest<S::Grant>> {
-    if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+    if stop.map_or(false, |flag| flag.load(Ordering::Acquire)) {
         return EpochEnd::Done;
     }
     let shared = heap.shared();
@@ -1364,6 +1374,7 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
     };
     let lto_lir = source.lto_lir_mode().map(|(m, mode)| (m, mode, shared));
     let world = source.world_image();
+    let tile_failure = |why: tile_worker::TileError| WorkerInitError::of(shared_fmt(format_args!("{why}"), shared));
     let mut maker = construct_maker_of_start::<S::Grant, S::Typing<'w>>(
         parts.names,
         source.maker_entry(),
@@ -1395,7 +1406,7 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
 
     loop {
         if bstd::procs::CancelToken::active().is_cancelled()
-            || stop.is_some_and(|flag| flag.load(Ordering::Acquire))
+            || stop.map_or(false, |flag| flag.load(Ordering::Acquire))
         {
             return EpochEnd::Done;
         }
@@ -1403,19 +1414,21 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
             Some(j) => j,
             None => match jobs.next_tile_job(Some(wcx), world.as_ref(), parts.names) {
                 Ok(j) => j,
-                Err(_) => return EpochEnd::Done,
+                Err(tile_worker::TileError::Receive(_)) => return EpochEnd::Done,
+                Err(why) => {
+                    jobs.failure = Some(tile_failure(why));
+                    return EpochEnd::Done;
+                }
             },
         };
-        if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        if stop.map_or(false, |flag| flag.load(Ordering::Acquire)) {
             return EpochEnd::Done;
         }
         let last_tabled = job.order.tabled;
         scratch.clear();
         let was_warm = makes > 0;
         let t0_ns = clock.now_ns();
-        if let Some(slots) = active_slots
-            && slots.is_enabled()
-        {
+        if let Some(slots) = active_slots.filter(|slots| slots.is_enabled()) {
             let elapsed_ms = t0_ns.saturating_sub(started_ns) / 1_000_000;
             slots.begin(worker, job.row, elapsed_ms);
         }
@@ -1661,18 +1674,23 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
             EpochReset::Hard => {
                 return EpochEnd::Reset(None);
             }
-            EpochReset::Soft if jobs.continues_cluster(last_tabled, world.as_ref(), parts.names) => {}
-            EpochReset::Soft => match jobs.next_tile_job(None, world.as_ref(), parts.names) {
-                Ok(next_job) if next_job.order.tabled == last_tabled => {
-                    *carry = Some(next_job);
+            EpochReset::Soft => {
+                let next = jobs.continues_cluster(last_tabled, world.as_ref(), parts.names);
+                let next_job = match next {
+                    Ok(true) => continue,
+                    Ok(false) => jobs.next_tile_job(None, world.as_ref(), parts.names),
+                    Err(why) => Err(why),
+                };
+                match next_job {
+                    Ok(job) if job.order.tabled == last_tabled => *carry = Some(job),
+                    Ok(job) => return EpochEnd::Reset(Some(job)),
+                    Err(tile_worker::TileError::Receive(_)) => return EpochEnd::Reset(None),
+                    Err(why) => {
+                        jobs.failure = Some(tile_failure(why));
+                        return EpochEnd::Done;
+                    }
                 }
-                Ok(next_job) => {
-                    return EpochEnd::Reset(Some(next_job));
-                }
-                Err(_) => {
-                    return EpochEnd::Reset(None);
-                }
-            },
+            }
         }
     }
 }
@@ -1725,7 +1743,7 @@ pub(in crate::code_pool) fn run_walk_worker_loop<S: WorkerSource>(
     let mut carry: Option<CompileRequest<S::Grant>> = None;
     let mut reset_at = budget.frame_headroom;
     loop {
-        if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        if stop.map_or(false, |flag| flag.load(Ordering::Acquire)) {
             return Ok(());
         }
         worker_frame.reset();
@@ -1789,7 +1807,7 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
     let is_stopped = || {
         wcx.cancelled()
             || bstd::procs::CancelToken::active().is_cancelled()
-            || stop.is_some_and(|flag| flag.load(Ordering::Acquire))
+            || stop.map_or(false, |flag| flag.load(Ordering::Acquire))
     };
     let budget = source.epoch_budget();
     let tables = heap.alloc();
@@ -1825,20 +1843,16 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                     return EpochEnd::Done;
                 }
             }
-            job @ TierUpWork::LowerAndOptimize { .. } => {
-                let TierUpWork::LowerAndOptimize {
-                    slot,
-                    symbol,
-                    base_key,
-                    tabled,
-                    ref name,
-                    proof,
-                    ref enclosers,
-                    lir_cas_key,
-                } = job
-                else {
-                    unreachable!("matched LowerAndOptimize");
-                };
+            TierUpWork::LowerAndOptimize {
+                slot,
+                symbol,
+                base_key,
+                tabled,
+                ref name,
+                proof,
+                ref enclosers,
+                lir_cas_key,
+            } => {
                 let was_warm = lowers > 0;
                 if maker_opt.is_none() {
                     if is_stopped() {
@@ -1848,8 +1862,14 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                         procs_relay.client(relay_slot, wcx, clock, PROCS_WAIT, names_frame),
                     );
                     let procs = procs_relay.procs_for(procs_side, worker_procs);
+                    let Ok(index) = usize::try_from(worker.0) else {
+                        inbox.failure = Some(WorkerInitError::of(shared_fmt(
+                            format_args!("Tier-1 worker index {} exceeds usize", worker.0), heap.shared(),
+                        )));
+                        return EpochEnd::Done;
+                    };
                     match source.open_epoch(
-                        usize::try_from(worker.0).expect("Tier-1 worker index fits usize"),
+                        index,
                         wcx,
                         names_frame,
                         shared_front,
@@ -1889,7 +1909,10 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
 
                 let outcome = {
                     let Some(maker) = maker_opt.as_mut() else {
-                        unreachable!("maker_opt initialized above");
+                        inbox.failure = Some(WorkerInitError::of(shared_fmt(
+                            format_args!("Tier-1 worker epoch opened without a maker"), heap.shared(),
+                        )));
+                        return EpochEnd::Done;
                     };
                     let _span = wcx.span("blaze code_pool: Tier-1 opt lower and optimize");
                     crate::work::unwinding(|| {
@@ -2048,7 +2071,7 @@ pub(in crate::code_pool) fn run_tier_up_worker_loop<'t, S: WorkerSource>(
     let mut carry: Option<TierUpWork<'t, S::Grant>> = None;
     let mut reset_at = budget.frame_headroom;
     loop {
-        if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        if stop.map_or(false, |flag| flag.load(Ordering::Acquire)) {
             return Ok(());
         }
         names_frame.reset();
@@ -2290,9 +2313,7 @@ impl<M> SuiteMakersCache<M> {
             .position(|(kept_suite, kept_kind, _)| *kept_suite == suite && *kept_kind == kind);
         let at = match found {
             Some(at) => {
-                if at + 1 < self.kept.0.len()
-                    && let Some(tail) = self.kept.0.get_mut(at..)
-                {
+                if let Some(tail) = self.kept.0.get_mut(at..) {
                     tail.rotate_left(1);
                 }
                 self.kept.0.len() - 1
@@ -2500,7 +2521,7 @@ fn run_suite_worker_epoch<'w, 't: 'w>(
                 let mut refusal = cross_walk_error(why, shared);
                 let enrich_panicked = makers
                     .kept(job.suite, job.entry, job.start)
-                    .is_some_and(|maker| {
+                    .map_or(false, |maker| {
                         crate::work::unwinding(|| {
                             enrich_refusal_from_maker(
                                 maker,
@@ -2513,9 +2534,7 @@ fn run_suite_worker_epoch<'w, 't: 'w>(
                     });
                 if enrich_panicked {
                     makers.forget(job.suite);
-                    if let Ok(at) = usize::try_from(job.suite.0)
-                        && let Some(slot) = names_by_suite.get_mut(at)
-                    {
+                    if let Some(slot) = usize::try_from(job.suite.0).ok().and_then(|at| names_by_suite.get_mut(at)) {
                         *slot = None;
                     }
                     reset_needed = true;
@@ -2524,9 +2543,7 @@ fn run_suite_worker_epoch<'w, 't: 'w>(
             }
             Err(_panicked) => {
                 makers.forget(job.suite);
-                if let Ok(at) = usize::try_from(job.suite.0)
-                    && let Some(slot) = names_by_suite.get_mut(at)
-                {
+                if let Some(slot) = usize::try_from(job.suite.0).ok().and_then(|at| names_by_suite.get_mut(at)) {
                     *slot = None;
                 }
                 reset_needed = true;

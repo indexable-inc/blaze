@@ -252,22 +252,27 @@ impl<'a> PgoRecord<'a> {
         if &header[..4] != b"BPG3" {
             return Err(PgoRecordError::BadMagic);
         }
-        let flat_len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
-        let count = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
+        let flat_len = u32::from_le_bytes(header[4..8].try_into().map_err(|_| PgoRecordError::TooShort)?);
+        let flat_len = usize::try_from(flat_len).map_err(|_| PgoRecordError::LimitExceeded)?;
+        let count = u32::from_le_bytes(header[8..12].try_into().map_err(|_| PgoRecordError::TooShort)?);
+        let count = usize::try_from(count).map_err(|_| PgoRecordError::LimitExceeded)?;
         if count > MAX_CALL_CONTEXTS || flat_len > MAX_FLAT_PROFILE_BYTES {
             return Err(PgoRecordError::LimitExceeded);
         }
-        if bytes.len() != PGO_HEADER_BYTES + flat_len + count * CONTEXT_BYTES {
+        let flat_end = PGO_HEADER_BYTES.checked_add(flat_len).ok_or(PgoRecordError::LimitExceeded)?;
+        let context_len = count.checked_mul(CONTEXT_BYTES).ok_or(PgoRecordError::LimitExceeded)?;
+        let contexts = bytes.get(flat_end..).ok_or(PgoRecordError::LengthMismatch)?;
+        if contexts.len() != context_len {
             return Err(PgoRecordError::LengthMismatch);
         }
         if key != CasKey(ContentId::of(PGO_REC_DOMAIN, bytes)) {
             return Err(PgoRecordError::BadDigest);
         }
-        let (flat, contexts) = bytes[PGO_HEADER_BYTES..].split_at(flat_len);
+        let flat = bytes.get(PGO_HEADER_BYTES..flat_end).ok_or(PgoRecordError::LengthMismatch)?;
         let record = Self { flat, contexts };
         let mut previous = None;
         for (context, weight) in record.contexts() {
-            if weight == 0 || previous.is_some_and(|prior| prior >= context) {
+            if weight == 0 || previous.map_or(false, |prior| prior >= context) {
                 return Err(PgoRecordError::MalformedEntry);
             }
             previous = Some(context);
@@ -280,12 +285,14 @@ impl<'a> PgoRecord<'a> {
     }
 
     fn context_row(row: &[u8]) -> (CallContextKey, u64) {
-        let key = CallContextKey {
-            caller_body_digest: ContentId(row[..32].try_into().unwrap()),
-            callee_body_digest: ContentId(row[32..64].try_into().unwrap()),
-            type_arg_shape_digest: ContentId(row[64..96].try_into().unwrap()),
-        };
-        (key, u64::from_le_bytes(row[96..].try_into().unwrap()))
+        // chunks_exact supplies three consecutive 32-byte digests and an 8-byte weight.
+        let mut key = CallContextKey::EMPTY;
+        key.caller_body_digest.0.copy_from_slice(&row[..32]);
+        key.callee_body_digest.0.copy_from_slice(&row[32..64]);
+        key.type_arg_shape_digest.0.copy_from_slice(&row[64..96]);
+        let mut weight = [0; 8];
+        weight.copy_from_slice(&row[96..]);
+        (key, u64::from_le_bytes(weight))
     }
 
     #[cfg(test)]
@@ -812,7 +819,8 @@ fn encode_pgo_record<'a>(
     contexts.sort_unstable_by_key(|&(key, _)| key);
     let mut encoded = Scratch::new();
     encoded.extend_from_slice(b"BPG3");
-    encoded.extend_from_slice(&(flat.len() as u32).to_le_bytes());
+    let flat_len = u32::try_from(flat.len()).map_err(|_| PgoRecordError::LimitExceeded)?;
+    encoded.extend_from_slice(&flat_len.to_le_bytes());
     encoded.extend_from_slice(&0u32.to_le_bytes());
     encoded.extend_from_slice(flat);
     let mut count = 0u32;
@@ -822,7 +830,7 @@ fn encode_pgo_record<'a>(
             continue;
         }
         count += 1;
-        if count as usize > MAX_CALL_CONTEXTS {
+        if usize::try_from(count).map_err(|_| PgoRecordError::LimitExceeded)? > MAX_CALL_CONTEXTS {
             return Err(PgoRecordError::LimitExceeded);
         }
         let key = rows[0].0;

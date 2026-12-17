@@ -563,7 +563,7 @@ impl<'m> Stored<'m> {
 
     /// The bytes after the units: `taken`, then `helper` where kept.
     fn trailer(&self) -> &'m [u8] {
-        let units = usize::from(u16::from_le_bytes([self.bytes[0], self.bytes[1]]));
+        let units = self.unit_count();
         let mut at = 2;
         for _ in 0..units {
             // Checked whole by `of`.
@@ -621,10 +621,15 @@ impl<'m> Stored<'m> {
         }
     }
 
+    /// Count from the complete header validated by `of`.
+    pub(crate) fn unit_count(&self) -> usize {
+        usize::from(u16::from_le_bytes([self.bytes[0], self.bytes[1]]))
+    }
+
     /// Each unit's (where, name, place), in the order saved.
     pub(crate) fn units(&self) -> impl Iterator<Item = (u8, &'m str, Cursor)> + 'm {
         let bytes = self.bytes;
-        let units = usize::from(u16::from_le_bytes([bytes[0], bytes[1]]));
+        let units = self.unit_count();
         let mut at = 2;
         (0..units).map(move |_| {
             let len = usize::from(u16::from_le_bytes([bytes[at + 1], bytes[at + 2]]));
@@ -643,7 +648,7 @@ impl<'m> Stored<'m> {
 
     /// Whether the stored answer kept a usable journal cursor for the checkout root.
     pub(crate) fn has_checkout_cursor(&self) -> bool {
-        self.cursor_of(Where::Checkout, "").is_some_and(|cursor| cursor != Cursor::None)
+        self.cursor_of(Where::Checkout, "").map_or(false, |cursor| cursor != Cursor::None)
     }
 }
 
@@ -735,8 +740,9 @@ pub(crate) fn judge(since: Option<Cursor>, now: Cursor, whole: Option<Lost>, pla
     };
     match plant {
         JournalPlant::ResetTrusted => whole.filter(|why| *why != Lost::Reset).map(Refused::Lost),
-        _ if !continues(since, now) => Some(Refused::Lost(Lost::Reset)),
-        _ => whole.map(Refused::Lost),
+        JournalPlant::None | JournalPlant::LostIgnored | JournalPlant::FolderNameIgnored => {
+            if continues(since, now) { whole.map(Refused::Lost) } else { Some(Refused::Lost(Lost::Reset)) }
+        }
     }
 }
 
@@ -746,7 +752,10 @@ fn continues(since: Cursor, now: Cursor) -> bool {
         (Cursor::FsEvents { event: a, volume: v }, Cursor::FsEvents { event: b, volume: w }) => v == w && a <= b,
         (Cursor::Usn { volume: v, journal: j, next: a }, Cursor::Usn { volume: w, journal: k, next: b }) => v == w && j == k && a <= b,
         (Cursor::Sim { journal: j, next: a }, Cursor::Sim { journal: k, next: b }) => j == k && a <= b,
-        _ => false,
+        (Cursor::None, _) | (_, Cursor::None)
+        | (Cursor::FsEvents { .. }, Cursor::Usn { .. } | Cursor::Sim { .. })
+        | (Cursor::Usn { .. }, Cursor::FsEvents { .. } | Cursor::Sim { .. })
+        | (Cursor::Sim { .. }, Cursor::Usn { .. } | Cursor::FsEvents { .. }) => false,
     }
 }
 
@@ -1087,7 +1096,7 @@ impl<'t> Taken<'t> {
     /// [`ServedReach`]; and why each row is looked at.
     fn marked_why<'f>(&self, last: &Leaves<'_>, frame: &'f Frame) -> Option<(Vec<bool, &'f Frame>, SweepParts)> {
         let tree = crate::source_tree::active_source_tree().filter(|tree| !tree.has_disk_backing());
-        let same_tree = tree.as_deref().is_some_and(|tree| last.matches_tree(tree));
+        let same_tree = tree.as_deref().map_or(false, |tree| last.matches_tree(tree));
         let virtual_rows = tree.is_some() || last.has_snapshot();
         if self.journal == JournalUse::NoneOnThisOs && !same_tree {
             return None;
@@ -1101,7 +1110,7 @@ impl<'t> Taken<'t> {
             let skip_own = unit.at == Where::Checkout && name.is_empty();
             let folders = skip_own.then_some(OwnFolders { target_tagged: self.target_tagged });
             let index = unit.heard.as_ref().and_then(|changes| Index::of(changes.files(), changes.lost(), folders, JournalPlant::None, frame));
-            if skip_own && let (Some(changes), Some(_)) = (&unit.heard, &index) {
+            if let (true, Some(changes), Some(_)) = (skip_own, &unit.heard, &index) {
                 // `.git` and `target` count here: a script's git fact reads `.git`.
                 let blazes = |path: &str| path.split('/').next() == Some(sweep::HOME);
                 let told = changes.files().any(|it| !blazes(it))

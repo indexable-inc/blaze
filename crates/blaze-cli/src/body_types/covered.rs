@@ -148,7 +148,9 @@ fn body_text_at<'n>(records: &'n Records<'n>, body: BodyRef<'n>) -> Option<At> {
             let want = match kind {
                 blaze_ladder::front2::keys::MemberKind::Fn => Some(ItemKind::Function),
                 blaze_ladder::front2::keys::MemberKind::Const => Some(ItemKind::Const),
-                _ => None,
+                blaze_ladder::front2::keys::MemberKind::Type
+                | blaze_ladder::front2::keys::MemberKind::Ctor
+                | blaze_ladder::front2::keys::MemberKind::Anon => None,
             };
             let mut written_by = None;
             records.each_member_row(container, &mut |m| {
@@ -350,7 +352,7 @@ pub(crate) fn written_by<'n>(records: &'n Records<'n>, texts: &ExpansionTexts<'n
     for (call, l) in calls.iter().copied() {
         let (by, up) = match last {
             Some((was, by, up)) if was == call => (by, up),
-            _ => {
+            Some(_) | None => {
                 let mut first: Option<&'n str> = None;
                 let up = walk_up(
                     texts,
@@ -385,7 +387,9 @@ pub(crate) fn body_key<'n>(records: &'n Records<'n>, body: BodyRef<'n>) -> Optio
             let want = match kind {
                 blaze_ladder::front2::keys::MemberKind::Fn => Some(ItemKind::Function),
                 blaze_ladder::front2::keys::MemberKind::Const => Some(ItemKind::Const),
-                _ => None,
+                blaze_ladder::front2::keys::MemberKind::Type
+                | blaze_ladder::front2::keys::MemberKind::Ctor
+                | blaze_ladder::front2::keys::MemberKind::Anon => None,
             };
             let mut key = None;
             NamesSource::each_member(records, container, &mut |m| {
@@ -511,7 +515,7 @@ pub(crate) fn in_blocks<'n>(records: &'n Records<'n>, texts: &ExpansionTexts<'n>
         let in_stmt_block = is_free_inside
             && NamesSource::home_of(records, key)
                 .and_then(|m| NamesSource::module_path(records, m))
-                .is_some_and(|path| path.split("::").any(|seg| seg.starts_with(blaze_scope::expanded_blocks::EXPANSION_BLOCK)));
+                .map_or(false, |path| path.split("::").any(|seg| seg.starts_with(blaze_scope::expanded_blocks::EXPANSION_BLOCK)));
         let skip_self = is_free_value_or_fn && (call == block || in_stmt_block);
         with alloc = alloc {
             links.push((key, owner_of_block, *l, skip_self, in_stmt_block, is_free_inside));
@@ -654,7 +658,7 @@ pub(super) fn place<T>(root: Root<'_>, reached: &Reached<'_, T>) -> Option<u32> 
     }
     match (top.at, reached.listed.at) {
         (Some(top), Some(at)) if top.file == at.file => at.start.checked_sub(top.start),
-        _ => None,
+        (Some(_), Some(_)) | (None, _) | (Some(_), None) => None,
     }
 }
 

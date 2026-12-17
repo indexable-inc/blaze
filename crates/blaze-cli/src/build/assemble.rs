@@ -927,7 +927,7 @@ pub(super) fn assemble_rows_parallel<'p, 'n>(
         for row in 0..row_count {
             if inputs_slice
                 .get(row)
-                .is_some_and(|i| matches!(i.payload, AssemblePayload::DeadStripped))
+                .map_or(false, |i| matches!(i.payload, AssemblePayload::DeadStripped))
             {
                 continue;
             }

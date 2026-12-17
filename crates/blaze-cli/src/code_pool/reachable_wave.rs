@@ -73,7 +73,7 @@ impl Locality {
         let mut bare = false;
         if let Some(row) = front.and_then(|f| f.get_fn_row_facts(item, false).or_else(|| f.get_fn_row_facts(item, true))) {
             if row.fn_attrs.0 & blaze_lir::func::FnAttrs::COLD != 0 || cold_path(row.symbol.as_str())
-                || row.export.as_ref().is_some_and(|export| cold_path(export.as_str()))
+                || row.export.as_ref().map_or(false, |export| cold_path(export.as_str()))
             {
                 return true;
             }
@@ -128,7 +128,7 @@ impl Locality {
                 Some(WorldImage::Live(view)) => Self::world(view, key),
                 None => None,
             };
-            if location.is_some_and(|row| row.source.is_some() && matches!(row.module, Module::World(_))) {
+            if location.map_or(false, |row| row.source.is_some() && matches!(row.module, Module::World(_))) {
                 return location;
             }
             let facts = front.and_then(|f| {
@@ -319,10 +319,10 @@ impl<'a, Tail> ReachableWave<'a, Tail> {
             None => self.items.0.remove(&symbol),
         };
         let queued = |item: Item| item.phase == Phase::Queued;
-        self.queued -= usize::from(old.is_some_and(queued));
-        self.queued += usize::from(next.is_some_and(queued));
-        self.spec_inflight -= usize::from(old.is_some_and(Item::speculative));
-        self.spec_inflight += usize::from(next.is_some_and(Item::speculative));
+        self.queued -= usize::from(old.map_or(false, queued));
+        self.queued += usize::from(next.map_or(false, queued));
+        self.spec_inflight -= usize::from(old.map_or(false, Item::speculative));
+        self.spec_inflight += usize::from(next.map_or(false, Item::speculative));
     }
 
     fn admits(&self, symbol: Key, spec_depth: u8) -> bool {
@@ -377,7 +377,7 @@ impl<'a, Tail> ReachableWave<'a, Tail> {
 
     pub(crate) fn abandon_queued(&mut self, symbol: Key) {
         // A late cancellation must not invalidate an already queued parent.
-        if self.items.0.get(&symbol).is_some_and(|item| item.phase != Phase::Ready) {
+        if self.items.0.get(&symbol).map_or(false, |item| item.phase != Phase::Ready) {
             self.replace(symbol, None);
         }
     }
@@ -409,7 +409,7 @@ impl<'a, Tail> ReachableWave<'a, Tail> {
     // Lazy retains declarations for stepped rows. A promoted ready row can
     // therefore be walked once when execution is confirmed.
     pub(crate) fn ready(&mut self, symbol: Key, spec_depth: u8) {
-        if self.cancelled || self.items.0.get(&symbol).is_some_and(|item| {
+        if self.cancelled || self.items.0.get(&symbol).map_or(false, |item| {
             item.phase == Phase::Ready && item.spec_depth <= spec_depth
         }) {
             return;

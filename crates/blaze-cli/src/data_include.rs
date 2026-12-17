@@ -73,24 +73,25 @@ enum At<'t> {
 /// (an item-position `include!` too: the caller skips a file it already lists as a module).
 /// Comments and string contents are tokens of their own (blaze-lex, rustc_lexer's tokens), so
 /// a call written inside a comment or a string is not listed. One pass, no recursion.
-pub(crate) fn data_includes<'t, 'f>(text: &'t str, frame: &'f Frame) -> Vec<DataInclude<'t>, &'f Frame> {
+pub(crate) fn data_includes<'t, 'f>(text: &'t str, frame: &'f Frame) -> Result<Vec<DataInclude<'t>, &'f Frame>, &'static str> {
+    u32::try_from(text.len()).map_err(|_| "include source exceeds 32-bit offsets")?;
     let mut found = Vec::new_in(frame);
     let mut at = At::Idle;
-    let mut end = 0usize;
+    let mut end = 0u32;
     for token in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
         let start = end;
-        end += token.len as usize;
+        end = end.checked_add(token.len).ok_or("include token offset overflow")?;
         let kind = token.kind;
         if matches!(kind, TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }) {
             continue;
         }
-        let word = &text[start..end];
+        let word = text.get(start as usize..end as usize).ok_or("include token is outside its source")?;
         at = match (at, kind) {
             (At::Name { place }, TokenKind::Bang) => At::Bang { place },
             (At::Bang { place }, TokenKind::OpenParen) => At::Open { place, close: TokenKind::CloseParen },
             (At::Bang { place }, TokenKind::OpenBracket) => At::Open { place, close: TokenKind::CloseBracket },
             (At::Bang { place }, TokenKind::OpenBrace) => At::Open { place, close: TokenKind::CloseBrace },
-            (At::Open { place, close }, TokenKind::Literal { kind: lit, suffix_start }) if path_literal(lit) && suffix_start as usize == word.len() => {
+            (At::Open { place, close }, TokenKind::Literal { kind: lit, suffix_start }) if path_literal(lit) && suffix_start == token.len => {
                 At::Literal { place, close, literal: word }
             }
             (At::Literal { place, close, literal }, TokenKind::Comma) => At::Comma { place, close, literal },
@@ -99,13 +100,16 @@ pub(crate) fn data_includes<'t, 'f>(text: &'t str, frame: &'f Frame) -> Vec<Data
                 At::Idle
             }
             // Anything else ends the call being read; the token may start the next one.
-            _ => match kind {
-                TokenKind::Ident if matches!(word, "include_str" | "include_bytes" | "include") => At::Name { place: start as u32 },
-                _ => At::Idle,
-            },
+            (At::Idle | At::Name { .. } | At::Bang { .. } | At::Open { .. } | At::Literal { .. } | At::Comma { .. }, token) => {
+                if token == TokenKind::Ident && matches!(word, "include_str" | "include_bytes" | "include") {
+                    At::Name { place: start }
+                } else {
+                    At::Idle
+                }
+            }
         };
     }
-    found
+    Ok(found)
 }
 
 /// A literal a path is written as: a terminated plain string or a raw string (what work.rs
@@ -149,7 +153,7 @@ mod tests {
     fn listed(text: &str) -> std::vec::Vec<(std::string::String, u32)> {
         let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
-        data_includes(text, cx.frame()).iter().map(|found| (std::string::String::from(found.literal), found.place)).collect()
+        data_includes(text, cx.frame()).expect("valid source").iter().map(|found| (std::string::String::from(found.literal), found.place)).collect()
     }
 
     /// core `macros/mod.rs`: `include_str!` and `include_bytes!` take one string literal

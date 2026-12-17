@@ -406,11 +406,21 @@ impl<A: Allocator + Copy> Record<A> {
     }
 
     /// The part `name`'s file is at `path`.
-    pub(crate) fn path(&mut self, name: Name, path: &[u8], module: bool) {
-        let at = self.path_bytes.len() as u32;
-        self.path_bytes.extend_from_slice(path);
-        self.paths.push((name, at, self.path_bytes.len() as u32, module));
+    pub(crate) fn path(&mut self, name: Name, path: &[u8], module: bool) -> Result<(), &'static str> {
+        let (at, end) = append_path(&mut self.path_bytes, path)?;
+        self.paths.push((name, at, end, module));
+        Ok(())
     }
+}
+
+/// Check both offsets before extending the record so a refused path leaves it intact.
+fn append_path<A: Allocator>(bytes: &mut Vec<u8, A>, path: &[u8]) -> Result<(u32, u32), &'static str> {
+    const TOO_LONG: &str = "record paths exceed the 32-bit offset range";
+    let at = u32::try_from(bytes.len()).map_err(|_| TOO_LONG)?;
+    let len = u32::try_from(path.len()).map_err(|_| TOO_LONG)?;
+    let end = at.checked_add(len).ok_or(TOO_LONG)?;
+    bytes.try_extend_from_slice(path).map_err(|_| "record paths exceed the task allocation")?;
+    Ok((at, end))
 }
 
 impl Record<Global> {
@@ -470,14 +480,14 @@ pub(crate) fn held_refused<'f>(name: Name) -> Did<'f> {
 /// place where it is: the graph's record is handed to its task's record on the heap (graph.rs
 /// `hand_graph`), so the list and trailer are appended there, never to an empty built payload
 /// beside it. Returns the record's out.
-pub(crate) fn seal_graph<A: Allocator + Copy>(record: &mut Record<A>, list: &[u8]) -> ContentId {
+pub(crate) fn seal_graph<A: Allocator + Copy>(record: &mut Record<A>, list: &[u8]) -> Result<ContentId, Why> {
     match &mut record.handed {
-        Handed::Kept(payload) => crate::graph_payload::seal(payload, list),
-        Handed::None => crate::graph_payload::seal(&mut record.payload, list),
-        // Every caller seals the record it has just made, before its put; a released record
-        // sealed would be an out over no payload. A panic fails its one job (rule 20), never a
-        // quiet seal.
-        Handed::Released { .. } => panic!("work.rs `seal_graph`: the record {:?} was sealed after its payload was released (rule 3)", record.name),
+        Handed::Kept(payload) => Ok(crate::graph_payload::seal(payload, list)),
+        Handed::None => Ok(crate::graph_payload::seal(&mut record.payload, list)),
+        Handed::Released { .. } => Err(Why::Refused {
+            what: "the graph payload was released before sealing",
+            rule: "blaze-cli work.rs, seal_graph",
+        }),
     }
 }
 
@@ -567,8 +577,10 @@ pub(crate) fn payload<'f>(cx: &Cx, store: &mut dyn Store<'_>, input: &Input, int
     }
     let payload = match blaze_drive::record::open(bytes.as_slice()) {
         Ok(blaze_drive::record::Stored::Whole(view)) => {
-            let at = view.payload.as_ptr() as usize - bytes.as_slice().as_ptr() as usize;
-            at..at + view.payload.len()
+            let invalid = || CliError::Text { what: "record payload lies outside its store bytes" };
+            let at = (view.payload.as_ptr() as usize).checked_sub(bytes.as_slice().as_ptr() as usize).ok_or_else(invalid)?;
+            let end = at.checked_add(view.payload.len()).filter(|end| *end <= bytes.len()).ok_or_else(invalid)?;
+            at..end
         }
         Ok(blaze_drive::record::Stored::Shape(_)) => return Err(CliError::Input { name: input.name, why: InputWhy::Shape }),
         Err(error) => return Err(CliError::Input { name: input.name, why: InputWhy::Malformed(error) }),
@@ -723,7 +735,7 @@ impl<'h> Failures<'h> {
     /// The `at`th failure kept, in the order kept.
     pub fn get(&self, at: usize) -> Option<Failed<'_>> {
         let row = self.rows.get(at)?;
-        let text = |range: Option<(u32, u32)>| range.and_then(|(at, to)| core::str::from_utf8(&self.text[at as usize..to as usize]).ok());
+        let text = |range: Option<(u32, u32)>| range.and_then(|(at, to)| core::str::from_utf8(self.text.get(at as usize..to as usize)?).ok());
         Some(Failed { path: text(row.path), failure: row.failure, detail: text(row.detail) })
     }
 
@@ -1072,7 +1084,13 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
                             None => continue,
                         }
                     }
-                    _ => continue,
+                    ItemDetail::Mod { inline: true, .. } | ItemDetail::MacroCall { .. }
+                    | ItemDetail::Fn { .. } | ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union
+                    | ItemDetail::Trait | ItemDetail::TraitAlias | ItemDetail::Impl | ItemDetail::Const { .. }
+                    | ItemDetail::Static { .. } | ItemDetail::TypeAlias | ItemDetail::Use { .. }
+                    | ItemDetail::ExternCrate { .. } | ItemDetail::ExternBlock { .. }
+                    | ItemDetail::MacroRules { .. } | ItemDetail::MacroDef | ItemDetail::Variant { .. }
+                    | ItemDetail::Field { .. } | ItemDetail::Error | ItemDetail::Unhandled { .. } => continue,
                 };
                 let child = match child {
                     Ok(child) => child,
@@ -1081,9 +1099,11 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
                     }
                 };
                 parts.push(Part { name: Name::file(&child), locate: Locate::File { edition: job.edition }, place: item.range.start });
-                let at = path_bytes.len() as u32;
-                path_bytes.extend_from_slice(&child);
-                paths.push((Name::file(&child), at, path_bytes.len() as u32, slot));
+                let (at, end) = match append_path(&mut path_bytes, &child) {
+                    Ok(range) => range,
+                    Err(what) => return Ok(Err(Why::Refused { what, rule: "blaze-cli work.rs" })),
+                };
+                paths.push((Name::file(&child), at, end, slot));
             }
             // A `mod` a macro call's expansion writes (`cfg_if!`, `cfg_block!`, `mod $n;`) is no
             // part here: only expansion knows it, under the unit's cfg. The crate's names read
@@ -1097,7 +1117,10 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
             // `\n`, absolute, out of the checkout) is no part: the names' read of it is refused
             // by name (`Outside` by the expansion, or the drive's unlisted part), never quiet.
             let dir = path.rfind('/').map_or("", |at| &path[..at]);
-            let includes = crate::data_include::data_includes(text, scratch);
+            let includes = match crate::data_include::data_includes(text, scratch) {
+                Ok(includes) => includes,
+                Err(what) => return Ok(Err(Why::Refused { what, rule: "blaze-cli data_include.rs" })),
+            };
             let mut part_names = blaze_own::BTreeSet::new_in(scratch);
             if !includes.is_empty() {
                 for part in parts.iter() {
@@ -1116,9 +1139,11 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
                     continue;
                 }
                 parts.push(Part { name, locate: Locate::File { edition: blaze_drive::record::DATA_FILE }, place: found.place });
-                let at = path_bytes.len() as u32;
-                path_bytes.extend_from_slice(&child);
-                paths.push((name, at, path_bytes.len() as u32, false));
+                let (at, end) = match append_path(&mut path_bytes, &child) {
+                    Ok(range) => range,
+                    Err(what) => return Ok(Err(Why::Refused { what, rule: "blaze-cli work.rs" })),
+                };
+                paths.push((name, at, end, false));
             }
             // The file's surface, its own part: what name resolution reads of it, never a body
             // (drive.md). A body edit leaves its source, so it stands.
@@ -1158,7 +1183,10 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
             // edit re-makes that one head, and moves only the bodies that read it.
             for (index, item) in outline.items().iter().enumerate() {
                 if crate::signature::is_signature_entry(&outline, item) {
-                    let at = blaze_surface::ItemIndex(index as u32);
+                    let Ok(index) = u32::try_from(index) else {
+                        return Ok(Err(Why::Refused { what: "item index exceeds u32", rule: "blaze-cli work.rs" }));
+                    };
+                    let at = blaze_surface::ItemIndex(index);
                     let name = file.entry(&outline, item, text);
                     parts.push(Part { name, locate: Locate::Source(crate::engine_heads::outline_head_source(&outline, at, text)), place: item.range.start });
                 }
@@ -1168,13 +1196,13 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
             // (lints.rs `Keyed`), so an edit relints only the unit it is in; then the file's one
             // `Lint` part, the file's task, over them (lints.rs `file_part`). Sorted by name
             // below: engine_lints.rs `part_place` searches them so.
-            if let Some(rules) = job.lints.as_ref()
+            if let Some(rules) = job.lints.as_ref() {
                 // OWED: every file stands as its own crate root (`FileIn::CrateRoot`), so a crate
                 // root's `#![deny(blaze::..)]` reaches the root file alone. This record is keyed
                 // by the file's bytes and edition alone (rule 21): no `Job` carries what the file
                 // declaring it gives (lints.rs `FileIn::Module`), so none may be read here.
                 // engine_lints.rs and print.rs read the same marks, so the keys and levels agree.
-                && let Err(what) = crate::lints::parts_in(
+                if let Err(what) = crate::lints::parts_in(
                     &outline,
                     text,
                     path,
@@ -1183,9 +1211,9 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
                     rules,
                     erased.handle(),
                     &mut parts,
-                )
-            {
-                return Ok(Err(Why::Refused { what, rule: "blaze-cli lints.rs, parts" }));
+                ) {
+                    return Ok(Err(Why::Refused { what, rule: "blaze-cli lints.rs, parts" }));
+                }
             }
             parts.sort_unstable_by_key(|part| part.name);
             let mut findings = Vec::new_in(held);
@@ -1270,15 +1298,12 @@ pub(crate) fn may_expand_view(view: blaze_surface::FileItemsView<'_>, item: &bla
 }
 
 fn may_expand_attrs(mut attrs: impl Iterator<Item = blaze_surface::Attr>, item: &blaze_surface::Item, text: &str) -> bool {
-    if item.kind() == ItemKind::MacroCall {
+    if let ItemDetail::MacroCall { path, .. } = item.detail {
         // An `include!`'s items are a file's, which is a part with its own bodies' parts
         // (`outline_file`'s `MacroCall` arm): its expansion writes no body this entry covers.
-        return match item.detail {
-            ItemDetail::MacroCall { path: Some(call), .. } => !is_include(item.text(text, call)),
-            _ => true,
-        };
+        return path.map_or(true, |call| !is_include(item.text(text, call)));
     }
-    if item.parent.is_none() && item.kind() == ItemKind::Function && item.name.is_some_and(|name| item.text(text, name) == "main") {
+    if item.parent.is_none() && item.kind() == ItemKind::Function && item.name.map_or(false, |name| item.text(text, name) == "main") {
         return true;
     }
     // A `cfg_attr` may give a derive (`#[cfg_attr(feature = "serde", derive(Serialize))]`):
@@ -1288,7 +1313,8 @@ fn may_expand_attrs(mut attrs: impl Iterator<Item = blaze_surface::Attr>, item: 
             && match attr.kind {
                 blaze_surface::AttrKind::CfgAttr => true,
                 blaze_surface::AttrKind::Other => !inert_attribute(item.text(text, attr.range)),
-                _ => false,
+                blaze_surface::AttrKind::Doc | blaze_surface::AttrKind::Cfg
+                | blaze_surface::AttrKind::Path { .. } | blaze_surface::AttrKind::MacroExport => false,
             }
     })
 }
@@ -1355,11 +1381,10 @@ pub(crate) fn expansion_entry_view(view: blaze_surface::FileItemsView<'_>, item:
         }
         true
     };
-    let is_sig = if let Some(parent) = item.parent
-        && let Some(up) = view.item(parent)
-        && ((item.kind() == ItemKind::Function && up.item.kind() == ItemKind::Impl)
-            || (item.kind() == ItemKind::MacroCall && matches!(up.item.kind(), ItemKind::Impl | ItemKind::Trait)))
-    {
+    let is_sig = if let Some(up) = item.parent.and_then(|parent| view.item(parent)).filter(|up| {
+        (item.kind() == ItemKind::Function && up.item.kind() == ItemKind::Impl)
+            || (item.kind() == ItemKind::MacroCall && matches!(up.item.kind(), ItemKind::Impl | ItemKind::Trait))
+    }) {
         in_modules_only(up.item.parent)
     } else {
         matches!(
@@ -1430,7 +1455,8 @@ fn chain_word(chain: blaze_ids::ContentId) -> u64 {
     let mut h = blaze_ids::Hasher::new(CHAIN_DOMAIN);
     h.update(&chain.0);
     let digest = h.finish();
-    u64::from_le_bytes(digest.0[..8].try_into().expect("a digest holds 8 bytes"))
+    let [a, b, c, d, e, f, g, h, ..] = digest.0;
+    u64::from_le_bytes([a, b, c, d, e, f, g, h])
 }
 
 /// The range today of the first item of `outline` whose [`item_chain`] is `chain`.

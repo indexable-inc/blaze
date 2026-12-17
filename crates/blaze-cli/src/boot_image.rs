@@ -806,6 +806,14 @@ fn relro_sites<'a>(view: &'a RecordView<'a>) -> impl Iterator<Item = (u32, u32)>
     }))
 }
 
+fn aligned_offset(offset: usize, alignment: usize) -> Option<usize> {
+    if !alignment.is_power_of_two() {
+        return None;
+    }
+    let mask = alignment - 1;
+    offset.checked_add(mask).map(|end| end & !mask)
+}
+
 fn build_image_with_cx(
     head: StartHead,
     groups: &[GroupInput<'_>],
@@ -946,7 +954,7 @@ fn build_image_with_cx(
             let caller = u32::try_from(lengths.len()).map_err(|_| BootImageError::Overflow { what: "caller index" })?;
             // Every successor has at least 16-byte alignment. Larger alignments
             // depend on the chosen successor and are applied during placement.
-            let footprint = view.code().len().checked_next_multiple_of(1usize << LEAST_CODE_ALIGN)
+            let footprint = aligned_offset(view.code().len(), 1usize << LEAST_CODE_ALIGN)
                 .and_then(|len| u32::try_from(len).ok())
                 .ok_or_else(|| BootImageError::Overflow { what: "code footprint" })?;
             lengths.push(footprint);
@@ -961,20 +969,24 @@ fn build_image_with_cx(
     };
     drop(bound_groups);
     // Only physical code order changes. Keep every offset table indexed by input group.
-    let code_order = order.0.iter().map(|&gi| usize::try_from(gi).expect("group index came from usize"));
+    let code_order = order.0.iter().map(|&gi| {
+        usize::try_from(gi).map_err(|_| BootImageError::Overflow { what: "group index" })
+    });
     let mut code_cursor = 0usize;
     let mut group_code_off = with alloc = alloc { Scratch::with_capacity(groups.len()) };
     with alloc = alloc { group_code_off.resize(groups.len(), 0u32); }
     for gi in code_order.clone() {
-        let view = code_views[gi];
+        let gi = gi?;
+        let view = *code_views.get(gi).ok_or(BootImageError::BadSection { what: "group index" })?;
         // The record reader checks LEAST_CODE_ALIGN. Pad between bodies, never inside a PC range.
-        let align = 1usize << usize::from(view.code_align());
-        let off = code_cursor.checked_next_multiple_of(align).ok_or_else(|| BootImageError::Overflow { what: "code align" })?;
+        let align = 1usize.checked_shl(u32::from(view.code_align()))
+            .ok_or(BootImageError::Overflow { what: "code_align shift" })?;
+        let off = aligned_offset(code_cursor, align).ok_or_else(|| BootImageError::Overflow { what: "code align" })?;
         let end = off.checked_add(view.code().len()).ok_or_else(|| BootImageError::Overflow { what: "code len" })?;
         group_code_off[gi] = u32::try_from(off).map_err(|_| BootImageError::Overflow { what: "code_off" })?;
         code_cursor = end;
     }
-    let code_exec_len = code_cursor.checked_next_multiple_of(16).ok_or_else(|| BootImageError::Overflow { what: "code_exec_len" })?;
+    let code_exec_len = aligned_offset(code_cursor, 16).ok_or_else(|| BootImageError::Overflow { what: "code_exec_len" })?;
 
     // 4. Layout pass 1: non-executable area data (RO statics, relro, eh, TLS index words) + writable/zeroed data.
     let mut area_cursor = code_exec_len;
@@ -996,7 +1008,7 @@ fn build_image_with_cx(
         let len_u32 = u32::try_from(len_usize).map_err(|_| BootImageError::Overflow { what: "static len u32" })?;
         match dview.place() {
             DatumPlace::ReadOnly => {
-                let off = area_cursor.checked_next_multiple_of(align_usize).ok_or_else(|| BootImageError::Overflow { what: "ro static align" })?;
+                let off = aligned_offset(area_cursor, align_usize).ok_or_else(|| BootImageError::Overflow { what: "ro static align" })?;
                 area_cursor = off.checked_add(len_usize.max(1)).ok_or_else(|| BootImageError::Overflow { what: "ro static len" })?;
                 let off_u32 = u32::try_from(off).map_err(|_| BootImageError::Overflow { what: "ro static off" })?;
                 with alloc = alloc {
@@ -1004,7 +1016,7 @@ fn build_image_with_cx(
                 }
             }
             DatumPlace::Writable => {
-                let off = data_cursor.checked_next_multiple_of(align_usize).ok_or_else(|| BootImageError::Overflow { what: "rw static align" })?;
+                let off = aligned_offset(data_cursor, align_usize).ok_or_else(|| BootImageError::Overflow { what: "rw static align" })?;
                 data_cursor = off.checked_add(len_usize.max(1)).ok_or_else(|| BootImageError::Overflow { what: "rw static len" })?;
                 let off_u32 = u32::try_from(off).map_err(|_| BootImageError::Overflow { what: "rw static off" })?;
                 with alloc = alloc {
@@ -1032,7 +1044,7 @@ fn build_image_with_cx(
         let st = static_list.get_mut(st_pos).ok_or_else(|| BootImageError::BadSection { what: "zeroed static index out of range" })?;
         let align_usize = usize::try_from(st.align).map_err(|_| BootImageError::Overflow { what: "zeroed align" })?;
         let len_usize = usize::try_from(st.len).map_err(|_| BootImageError::Overflow { what: "zeroed len" })?;
-        let off = data_reserved_cursor.checked_next_multiple_of(align_usize).ok_or_else(|| BootImageError::Overflow { what: "zeroed off" })?;
+        let off = aligned_offset(data_reserved_cursor, align_usize).ok_or_else(|| BootImageError::Overflow { what: "zeroed off" })?;
         data_reserved_cursor = off.checked_add(len_usize.max(1)).ok_or_else(|| BootImageError::Overflow { what: "zeroed end" })?;
         st.off = u32::try_from(off).map_err(|_| BootImageError::Overflow { what: "zeroed off u32" })?;
     }
@@ -1047,8 +1059,9 @@ fn build_image_with_cx(
                 group_relro_off.push(0);
             }
         } else {
-            let align = 1usize << usize::from(view.relro_align());
-            let off = area_cursor.checked_next_multiple_of(align).ok_or_else(|| BootImageError::Overflow { what: "relro align" })?;
+            let align = 1usize.checked_shl(u32::from(view.relro_align()))
+                .ok_or(BootImageError::Overflow { what: "relro_align shift" })?;
+            let off = aligned_offset(area_cursor, align).ok_or_else(|| BootImageError::Overflow { what: "relro align" })?;
             area_cursor = off.checked_add(view.relro().len()).ok_or_else(|| BootImageError::Overflow { what: "relro len" })?;
             with alloc = alloc {
                 group_relro_off.push(u32::try_from(off).map_err(|_| BootImageError::Overflow { what: "relro off" })?);
@@ -1082,7 +1095,7 @@ fn build_image_with_cx(
         let offset = if len == 0 {
             NONE_U32
         } else {
-            let off = area_cursor.checked_next_multiple_of(8).ok_or_else(|| BootImageError::Overflow { what: "eh align" })?;
+            let off = aligned_offset(area_cursor, 8).ok_or_else(|| BootImageError::Overflow { what: "eh align" })?;
             area_cursor = off.checked_add(len).ok_or_else(|| BootImageError::Overflow { what: "eh len" })?;
             u32::try_from(off).map_err(|_| BootImageError::Overflow { what: "eh off" })?
         };
@@ -1110,9 +1123,11 @@ fn build_image_with_cx(
         if static_list.len() >= MOST_STATICS {
             return Err(BootImageError::LimitExceeded { what: "statics", count: static_list.len() + 1, cap: MOST_STATICS });
         }
-        let desc_off = area_bytes_len.checked_next_multiple_of(16).ok_or_else(|| BootImageError::Overflow { what: "tls desc align" })?;
-        let desc_total = TLS_DESC_BYTES
-            .checked_add(usize::try_from(TLS_CAP).map_err(|_| BootImageError::Overflow { what: "tls cap" })? * TLS_ROW_BYTES).ok_or_else(|| BootImageError::Overflow { what: "tls desc size" })?;
+        let desc_off = aligned_offset(area_bytes_len, 16).ok_or_else(|| BootImageError::Overflow { what: "tls desc align" })?;
+        let desc_total = usize::try_from(TLS_CAP).map_err(|_| BootImageError::Overflow { what: "tls cap" })?
+            .checked_mul(TLS_ROW_BYTES)
+            .and_then(|rows| TLS_DESC_BYTES.checked_add(rows))
+            .ok_or(BootImageError::Overflow { what: "tls desc size" })?;
         let desc_end = desc_off.checked_add(desc_total).ok_or_else(|| BootImageError::Overflow { what: "tls desc end" })?;
         for (vi, &sym) in tls_symbols.iter().enumerate() {
             let Some(&tpl_idx) = static_map.0.get(&sym) else {
@@ -1291,6 +1306,7 @@ fn build_image_with_cx(
     // to the existing jobs so relro, EH, fix ranges and diagnostics stay in wire order.
     let mut exec_cursor = SlabCursor { rest: exec, offset: 0 };
     for gi in code_order.clone() {
+        let gi = gi?;
         destinations[gi].code = exec_cursor.take(group_code_off[gi], code_views[gi].code().len())?;
     }
     let group_slots = group_slots.as_slice();
@@ -1392,7 +1408,8 @@ fn build_image_with_cx(
         Ok(())
     })?;
     let mut unwind_spans = with alloc = alloc { Scratch::with_capacity(groups.len()) };
-    for span in code_order.filter_map(|gi| destinations[gi].span) {
+    for gi in code_order {
+        let Some(span) = destinations[gi?].span else { continue };
         if unwind_spans.len() >= MOST_UNWIND_SPANS {
             return Err(BootImageError::LimitExceeded { what: "unwind_spans", count: unwind_spans.len() + 1, cap: MOST_UNWIND_SPANS });
         }
@@ -1621,18 +1638,16 @@ fn place_rows<T: Send>(
     }
     {
         let mut jobs = with alloc = alloc { Scratch::with_capacity(count) };
-        let mut chunks = rows.chunks_mut(grain);
-        for slot in results.as_mut_slice() {
-            let chunk = chunks.next().expect("one output slot per placement chunk");
+        for (chunk, slot) in rows.chunks_mut(grain).zip(results.as_mut_slice()) {
             with alloc = alloc { jobs.push((chunk, slot)); }
         }
         par.for_each_mut_chunks(jobs.as_mut_slice(), 1, |start, batch| {
             for (i, (chunk, slot)) in batch.iter_mut().enumerate() {
-                let result = run((start + i) * grain, chunk, heap.local());
-                match **slot {
-                    None => **slot = Some(result),
-                    Some(_) => panic!("placement chunk ran twice"),
-                }
+                **slot = Some(if slot.is_some() {
+                    Err(BootImageError::BadSection { what: "placement chunk ran twice" })
+                } else {
+                    run((start + i) * grain, chunk, heap.local())
+                });
             }
         });
     }
@@ -2073,7 +2088,7 @@ where
                 values.extend_from_slice(chunk);
             }
         }
-        let slot_flags = if no_tierup.is_some_and(|set| set.contains_key(&code.symbol.0)) {
+        let slot_flags = if no_tierup.map_or(false, |set| set.contains_key(&code.symbol.0)) {
             SLOT_FLAG_NO_TIERUP
         } else {
             0
@@ -2128,7 +2143,7 @@ where
         // A declaration introduced by optimized code alone is insufficient.
         let promoted = opt.and_then(|map| map.get(&sg.symbol)).filter(|promoted| {
             symbols.get(&sg.symbol) == Some(&promoted.baseline)
-                && promoted.inlined.iter().all(|(s, key)| symbols.get(s).is_some_and(|r| r.key.0.0 == *key))
+                && promoted.inlined.iter().all(|(s, key)| symbols.get(s).map_or(false, |r| r.key.0.0 == *key))
         });
         if let Some(promoted) = promoted {
             let view = blaze_tier::record::read_preverified(promoted.code_bytes)
@@ -2141,7 +2156,7 @@ where
             };
             if let Some(names_tls_desc) = admitted_opt(
                 sg.symbol, promoted, head.personality.is_some(),
-                |target| symbols.contains_key(&target.0) || cold.as_ref().is_some_and(|set| set.contains(&target.0)),
+                |target| symbols.contains_key(&target.0) || cold.as_ref().map_or(false, |set| set.contains(&target.0)),
                 &available,
             )? {
                 input.record_id = promoted.record_id;

@@ -452,7 +452,8 @@ impl<'a> StageBProgram<'a> {
                         index
                     }
                 };
-                reference.place = index as u32;
+                reference.place = u32::try_from(index)
+                    .map_err(|_| crate::CliError::Text { what: "Stage-B function index exceeds 32 bits" })?;
             }
             with alloc = alloc { program.functions.push(body.func); }
         }
@@ -803,16 +804,13 @@ pub(crate) fn patch_dirty_code_records<'a>(
     let has_meta = slots.has_full_meta();
     let mut edits = with alloc = alloc { Scratch::with_capacity(records.len()) };
     for &(symbol, record) in records {
-        let Some(slot_idx) = slots.slots().binary_search_by_key(&symbol, |s| s.symbol).ok() else {
+        let Ok(slot_idx) = slots.slots().binary_search_by_key(&symbol, |s| s.symbol) else {
             return Ok(DirtySlotPatchOutcome::RequiresFullLink {
                 reason: DeltaRefusal::FunctionNotInSlots { symbol },
             });
         };
         let slot = &slots.slots()[slot_idx];
-        if has_meta
-            && let Some(meta) = slots.slot_meta(slot_idx)
-            && raw_record_digest(record.bytes()) == meta.record_digest
-        {
+        if has_meta && slots.slot_meta(slot_idx).map_or(false, |meta| raw_record_digest(record.bytes()) == meta.record_digest) {
             continue;
         }
         let abi_hash = compute_record_abi_hash(symbol, record, None);

@@ -110,7 +110,7 @@ impl<'a> CiArgs<'a> {
         if let Some(fmt) = self.todo_format {
             return fmt;
         }
-        if self.todo_path.is_some_and(|path| path.ends_with(".json")) {
+        if self.todo_path.map_or(false, |path| path.ends_with(".json")) {
             return TodoKindFormat::Json;
         }
         TodoKindFormat::Btab

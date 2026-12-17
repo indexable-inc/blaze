@@ -1352,7 +1352,7 @@ impl AuxSweepCtx {
         if self.plant == AuxSweepPlant::IgnoreSessionLease {
             return false;
         }
-        self.active_pin_since_ns.is_some_and(|pin| mtime_ns >= pin)
+        self.active_pin_since_ns.map_or(false, |pin| mtime_ns >= pin)
     }
 
     #[inline]
@@ -1948,7 +1948,7 @@ impl RunsFolder for RunsOnDisk<'_> {
     }
 
     fn remove(&self, name: &str) -> bool {
-        self.path(name).is_some_and(|path| self.blaze_dir.remove(self.cx, &path, bstd::fs::Durable::No).is_ok())
+        self.path(name).map_or(false, |path| self.blaze_dir.remove(self.cx, &path, bstd::fs::Durable::No).is_ok())
     }
 }
 

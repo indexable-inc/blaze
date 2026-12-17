@@ -400,7 +400,7 @@ fn decode_segment_membership(
 }
 
 fn verify_shelf_pack(digest: [u8; 32], bytes: &[u8]) -> Result<(), SysrootError> {
-    if u64::try_from(bytes.len()).expect("pack length fits u64") > MOST_PACK {
+    if u64::try_from(bytes.len()).map_err(|why| SysrootError::IndexSize { what: "pack length", why })? > MOST_PACK {
         return Err(SysrootError::ShelfInvalid { digest, what: "pack exceeds the shelf size limit" });
     }
     if blaze_toolchain::shelf::pack_digest(bytes) != Some(digest) {
@@ -431,7 +431,7 @@ fn read_shelf_file(dir: &Path, digest: [u8; 32], limit: u64) -> Result<Option<Ve
     // Bound the read itself even if the file grows after the metadata check.
     let mut bytes = Vec::new();
     file.take(limit.saturating_add(1)).read_to_end(&mut bytes).map_err(read_error)?;
-    if u64::try_from(bytes.len()).expect("shelf file length fits u64") > limit {
+    if u64::try_from(bytes.len()).map_err(|why| SysrootError::IndexSize { what: "shelf file length", why })? > limit {
         return Err(oversized());
     }
     Ok(Some(bytes))
@@ -447,7 +447,7 @@ fn verified_pack_len(dir: &Path, digest: [u8; 32], verified: &mut VerifiedPacks)
         return Ok(None);
     };
     verify_shelf_pack(digest, &bytes)?;
-    let len = u64::try_from(bytes.len()).expect("pack length fits u64");
+    let len = u64::try_from(bytes.len()).map_err(|why| SysrootError::IndexSize { what: "pack length", why })?;
     verified.insert(digest, len);
     Ok(Some(len))
 }
@@ -699,7 +699,7 @@ impl StdPaths {
 
     pub(crate) fn new(home: Option<&Path>, exe: &Path, triple: &str, compiler: ContentId) -> Result<Self, SysrootError> {
         let (name, scope) = Self::identity(triple, compiler)?;
-        if home.is_some_and(|dir| !dir.is_absolute()) {
+        if home.map_or(false, |dir| !dir.is_absolute()) {
             return Err(SysrootError::GlobalShard("std shard home must be absolute"));
         }
         let local = home.map(|dir| dir.join("toolchain").join(&name));
@@ -770,8 +770,9 @@ impl StdPaths {
                 .ok_or(SysrootError::GlobalShard("truncated signed std shard"))?;
             let keys = self.pins.as_deref()
                 .ok_or_else(|| SysrootError::GlobalShard("signed std requires BLAZE_SHARD_PUBLIC_KEYS"))?;
-            let expiry = &trailer[..8];
-            let signature = trailer[8..].try_into().expect("64 signature bytes");
+            let (expiry, signature) = trailer.split_first_chunk::<8>()
+                .ok_or(SysrootError::GlobalShard("truncated std shard expiry"))?;
+            let signature = signature.try_into().map_err(|_| SysrootError::GlobalShard("invalid std shard signature length"))?;
             let mut valid = false;
             for key in keys.split(',') {
                 let pin = parse_hex_32("BLAZE_SHARD_PUBLIC_KEYS", key)?;
@@ -784,7 +785,7 @@ impl StdPaths {
             }
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                 .map_err(|_| SysrootError::GlobalShard("invalid clock for signed std"))?;
-            let expires = u64::from_le_bytes(expiry.try_into().expect("8 expiry bytes"));
+            let expires = u64::from_le_bytes(*expiry);
             if now.as_secs() >= expires {
                 return Err(SysrootError::GlobalShard("expired std shard"));
             }
@@ -1151,7 +1152,7 @@ pub(crate) fn pack_sysroot_from_lent<D: Driver>(
                 let pack_bytes = read_shelf_file(dir, pack_id, MOST_PACK)?
                     .ok_or(SysrootError::ShelfInvalid { digest: pack_id, what: "required pack missing" })?;
                 verify_shelf_pack(pack_id, &pack_bytes)?;
-                packed.insert(pack_id, u64::try_from(pack_bytes.len()).expect("pack length fits u64"));
+                packed.insert(pack_id, u64::try_from(pack_bytes.len()).map_err(|why| SysrootError::IndexSize { what: "pack length", why })?);
                 let mut pack_env = std::vec::Vec::with_capacity(6 + 32 + pack_bytes.len());
                 pack_env.extend_from_slice(&SHELF_RECORD_MAGIC);
                 pack_env.extend_from_slice(&pack_id);
@@ -1797,7 +1798,7 @@ fn commit_verified_sysroot<D: Driver>(
                 if rec.key == shelf_record_key(&file_id) {
                     let body = &rec.payload[38..];
                     if file_id == toolchain.0 {
-                        if u64::try_from(body.len()).expect("manifest length fits u64") > MOST_MANIFEST {
+                        if u64::try_from(body.len()).map_err(|why| SysrootError::IndexSize { what: "manifest length", why })? > MOST_MANIFEST {
                             return Err(SysrootError::ShelfInvalid { digest: file_id, what: "manifest exceeds the shelf size limit" });
                         }
                         let view = ToolchainView::open(body, toolchain).map_err(SysrootError::ShelfManifest)?;
@@ -1890,7 +1891,7 @@ fn commit_verified_sysroot<D: Driver>(
         for (file_id, body) in shelf_packs {
             if verified_pack_len(dir, file_id, &mut installed)?.is_none() {
                 write_atomic_exclusive(&dir.join(format!("{}", blaze_hex::Hex(&file_id))), body)?;
-                installed.insert(file_id, u64::try_from(body.len()).expect("pack length fits u64"));
+                installed.insert(file_id, u64::try_from(body.len()).map_err(|why| SysrootError::IndexSize { what: "pack length", why })?);
             }
             shelf_files_installed += 1;
         }
@@ -2094,7 +2095,12 @@ fn plan_missing_against_store<D: Driver>(
     // checked prefix assigns each entry its position in the directory.
     let mut cached = OwnVec::with_capacity_in(prefix.entries.len(), shared);
     let mut verified = VerifiedPacks::new();
-    for entry in prefix.entries.as_slice() {
+    for (index, entry) in prefix.entries.as_slice().iter().enumerate() {
+        if usize::try_from(entry.index).map_err(|why| SysrootError::IndexSize { what: "segment index", why })? != index {
+            return Err(SysrootError::Bundle(StoreBundleError::Malformed {
+                what: "nonsequential bundle segment index", at: entry.wire_offset,
+            }));
+        }
         let members = local_segment_cached_members(lent, toolchain, &entry.extent.id, shelf_dir, &mut verified)?;
         cached.push(members.is_some());
         if let Some(members) = members {
@@ -2103,7 +2109,7 @@ fn plan_missing_against_store<D: Driver>(
     }
     let plan = plan_missing_segment_ranges(
         prefix.entries.as_slice(),
-        |entry| cached.as_slice()[usize::try_from(entry.index).expect("prefix index fits usize")],
+        |entry| cached.as_slice()[entry.index as usize],
         RANGE_COALESCE_GAP_BYTES,
         shared,
     )
@@ -2766,7 +2772,7 @@ pub(crate) fn run(
                 .subcommands
                 .iter()
                 .find(|sub| sub.name == "sysroot")
-                .expect("sysroot is in BLAZE_APP");
+                .ok_or(CliError::Usage("sysroot command is missing from BLAZE_APP"))?;
             return help(cmd.spec, path);
         }
         ["blaze", "sysroot", action] => *action,
@@ -2805,7 +2811,7 @@ pub(crate) fn run(
     let shard_error = |why| sysroot_err(SysrootError::RemoteShard(why));
     #[cfg(feature = "fetch")]
     let selection = if let Some(unit_list) = units {
-        let producers = crate::producers::table(host.build_id()?.as_bytes());
+        let producers = crate::producers::table(host.build_id()?.as_bytes()).map_err(|what| CliError::Text { what })?;
         let tools = crate::engine_store::tools(&crate::home::tools(&producers, crate::lints::Lints::NONE.rules));
         Some(remote_shards::Selection::new(target.as_str(), crate::engine_seeds::tool_of(&tools), unit_list)
             .map_err(shard_error)?)
@@ -2893,7 +2899,7 @@ pub(crate) fn run(
                 Some(raw) => Some(parse_hex_32("--sha256", raw).map_err(sysroot_err)?),
                 None => None,
             };
-            let offline = crate::env_var(env, "BLAZE_OFFLINE")?.is_some_and(|raw| {
+            let offline = crate::env_var(env, "BLAZE_OFFLINE")?.map_or(false, |raw| {
                 let value = raw.trim();
                 value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
             });

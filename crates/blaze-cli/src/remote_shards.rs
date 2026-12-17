@@ -23,7 +23,7 @@ mod directory {
     use blaze_ids::ContentId;
     use blaze_keyed::kind::ReservedTag;
 
-    use super::Error;
+    use super::{Error, local};
     use crate::engine_check::global::GLOBAL_SHARDS_DIR_ROOT;
     use crate::store::StoreAlloc;
 
@@ -48,11 +48,11 @@ mod directory {
     }
 
     fn decode(bytes: &[u8]) -> Result<Directory, Error> {
-        let Some((header, data)) = bytes.split_at_checked(12) else {
+        let (Some(header), Some(data)) = (bytes.get(..12), bytes.get(12..)) else {
             return Err(Error::Local("short global shard directory".into()));
         };
         let (rows, tail) = data.as_chunks::<STRIDE>();
-        let count = u32::from_le_bytes(header[8..].try_into().expect("four count bytes"));
+        let count = u32::from_le_bytes(header[8..].try_into().map_err(local)?);
         if !header.starts_with(HEADER) || !tail.is_empty() || rows.is_empty() || rows.len() > ROOT_INDEXES_MOST
             || u32::try_from(rows.len()) != Ok(count)
         {
@@ -60,11 +60,11 @@ mod directory {
         }
         let mut out = Directory::new();
         for raw in rows {
-            let identity = ContentId(raw[..32].try_into().expect("fixed identity"));
-            let slot = Key(ContentId(raw[33..65].try_into().expect("fixed slot")));
-            let generation = ContentId(raw[65..97].try_into().expect("fixed generation"));
+            let identity = ContentId(raw[..32].try_into().map_err(local)?);
+            let slot = Key(ContentId(raw[33..65].try_into().map_err(local)?));
+            let generation = ContentId(raw[65..97].try_into().map_err(local)?);
             if raw[32] > 1 || raw[97] > 1 || (raw[32] == 0 && slot.0 != generation)
-                || out.last_key_value().is_some_and(|(prev, _)| *prev >= identity)
+                || out.last_key_value().map_or(false, |(prev, _)| *prev >= identity)
             {
                 return Err(Error::Local("invalid or unordered BZGD01 entry".into()));
             }
@@ -81,7 +81,7 @@ mod directory {
             .ok_or_else(|| Error::Local("global directory length overflow".into()))?;
         let mut bytes = Vec::with_capacity(len);
         bytes.extend_from_slice(HEADER);
-        bytes.extend_from_slice(&u32::try_from(rows.len()).expect("bounded root count").to_le_bytes());
+        bytes.extend_from_slice(&u32::try_from(rows.len()).map_err(local)?.to_le_bytes());
         for (id, row) in rows {
             if *id != row.identity || (!row.extent && row.slot.0 != row.generation) {
                 return Err(Error::Local("inconsistent global shard identity or generation".into()));
@@ -381,6 +381,10 @@ fn local_api<'a, D: Driver>(
 const BLOCK: usize = 16 * 1024;
 const _: () = assert!(STORE_EXTENT_ALIGNMENT == 16 * 1024);
 
+fn aligned_extent_end(end: usize) -> Option<usize> {
+    end.checked_add(BLOCK - 1).map(|n| n & !(BLOCK - 1))
+}
+
 fn append_extent(
     out: &mut Vec<u8>, family: ExtentFamily, logical: ContentId, bytes: &[u8], budget: usize,
 ) -> Result<(), Error> {
@@ -388,7 +392,7 @@ fn append_extent(
         return Err(INVALID);
     }
     let start = out.len().checked_add(BLOCK).ok_or(INVALID)?;
-    let end = start.checked_add(bytes.len()).and_then(|n| n.checked_next_multiple_of(BLOCK))
+    let end = start.checked_add(bytes.len()).and_then(aligned_extent_end)
         .filter(|&n| n <= wire::MAX_EXTENT_BYTES && n <= budget)
         .ok_or(Error::Security(Security::InvalidLength))?;
     let spec = ExtentSpec {
@@ -476,7 +480,7 @@ fn part(bytes: &[u8], cursor: &mut usize, family: ExtentFamily, logical: Content
     let range = spec.extent.checked_range(
         u64::try_from(payload).map_err(structural)?, u64::try_from(bytes.len()).map_err(structural)?,
     ).ok_or(INVALID)?;
-    *cursor = range.end.checked_next_multiple_of(BLOCK).ok_or(INVALID)?;
+    *cursor = aligned_extent_end(range.end).ok_or(INVALID)?;
     if *cursor > bytes.len() {
         return Err(INVALID);
     }
@@ -554,9 +558,9 @@ struct Claims {
 }
 
 impl Claims {
-    fn reserve(policy: ContentId, keys: impl Iterator<Item = Digest>) -> (Self, BTreeMap<Digest, Flight>) {
+    fn reserve(policy: ContentId, keys: impl Iterator<Item = Digest>) -> Result<(Self, BTreeMap<Digest, Flight>), Error> {
         let mut claims = Self { policy, owned: Vec::new(), result: Arc::new(OnceLock::new()) };
-        let mut active = ACTIVE.lock().expect("shard flight registry");
+        let mut active = ACTIVE.lock().map_err(|_| Error::Local("poisoned shard flight registry".into()))?;
         let mut waiting = BTreeMap::new();
         for key in keys {
             let flight = active.entry((policy, key)).or_insert_with(|| {
@@ -565,7 +569,7 @@ impl Claims {
             });
             waiting.insert(key, Arc::clone(flight));
         }
-        (claims, waiting)
+        Ok((claims, waiting))
     }
 }
 
@@ -576,7 +580,11 @@ impl Drop for Claims {
         }
         // Wake followers even when the HTTP driver unwinds.
         let _outcome = self.result.get_or_init(|| Err(Error::Local("shard prefetch interrupted".into())));
-        let mut active = ACTIVE.lock().expect("shard flight registry");
+        // A poisoned registry refuses all new claims. Remove our own keys even then.
+        let mut active = match ACTIVE.lock() {
+            Ok(active) => active,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         for &key in &self.owned {
             active.remove(&(self.policy, key));
         }
@@ -621,7 +629,7 @@ pub(crate) fn automatic(
         }
         units.insert(identity.0, Unit { key, names, toolchain: false });
     }
-    let (claims, waiting) = Claims::reserve(policy.finish(), units.keys().copied());
+    let (claims, waiting) = Claims::reserve(policy.finish(), units.keys().copied())?;
     if !claims.owned.is_empty() {
         let _outcome = claims.result.get_or_init(|| {
             let mut client = super::ShardHttp::new(&base, heap, wire::DEFAULT_IN_FLIGHT)?;
@@ -710,9 +718,9 @@ pub(super) fn verify<D: Driver>(
             return Err(Error::Security(Security::DigestMismatch));
         }
         if let Some((_, split)) = &shard.api {
-            if record(lent, summary_key(unit.names))?.is_some_and(|old| old != summary_bytes(unit.names, split))
-                || record(lent, Key(split.summary.api_digest))?.is_some_and(|old| old != split.api.as_bytes())
-                || record(lent, Key(split.summary.priv_digest))?.is_some_and(|old| old != split.priv_impl.as_bytes())
+            if record(lent, summary_key(unit.names))?.map_or(false, |old| old != summary_bytes(unit.names, split))
+                || record(lent, Key(split.summary.api_digest))?.map_or(false, |old| old != split.api.as_bytes())
+                || record(lent, Key(split.summary.priv_digest))?.map_or(false, |old| old != split.priv_impl.as_bytes())
             {
                 return Err(Error::Security(Security::DigestMismatch));
             }
@@ -829,9 +837,9 @@ impl Prepared {
 #[test]
 fn overlapping_prefetches_share_only_in_flight_keys_under_the_same_policy() {
     let policy = ContentId([79; 32]);
-    let (one, a) = Claims::reserve(policy, [[1; 32], [1; 32], [2; 32]].into_iter());
-    let (two, b) = Claims::reserve(policy, [[2; 32], [3; 32]].into_iter());
-    let (other, c) = Claims::reserve(ContentId([80; 32]), [[2; 32]].into_iter());
+    let (one, a) = Claims::reserve(policy, [[1; 32], [1; 32], [2; 32]].into_iter()).expect("reserve shard flights");
+    let (two, b) = Claims::reserve(policy, [[2; 32], [3; 32]].into_iter()).expect("reserve shard flights");
+    let (other, c) = Claims::reserve(ContentId([80; 32]), [[2; 32]].into_iter()).expect("reserve shard flights");
     assert_eq!(one.owned, vec![[1; 32], [2; 32]]);
     assert_eq!(two.owned, vec![[3; 32]]);
     assert_eq!(other.owned, vec![[2; 32]]);
@@ -842,9 +850,9 @@ fn overlapping_prefetches_share_only_in_flight_keys_under_the_same_policy() {
     assert!(matches!(b[&[2; 32]].wait(), Err(Error::Security(Security::WrongKey))));
     drop(two);
     assert!(matches!(b[&[3; 32]].wait(), Err(Error::Local(_))));
-    let (retry, _) = Claims::reserve(policy, [[2; 32], [3; 32]].into_iter());
+    let (retry, _) = Claims::reserve(policy, [[2; 32], [3; 32]].into_iter()).expect("reserve shard flights");
     assert_eq!(retry.owned, vec![[2; 32], [3; 32]]);
-    let (overlap, flights) = Claims::reserve(policy, [[2; 32], [4; 32]].into_iter());
+    let (overlap, flights) = Claims::reserve(policy, [[2; 32], [4; 32]].into_iter()).expect("reserve shard flights");
     retry.result.set(Err(Error::Miss(wire::RemoteShardMiss::Timeout))).expect("publish timeout");
     overlap.result.set(Err(Error::Security(Security::DigestMismatch))).expect("publish refusal");
     assert!(matches!(collect_hits(flights, || Ok(1)), Err(Error::Security(Security::DigestMismatch))));

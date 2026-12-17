@@ -297,14 +297,14 @@ pub(crate) fn file_scope(path: &str) -> Scope {
         prev = last;
         last = Some(dir);
     }
-    let build_script = name == "build.rs" && last.is_some_and(|dir| dir != "src");
+    let build_script = name == "build.rs" && matches!(last, Some(dir) if dir != "src");
     let is_main = matches!(name, "main.rs" | "main.bl");
     let bin_dir = |dir: &str| matches!(dir, "bin" | "examples");
     let bin_root = match (prev, last) {
         (Some(up), Some(_)) if is_main && bin_dir(up) => true,
         (_, Some(dir)) if is_main && dir == "src" => true,
         (_, Some(dir)) => bin_dir(dir),
-        _ => false,
+        (_, None) => false,
     };
     let scope = Scope::file(if test { TestBits::CFG } else { TestBits::NONE }, bin_root, build_script);
     if is_fmt_impl_path(path) { scope.in_fmt_impl() } else { scope }
@@ -342,9 +342,10 @@ pub(crate) fn file_lints_name(file: ContentId) -> Name {
 /// order): named [`file_lints_name`], located by every unit's name and key in that order, so it
 /// moves exactly when one unit's key does, or a unit comes or goes (the forward wake wakes it by
 /// its source, engine_ready_edit.rs `keyed`). At place 0, as the file's unit.
-pub(crate) fn file_part(file: ContentId, units: &[Part]) -> Part {
+pub(crate) fn file_part(file: ContentId, units: &[Part]) -> Option<Part> {
     let mut h = Hasher::new(FILE_LINTS_SOURCE_DOMAIN);
-    h.update(&(units.len() as u32).to_le_bytes());
+    let Ok(count) = u32::try_from(units.len()) else { return None };
+    h.update(&count.to_le_bytes());
     for unit in units.iter() {
         h.update(&unit.name.subject.0);
         match unit.locate {
@@ -352,7 +353,7 @@ pub(crate) fn file_part(file: ContentId, units: &[Part]) -> Part {
             Locate::File { .. } | Locate::Key(_) => h.update(&[0]),
         };
     }
-    Part { name: file_lints_name(file), locate: Locate::Source(h.finish()), place: 0 }
+    Some(Part { name: file_lints_name(file), locate: Locate::Source(h.finish()), place: 0 })
 }
 
 /// What a unit's key (its `Lint` part's source) reads of it: the one seam where how a unit is
@@ -364,7 +365,7 @@ pub(crate) fn file_part(file: ContentId, units: &[Part]) -> Part {
 /// literals' counts; nothing when none, or when the rule does not run: `variants` is `None`).
 pub(crate) trait UnitKey {
     /// Unit `at` of `text` (`units` planned from it), whose own text is `own`, in `scope`.
-    fn source(units: &Units<'_>, at: usize, text: &str, own: &OwnUnit<'_>, scope: Scope, marks: RootMarks, variants: Option<&Variants<'_>>) -> ContentId;
+    fn source(units: &Units<'_>, at: usize, text: &str, own: &OwnUnit<'_>, scope: Scope, marks: RootMarks, variants: Option<&Variants<'_>>) -> Result<ContentId, &'static str>;
 }
 
 /// The unit as its pass reads it ([`OwnUnit`]): its own text, each child one mark, with the
@@ -375,21 +376,23 @@ pub(crate) trait UnitKey {
 pub(crate) struct Structural;
 
 impl UnitKey for Structural {
-    fn source(units: &Units<'_>, at: usize, _text: &str, own: &OwnUnit<'_>, scope: Scope, marks: RootMarks, variants: Option<&Variants<'_>>) -> ContentId {
+    fn source(units: &Units<'_>, at: usize, _text: &str, own: &OwnUnit<'_>, scope: Scope, marks: RootMarks, variants: Option<&Variants<'_>>) -> Result<ContentId, &'static str> {
         let read = variants.and_then(|variants| variants.view().unit_key_own(geometry(units, at)));
         let mut h = Hasher::new(UNIT_SOURCE_DOMAIN);
-        h.update(&(own.text.len() as u32).to_le_bytes()).update(&scope.key().0).update(&marks.key().0);
+        let len = u32::try_from(own.text.len()).map_err(|_| "lint unit text exceeds 4 GiB")?;
+        h.update(&len.to_le_bytes()).update(&scope.key().0).update(&marks.key().0);
         match read {
             Some(read) => h.update(&[1]).update(&read),
             None => h.update(&[0]),
         };
         // The marks' places: a literal `{}` of the unit's text is not a child's mark.
-        h.update(&(own.holes.len() as u32).to_le_bytes());
+        let holes = u32::try_from(own.holes.len()).map_err(|_| "too many child marks in lint unit")?;
+        h.update(&holes.to_le_bytes());
         for mark in own.holes.iter() {
             h.update(&mark.start.to_le_bytes());
         }
         h.update(own.text.as_bytes());
-        h.finish()
+        Ok(h.finish())
     }
 }
 
@@ -402,7 +405,7 @@ pub(crate) struct ByOffsets;
 
 #[cfg(test)]
 impl UnitKey for ByOffsets {
-    fn source(units: &Units<'_>, at: usize, text: &str, _own: &OwnUnit<'_>, scope: Scope, marks: RootMarks, variants: Option<&Variants<'_>>) -> ContentId {
+    fn source(units: &Units<'_>, at: usize, text: &str, _own: &OwnUnit<'_>, scope: Scope, marks: RootMarks, variants: Option<&Variants<'_>>) -> Result<ContentId, &'static str> {
         let plan = units.list[at];
         let own = &text.as_bytes()[plan.base as usize..plan.end as usize];
         let mut h = Hasher::new("blaze-cli lint unit source 1");
@@ -416,7 +419,7 @@ impl UnitKey for ByOffsets {
             from = hole.end as usize;
         }
         h.update(&own[from..]);
-        h.finish()
+        Ok(h.finish())
     }
 }
 
@@ -449,7 +452,7 @@ pub(crate) fn parts_in<A: core::alloc::Allocator + Copy>(
 ) -> Result<(), &'static str> {
     let from = parts.len();
     parts_with::<Keyed, A>(outline, text, path, file, marks, rules, alloc, parts)?;
-    let whole = file_part(file, &parts[from..]);
+    let whole = file_part(file, &parts[from..]).ok_or("too many lint units in one file")?;
     parts.push(whole);
     Ok(())
 }
@@ -470,7 +473,7 @@ fn file_may_have_variant_count(text: &str) -> bool {
             break;
         }
         if matches!(b, b'0'..=b'2')
-            && bytes.get(i + 1).is_some_and(|&next| {
+            && bytes.get(i + 1).map_or(false, |&next| {
                 next.is_ascii_digit() || matches!(next, b'_' | b'x' | b'X' | b'o' | b'O' | b'b' | b'B')
             })
         {
@@ -504,7 +507,7 @@ fn scope_with_module_bindings(
     let is_module = unit == 0
         || items
             .get(unit - 1)
-            .is_some_and(|item| item.kind() == blaze_surface::ItemKind::Module);
+            .map_or(false, |item| item.kind() == blaze_surface::ItemKind::Module);
     if !is_module {
         return scope;
     }
@@ -590,7 +593,7 @@ pub(crate) fn parts_with_bindings<K: UnitKey, A: core::alloc::Allocator + Copy>(
                 *scopes.get_mut(idx).ok_or(UNLINTED)? = *given;
             }
         }
-        let mut source = K::source(&units, at, text, &own, scope, marks, variants.as_ref());
+        let mut source = K::source(&units, at, text, &own, scope, marks, variants.as_ref())?;
         // Top-level `use` items under `Rule::UnusedImport` read identifier uses from sibling
         // items in the file, so mix the whole-file digest into their unit key (rule 65).
         if runs_unused_import && is_top_level_use_unit(outline.items(), at) {
@@ -708,7 +711,7 @@ struct Shared<'s> {
 fn is_top_level_use_unit(items: &[blaze_surface::Item], unit: usize) -> bool {
     unit.checked_sub(1)
         .and_then(|i| items.get(i))
-        .is_some_and(|item| item.kind() == blaze_surface::ItemKind::Use && item.parent.is_none())
+        .map_or(false, |item| item.kind() == blaze_surface::ItemKind::Use && item.parent.is_none())
 }
 
 fn unit_bounds(items: &[blaze_surface::Item], unit: usize, text_len: u32) -> Result<(u32, u32), SparseLintError> {
@@ -827,7 +830,18 @@ fn segment_may_have_variant_count_site(
             blaze_lex::TokenKind::Slash => SiteG::P(b'/'),
             blaze_lex::TokenKind::Caret => SiteG::P(b'^'),
             blaze_lex::TokenKind::Percent => SiteG::P(b'%'),
-            _ => SiteG::Other,
+            blaze_lex::TokenKind::Frontmatter { .. } | blaze_lex::TokenKind::InvalidIdent
+            | blaze_lex::TokenKind::RawIdent | blaze_lex::TokenKind::ForcedKeywordIdent
+            | blaze_lex::TokenKind::UnknownPrefix | blaze_lex::TokenKind::UnknownPrefixLifetime
+            | blaze_lex::TokenKind::RawLifetime | blaze_lex::TokenKind::GuardedStrPrefix
+            | blaze_lex::TokenKind::Literal { kind: blaze_lex::LiteralKind::Float { .. }
+                | blaze_lex::LiteralKind::Char { .. } | blaze_lex::LiteralKind::Byte { .. }
+                | blaze_lex::LiteralKind::Str { .. } | blaze_lex::LiteralKind::ByteStr { .. }
+                | blaze_lex::LiteralKind::CStr { .. } | blaze_lex::LiteralKind::RawStr { .. }
+                | blaze_lex::LiteralKind::RawByteStr { .. } | blaze_lex::LiteralKind::RawCStr { .. }, .. }
+            | blaze_lex::TokenKind::Lifetime { .. } | blaze_lex::TokenKind::At
+            | blaze_lex::TokenKind::Tilde | blaze_lex::TokenKind::Question
+            | blaze_lex::TokenKind::Dollar | blaze_lex::TokenKind::Unknown => SiteG::Other,
         };
         toks.push(SiteTok { start, end, g });
     }
@@ -876,7 +890,7 @@ fn segment_may_have_variant_count_site(
                     continue;
                 }
                 let b3 = i.checked_sub(3).and_then(|j| toks.get(j).copied());
-                if b3.is_some_and(|tok| tok.g == SiteG::P(b'.') && tok.end == b2.start) {
+                if b3.map_or(false, |tok| tok.g == SiteG::P(b'.') && tok.end == b2.start) {
                     continue;
                 }
                 let ends = match next {
@@ -893,7 +907,7 @@ fn segment_may_have_variant_count_site(
                     continue;
                 }
                 let b2 = i.checked_sub(2).and_then(|j| toks.get(j).copied());
-                if b2.is_some_and(|b2| {
+                if b2.map_or(false, |b2| {
                     b2.end == prev.start
                         && matches!(b2.g, SiteG::P(b'=' | b'<' | b'>' | b'!' | b'+' | b'-' | b'*' | b'/' | b'%' | b'^' | b'&' | b'|'))
                 }) {
@@ -922,14 +936,14 @@ fn segment_may_have_variant_count_site(
                             match word {
                                 Some("const" | "static") => return true,
                                 Some("let") => break,
-                                _ => {}
+                                Some(_) | None => {}
                             }
                         }
-                        _ => {}
+                        SiteG::Ident | SiteG::Int | SiteG::Other | SiteG::P(_) => {}
                     }
                 }
             }
-            _ => {}
+            SiteG::Ident | SiteG::Int | SiteG::Other | SiteG::P(_) => {}
         }
     }
     false
@@ -1073,7 +1087,7 @@ fn prepare_units<'a>(
             let linted = blaze_lint::lint_own_with(&none, &own, scope, at, None, &mut scratch, &mut findings).map_err(|_| SparseLintError::Unlinted)?;
             let mut ni = 0usize;
             for (&child, &given) in parent_children.iter().zip(linted.children.iter()) {
-                while needed.get(ni).is_some_and(|&want| want < child) {
+                while needed.get(ni).map_or(false, |&want| want < child) {
                     ni += 1;
                 }
                 let Some(&want) = needed.get(ni) else { break };
@@ -1243,6 +1257,7 @@ pub(crate) fn lint_units_in<S: Split>(
     // 4. The asked units linted, merged in unit order.
     let mut made: Vec<Record<Global>, Global> = Vec::with_capacity_in(prepared.lone.len(), Global);
     match S::BATCH {
+        Some(0) => return Err("zero lint batch size"),
         Some(batch) if prepared.lone.len() > batch => {
             let scope = cx.scope();
             let mut running = Vec::with_capacity_in(prepared.lone.len().div_ceil(batch), Global);
@@ -1255,16 +1270,16 @@ pub(crate) fn lint_units_in<S: Split>(
             counts.batches += u64::try_from(running.len()).unwrap_or(u64::MAX);
             let mut ran = Vec::with_capacity_in(running.len(), Global);
             for handle in running.into_iter() {
-                ran.push(handle.join(cx).ok());
+                ran.push(handle.join(cx).map_err(|_| UNPOOLED));
             }
             scope.join(cx).map_err(|_| UNPOOLED)?;
             for one in ran.into_iter() {
-                let (records, bytes) = one.ok_or(UNPOOLED)??;
+                let (records, bytes) = one??;
                 made.extend(records);
                 counts.bytes_lexed += bytes;
             }
         }
-        _ => {
+        Some(_) | None => {
             let (records, bytes) = lint_batch(shared, &prepared.lone, alloc)?;
             made.extend(records);
             counts.bytes_lexed += bytes;
@@ -1303,6 +1318,7 @@ fn unit_at(items: &[blaze_surface::Item], chain_of: &dyn Fn(usize) -> u64, file:
 /// Why [`lint_units_sparse`] could not finish linting a file's asked units.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SparseLintError {
+    Payload(&'static str),
     Unplanned,
     Unscoped,
     Unlinted,
@@ -1313,6 +1329,7 @@ pub(crate) enum SparseLintError {
 impl SparseLintError {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
+            SparseLintError::Payload(why) => why,
             SparseLintError::Unplanned => UNPLANNED,
             SparseLintError::Unscoped => UNSCOPED,
             SparseLintError::Unlinted => UNLINTED,
@@ -1389,6 +1406,7 @@ pub(crate) fn lint_units_sparse<S: Split, A: core::alloc::Allocator + Copy + Sen
         }
     };
     match S::BATCH {
+        Some(0) => return Err(SparseLintError::Unpooled),
         Some(batch) if prepared.lone.len() > batch => {
             let scope = cx.scope();
             let mut running = Vec::with_capacity_in(prepared.lone.len().div_ceil(batch), out_alloc);
@@ -1401,16 +1419,16 @@ pub(crate) fn lint_units_sparse<S: Split, A: core::alloc::Allocator + Copy + Sen
             counts.batches += u64::try_from(running.len()).unwrap_or(u64::MAX);
             let mut ran = Vec::with_capacity_in(running.len(), out_alloc);
             for handle in running.into_iter() {
-                ran.push(handle.join(cx).ok());
+                ran.push(handle.join(cx).map_err(|_| SparseLintError::Unpooled));
             }
             scope.join(cx).map_err(|_| SparseLintError::Unpooled)?;
             for one in ran.into_iter() {
-                let (units_out, bytes) = one.ok_or(SparseLintError::Unpooled)??;
+                let (units_out, bytes) = one??;
                 accept(units_out);
                 counts.bytes_lexed += bytes;
             }
         }
-        _ => {
+        Some(_) | None => {
             let (units_out, bytes) = lint_batch_sparse(shared, &prepared.lone, alloc, out_alloc)?;
             accept(units_out);
             counts.bytes_lexed += bytes;
@@ -1467,7 +1485,7 @@ fn lint_batch_sparse<A: core::alloc::Allocator + Copy>(
         fix_tmp.clear();
         payload(&findings, list, |bytes| {
             with alloc = alloc { fix_tmp.extend_from_slice(bytes); }
-        });
+        }).map_err(SparseLintError::Payload)?;
         let mut fixes = Vec::with_capacity_in(fix_tmp.len(), out_alloc);
         fixes.extend_from_slice(&fix_tmp);
         out.push(SparseUnit {
@@ -1499,7 +1517,7 @@ fn lint_batch(shared: Shared<'_>, lone: &[(usize, Lone)], alloc: Alloc<'_>) -> R
             blaze_lint::unused_imports_for_range(shared.text, one.scope, one.plan.base, one.plan.end, alloc, &mut findings, &mut linted).map_err(|_| UNLINTED)?;
         }
         bytes += u64::try_from(own.text.len()).unwrap_or(u64::MAX);
-        records.push(record(one.name, shared.rules, own.text.as_str(), &findings, &linted));
+        records.push(record(one.name, shared.rules, own.text.as_str(), &findings, &linted)?);
     }
     Ok((records, bytes))
 }
@@ -1532,16 +1550,18 @@ pub(crate) fn own_to_item(outline: &blaze_zir::file_items::Outline<'_>, start: O
 /// and then the pass's cost ([`COST_BYTES`]); the out a digest of the findings and words alone,
 /// so a reader moves only when what it prints moves (a comment that adds a token moves the cost,
 /// never the out).
-fn record(name: Name, rules: &RuleSet, item: &str, findings: &Findings<'_>, linted: &blaze_lint::Linted<'_>) -> Record<Global> {
+fn record(name: Name, rules: &RuleSet, item: &str, findings: &Findings<'_>, linted: &blaze_lint::Linted<'_>) -> Result<Record<Global>, &'static str> {
     let mut made = Record::new_in(name, Global);
     let run = linted.findings;
-    let list = &findings.list[run.from as usize..run.to as usize];
+    let from = usize::try_from(run.from).map_err(|_| UNLINTED)?;
+    let to = usize::try_from(run.to).map_err(|_| UNLINTED)?;
+    let list = findings.list.get(from..to).ok_or(UNLINTED)?;
     for finding in list {
         let mut words = blaze_own::String::new_in(Global);
         blaze_lint::show_message(rules, item, findings, finding, &mut words);
         made.find(LINT_BASE + finding.rule().id(), (finding.range.start, finding.range.end), &[words.as_str()]);
     }
-    payload(findings, list, |bytes| made.payload.extend_from_slice(bytes));
+    payload(findings, list, |bytes| made.payload.extend_from_slice(bytes))?;
     let mut h = Hasher::new(UNIT_OUT_DOMAIN);
     h.update(&made.payload).update(&made.messages);
     made.out = h.finish();
@@ -1549,7 +1569,7 @@ fn record(name: Name, rules: &RuleSet, item: &str, findings: &Findings<'_>, lint
     for sites in linted.cost.0 {
         made.payload.extend_from_slice(&sites.to_le_bytes());
     }
-    made
+    Ok(made)
 }
 
 /// The bytes a unit's cost takes at the end of its record's payload: its own tokens, then the
@@ -1624,26 +1644,28 @@ pub(crate) fn fix_at<'f>(
 /// range one of the unit's OWN text (a reader places it as [`own_to_item`] does). What `--fix`
 /// is to read back to apply a fix (blaze-lint `apply`; nothing reads it yet); the drive's
 /// findings hold only the words.
-fn payload(findings: &Findings<'_>, list: &[blaze_lint::Finding], mut append: impl FnMut(&[u8])) {
-    append(&(list.len() as u32).to_le_bytes());
+fn payload(findings: &Findings<'_>, list: &[blaze_lint::Finding], mut append: impl FnMut(&[u8])) -> Result<(), &'static str> {
+    let count = |len| u32::try_from(len).map(u32::to_le_bytes).map_err(|_| "lint payload length exceeds u32");
+    append(&count(list.len())?);
     for finding in list {
         append(&(finding.template as u16).to_le_bytes());
         append(&finding.range.start.to_le_bytes());
         append(&finding.range.end.to_le_bytes());
         let fixes = findings.fixes_of(finding);
-        append(&(fixes.len() as u32).to_le_bytes());
+        append(&count(fixes.len())?);
         for fix in fixes {
             let edits = findings.edits_of(fix);
-            append(&(edits.len() as u32).to_le_bytes());
+            append(&count(edits.len())?);
             for edit in edits {
                 let text = findings.text_of(edit);
                 append(&edit.range.start.to_le_bytes());
                 append(&edit.range.end.to_le_bytes());
-                append(&(text.len() as u32).to_le_bytes());
+                append(&count(text.len())?);
                 append(text.as_bytes());
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1960,7 +1982,7 @@ mod tests {
                     let idx = usize::try_from(*child).expect("u32 index");
                     scopes[idx] = *given;
                 }
-                let mut source = Structural::source(&units, at, text, &own, scope, marks, variants.as_ref());
+                let mut source = Structural::source(&units, at, text, &own, scope, marks, variants.as_ref()).expect("lint source");
                 if runs_unused_import && is_top_level_use_unit(outline.items(), at) {
                     let mut h = Hasher::new(UNIT_SOURCE_DOMAIN);
                     h.update(&source.0).update(&file.0);
@@ -1968,7 +1990,7 @@ mod tests {
                 }
                 out.push(Part { name: unit_name(file, outline, at, text), locate: Locate::Source(source), place: units.list[at].base });
             }
-            let whole = file_part(file, &out);
+            let whole = file_part(file, &out).expect("lint file part");
             out.push(whole);
             out
         }

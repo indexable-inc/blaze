@@ -103,7 +103,7 @@ impl Callers {
     /// index is refused.
     pub(crate) fn put(&mut self, krate: usize, package: Arc<Package>) -> Result<(), GivenTwice> {
         let at = self.by_crate.partition_point(|(k, _)| *k < krate);
-        if self.by_crate.get(at).is_some_and(|(k, _)| *k == krate) {
+        if self.by_crate.get(at).map_or(false, |(k, _)| *k == krate) {
             return Err(GivenTwice { krate });
         }
         self.by_crate.insert(at, (krate, package));

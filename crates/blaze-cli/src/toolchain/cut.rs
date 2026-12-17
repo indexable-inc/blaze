@@ -1274,7 +1274,7 @@ pub(super) fn cut_workspace_toolchain(req: &CutWorkspaceRequest<'_>) -> Result<C
                 if u.kind == UnitKind::Lib && !u.for_host {
                     let crate_idx = usize::try_from(index_of(u.krate)?)
                         .map_err(|_| CutError::new(String::from("crate index overflows usize")))?;
-                    if crates.get(crate_idx).is_some_and(|c| c.role == role) {
+                    if crates.get(crate_idx).map_or(false, |c| c.role == role) {
                         return u32::try_from(at)
                             .map_err(|_| CutError::new(String::from("unit index overflows u32")));
                     }

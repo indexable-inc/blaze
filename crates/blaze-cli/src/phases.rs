@@ -449,9 +449,7 @@ impl Phases {
             )?;
             err.line(cx, format_args!("blaze: {}", tally.lowerings))?;
         }
-        if let Some(top) = self.top_compile.as_ref()
-            && !top.is_empty()
-        {
+        if let Some(top) = self.top_compile.as_ref().filter(|top| !top.is_empty()) {
             let erased = blaze_own::Erased::new(cx.frame());
             let mut tables = blaze_own::String::new_in(erased.handle());
             crate::compile_stats::format_top_fn_tables(&mut tables, top);
@@ -707,16 +705,12 @@ impl fmt::Display for Phases {
                     lk.aot_full_relink_count,
                 )?;
             }
-            if let Some(snap) = exp.phase_telemetry
-                && snap.has_activity()
-            {
+            if let Some(snap) = exp.phase_telemetry.filter(|snap| snap.has_activity()) {
                 crate::code_pool::format_profile_phase_line(&snap, "phase ticks  ", f)?;
                 writeln!(f)?;
             }
         }
-        if let Some(top) = self.top_compile.as_ref()
-            && !top.is_empty()
-        {
+        if let Some(top) = self.top_compile.as_ref().filter(|top| !top.is_empty()) {
             crate::compile_stats::format_top_fn_tables(f, top);
         }
         if let Some(cleanup) = self.cleanup {

@@ -287,15 +287,19 @@ fn statement<'a>(input: &mut &'a str, tokens: &mut Vec<&'a str>) -> Option<usize
     let mut depth = 0usize;
     while !input.is_empty() {
         let source = *input;
-        let first = source.as_bytes()[0];
+        let first = *source.as_bytes().first()?;
         let len = match first {
             b'#' => source.find('\n').unwrap_or(source.len()),
             b'\n' if depth == 0 && !tokens.is_empty() => break,
             b' ' | b'\r' | b'\t' | b'\n' => 1,
             b'\'' | b'"' => {
                 let mut end = 1;
-                while *source.as_bytes().get(end)? != first {
-                    if first == b'"' && source.as_bytes()[end] == b'\\' {
+                loop {
+                    let byte = *source.as_bytes().get(end)?;
+                    if byte == first {
+                        break;
+                    }
+                    if first == b'"' && byte == b'\\' {
                         end += 1;
                     }
                     end += 1;
@@ -317,12 +321,12 @@ fn statement<'a>(input: &mut &'a str, tokens: &mut Vec<&'a str>) -> Option<usize
                 .unwrap_or(source.len()),
         };
         if first != b'#' && !first.is_ascii_whitespace() {
-            tokens.push(&source[..len]);
+            tokens.push(source.get(..len)?);
             if first == b'=' && value_start == 0 {
                 value_start = tokens.len();
             }
         }
-        *input = &source[len..];
+        *input = source.get(len..)?;
     }
     (depth == 0).then_some(value_start)
 }
@@ -358,8 +362,8 @@ fn manifest<'a>(mut input: &'a str, inherited: &BTreeMap<&'a str, &'a str>) -> O
         if value_start == 0 {
             return None;
         }
-        let key = bare(line[0]);
-        let value = &line[value_start..];
+        let key = bare(*line.first()?);
+        let value = line.get(value_start..)?;
         let (alias, fields) = match section.as_slice() {
             ["package"] if key == "name" => {
                 result.name = Some(bare(*value.first()?));
@@ -367,7 +371,7 @@ fn manifest<'a>(mut input: &'a str, inherited: &BTreeMap<&'a str, &'a str>) -> O
             }
             ["dependencies" | "build-dependencies"]
             | ["target", ".", _, ".", "dependencies" | "build-dependencies"]
-            | ["workspace", ".", "dependencies"] => (key, &line[1..]),
+            | ["workspace", ".", "dependencies"] => (key, line.get(1..)?),
             ["dependencies" | "build-dependencies", ".", name]
             | ["target", ".", _, ".", "dependencies" | "build-dependencies", ".", name]
             | ["workspace", ".", "dependencies", ".", name] => (*name, line.as_slice()),
@@ -405,10 +409,10 @@ impl WorkspaceGraph {
         // or outside the members glob. Never enumerate unrelated members.
         let mut indexed = BTreeMap::new();
         for (key, &local) in &workspace.paths {
-            let name = workspace.packages[key];
+            let &name = workspace.packages.get(key).ok_or_else(|| StageGraphError::Manifest(root.join("Cargo.toml")))?;
             let dir = Path::new(local);
             if dir.components().any(|part| !matches!(part, std::path::Component::Normal(_) | std::path::Component::CurDir))
-                || indexed.insert(name, dir).is_some_and(|other| other != dir)
+                || indexed.insert(name, dir).map_or(false, |other| other != dir)
             {
                 return Err(StageGraphError::Manifest(root.join("Cargo.toml")));
             }
@@ -655,7 +659,7 @@ pub fn compute_all_stage_digests(root: &Path) -> Result<StageOutputs, StageGraph
         let closure = graph.closure(spec)?;
         for &name in &closure {
             if !inputs.crates.contains_key(name) {
-                let dir = &graph.dirs[name];
+                let dir = graph.dirs.get(name).ok_or_else(|| StageGraphError::MissingCrate(name.into()))?;
                 inputs.crates.insert(name, crate_digest(root, name, dir, &mut watches)?);
             }
         }

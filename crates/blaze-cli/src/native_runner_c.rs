@@ -306,7 +306,7 @@ impl<'e, 'f> CTasks<'e, 'f> {
         if self.setup.is_none() {
             self.setup = Some(set_up(cx, self.fs, self.home, self.home_root, self.target, self.sdk, self.shelf_mode, self.tls, self.heap, scratch)?);
         }
-        Ok(self.setup.as_ref().expect("native_runner_c: set up just above"))
+        self.setup.as_ref().ok_or(CTaskWhy::Setup { words: "C task setup missing" })
     }
 }
 
@@ -742,7 +742,7 @@ pub(crate) fn built_for<'s, 'm: 's>(
     let cx = cx.span("native: a crate's deferred C requests");
     let Some((ran, record)) = crate::scripts::payload_parts(script.payload) else { return Err(CTaskWhy::Outputs) };
     let outputs = OutputsRef::open(record).map_err(|_| CTaskWhy::Outputs)?;
-    let requests = outputs.c_requests().count() as u32;
+    let requests = u32::try_from(outputs.c_requests().count()).map_err(|_| CTaskWhy::Outputs)?;
     if requests == 0 {
         return Ok((script, None));
     }
@@ -827,10 +827,8 @@ pub(crate) fn built_for<'s, 'm: 's>(
             return Err(CTaskWhy::Built { words: kept(scratch, format_args!("the record at {key:?} is no built record (c_tasks_built.rs `BUILT_MAGIC`)")) });
         };
         if built_stored_files_present(c.home_root, payload) {
-            let setup = c.setup.as_ref().expect("native_runner_c: set up above");
-            if let Some(pin) = setup.linux_pin.as_ref()
-                && let Err(why) = pin.verify_unchanged(crate::graph::TRIPLE, alloc)
-            {
+            let setup = c.setup.as_ref().ok_or(CTaskWhy::Setup { words: "C task setup missing" })?;
+            if let Some(why) = setup.linux_pin.as_ref().and_then(|pin| pin.verify_unchanged(crate::graph::TRIPLE, alloc).err()) {
                 return Err(CTaskWhy::Built { words: kept_display(scratch, None, &why) });
             }
             let report = Report { requests, built_hit: true, ..Report::default() };
@@ -842,7 +840,7 @@ pub(crate) fn built_for<'s, 'm: 's>(
     let (package_dir, package_digest) = match &pkg_source {
         PkgSource::Fetched { files, .. } => lay_package(&cx, c, list, r, *files, scratch)?,
         PkgSource::Checkout { host_dir, walk, .. } => {
-            let work = c.setup.as_ref().expect("native_runner_c: set up before a package is laid").setting.work.as_str();
+            let work = c.setup.as_ref().ok_or(CTaskWhy::Setup { words: "C task setup missing" })?.setting.work.as_str();
             let host = lay_checkout_snapshot(work, host_dir, walk, alloc, scratch)?;
             (host, walk.digest.0)
         }
@@ -864,14 +862,14 @@ pub(crate) fn built_for<'s, 'm: 's>(
                 (host, "a `links` dependency's package")
             }
             DepSource::CheckoutTree { host_dir, walk } => {
-                let work = c.setup.as_ref().expect("native_runner_c: set up before a dependency is laid").setting.work.as_str();
+                let work = c.setup.as_ref().ok_or(CTaskWhy::Setup { words: "C task setup missing" })?.setting.work.as_str();
                 let host = lay_checkout_snapshot(work, host_dir, walk, alloc, scratch)?;
                 (host, "a `links` dependency's package")
             }
         };
         with alloc = alloc { sources.push(Laid { guest: dep.guest, host, digest: dep.digest, name }); }
     }
-    let setup = c.setup.as_ref().expect("native_runner_c: set up above");
+    let setup = c.setup.as_ref().ok_or(CTaskWhy::Setup { words: "C task setup missing" })?;
     let setup_shelf = setup.setting.shelf.as_str();
     let sdk_name = match setup.sysroot {
         blaze_build_script::toolchain::Sysroot::MacosSdk => "the macOS SDK",
@@ -930,9 +928,7 @@ pub(crate) fn built_for<'s, 'm: 's>(
         heap: c.heap,
         fs_root: &setup.fs_root,
     };
-    if let Some(pin) = setup.linux_pin.as_ref()
-        && let Err(why) = pin.verify_unchanged(crate::graph::TRIPLE, alloc)
-    {
+    if let Some(why) = setup.linux_pin.as_ref().and_then(|pin| pin.verify_unchanged(crate::graph::TRIPLE, alloc).err()) {
         let text = blaze_text::text_in(scratch, |out| {
             out.put_display(&why)
         });
@@ -965,9 +961,7 @@ pub(crate) fn built_for<'s, 'm: 's>(
     // Revalidate the live Linux host sysroot after deferred C/process-tree execution and BEFORE
     // flushing buffered intermediate C records or committing the built record so mid-run sysroot
     // edits cannot persist stale bytes under the earlier key (Codex #4730283373, Rule 21, Rule 25).
-    if let Some(pin) = setup.linux_pin.as_ref()
-        && let Err(why) = pin.verify_unchanged(crate::graph::TRIPLE, alloc)
-    {
+    if let Some(why) = setup.linux_pin.as_ref().and_then(|pin| pin.verify_unchanged(crate::graph::TRIPLE, alloc).err()) {
         on.discard();
         let text = blaze_text::text_in(scratch, |out| {
             out.put_display(&why)
@@ -1228,7 +1222,7 @@ fn lay_dep_out<'s>(c: &CTasks<'_, '_>, script: ScriptIn<'_>, key: [u8; 32], scra
     let lay = |what: fmt::Arguments<'_>| CTaskWhy::Lay { words: kept(scratch, what) };
     let hex = crate::fetch::key_hex(&ContentId(key));
     let hex = core::str::from_utf8(&hex).map_err(|_| lay(format_args!("a digest's hex is not text")))?;
-    let setup = c.setup.as_ref().expect("native_runner_c: set up before a dependency is laid");
+    let setup = c.setup.as_ref().ok_or(CTaskWhy::Setup { words: "C task setup missing" })?;
     let folder = bstd::mem::format_in!(scratch, "{}/dep/{hex}", setup.setting.work.as_str());
     let folder: &'s str = crate::work::held_str(folder.as_str(), scratch);
     if !std::fs::metadata(folder).is_ok_and(|m| m.is_dir()) {
@@ -1288,7 +1282,7 @@ fn lay_package<'s>(cx: &Cx, c: &mut CTasks<'_, '_>, list: &CrateList<'_>, r: usi
     let digest = package_digest(list, r, files);
     let hex = crate::fetch::key_hex(&digest);
     let hex = core::str::from_utf8(&hex).map_err(|_| lay(format_args!("a digest's hex is not text")))?;
-    let setup = c.setup.as_ref().expect("native_runner_c: set up before a package is laid");
+    let setup = c.setup.as_ref().ok_or(CTaskWhy::Setup { words: "C task setup missing" })?;
     let folder = bstd::mem::format_in!(scratch, "{}/pkg/{hex}", setup.setting.work.as_str());
     let folder: &'s str = crate::work::held_str(folder.as_str(), scratch);
     if std::fs::metadata(folder).is_ok_and(|m| m.is_dir()) {
@@ -1482,20 +1476,21 @@ impl<'b> CheckoutHasher<'b> {
             if n == 0 {
                 break;
             }
-            let chunk = &self.buf[..n];
-            let n_u64 = u64::try_from(n).unwrap_or(u64::MAX);
-            self.total_bytes = self.total_bytes.saturating_add(n_u64);
+            let chunk = self.buf.get(..n).ok_or_else(|| lay(format_args!("{src_path}: invalid read length {n}")))?;
+            let overflow = || lay(format_args!("{src_path}: checkout byte count overflow"));
+            let n_u64 = u64::try_from(n).map_err(|_| overflow())?;
+            self.total_bytes = self.total_bytes.checked_add(n_u64).ok_or_else(overflow)?;
             if self.total_bytes > self.max_bytes {
                 return Err(lay(format_args!("{src_path}: checkout package exceeds byte budget of {} bytes", self.max_bytes)));
             }
-            file_len = file_len.saturating_add(n_u64);
+            file_len = file_len.checked_add(n_u64).ok_or_else(overflow)?;
             file_hasher.update(chunk);
             if let Some((dst_path, dst_file)) = dest.as_mut() {
                 dst_file.write_all(chunk).map_err(|e| lay(format_args!("{dst_path}: {e}")))?;
             }
         }
         #[cfg(unix)]
-        if executable && let Some((dst_path, dst_file)) = dest.as_mut() {
+        if let (true, Some((dst_path, dst_file))) = (executable, dest.as_mut()) {
             use std::os::unix::fs::PermissionsExt as _;
             let mut perms = dst_file.metadata().map_err(|e| lay(format_args!("{dst_path}: {e}")))?.permissions();
             perms.set_mode(perms.mode() | 0o111);

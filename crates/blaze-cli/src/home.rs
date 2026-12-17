@@ -225,7 +225,7 @@ mod tests {
             }
         };
         check(Producers::of_build, false);
-        check(crate::producers::table, option_env!("BLAZE_STAGE_SCHEMA").is_some());
+        check(|id| crate::producers::table(id).expect("producer table"), option_env!("BLAZE_STAGE_SCHEMA").is_some());
     }
 
     /// Rule 21 / Rule 54 proof: bumping any record format `VERSION` (`items_record::VERSION`,
@@ -234,7 +234,7 @@ mod tests {
     /// CAS keys that read or write that format, including `Kind::FileItems`.
     #[test]
     fn bumping_record_versions_moves_file_items_and_neighboring_keys() {
-        let producers = crate::producers::table(b"version-check");
+        let producers = crate::producers::table(b"version-check").expect("producer table");
         let rules = crate::lints::Lints::NONE.rules;
         let base = tools_with_versions(&producers, rules, RecordVersions::CURRENT);
         assert_eq!(base, tools(&producers, rules));

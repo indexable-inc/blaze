@@ -532,6 +532,7 @@ pub enum TakeError {
     SingleflightLock(StoreError),
     /// Cross-worktree singleflight lock or store path could not be formed.
     SingleflightLockPath,
+    SingleflightMissingResult,
     /// A coordinated pack fetch requires a context for lock waits and reloads.
     SingleflightMissingContext,
     /// Cross-worktree singleflight backoff sleep was interrupted.
@@ -571,6 +572,7 @@ impl fmt::Display for TakeError {
                 *waited_ns as f64 / 1e6,
             )?,
             TakeError::SingleflightLock(error) => write!(f, "singleflight lock error: {error}")?,
+            TakeError::SingleflightMissingResult => f.write_str("singleflight ended without a matching result")?,
             TakeError::SingleflightLockPath => f.write_str("singleflight lock path could not be formed")?,
             TakeError::SingleflightMissingContext => f.write_str("coordinated pack fetch requires a context")?,
             TakeError::SingleflightSleep(error) => write!(f, "singleflight backoff wait interrupted: {error}")?,
@@ -715,7 +717,7 @@ fn verify_test_receipt_record(
         }
         match test_result::open(payload) {
             Ok(test_result::Verdict::Pass(passed)) if passed.kept.is_ok() => Ok(()),
-            _ => Err(TakeError::ReceiptInvalid {
+            Ok(test_result::Verdict::Pass(_) | test_result::Verdict::Fail(_)) | Err(_) => Err(TakeError::ReceiptInvalid {
                 what: "remote BZTR records must be kept passes",
                 key,
             }),
@@ -1019,6 +1021,7 @@ fn map_sf_err(err: SingleflightError<TakeError>) -> TakeError {
     match err {
         SingleflightError::TimedOut { scope, waited_ns, polls } => TakeError::SingleflightTimedOut { scope, waited_ns, polls },
         SingleflightError::Lock(e) => TakeError::SingleflightLock(e),
+        SingleflightError::MissingResult => TakeError::SingleflightMissingResult,
         SingleflightError::LockPath => TakeError::SingleflightLockPath,
         SingleflightError::Sleep(e) => TakeError::SingleflightSleep(e),
         SingleflightError::Inner(e) => e,
@@ -1164,7 +1167,7 @@ pub(crate) fn take_packs_from<O: Origin + ?Sized>(
     lan_peer: Option<LanSegzPeer<'_>>,
     lock: Option<FetchLock<'_>>,
 ) -> Result<PackTaken, TakeError> {
-    if pack_digests.is_empty() {
+    let Some(first_digest) = pack_digests.first() else {
         return Ok(PackTaken {
             plan: PackFetchPlan {
                 unique_segments: 0,
@@ -1181,7 +1184,7 @@ pub(crate) fn take_packs_from<O: Origin + ?Sized>(
             take_ns: 0,
             singleflight: None,
         });
-    }
+    };
 
     let mut run_once = |lent: &CommandLent| -> Result<PackTaken, TakeError> {
         let began = now_ns(clock);
@@ -1256,14 +1259,14 @@ pub(crate) fn take_packs_from<O: Origin + ?Sized>(
                     PackAction::ProbePeers { wave_id, seg_start, seg_count } => {
                         let mask = if let (Some(cx), Some(lan)) = (cx, lan_peer) {
                             let digests = machine.probe_segments(seg_start, seg_count);
-                            let (nonce, port_seed) = lan_probe_seeds(&pack_digests[0], u64::from(wave_id), 0, now_ns(clock));
+                            let (nonce, port_seed) = lan_probe_seeds(first_digest, u64::from(wave_id), 0, now_ns(clock));
                             let probed = crate::peer::probe_lan_segz(cx, lan.net, clock, nonce, port_seed, lan.targets, digests, lan.wait);
                             match probed {
                                 Ok(Some(peer)) => {
                                     pinned_peer = Some(peer.addr);
                                     Some(peer.mask)
                                 }
-                                _ => None,
+                                Ok(None) | Err(_) => None,
                             }
                         } else {
                             None
@@ -1747,9 +1750,7 @@ fn fetch_and_register_pack_indices<O: Origin + ?Sized>(
         for _ in 0..batch_len {
             verified_slots.push(None);
         }
-        if let Some(cx) = cx
-            && batch_len > 1
-        {
+        if let Some(cx) = cx.filter(|_| batch_len > 1) {
             let scope = cx.scope();
             let grain = Grain::new(NonZeroUsize::MIN, TASK_FRAME);
             let mapped = par::map_into(
@@ -1947,10 +1948,7 @@ fn fetch_wave_bytes<O: Origin + ?Sized>(
         lan_owned.push(None);
     }
     let mut lan_hit_mask = 0u32;
-    if let Some((cx, lan_cfg)) = lan
-        && taken.peer.asks()
-        && !wave_rows.is_empty()
-    {
+    if let Some((cx, lan_cfg)) = lan.filter(|_| taken.peer.asks() && !wave_rows.is_empty()) {
         let mut digests: blaze_own::Vec<ContentId, StoreAlloc> = blaze_own::Vec::with_capacity_in(wave_len, alloc);
         for row in wave_rows {
             digests.push(row.segment);
@@ -1998,7 +1996,7 @@ fn fetch_wave_bytes<O: Origin + ?Sized>(
     for (i, row) in wave_rows.iter().enumerate() {
         let lan_hit = u32::try_from(i)
             .ok()
-            .is_some_and(|bit| bit < 32 && (lan_hit_mask & (1u32 << bit)) != 0);
+            .map_or(false, |bit| bit < 32 && (lan_hit_mask & (1u32 << bit)) != 0);
         if lan_hit {
             continue;
         }
@@ -2435,7 +2433,7 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
             taken.peer = PeerUse::Unasked;
             Some((cx, lan))
         }
-        _ => {
+        (None, _) | (Some(_), None) | (Some(_), Some(_)) => {
             taken.peer = PeerUse::NotTried;
             None
         }
@@ -2792,15 +2790,15 @@ fn fetch_wave_from_lan_peer<'w>(
         for (idx, verified) in chunk.hits {
             if let Some(slot) = lan_decoded.get_mut(idx) {
                 *slot = Some(verified);
-                if let Ok(bit) = u32::try_from(idx) && bit < 32 {
-                    *lan_hit_mask |= 1u32 << bit;
+                if idx < 32 {
+                    *lan_hit_mask |= 1u32 << idx;
                 }
             }
         }
         wave.add(chunk.counted);
     };
     let matched = (0..wave_rows.len())
-        .filter(|&i| u32::try_from(i).ok().is_some_and(|bit| bit < 32 && (peer_mask & (1u32 << bit)) != 0))
+        .filter(|&i| u32::try_from(i).ok().map_or(false, |bit| bit < 32 && (peer_mask & (1u32 << bit)) != 0))
         .count();
     if matched == 0 {
         return wave;
@@ -2839,7 +2837,7 @@ fn fetch_wave_from_lan_peer<'w>(
         let has_match = (0..rows_chunk.len()).any(|local_i| {
             u32::try_from(chunk_offset + local_i)
                 .ok()
-                .is_some_and(|bit| bit < 32 && (peer_mask & (1u32 << bit)) != 0)
+                .map_or(false, |bit| bit < 32 && (peer_mask & (1u32 << bit)) != 0)
         });
         if !has_match {
             continue;
@@ -2896,7 +2894,7 @@ fn fetch_lan_chunk<'w>(
     let wanted = |local_i: usize| {
         u32::try_from(chunk_offset + local_i)
             .ok()
-            .is_some_and(|bit| bit < 32 && (peer_mask & (1u32 << bit)) != 0)
+            .map_or(false, |bit| bit < 32 && (peer_mask & (1u32 << bit)) != 0)
     };
     let mut remaining = (0..rows_chunk.len()).filter(|&local_i| wanted(local_i)).count();
     let mut conn: Option<crate::peer::SegzPeerConn> = None;

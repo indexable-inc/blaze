@@ -149,7 +149,7 @@ fn callers_said(f: &mut fmt::Formatter<'_>, walked: &Callers, named: &[Option<Na
         }
         match (spot, &named[i]) {
             (Some(spot), Some(named)) => write!(f, "{} +{:#x}", Thing(named, "fn"), spot.offset)?,
-            _ => write!(f, "{ret:#x}, in no placed code (the launcher's own, or a stub)")?,
+            (None, _) | (Some(_), None) => write!(f, "{ret:#x}, in no placed code (the launcher's own, or a stub)")?,
         }
     }
     let more = walked.rets().len() - walked.spots().len();
@@ -262,7 +262,7 @@ impl fmt::Display for Report {
                 f.write_str("it struck at ")?;
                 place(f, spot, named)?;
             }
-            _ => match self.fault.pc {
+            (None, _) | (Some(_), None) => match self.fault.pc {
                 Some(pc) => {
                     write!(f, "its pc {pc:#x} is in no placed function")?;
                     if pc < 0x1000 {
@@ -310,7 +310,9 @@ impl fmt::Display for Report {
                 }
                 match trap.reason {
                     Reason::Unreachable => f.write_str(": that call returned, though the code after it is never to run (a fn typed `-> !` returned, or its stub does)")?,
-                    _ => f.write_str(": that call returned into the trap")?,
+                    Reason::Abort | Reason::NoMemory | Reason::SetFailed | Reason::BadRow
+                    | Reason::KeyCreateFailed | Reason::AsyncResumed | Reason::NoState | Reason::OutOfFuel
+                    | Reason::DivZero | Reason::DivOverflow | Reason::Other(_) => f.write_str(": that call returned into the trap")?,
                 }
             }
         }

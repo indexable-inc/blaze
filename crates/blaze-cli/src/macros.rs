@@ -180,7 +180,7 @@ pub(crate) fn is_elision_candidate(unit: &Unit<'_>, lock: &Lock<'_>) -> bool {
         && blaze_proc_macro::patches::supports_proc_macro_version(name, unit.version.as_str())
         // The catalog cannot tell which derive_more exports the unit's features enable.
         && !matches!(normalize_crate_name(name).as_str(), "derive_more" | "derive_more_impl")
-        && lock.packages.get(unit.package.index()).is_some_and(|package| {
+        && lock.packages.get(unit.package.index()).map_or(false, |package| {
             package.source.is_crates_io() && matches!(package.checksum, Checksum::Sha256(_))
         })
 }
@@ -291,7 +291,7 @@ pub(crate) fn plan_elision(
         }
         let input = &krate.input;
         let prefix = |path: &str, dir: &str| {
-            dir.is_empty() || path.strip_prefix(dir).is_some_and(|tail| tail.starts_with('/'))
+            dir.is_empty() || path.strip_prefix(dir).map_or(false, |tail| tail.starts_with('/'))
         };
         if let Some(root_path) = input.root.strip_prefix("/0/") {
             let Some(dir) = input.shown_from.strip_prefix("/0/") else { return false };
@@ -715,28 +715,30 @@ pub(crate) fn run<'b>(
         return Ok(Did::Hole(refused("no home: the module store is under it"), "the proc-macro module store is under BLAZE_HOME or HOME, and neither is set"));
     };
     let modules = home_root.store_dir();
-    if crates.is_none() {
-        let Some(graph) = task.inputs.iter().find(|input: &&Input| input.name == Name::unit_graph()) else {
-            let mut wants = blaze_own::Vec::with_capacity_in(1, held);
-            wants.push(Want { name: Name::unit_graph(), home: Name::unit_graph() });
-            return Ok(Did::Need(wants));
-        };
-        let read = crate::work::payload(&cx, store, graph, frame)?;
-        // The task's frame carries no header: erased here, for this task's scratch.
-        let scratch = blaze_own::Erased::new(frame);
-        let listed = match lock {
-            Some(lock) => list(&cx, read.unit_graph(graph.name)?, lock, &modules, &place, scripts_producer, compile.and_then(|c| c.probes), None, &[], scratch.handle()),
-            None => Err(MacrosError::NoLock),
-        };
-        match listed {
-            Ok(listed) => *crates = Some(std::sync::Arc::new(listed)),
-            Err(error) => {
-                let words = bstd::mem::format_in!(held, "the proc-macro crates of the graph could not be listed: {error}");
-                return Ok(Did::Hole(refused("the macro crates could not be listed"), held_str(words.as_str(), held)));
+    let crates = match crates {
+        Some(listed) => listed,
+        None => {
+            let Some(graph) = task.inputs.iter().find(|input: &&Input| input.name == Name::unit_graph()) else {
+                let mut wants = blaze_own::Vec::with_capacity_in(1, held);
+                wants.push(Want { name: Name::unit_graph(), home: Name::unit_graph() });
+                return Ok(Did::Need(wants));
+            };
+            let read = crate::work::payload(&cx, store, graph, frame)?;
+            // The task's frame carries no header: erased here, for this task's scratch.
+            let scratch = blaze_own::Erased::new(frame);
+            let listed = match lock {
+                Some(lock) => list(&cx, read.unit_graph(graph.name)?, lock, &modules, &place, scripts_producer, compile.and_then(|c| c.probes), None, &[], scratch.handle()),
+                None => Err(MacrosError::NoLock),
+            };
+            match listed {
+                Ok(listed) => crates.insert(std::sync::Arc::new(listed)),
+                Err(error) => {
+                    let words = bstd::mem::format_in!(held, "the proc-macro crates of the graph could not be listed: {error}");
+                    return Ok(Did::Hole(refused("the macro crates could not be listed"), held_str(words.as_str(), held)));
+                }
             }
         }
-    }
-    let crates = crates.as_ref().expect("listed above");
+    };
     let at = crates.partition_point(|(subject, _)| *subject < name.subject);
     let Some(entry) = crates.get(at).filter(|(subject, _)| *subject == name.subject) else {
         return Ok(Did::FailedSaying(refused("a macro crate the graph does not name"), "a `MacroModule` part names a crate this command's graph does not hold"));

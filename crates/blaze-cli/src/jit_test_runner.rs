@@ -375,7 +375,7 @@ pub(crate) fn judge_should_panic(should_panic: ShouldPanic<'_>, outcome: &TestEx
             ShouldPanic::No => false,
             ShouldPanic::Yes => true,
             ShouldPanic::WithMessage(expected) => {
-                payload.as_ref().is_some_and(|text| text.as_str().contains(expected))
+                payload.as_ref().map_or(false, |text| text.as_str().contains(expected))
             }
         },
         TestExecOutcome::PrematureExit { .. }

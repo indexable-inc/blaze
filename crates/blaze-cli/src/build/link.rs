@@ -307,6 +307,15 @@ impl ExportRunner for CliExportRunner<'_> {
         F: Fn(usize, &mut [T]) -> R + Sync,
     {
         let num_parts = splits.len().saturating_sub(1);
+        // The parallel override must enforce ExportRunner's partition contract
+        // before borrowing any slices, including on the sequential path.
+        if splits.first() != Some(&0) || splits.last() != Some(&buf.len())
+            || !splits.is_sorted() || results.len() < num_parts
+        {
+            return Err(RunnerError {
+                scope: "export", task: "invalid slice partition", kind: blaze_export::RunnerErrorKind::Failed,
+            });
+        }
         let active = usize::try_from(self.workers.get().min(self.cx.workers())).unwrap_or(1);
         let phase_label = self.progress.as_ref().map(LinkProgress::next_phase_label);
         if let (Some(prog), Some(label)) = (self.progress.as_ref(), phase_label) {
@@ -333,9 +342,8 @@ impl ExportRunner for CliExportRunner<'_> {
         let mut w_start = 0usize;
         while w_start < num_parts {
             let w_end = w_start.saturating_add(parts_per_worker).min(num_parts);
-            let byte_start = splits.get(w_start).copied().unwrap_or(0);
-            let byte_end = splits.get(w_end).copied().unwrap_or(byte_start);
-            let byte_len = byte_end.saturating_sub(byte_start);
+            let byte_start = splits[w_start];
+            let byte_len = splits[w_end] - byte_start;
             let res_len = w_end.saturating_sub(w_start);
             let (buf_head, buf_tail) = rest_buf.split_at_mut(byte_len);
             let (res_head, res_tail) = rest_res.split_at_mut(res_len);
@@ -346,7 +354,7 @@ impl ExportRunner for CliExportRunner<'_> {
                 1 << 20,
                 move |_worker_cx: &Cx| -> Result<(), core::convert::Infallible> {
                     let mut cur_buf = buf_head;
-                    let mut prev = part_splits.first().copied().unwrap_or(0);
+                    let mut prev = byte_start;
                     let mut local_done = 0usize;
                     for (local_i, &end) in part_splits.iter().skip(1).enumerate() {
                         let len = end.saturating_sub(prev);
@@ -746,8 +754,9 @@ impl BulkSliceWriter for PosixNativeSliceWriter<'_> {
                 return Ok(());
             }
             let stripe = offset / LinuxSliceLane::SLOT_BYTES as u64;
-            let index = (stripe % self.lanes.len() as u64) as usize;
-            let mut slot = self.lanes[index].lock(self.cx)
+            let lane = stripe.checked_rem(self.lanes.len() as u64).ok_or(OutputIoWorkerError::SliceRange)?;
+            let index = usize::try_from(lane).map_err(|_| OutputIoWorkerError::SliceRange)?;
+            let mut slot = self.lanes.get(index).ok_or(OutputIoWorkerError::SliceRange)?.lock(self.cx)
                 .map_err(OutputIoWorkerError::WriteRingStopped)?;
             let lane = match &mut *slot {
                 Some(lane) => lane,

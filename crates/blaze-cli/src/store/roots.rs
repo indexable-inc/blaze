@@ -276,7 +276,7 @@ pub(crate) fn keep_program<D: Driver>(lent: &Lent<D, StoreAlloc>, today: &start_
     // so `Liveness::Reached` follows one level into every referenced radix shard.
     for &table in &today.tables {
         let bkey = beside_key(table);
-        if lent.tag_of(&bkey).map_err(store)?.is_some_and(|tag| ReservedTag::Index.is(tag)) {
+        if lent.tag_of(&bkey).map_err(store)?.map_or(false, |tag| ReservedTag::Index.is(tag)) {
             indexes.push(bkey);
         }
     }
@@ -300,7 +300,7 @@ pub(crate) fn keep_run_ids_anchor<D: Driver>(
     let mut indexes: std::vec::Vec<CasKey, StoreAlloc> = std::vec::Vec::with_capacity_in(2, *lent.alloc());
     indexes.push(lent.index(&[ptr, anchor, table]).map_err(store)?);
     let bkey = beside_key(table);
-    if lent.tag_of(&bkey).map_err(store)?.is_some_and(|tag| ReservedTag::Index.is(tag)) {
+    if lent.tag_of(&bkey).map_err(store)?.map_or(false, |tag| ReservedTag::Index.is(tag)) {
         indexes.push(bkey);
     }
     indexes.sort_unstable();

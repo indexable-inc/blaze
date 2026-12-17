@@ -145,7 +145,7 @@ fn would_accept_key(
     if list.len() < TOP_FN_LIMIT {
         return true;
     }
-    list.last().is_some_and(|last| cmp(key, &last.key()) == core::cmp::Ordering::Less)
+    list.last().map_or(false, |last| cmp(key, &last.key()) == core::cmp::Ordering::Less)
 }
 
 fn insert_bounded(
@@ -253,9 +253,7 @@ impl fmt::Write for StackBuf {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         let bytes = s.as_bytes();
         let take = bytes.len().min(self.buf.len().saturating_sub(self.len));
-        if let Some(dst) = self.buf.get_mut(self.len..self.len + take)
-            && let Some(src) = bytes.get(..take)
-        {
+        if let (Some(dst), Some(src)) = (self.buf.get_mut(self.len..self.len + take), bytes.get(..take)) {
             dst.copy_from_slice(src);
             self.len += take;
         }

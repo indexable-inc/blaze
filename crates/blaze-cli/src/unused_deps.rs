@@ -233,15 +233,15 @@ fn read_u8<'a>(bytes: &mut &'a [u8]) -> Option<u8> {
 }
 
 fn read_u32<'a>(bytes: &mut &'a [u8]) -> Option<u32> {
-    let (head, rest) = bytes.split_at_checked(4)?;
-    *bytes = rest;
-    Some(u32::from_le_bytes([head[0], head[1], head[2], head[3]]))
+    let head = bytes.get(..4)?.try_into().ok()?;
+    *bytes = bytes.get(4..)?;
+    Some(u32::from_le_bytes(head))
 }
 
 fn read_str<'a, 'f>(bytes: &mut &'a [u8], frame: &'f Frame) -> Option<&'f str> {
     let len = usize::try_from(read_u32(bytes)?).ok()?;
-    let (head, rest) = bytes.split_at_checked(len)?;
-    *bytes = rest;
+    let head = bytes.get(..len)?;
+    *bytes = bytes.get(len..)?;
     let s = core::str::from_utf8(head).ok()?;
     Some(frame.alloc_str(s))
 }
@@ -305,11 +305,11 @@ pub(crate) fn decode_member_deps<'f>(
     mut bytes: &[u8],
     frame: &'f Frame,
 ) -> Option<Vec<MemberDeps<'f>, &'f Frame>> {
-    let (magic, rest) = bytes.split_at_checked(4)?;
+    let magic = bytes.get(..4)?;
     if magic != MEMBER_DEPS_MAGIC {
         return None;
     }
-    bytes = rest;
+    bytes = bytes.get(4..)?;
     let count = usize::try_from(read_u32(&mut bytes)?).ok()?;
     // Even empty strings have a four-byte length. Bound each reservation by
     // the minimum encoded row width before trusting a persisted count.
@@ -319,10 +319,8 @@ pub(crate) fn decode_member_deps<'f>(
     let mut out = Vec::with_capacity_in(count, frame);
     for _ in 0..count {
         let manifest_path = read_str(&mut bytes, frame)?;
-        let (subj_bytes, rest) = bytes.split_at_checked(32)?;
-        bytes = rest;
-        let mut subj = [0u8; 32];
-        subj.copy_from_slice(subj_bytes);
+        let subj = bytes.get(..32)?.try_into().ok()?;
+        bytes = bytes.get(32..)?;
         let manifest_name = Name::new(Kind::Units, ContentId(subj));
         let dir = read_str(&mut bytes, frame)?;
         let package = read_str(&mut bytes, frame)?;
@@ -700,7 +698,7 @@ fn is_feature_referenced(member: &layout::Member<'_>, key: &str) -> bool {
                 return true;
             }
             if s.strip_prefix("dep:") == Some(key)
-                || s.strip_prefix(key).is_some_and(|rest| rest.starts_with('/') || rest.starts_with("?/"))
+                || s.strip_prefix(key).map_or(false, |rest| rest.starts_with('/') || rest.starts_with("?/"))
             {
                 return true;
             }
@@ -714,7 +712,7 @@ fn is_feature_referenced(member: &layout::Member<'_>, key: &str) -> bool {
 /// `#[panic_handler]`, `#[global_allocator]`, `#[link]`, `.init_array`, and C exports too.
 fn is_link_only_manifest(dep: &layout::Dependency<'_>, members: &[layout::Member<'_>]) -> bool {
     if let layout::Source::Member(idx) = dep.source {
-        if members.get(idx).is_some_and(|m| m.links.is_some()) {
+        if members.get(idx).map_or(false, |m| m.links.is_some()) {
             return true;
         }
     }
@@ -1001,7 +999,7 @@ fn member_checked_completely(
         // unused-dependency detection would false-positive on body-only dependencies (e.g.
         // `[dependencies]` or `[dev-dependencies]` used in `#[cfg(test)]` unit tests when running
         // `blaze test -p <other>` or `blaze test --test <name>`).
-        if scoped.is_some_and(|s| !s.allows(r)) || eager_bodies.is_some_and(|eb| !eb.allows(r)) {
+        if scoped.map_or(false, |s| !s.allows(r)) || eager_bodies.map_or(false, |eb| !eb.allows(r)) {
             return false;
         }
         saw_member_crate = true;
@@ -1295,7 +1293,7 @@ pub(crate) fn collect<'a>(
     rows.sort_unstable();
 
     for (member_idx, member) in members.iter().enumerate() {
-        if dirty_members.as_ref().is_some_and(|dirty| dirty.binary_search(&member_idx).is_err()) {
+        if dirty_members.as_ref().map_or(false, |dirty| dirty.binary_search(&member_idx).is_err()) {
             // Preserve standing `unused-dependency` findings for untouched members when
             // `leaf_only_incremental` skips re-evaluating them (`lines_of` stripped them from
             // standing `Kind::Units` blocks before calling `collect`).
@@ -1385,7 +1383,7 @@ pub(crate) fn collect<'a>(
                     has_build_unit = true;
                     MemberUnitKind::Build
                 } else if list.test(r)
-                    || rel_root.is_some_and(|p| member.dev_roots.iter().any(|&dr| dr == p))
+                    || rel_root.map_or(false, |p| member.dev_roots.iter().any(|&dr| dr == p))
                 {
                     has_dev_unit = true;
                     MemberUnitKind::Dev
@@ -1840,7 +1838,7 @@ pub(crate) fn line_deletion_fix<'a>(
         return None;
     }
     // Only auto-delete when the entry spans a single line (inline table or version string).
-    if bytes.get(s..e).is_some_and(|slice| slice.contains(&b'\n')) {
+    if bytes.get(s..e).map_or(false, |slice| slice.contains(&b'\n')) {
         return None;
     }
     let line_end =

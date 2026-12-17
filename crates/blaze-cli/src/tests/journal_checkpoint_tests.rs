@@ -158,7 +158,7 @@ fn load(store: &Store, fault: Fault, frame: &Frame) -> Command {
         Some(answer) => {
             let plant = if fault == Fault::AnyAnswer { Plant::AnyAnswer } else { Plant::None };
             let found = store.checkpoint.as_deref().map(|bytes| decode(bytes, answer.key, plant));
-            std::vec::Vec::from(choose(whole(&answer.places), found, frame).places().bytes())
+            std::vec::Vec::from(choose(whole(&answer.places), found, frame).expect("valid journal checkpoint").places().bytes())
         }
     };
     Command { answer: store.answer.clone(), chosen, step: Step::Loaded, now: std::vec::Vec::new(), marked: None, whole: None, truth: [true; FILES], edited: false }
@@ -203,8 +203,8 @@ fn finish(command: Command, world: &World, store: &mut Store, fault: Fault, ever
     let now_bytes = if fault == Fault::CursorAfterStats { world.places(frame) } else { command.now.clone() };
     let now = whole(&now_bytes);
     let checkpoint = |frame: &Frame| {
-        let places = Places::merged(chosen, now, frame);
-        let (_, bytes) = encode(answer.key, places.stored(), frame);
+        let places = Places::merged(chosen, now, frame).expect("valid journal checkpoint");
+        let (_, bytes) = encode(answer.key, places.stored(), frame).expect("valid journal checkpoint");
         std::vec::Vec::from(&bytes[..])
     };
     if !moved {
@@ -369,10 +369,10 @@ fn a_checkpoint_reads_back_whole_and_a_cut_one_is_refused() {
     let cursor = Cursor::Sim { journal: 3, next: 41 };
     Stored::encode_units([(CHECKOUT, "crates", cursor), (HOME, "", cursor)].into_iter(), None, &mut places);
     let stored = whole(&places);
-    let (key, bytes) = encode(answer_key(1), stored, &frame);
+    let (key, bytes) = encode(answer_key(1), stored, &frame).expect("valid journal checkpoint");
     let read = decode(&bytes, answer_key(1), Plant::None).expect("the record reads back");
     assert_eq!((read.answer, read.places.bytes()), (answer_key(1), &places[..]), "what was written");
-    let (again, _) = encode(answer_key(1), read.places, &frame);
+    let (again, _) = encode(answer_key(1), read.places, &frame).expect("valid journal checkpoint");
     assert_eq!(again, key, "the record's key is a function of its bytes");
     for len in 0..bytes.len() {
         assert!(matches!(decode(&bytes[..len], answer_key(1), Plant::None), Err(Ignored::Form { .. })), "a cut at {len} of {} bytes is refused", bytes.len());
@@ -404,7 +404,7 @@ fn the_helper_place_stays_with_its_checkout_place() {
         std::vec::Vec::from(&bytes[..])
     };
     let kept = |older: &[u8], newer: &[u8]| {
-        let merged = Places::merged(whole(older), whole(newer), &frame);
+        let merged = Places::merged(whole(older), whole(newer), &frame).expect("valid journal checkpoint");
         let stored = merged.stored();
         (stored.units().find(|(at, name, _)| *at == CHECKOUT && name.is_empty()).map(|(_, _, cursor)| cursor), stored.helper_place())
     };
@@ -434,7 +434,7 @@ fn the_later_place_is_replayed_and_a_new_place_is_due() {
     };
     let answer = encoded(&[(CHECKOUT, "a", sim(1, 10)), (CHECKOUT, "b", sim(1, 10)), (HOME, "", sim(1, 10))]);
     let checkpoint = encoded(&[(CHECKOUT, "a", sim(1, 20)), (CHECKOUT, "b", sim(1, 5)), (HOME, "", sim(2, 3)), (CHECKOUT, "c", sim(1, 20))]);
-    let merged = Places::merged(whole(&answer), whole(&checkpoint), &frame);
+    let merged = Places::merged(whole(&answer), whole(&checkpoint), &frame).expect("valid journal checkpoint");
     let units: std::vec::Vec<(u8, std::string::String, Cursor)> = merged.stored().units().map(|(at, name, cursor)| (at, name.to_owned(), cursor)).collect();
     assert_eq!(
         units,
@@ -445,7 +445,7 @@ fn the_later_place_is_replayed_and_a_new_place_is_due() {
     assert_eq!(due(merged.stored(), whole(&now), 64), None, "a replay of 15 ids is not due at 64");
     assert_eq!(due(merged.stored(), whole(&now), 15), Some(Due::Replayed { ids: 15 }), "15 ids at 15 is due");
     assert_eq!(due(whole(&answer), whole(&now), u64::MAX), Some(Due::NewPlace { units: 1 }), "the home's place on the reset journal is new");
-    let chosen = choose(whole(&answer), Some(Ok(Checkpoint { answer: answer_key(1), places: whole(&checkpoint) })), &frame);
+    let chosen = choose(whole(&answer), Some(Ok(Checkpoint { answer: answer_key(1), places: whole(&checkpoint) })), &frame).expect("valid journal checkpoint");
     let counts = Counts::of(whole(&answer), &chosen, whole(&now));
     assert_eq!((counts.replayed, counts.whole, counts.unplaced, counts.at, counts.status), (15, 24, 0, Some(20), Status::Used), "{counts}");
     assert!(counts.to_string().starts_with("journal: replayed 15 of 24 event ids (checkpoint at 20; floor: the ids appended since the last command)"), "{counts}");
@@ -520,7 +520,7 @@ fn reset_sentinel_avoids_stale_checkpoint_read_and_heals_on_certificate() {
     // Plant a legacy stale checkpoint extending `old_answer` under `answer.journal`, and put
     // `new_answer` as the stored answer's sealed pointer record.
     store.put(&cx, new_answer, b"new answer pointer").expect("put new answer pointer");
-    let (stale_key, stale_bytes) = encode(old_answer, whole(&old_places), frame);
+    let (stale_key, stale_bytes) = encode(old_answer, whole(&old_places), frame).expect("valid journal checkpoint");
     store.put(&cx, stale_key, &stale_bytes).expect("put stale checkpoint");
     store.pin(name("answer", frame).as_str(), &[stale_key]).expect("pin stale checkpoint");
     lent.commit().expect("commit stale checkpoint");

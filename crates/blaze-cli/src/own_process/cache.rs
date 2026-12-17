@@ -563,7 +563,10 @@ pub(crate) fn save_opt_cas_public<D: Driver>(
     let code_changed = match lent.put(&ptr, Namespace::PUBLIC, ReservedTag::Code.tag(), code_bytes)? {
         Put::Written => true,
         Put::Same => false,
-        Put::Other => unreachable!("Lent::put returns LentError::TwoValues on conflict"),
+        Put::Other => return Err(LentError::Store {
+            doing: "saving a code record",
+            why: blaze_keyed::store::StoreError::Unfinished { what: "record put reported a conflict without its details" },
+        }),
     };
     Ok((ptr, code_changed))
 }
@@ -738,7 +741,7 @@ pub(super) fn resolve_image_opt_override<'f, 'r, 'a, 'm: 'f, F: Front, D: Driver
                 let target = view.target(index);
                 if target.space == blaze_code::record::Space::Func
                     && !rows.contains_key(&target.symbol.0)
-                    && !cold.as_ref().is_some_and(|set| set.contains(&target.symbol.0))
+                    && !cold.as_ref().map_or(false, |set| set.contains(&target.symbol.0))
                 {
                     with alloc = alloc { required.push(target.symbol.0); }
                 }
@@ -760,13 +763,13 @@ pub(super) fn resolve_image_opt_override<'f, 'r, 'a, 'm: 'f, F: Front, D: Driver
                 }
             }
             // A full list cannot certify a dependency beyond its row cap.
-            if !selected.iter().all(|(s, key)| rows.get(s).is_some_and(|r| r.key.0.0 == *key)) {
+            if !selected.iter().all(|(s, key)| rows.get(s).map_or(false, |r| r.key.0.0 == *key)) {
                 front.opt_rejected_dependency.set(front.opt_rejected_dependency.get().saturating_add(1));
                 continue;
             }
         }
         if run_parent::opt_functions_known(&view, |target| {
-            rows.contains_key(&target.0) || cold.as_ref().is_some_and(|set| set.contains(&target.0))
+            rows.contains_key(&target.0) || cold.as_ref().map_or(false, |set| set.contains(&target.0))
         }) && resolve_opt_values_in(lazy, symbol, code_bytes, scratch)? {
             let values: &'f [u8] = if scratch.is_empty() { &[] } else { frame.alloc_slice_copy(scratch.as_slice()) };
             with alloc = roots.get().1 { roots.push((ptr, rec)); }
