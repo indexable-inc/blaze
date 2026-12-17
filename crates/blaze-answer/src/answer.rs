@@ -10,7 +10,7 @@ use blaze_own::{Alloc, DropWith, LenIdx, LinearGuard, SharedAlloc, Vec, cap::Vec
 
 use crate::bytes::{arr, len64, put_u32, put_u64, u32_at, u64_at};
 #[cfg(test)]
-use crate::{must_err, must_ok, must_some};
+use crate::{must_ok, must_some};
 use crate::segment::{CellsView, DictView, OwedView, RowView, RowsBytes, RowsView, RunView, SegmentKind};
 use crate::{AnswerError, COMPACT_AT, CellDigest, CellNo, FORMAT, LinesKey, MAX_RUNS, MAX_SEGMENTS, MAX_SUMMARY, Plant, ROOT, ROOT_MAGIC, Serial, TaskId, TreeDigest};
 
@@ -367,8 +367,10 @@ impl<'a> AnswerView<'a> {
                 // generation could make a stale reader stand after a move back.
                 if kinds & (1u16 << SegmentKind::Cells.as_u8()) != 0 {
                     if let Some((previous, cells)) = view.tables.cells.last() {
-                        if let Some(at) = cells.all().position(|(_, moved)| moved != newest_allowed) {
-                            return Err(AnswerError::Bounds { segment: *previous, section: "cell validity generation", at });
+                        for (at, (_, moved)) in cells.all().enumerate() {
+                            if moved != newest_allowed {
+                                return Err(AnswerError::Bounds { segment: *previous, section: "cell validity generation", at });
+                            }
                         }
                     }
                 }
@@ -380,7 +382,7 @@ impl<'a> AnswerView<'a> {
                 return Err(AnswerError::Unsorted { segment, section: "duplicate kind at serial", at: i });
             }
             kinds |= bit;
-            with (alloc = alloc) {
+            with alloc = alloc {
                 match one.kind {
                     SegmentKind::Dict => view.tables.dicts.push(((segment, segment), DictView::open(bytes, segment)?)),
                     SegmentKind::Rows => {
@@ -670,11 +672,8 @@ impl<'a> AnswerView<'a> {
             }
         }
         for (segment, cells) in self.tables.cells.iter().chain(self.owed_cells.iter()) {
-            cells.verify(*segment)?;
             let (_, count) = limits(*segment);
-            if let Some(at) = cells.all().position(|(cell, _)| cell.0 >= count) {
-                return Err(AnswerError::Bounds { segment: *segment, section: "cell id", at });
-            }
+            cells.verify(*segment, count)?;
         }
         for (kind, runs) in [
             (SegmentKind::Run, &self.tables.runs),
@@ -701,11 +700,8 @@ impl<'a> AnswerView<'a> {
             }
         }
         if let Some((segment, owed)) = self.owed {
-            owed.verify(segment)?;
             let (tasks, _) = limits(segment);
-            if let Some(at) = owed.all().position(|task| task.0 >= tasks) {
-                return Err(AnswerError::Bounds { segment, section: "owed task", at });
-            }
+            owed.verify(segment, tasks)?;
         }
         Ok(())
     }
@@ -735,11 +731,11 @@ impl RowsBytes {
 fn summed(kind: SegmentKind, runs: &[(u32, RunView<'_>)], key: u32, mut emit: impl FnMut(TaskId)) -> Result<(), AnswerError> using alloc: Alloc<'_> {
     // A posting uses bit 31 for its sign, so no decoded TaskId can be u32::MAX.
     const END: (u32, usize, i32) = (u32::MAX, 0, 0);
-    let mut cursors = CapVec::with_capacity(runs.len().min(MAX_RUNS));
     let cap = AnswerError::Cap { what: "runs a root", cap: len64(MAX_RUNS) };
     if runs.len() > MAX_RUNS {
         return Err(cap);
     }
+    let mut cursors = CapVec::with_capacity(runs.len());
     let mut tree = [END; 2 * MAX_RUNS];
     // AnswerView::open and Commit::finish cap the total number of runs at MAX_RUNS.
     let leaves = runs.len().next_power_of_two();
@@ -793,7 +789,8 @@ fn summed(kind: SegmentKind, runs: &[(u32, RunView<'_>)], key: u32, mut emit: im
 fn a_disordered_posting_slice_names_its_segment() {
     use crate::segment::{RunSums, encode_run};
 
-    with alloc = blaze_own::testing::heap().alloc() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
         let mut entries = [(7, 1, 1), (7, 3, 1)];
         let bytes = encode_run(SegmentKind::Run, &mut entries, RunSums::Request, Plant::None, Serial(1));
         let mut bytes = must_some(must_ok(bytes, "encode postings"), "nonempty run");
@@ -801,11 +798,8 @@ fn a_disordered_posting_slice_names_its_segment() {
         bytes[last..].copy_from_slice(&0u32.to_le_bytes());
         let run = must_ok(RunView::open(&bytes, SegmentKind::Run, 5), "open run");
         assert_eq!(
-            must_err(
-                summed(SegmentKind::Run, &[(5, run)], 7, |_| {}),
-                "reject disordered postings",
-            ),
-            AnswerError::Unsorted { segment: 5, section: "matched run slice", at: 1 }
+            summed(SegmentKind::Run, &[(5, run)], 7, |_| {}),
+            Err(AnswerError::Unsorted { segment: 5, section: "matched run slice", at: 1 })
         );
     }
 }
@@ -814,7 +808,8 @@ fn a_disordered_posting_slice_names_its_segment() {
 #[test]
 fn parsed_directory_still_authenticates_and_checks_child_ids() {
     let heap = blaze_own::testing::heap();
-    with alloc = heap.alloc() {
+    let alloc = heap.alloc();
+    with alloc = alloc {
         let mut child = must_ok(crate::segment::encode_owed(&[0], Serial(1)), "encode child");
         let one = SegmentRef::of(SegmentKind::Owed, &child);
         let root = encode_root(Serial(1), &TreeDigest::default(), &LinesKey::default(), &[], &[one]);
@@ -832,7 +827,8 @@ fn parsed_directory_still_authenticates_and_checks_child_ids() {
 fn owed_tasks_must_exist_at_their_request_serial() {
     use crate::segment::{DictBuilder, encode_owed};
     let heap = blaze_own::testing::heap();
-    with alloc = heap.alloc() {
+    let alloc = heap.alloc();
+    with alloc = alloc {
         let mut dict = DictBuilder::new(0, 0);
         dict.push_task(Name { kind: blaze_drive::key::Kind::FileItems, subject: ContentId([9; 32]) });
         let names = dict.encode(Serial(2));
@@ -923,7 +919,8 @@ fn read_totals_cannot_wrap_across_segments() {
 fn a_row_cannot_define_another_tasks_cell() {
     use crate::segment::{DictBuilder, RowHead, RowsBuilder};
     let heap = blaze_own::testing::heap();
-    with alloc = heap.alloc() {
+    let alloc = heap.alloc();
+    with alloc = alloc {
         let mut dict = DictBuilder::new(0, 0);
         let mut rows = RowsBuilder::new();
         let head = RowHead {

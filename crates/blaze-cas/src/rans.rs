@@ -64,7 +64,10 @@ pub fn encode(input: &[u8]) -> Result<Vec<u8>, Error> using alloc: Alloc<'_> {
     let frequencies = frequencies(input);
     let present = frequencies.iter().filter(|&&frequency| frequency != 0).count();
     let header = if present == 1 { 3 } else { 2 + present * 3 + LANES * 4 };
-    let mut out = Vec::try_with_capacity(header).map_err(Error::Allocation)?;
+    let mut out = match Vec::try_with_capacity(header) {
+        Ok(out) => out,
+        Err(error) => return Err(Error::Allocation(error)),
+    };
     out.extend_from_slice(&present.narrow::<u16>().map_err(Error::Narrow)?.to_le_bytes());
     for (symbol, &frequency) in (0..=u8::MAX).zip(frequencies.iter()).filter(|&(_, &frequency)| frequency != 0) {
         out.push(symbol);

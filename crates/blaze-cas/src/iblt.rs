@@ -279,7 +279,10 @@ pub struct Encoder<'a> {
 impl<'a> Encoder<'a> {
     pub fn new(keys: &[Digest], alloc: Alloc<'a>) -> Result<Self, Error> {
         with alloc = alloc {
-            let mut sorted = cap::Vec::try_from_slice(keys).map_err(Error::Allocation)?;
+            let mut sorted = match cap::Vec::try_from_slice(keys) {
+                Ok(sorted) => sorted,
+                Err(cause) => return Err(Error::Allocation(cause)),
+            };
             sorted.sort_unstable();
             sorted.dedup();
             let mut schedule = Schedule::new(sorted.len(), alloc)?;

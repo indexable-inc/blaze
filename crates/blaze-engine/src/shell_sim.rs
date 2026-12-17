@@ -257,7 +257,7 @@ impl Pool<'static> for SimPool<'_> {
             }
         }
         self.clock = free.iter().copied().max().unwrap_or(start).max(start).max(late);
-        let batch: StdVec<Name> = jobs.iter().map(|job| job.task().planned.name).collect();
+        let batch: BTreeSet<Name> = jobs.iter().map(|job| job.task().planned.name).collect();
         let last = jobs.iter().filter(|job| job.ran()).map(|job| job.ended().0).max().unwrap_or(start);
         for job in jobs.iter() {
             let name = job.task().planned.name;

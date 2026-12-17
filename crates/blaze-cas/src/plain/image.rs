@@ -153,7 +153,8 @@ impl StartupImage {
         if bytes.len().widen_to::<u64>() != wanted {
             return Err(ImageError::Short { len: bytes.len().widen_to::<u64>(), wanted });
         }
-        let mut placed = CompactVec::try_with_capacity(n).map_err(|why| ImageError::Alloc { rows: n, why })?;
+        let mut placed = CompactVec::new();
+        placed.try_reserve_exact(n).map_err(|why| ImageError::Alloc { rows: n, why })?;
         for i in 0..n {
             let at = HEADER + ROW * i;
             if u32_at(at + 4)? != 0 {

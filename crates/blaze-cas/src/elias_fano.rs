@@ -226,9 +226,12 @@ impl<A: Allocator> EliasFano<A> {
             return Err(Error::TooLarge);
         }
         let erased = Erased::new(&alloc);
-        let bytes = with (alloc = erased.handle()) {
-            Vec::try_from_elem(0u8, size)
-        }.map_err(Error::Allocation)?;
+        let bytes = with alloc = erased.handle() {
+            match Vec::try_from_elem(0u8, size) {
+                Ok(bytes) => bytes,
+                Err(error) => return Err(Error::Allocation(error)),
+            }
+        };
         let mut image = Self { bytes, alloc, len: values.len() };
         let bytes = &mut image.bytes;
         bytes.get_mut(..8).ok_or(Error::InvalidLayout)?.copy_from_slice(MAGIC);
@@ -621,13 +624,12 @@ mod tests {
     fn elias_fano_malformed_layout_values_and_truncations() {
         let alloc = crate::plain::test_root();
         let erased = Erased::new(&alloc);
-        let cx = erased.handle();
         let values: [u64; 129] = core::array::from_fn(|i| blaze_int::Cast::<usize, u64>::widen(i) * 3);
         let encoded = must_ok(EliasFano::encode(&values, &alloc), "encode offsets");
         for end in 0..encoded.as_bytes().len() {
             assert!(EliasFanoView::new(&encoded.as_bytes()[..end]).is_err());
         }
-        with alloc = cx {
+        with alloc = erased.handle() {
             let mut bytes = Vec::from_slice(encoded.as_bytes());
             bytes.push(0);
             assert!(matches!(EliasFanoView::new(&bytes), Err(Error::InvalidLayout)));
@@ -688,10 +690,9 @@ mod tests {
     fn elias_fano_malformed_mutation_property_accepts_only_canonical_images() {
         let alloc = crate::plain::test_root();
         let erased = Erased::new(&alloc);
-        let cx = erased.handle();
         let values: [u64; BLOCK + 1] = core::array::from_fn(|i| blaze_int::Cast::<usize, u64>::widen(i) * 5);
         let encoded = must_ok(EliasFano::encode(&values, &alloc), "encode offsets");
-        with alloc = cx {
+        with alloc = erased.handle() {
             let mut extended = Vec::from_slice(encoded.as_bytes());
             extended[8] ^= 2;
             let view = must_ok(EliasFanoView::new(&extended), "validate offsets");
@@ -700,7 +701,7 @@ mod tests {
         }
 
         blaze_sim::check(Config::cases(128), |tape| {
-            with alloc = cx {
+            with alloc = erased.handle() {
                 let mut bytes = Vec::from_slice(encoded.as_bytes());
                 let len = blaze_int::Cast::<usize, u64>::widen(bytes.len());
                 let at = must_ok(usize::try_from(tape.below(len, "elias_fano corrupt byte")), "byte index");

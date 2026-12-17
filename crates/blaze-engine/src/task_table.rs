@@ -868,7 +868,10 @@ impl<'a> TaskTable<'a> {
         }
         if let Some(base) = self.base.as_mut() {
             let buckets = replace_linear(&mut self.name_buckets, CapVec::new());
-            base.demoted = Some((self.sorted_tasks, self.kind_index, buckets));
+            let demoted = Some((self.sorted_tasks, self.kind_index, buckets));
+            if let Some((_, _, old)) = replace_linear(&mut base.demoted, demoted) {
+                old.drop_with(self.alloc.local());
+            }
         } else {
             self.name_buckets.clear();
         }
@@ -1299,7 +1302,7 @@ impl<'a> TaskTable<'a> {
                             .map_err(|r| PagesError::allocation(ROOT_PAGE, "task chunks", r.why))?;
                     }
                 }
-                for (index, (chunk, cells)) in self.chunks.iter_mut().zip(out_chunks.iter_mut()).enumerate() {
+                for (index, (chunk, cells)) in self.chunks.iter_mut().zip(out_chunks.as_mut_slice()).enumerate() {
                     if let Some(base) = self.base.as_mut() {
                         base.save_tail(index, chunk)?;
                     }

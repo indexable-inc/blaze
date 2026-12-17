@@ -254,12 +254,18 @@ fn open(sim: Sim, process: u64, boot: u64, root: &Frame, visibility: Visibility)
 }
 
 fn open_durable(sim: Sim, process: u64, boot: u64, root: &Frame, visibility: Visibility, durable: bool) -> Result<Store<'_>, Broke> {
-    let store = Driven::with(sim, Path::new("/sim"), cfg(process, boot, root, durable), root).map_err(|why| oracle(ArenaBroken::Open { process, why }))?;
+    let store = match Driven::with(sim, Path::new("/sim"), cfg(process, boot, root, durable), root) {
+        Ok(store) => store,
+        Err(why) => return Err(oracle(ArenaBroken::Open { process, why })),
+    };
     Ok(Lent::with_visibility(store, root, visibility))
 }
 
 fn open_chained(sim: Sim, process: u64, boot: u64, root: &Frame, caps: ArenaCaps, plant: LentPlant) -> Result<Store<'_>, Broke> {
-    let store = Driven::with(sim, Path::new("/sim"), cfg(process, boot, root, true), root).map_err(|why| oracle(ArenaBroken::Open { process, why }))?;
+    let store = match Driven::with(sim, Path::new("/sim"), cfg(process, boot, root, true), root) {
+        Ok(store) => store,
+        Err(why) => return Err(oracle(ArenaBroken::Open { process, why })),
+    };
     Ok(Lent::planted_in(store, root, plant, IN_ARENA).with_arena_caps(caps))
 }
 
@@ -349,7 +355,10 @@ fn through_lent(tape: &Tape, lent: &Store<'_>, put: &BTreeSet<u32>, committed: &
 }
 
 fn take<'f>(lent: &Store<'f>, plant: SnapshotPlant) -> Result<Snapshot<&'f Frame>, Broke> {
-    lent.snapshot_planted(*lent.alloc(), plant).map_err(|why| oracle(ArenaBroken::Snapshot { key: None, why }))
+    match lent.snapshot_planted(*lent.alloc(), plant) {
+        Ok(snapshot) => Ok(snapshot),
+        Err(why) => Err(oracle(ArenaBroken::Snapshot { key: None, why })),
+    }
 }
 
 fn reopen<'f>(lent: Store<'f>, power: bool, process: &mut u64, boot: &mut u64, caps: ArenaCaps) -> Result<Store<'f>, Broke> {
@@ -866,7 +875,10 @@ fn open_rooted(sim: Sim, process: u64, boot: u64, root: &Frame, how: Rooted) -> 
         RootPlant::None => Plant::None,
         RootPlant::KeepsHoledRoot => Plant::KeepsHoledRoot,
     };
-    let store = Driven::planted(sim, Path::new("/sim"), cfg(process, boot, root, how.durable), root, plant).map_err(|why| oracle(ArenaBroken::Open { process, why }))?;
+    let store = match Driven::planted(sim, Path::new("/sim"), cfg(process, boot, root, how.durable), root, plant) {
+        Ok(store) => store,
+        Err(why) => return Err(oracle(ArenaBroken::Open { process, why })),
+    };
     Ok(Lent::with_visibility(store, root, how.visibility))
 }
 

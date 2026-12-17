@@ -842,7 +842,8 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
                 let alloc = inner.buffers.alloc.handle();
                 with (alloc = alloc) {
                     inner.buffers.kept_held.try_reserve(1).map_err(allocation)?;
-                    let mut copy = CapVec::<Block>::try_with_capacity(need).map_err(allocation)?;
+                    let mut copy = CapVec::<Block>::new();
+                    copy.try_reserve_exact(need).map_err(allocation)?;
                     for part in got.bytes.chunks(16) {
                         let mut block = Block([0; 16]);
                         block.0.get_mut(..part.len()).ok_or_else(|| missing("copying a held block"))?.copy_from_slice(part);
@@ -994,13 +995,13 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         let alloc = scratch.handle();
         with (alloc = alloc) {
             let par_hits = if !empty_store && inner.store.core().whole() && items.len() >= 32 && par.workers() > 1 {
-                let mut keys = CapVec::try_with_capacity(items.len()).map_err(|why| (0, allocation(why)))?;
+                let mut keys = CapVec::new();
+                keys.try_reserve_exact(items.len()).map_err(|why| (0, allocation(why)))?;
                 keys.extend_from_iter(items.iter().map(|row| row.0));
-                inner
-                    .store
-                    .core()
-                    .probe_reads_batch_par(&keys, par, alloc)
-                    .map_err(|why| (0, stopped("probing committed segments for a put batch")(why)))?
+                match inner.store.core().probe_reads_batch_par(&keys, par, alloc) {
+                    Ok(hits) => hits,
+                    Err(why) => return Err((0, stopped("probing committed segments for a put batch")(why))),
+                }
             } else {
                 CapVec::new()
             };
@@ -1161,11 +1162,16 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             }
             // The plant moves the lookup address. Preserve the old allocation
             // for any outstanding slice, even when a test keeps using it.
-            let first = inner.buffers.chunks.first_mut().ok_or_else(|| missing("growing the first chunk"))?;
+            let first = inner.buffers.chunks.get_mut_at(0).ok_or_else(|| missing("growing the first chunk"))?;
             let lent = inner.buffers.lent.first_mut().ok_or_else(|| missing("checking the first lend flag"))?;
             if *lent {
                 with (alloc = alloc) { inner.buffers.kept_held.try_reserve(1) }.map_err(allocation)?;
-                let replacement = with (alloc = alloc) { CapVec::try_from_slice(first.as_slice()) }.map_err(allocation)?;
+                let replacement = with (alloc = alloc) {
+                    match CapVec::try_from_slice(first.as_slice()) {
+                        Ok(copy) => copy,
+                        Err(why) => return Err(allocation(why)),
+                    }
+                };
                 let old = replace_linear(first, replacement);
                 with (alloc = alloc) { inner.buffers.kept_held.push(KeptChunk { blocks: old, accounted: true }); }
                 inner.counts.held_bytes += first.len().widen_to::<u64>() * 16;
@@ -1179,8 +1185,9 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             if !fits {
                 with (alloc = alloc) { inner.buffers.chunks.try_reserve(1) }.map_err(allocation)?;
                 with (alloc = alloc) { inner.buffers.lent.try_reserve(1) }.map_err(allocation)?;
-                let chunk = with (alloc = alloc) { CapVec::try_with_capacity(need.max(CHUNK_BLOCKS)) }.map_err(allocation)?;
                 with (alloc = alloc) {
+                    let mut chunk = CapVec::new();
+                    chunk.try_reserve_exact(need.max(CHUNK_BLOCKS)).map_err(allocation)?;
                     inner.buffers.chunks.push(chunk);
                     inner.buffers.lent.push(false);
                 }
@@ -1191,7 +1198,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         inner.puts.try_reserve(1).map_err(allocation)?;
         with (alloc = alloc) { inner.buffers.order.try_reserve(1) }.map_err(allocation)?;
         let index = arena_index("private arena chunks", chunk_at)?;
-        let chunk = inner.buffers.chunks.get_mut(chunk_at).ok_or_else(|| missing("opening a private chunk"))?;
+        let chunk = inner.buffers.chunks.get_mut_at(chunk_at).ok_or_else(|| missing("opening a private chunk"))?;
         let block = arena_index("private arena blocks", chunk.len())?;
         // Within the capacity reserved above: the buffer does not move (`lend`'s contract). A
         // block may take the end of one part and the start of the next.
@@ -1424,15 +1431,18 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         let Inner { buffers, puts, counts, sealed, .. } = inner;
         let PutBuffers { alloc, chunks, lent, shared, shared_lent, shared_pending, kept_arenas, kept_held, order } = buffers;
         let alloc = alloc.handle();
-        for (chunk, lent) in chunks.iter_mut().zip(lent.iter()) {
-            if (!*lent || free_lent) && chunk.capacity() > 0 {
+        // The lengths were checked before publication. Borrow one linear chunk at a time.
+        let mut index = 0;
+        while let (Some(chunk), Some(&was_lent)) = (chunks.get_mut_at(index), lent.get(index)) {
+            if (!was_lent || free_lent) && chunk.capacity() > 0 {
                 counts.held_bytes = counts.held_bytes.saturating_sub(chunk.len().widen_to::<u64>() * 16);
                 counts.freed_chunks = counts.freed_chunks.saturating_add(1);
                 // FreesLent simulates premature release in the counters only.
-                if !*lent {
+                if !was_lent {
                     with (alloc = alloc) { chunk.clear_and_free(); }
                 }
             }
+            index += 1;
         }
         // The next put starts a fresh chain. A slab lives on in each snapshot that holds it
         // and to the `Lent`'s end if a get lent from it (room reserved when it was made).
@@ -1479,7 +1489,8 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         let from = (*committed).min(upto);
         let alloc = alloc.handle();
         with (alloc = alloc) {
-            let mut records = CapVec::<LentRecord<'_>>::try_with_capacity(upto - from).map_err(allocation)?;
+            let mut records = CapVec::<LentRecord<'_>>::new();
+            records.try_reserve_exact(upto - from).map_err(allocation)?;
             let pending = order.get(from..upto).ok_or_else(|| missing("reading the pending put order"))?;
             for (i, key) in pending.iter().enumerate() {
                 let Some(at) = puts.get(key).filter(|at| at.order == from + i) else { continue };
@@ -1494,7 +1505,8 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             #[cfg(test)]
             if self.plant == LentPlant::PointerFirst && records.iter().any(|it| it.tag == ReservedTag::Pointer.tag()) {
                 // The planted bug: the pointers laid apart, for a commit before their targets'.
-                let mut first = CapVec::try_with_capacity(records.len()).map_err(allocation)?;
+                let mut first = CapVec::new();
+                first.try_reserve_exact(records.len()).map_err(allocation)?;
                 first.extend_from_iter(records.iter().filter(|it| it.tag == ReservedTag::Pointer.tag()).copied());
                 records.retain_mut(|it| it.tag != ReservedTag::Pointer.tag());
                 store.commit_records_par(&[], &first, par).map_err(stopped("committing the pointers first (planted)"))?;
@@ -1518,7 +1530,8 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         let alloc = inner.buffers.alloc.handle();
         with (alloc = alloc) {
             let count = inner.buffers.order.len().saturating_sub(from);
-            let mut entries = CapVec::<RunEntry>::try_with_capacity(count).map_err(allocation)?;
+            let mut entries = CapVec::<RunEntry>::new();
+            entries.try_reserve_exact(count).map_err(allocation)?;
             for (i, key) in inner.buffers.order.iter().enumerate().skip(from) {
                 let Some(at) = inner.puts.get(key).filter(|at| at.order == i) else { continue };
                 if let Place::Shared { slab, .. } = at.place {

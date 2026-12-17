@@ -942,7 +942,10 @@ mod tests {
                 plant: super::NoPlant,
             };
             let cancelled = waiting.on_cancel(Stopped::cancelled(GraceBudget::DEFAULT), &mut ());
-            assert!(matches!(cancelled, CancelAction::Abandon));
+            match cancelled {
+                CancelAction::Abandon => {}
+                CancelAction::Cleanup(_) => panic!("cancelled open scheduled unexpected cleanup"),
+            }
 
             let tmp = must_some(FileName::new("record.tmp"), "valid record path");
             handler.sim_mut().fail_syncs(tmp.clone());

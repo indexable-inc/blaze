@@ -165,7 +165,8 @@ fn eval_fed(
             for _ in 0..MAX_ROUNDS {
                 match solver.evaluate(tys, &*shy, mode, goal, reads) {
                     Err(crate::error::Stop::Need(q)) if shy.given.insert(q) => {}
-                    r => return r,
+                    Ok(answer) => return Ok(answer),
+                    Err(stop) => return Err(stop),
                 }
             }
             Err(crate::error::Stop::Error(crate::error::SolveError::Limit(crate::error::Limit::Rounds)))
@@ -190,7 +191,8 @@ fn env_fed(
                 reads.clear();
                 match solver.env(tys, &*shy, clauses, reads) {
                     Err(crate::error::Stop::Need(q)) if shy.given.insert(q) => {}
-                    r => return r,
+                    Ok(env) => return Ok(env),
+                    Err(stop) => return Err(stop),
                 }
             }
             Err(crate::error::Stop::Error(crate::error::SolveError::Limit(crate::error::Limit::Rounds)))
@@ -290,7 +292,7 @@ fn same_reads(name: &str, text: &str) {
         if fresh.answers[i] == Answer::Yes {
             assert!(b == c, "{name}: goal {i} reads {} with the summaries and {} without: {b:?} vs {c:?}", b.len(), c.len());
         } else {
-            let missing: Vec<&Read> = c.iter().filter(|r| !b.contains(r)).collect();
+            let missing: Vec<&Read> = c.iter().filter(|r| b.binary_search(r).is_err()).collect();
             assert!(missing.is_empty(), "{name}: goal {i} ({:?}) misses reads with the summaries: {missing:?}", fresh.answers[i]);
         }
     }
@@ -395,38 +397,47 @@ fn cost_seglog_matches_model() {
     };
     for _ in 0..200 {
         let mut log = SegLog::new_in(alloc);
-        // The model: the log as a plain list, and the open segments' starts.
+        // Each open segment tracks its start and one membership bit per id in 0..12.
         let mut model: Vec<u32> = Vec::new();
-        let mut opens: Vec<usize> = Vec::new();
-        opens.push(0);
+        let mut parents: Vec<(usize, u16)> = Vec::new();
+        let (mut lo, mut seen) = (0usize, 0u16);
         for _ in 0..300 {
-            let lo = *opens.last().unwrap_or(&0);
             match next(10) {
                 0..=5 => {
                     let id = next(12).truncate_to::<u32>();
                     if let Err(e) = log.push(lo.truncate_to::<u32>(), id) {
                         panic!("push: {e:?}");
                     }
-                    if !model[lo..].contains(&id) {
+                    let bit = 1u16 << id;
+                    if seen & bit == 0 {
+                        seen |= bit;
                         model.push(id);
                     }
                 }
-                6 | 7 => opens.push(model.len()),
-                8 if opens.len() > 1 => {
-                    let child = opens.pop().unwrap_or(0);
-                    let parent = *opens.last().unwrap_or(&0);
-                    log.close(parent.truncate_to::<u32>(), child.truncate_to::<u32>());
-                    let tail: Vec<u32> = model.split_off(child);
+                6 | 7 => {
+                    parents.push((lo, seen));
+                    lo = model.len();
+                    seen = 0;
+                }
+                8 if !parents.is_empty() => {
+                    let Some((parent, parent_seen)) = parents.pop() else {
+                        panic!("missing parent segment");
+                    };
+                    log.close(parent.truncate_to::<u32>(), lo.truncate_to::<u32>());
+                    let tail: Vec<u32> = model.split_off(lo);
                     for id in tail {
-                        if !model[parent..].contains(&id) {
+                        if parent_seen & (1u16 << id) == 0 {
                             model.push(id);
                         }
                     }
+                    lo = parent;
+                    seen |= parent_seen;
                 }
                 _ => {
                     // A rerun: the open segment starts over.
                     log.truncate(lo);
                     model.truncate(lo);
+                    seen = 0;
                 }
             }
             assert_eq!(log.from(0), model.as_slice(), "the log left the model");

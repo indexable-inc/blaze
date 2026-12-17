@@ -8,11 +8,12 @@
 use std::{alloc::Global, collections::BTreeMap, time::Instant};
 
 use blaze_columns::{
-    Batch, Field, Values,
-    enc::{IntPolicy, StrPolicy, encode_strs, ints_size},
+    Batch, Values,
+    enc::{EncError, IntPolicy, StrPolicy, encode_strs, ints_size},
 };
-use blaze_own::{Alloc, LinearGuard, cap::Vec as CapVec};
-use blaze_parquet::{Compression, Encoding, File, Options, write};
+use blaze_int::Int;
+use blaze_own::{Alloc, cap};
+use blaze_parquet::{Compression, Encoding, File, Options, ParquetError, write};
 
 const CONFIGS: [(&str, Encoding, Compression); 5] = [
     ("plain, none", Encoding::Plain, Compression::None),
@@ -23,21 +24,21 @@ const CONFIGS: [(&str, Encoding, Compression); 5] = [
 ];
 
 /// The least of `runs` timings of `f`, in seconds.
-fn best(runs: usize, mut f: impl FnMut()) -> f64 {
-    (0..runs)
-        .map(|_| {
-            let start = Instant::now();
-            f();
-            start.elapsed().as_secs_f64()
-        })
-        .fold(f64::MAX, f64::min)
+fn best(runs: usize, mut f: impl FnMut() -> Result<(), ParquetError>) -> Result<f64, ParquetError> {
+    let mut fastest = f64::MAX;
+    for _ in 0..runs {
+        let start = Instant::now();
+        f()?;
+        fastest = fastest.min(start.elapsed().as_secs_f64());
+    }
+    Ok(fastest)
 }
 
 /// The bytes `values` take in blaze-columns' own encodings (`ints_size` / `encode_strs` at
 /// their record policies), for comparison: each value read in place, no page decoded.
-fn columns_bytes(values: &Values<Global>) -> usize using alloc: Alloc<'_> {
+fn columns_bytes(values: &Values<Global>) -> Result<usize, EncError> using alloc: Alloc<'_> {
     match values {
-        Values::Bool(it) => it.len() / 8 + usize::from(it.len() % 8 != 0),
+        Values::Bool(it) => Ok(it.len().div_ceil(8)),
         Values::I32(it) => integer_bytes(it.iter().map(|v| u64::from(u32::from_ne_bytes(v.to_ne_bytes())))),
         Values::U16(it) => integer_bytes(it.iter().map(|v| u64::from(*v))),
         Values::U32(it) => integer_bytes(it.iter().map(|v| u64::from(*v))),
@@ -46,39 +47,51 @@ fn columns_bytes(values: &Values<Global>) -> usize using alloc: Alloc<'_> {
         Values::F64(it) => integer_bytes(it.iter().map(|v| v.to_bits())),
         Values::Text(it) => string_bytes(it.iter().map(str::as_bytes)),
         Values::Dict { keys, values } => string_bytes(
-            keys.iter().map(|k| values.get(usize::try_from(*k).unwrap()).as_bytes()),
+            keys.iter().map(|k| values.get(k.widen_to::<usize>()).as_bytes()),
         ),
     }
 }
 
-fn integer_bytes(values: impl Iterator<Item = u64>) -> usize using alloc: Alloc<'_> {
-    let mut all = LinearGuard::new(CapVec::new(), |v| v.free());
-    all.extend_from_iter(values);
-    ints_size(all.as_slice(), IntPolicy::RECORD, alloc).unwrap()
+fn integer_bytes(values: impl Iterator<Item = u64>) -> Result<usize, EncError> using alloc: Alloc<'_> {
+    let mut all = cap::Vec::new();
+    if let Err(error) = all.try_extend_from_iter(values) {
+        all.free();
+        return Err(EncError::Alloc(error));
+    }
+    let size = ints_size(all.as_slice(), IntPolicy::RECORD, alloc);
+    all.free();
+    size
 }
 
-fn string_bytes<'a>(strings: impl Iterator<Item = &'a [u8]>) -> usize using alloc: Alloc<'_> {
-    let mut strs = LinearGuard::new(CapVec::new(), |v| v.free());
-    strs.extend_from_iter(strings);
-    let mut out = LinearGuard::new(CapVec::new(), |v| v.free());
-    encode_strs(strs.as_slice(), StrPolicy::RECORD, &mut out).unwrap();
-    out.len()
+fn string_bytes<'a>(strings: impl Iterator<Item = &'a [u8]>) -> Result<usize, EncError> using alloc: Alloc<'_> {
+    let mut strs = cap::Vec::new();
+    if let Err(error) = strs.try_extend_from_iter(strings) {
+        strs.free();
+        return Err(EncError::Alloc(error));
+    }
+    let mut out = cap::Vec::new();
+    let encoded = encode_strs(strs.as_slice(), StrPolicy::RECORD, &mut out);
+    let size = out.len();
+    out.free();
+    strs.free();
+    encoded?;
+    Ok(size)
 }
 
 /// A batch's bytes in blaze-columns' encodings: each column's values, a list's offsets as
 /// integers, a nullable column's validity as a bitmap.
-fn batch_columns_bytes(batch: &Batch<Global>) -> usize using alloc: Alloc<'_> {
+fn batch_columns_bytes(batch: &Batch<Global>) -> Result<usize, EncError> using alloc: Alloc<'_> {
     let mut total = 0;
     for column in batch.columns() {
-        total += columns_bytes(column.buffer());
+        total += columns_bytes(column.buffer())?;
         if let Some(offsets) = column.list_offsets() {
-            total += integer_bytes(offsets.iter().map(|v| u64::from(*v)));
+            total += integer_bytes(offsets.iter().map(|v| u64::from(*v)))?;
         }
         if let Some(valid) = column.validity() {
-            total += valid.len() / 8 + usize::from(valid.len() % 8 != 0);
+            total += valid.len().div_ceil(8);
         }
     }
-    total
+    Ok(total)
 }
 
 #[derive(Default, Clone, Copy)]
@@ -90,17 +103,23 @@ struct Sums {
 
 #[test]
 #[ignore = "a measurement: BLAZE_PARQUET_MEASURE names the files, on a release build"]
-fn measure_the_profiles_tables() {
-    let dir = std::env::var("BLAZE_PARQUET_MEASURE").expect("BLAZE_PARQUET_MEASURE names a directory of profile files");
-    let mut paths: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|it| it.unwrap().path()).filter(|it| it.extension().is_some_and(|e| e == "parquet")).collect();
+fn measure_the_profiles_tables() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::env::var("BLAZE_PARQUET_MEASURE")?;
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(&dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|e| e == "parquet") {
+            paths.push(path);
+        }
+    }
     paths.sort();
     // table -> (old bytes, files, rows, per config sums)
     let mut tables: BTreeMap<String, (usize, usize, i64, [Sums; CONFIGS.len()], usize)> = BTreeMap::new();
     let mut refused = vec![];
     for path in &paths {
-        let name = path.file_name().unwrap().to_str().unwrap();
-        let table = name.split('.').nth(1).unwrap().to_owned();
-        let old = std::fs::read(path).unwrap();
+        let name = path.file_name().and_then(|name| name.to_str()).ok_or_else(|| format!("invalid file name {path:?}"))?;
+        let table = name.split('.').nth(1).ok_or_else(|| format!("missing table in {name}"))?.to_owned();
+        let old = std::fs::read(path)?;
         let file = match File::open(&old, Global) {
             Ok(it) => it,
             Err(error) => {
@@ -115,36 +134,43 @@ fn measure_the_profiles_tables() {
                 continue;
             }
         };
-        let fields: Vec<Field<Global>> = file.fields().to_vec();
+        let fields = file.fields();
         let batches: &[Batch<Global>] = &batches;
         let entry = tables.entry(table).or_insert((0, 0, 0, [Sums::default(); CONFIGS.len()], 0));
         entry.0 += old.len();
         entry.1 += 1;
         entry.2 += file.num_rows();
         entry.4 += with alloc = blaze_own::testing::heap().alloc() {
-            batches.iter().map(|batch| batch_columns_bytes(batch)).sum::<usize>()
+            let mut bytes = 0;
+            for batch in batches {
+                bytes += batch_columns_bytes(batch)?;
+            }
+            bytes
         };
-        for (at, (_, encoding, compression)) in CONFIGS.iter().enumerate() {
+        for (at, ((_, encoding, compression), sums)) in CONFIGS.iter().zip(&mut entry.3).enumerate() {
             let options = Options { encoding: *encoding, compression: *compression, ..Options::DEFAULT };
             let mut bytes = vec![];
-            let write_s = best(3, || bytes = write(&fields, batches, &[], options, Global).unwrap().as_slice().to_vec());
+            let write_s = best(3, || {
+                bytes = write(fields, batches, &[], options, Global)?.as_slice().to_vec();
+                Ok(())
+            })?;
             let read_s = best(3, || {
-                let file = File::open(&bytes, Global).unwrap();
-                std::hint::black_box(file.read_all().unwrap());
-            });
+                let file = File::open(&bytes, Global)?;
+                std::hint::black_box(file.read_all()?);
+                Ok(())
+            })?;
             // `BLAZE_PARQUET_MEASURE_OUT` keeps each config's files, for DuckDB's `parquet_metadata`.
             if let Ok(out) = std::env::var("BLAZE_PARQUET_MEASURE_OUT") {
                 let dir = std::path::Path::new(&out).join(format!("{at}"));
-                std::fs::create_dir_all(&dir).unwrap();
-                std::fs::write(dir.join(name), &bytes).unwrap();
+                std::fs::create_dir_all(&dir)?;
+                std::fs::write(dir.join(name), &bytes)?;
             }
-            let sums = &mut entry.3[at];
             sums.bytes += bytes.len();
             sums.write_s += write_s;
             sums.read_s += read_s;
         }
     }
-    let mb = |bytes: usize| f64::from(u32::try_from(bytes).unwrap()) / 1e6;
+    let mb = |bytes: usize| u32::try_from(bytes).map(|n| f64::from(n) / 1e6);
     println!("refused: {}", refused.len());
     for line in &refused {
         println!("  {line}");
@@ -157,39 +183,39 @@ fn measure_the_profiles_tables() {
     let mut total = (0usize, 0usize, 0i64, [Sums::default(); CONFIGS.len()]);
     let mut columns_total = 0;
     for (table, (old, files, rows, sums, columns)) in &tables {
-        print!("| {table} | {files} | {rows} | {:.2} |", mb(*old));
+        print!("| {table} | {files} | {rows} | {:.2} |", mb(*old)?);
         for sum in sums {
-            print!(" {:.2} |", mb(sum.bytes));
+            print!(" {:.2} |", mb(sum.bytes)?);
         }
-        println!(" {:.2} |", mb(*columns));
+        println!(" {:.2} |", mb(*columns)?);
         columns_total += columns;
         total.0 += old;
         total.1 += files;
         total.2 += rows;
-        for (at, sum) in sums.iter().enumerate() {
-            total.3[at].bytes += sum.bytes;
-            total.3[at].write_s += sum.write_s;
-            total.3[at].read_s += sum.read_s;
+        for (overall, sum) in total.3.iter_mut().zip(sums) {
+            overall.bytes += sum.bytes;
+            overall.write_s += sum.write_s;
+            overall.read_s += sum.read_s;
         }
     }
-    print!("| all | {} | {} | {:.2} |", total.1, total.2, mb(total.0));
+    print!("| all | {} | {} | {:.2} |", total.1, total.2, mb(total.0)?);
     for sum in &total.3 {
-        print!(" {:.2} |", mb(sum.bytes));
+        print!(" {:.2} |", mb(sum.bytes)?);
     }
-    println!(" {:.2} |", mb(columns_total));
+    println!(" {:.2} |", mb(columns_total)?);
     // Speeds over the data's PLAIN, uncompressed bytes: one measure of work for every codec.
     let data = total.3[0].bytes;
-    println!("\nMB/s of the {:.1} MB the tables are as PLAIN, uncompressed:", mb(data));
+    println!("\nMB/s of the {:.1} MB the tables are as PLAIN, uncompressed:", mb(data)?);
     println!("| codec | bytes (MB) | write (s) | write MB/s | full scan (s) | read MB/s |");
-    for (at, (name, ..)) in CONFIGS.iter().enumerate() {
-        let sum = total.3[at];
+    for ((name, ..), sum) in CONFIGS.iter().zip(&total.3) {
         println!(
             "| {name} | {:.2} | {:.3} | {:.0} | {:.3} | {:.0} |",
-            mb(sum.bytes),
+            mb(sum.bytes)?,
             sum.write_s,
-            mb(data) / sum.write_s,
+            mb(data)? / sum.write_s,
             sum.read_s,
-            mb(data) / sum.read_s
+            mb(data)? / sum.read_s
         );
     }
+    Ok(())
 }

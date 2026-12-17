@@ -294,12 +294,15 @@ impl<A: Allocator + Copy> ColumnMeta<A> {
         let statistics = self.statistics.as_ref().map(|s| s.try_clone_in(alloc)).transpose()?;
         let storage = Erased::new(&alloc);
         let encodings = with alloc = storage.handle() { self.encodings.try_clone_in() };
+        let Ok(encodings) = encodings else {
+            return Err(ParquetError::TooLarge {
+                column: crate::column_name(""), what: "column encoding copy allocation refused",
+            });
+        };
         Ok(ColumnMeta {
             alloc,
             ty: self.ty,
-            encodings: encodings.map_err(|_| ParquetError::TooLarge {
-                column: crate::column_name(""), what: "column encoding copy allocation refused",
-            })?,
+            encodings,
             path,
             codec: self.codec,
             num_values: self.num_values,
@@ -326,14 +329,17 @@ impl<A: Allocator + Copy> SchemaElement<A> {
     pub(crate) fn try_clone_in(&self, alloc: A) -> Result<Self, ParquetError> {
         let storage = Erased::new(&alloc);
         let name = with alloc = storage.handle() { cap::String::try_from_str(self.name.as_str()) };
+        let Ok(name) = name else {
+            return Err(ParquetError::TooLarge {
+                column: crate::column_name(""), what: "schema name copy allocation refused",
+            });
+        };
         Ok(SchemaElement {
             alloc,
             ty: self.ty,
             type_length: self.type_length,
             repetition: self.repetition,
-            name: name.map_err(|_| ParquetError::TooLarge {
-                column: crate::column_name(""), what: "schema name copy allocation refused",
-            })?,
+            name,
             num_children: self.num_children,
             converted: self.converted,
             scale: self.scale,
@@ -688,9 +694,11 @@ fn read_schema_element<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Res
                 input.require_type(ty, BINARY, "a schema element's name is not a string")?;
                 let text = input.string()?;
                 let name = with alloc = storage.handle() { cap::String::try_from_str(text) };
-                let name = name.map_err(|_| ParquetError::TooLarge {
-                    column: crate::column_name(""), what: "schema name allocation refused",
-                })?;
+                let Ok(name) = name else {
+                    return Err(ParquetError::TooLarge {
+                        column: crate::column_name(""), what: "schema name allocation refused",
+                    });
+                };
                 replace_linear(&mut it.name, name).drop_with(storage.handle());
                 named = true;
             }
@@ -728,9 +736,11 @@ pub(crate) fn copy_statistic<A: Allocator>(
 ) -> Result<(), ParquetError> {
     let storage = Erased::new(&alloc);
     let value = with alloc = storage.handle() { cap::Vec::try_from_slice(bytes) };
-    let value = value.map_err(|_| ParquetError::TooLarge {
-        column: crate::column_name(""), what: "statistic allocation refused",
-    })?;
+    let Ok(value) = value else {
+        return Err(ParquetError::TooLarge {
+            column: crate::column_name(""), what: "statistic allocation refused",
+        });
+    };
     replace_linear(slot, Some(value)).drop_with(storage.handle());
     Ok(())
 }
@@ -991,9 +1001,11 @@ pub(crate) fn read_file_meta<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Res
                 input.require_type(ty, BINARY, "the footer's writer is not a string")?;
                 let text = input.string()?;
                 let writer = with alloc = storage.handle() { cap::String::try_from_str(text) };
-                let writer = writer.map_err(|_| ParquetError::TooLarge {
-                    column: crate::column_name(""), what: "writer name allocation refused",
-                })?;
+                let Ok(writer) = writer else {
+                    return Err(ParquetError::TooLarge {
+                        column: crate::column_name(""), what: "writer name allocation refused",
+                    });
+                };
                 replace_linear(&mut it.created_by, Some(writer)).drop_with(storage.handle());
             }
             7 => {
@@ -1188,11 +1200,13 @@ pub(crate) fn read_page_header(bytes: &[u8], column: &str) -> Result<(PageHeader
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use blaze_own::testing::TestHeap;
+    use blaze_own::{Vec, testing::TestHeap};
+
+    use super::{encoding, page, read_page_header, read_row_group};
+    use crate::{ParquetError, thrift::{In, Struct}};
 
     #[test]
-    fn row_group_sizes_cover_exactly_the_chunks() {
+    fn row_group_sizes_cover_exactly_the_chunks() -> Result<(), ParquetError> {
         for (size, total, stored, encodings) in [
             (2, 4, 2, true), (2, 5, 2, true), (2, 4, 1, true), (i64::MAX, i64::MAX, 2, true), (2, 4, 2, false),
         ] {
@@ -1216,14 +1230,15 @@ mod tests {
             group.i64(2, total);
             group.i64(3, 1);
             group.i64(6, stored);
-            group.end().unwrap();
+            group.end()?;
             let result = read_row_group(&mut In::new(&bytes), TestHeap);
             assert_eq!(result.is_ok(), encodings && total == 4 && stored == 2);
         }
+        Ok(())
     }
 
     #[test]
-    fn v2_levels_fit_both_page_sizes_without_overflow() {
+    fn v2_levels_fit_both_page_sizes_without_overflow() -> Result<(), ParquetError> {
         for (rep, def, stored, raw) in [(1, 1, 2, 2), (2, 1, 2, 3), (1, 2, 3, 2), (i32::MAX, 1, 2, 2)] {
             let mut bytes = Vec::new_in(TestHeap);
             let mut header = Struct::new(&mut bytes);
@@ -1238,9 +1253,10 @@ mod tests {
                 data.i32(5, def);
                 data.i32(6, rep);
             });
-            header.end().unwrap();
+            header.end()?;
             assert_eq!(read_page_header(&bytes, "x").is_ok(), rep == 1 && def == 1);
         }
+        Ok(())
     }
 }
 

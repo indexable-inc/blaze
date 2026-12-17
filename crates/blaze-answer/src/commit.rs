@@ -56,6 +56,16 @@ pub enum Write {
     Root { bytes: Vec<u8> },
 }
 
+impl<'a> DropWith<Alloc<'a>> for Write {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        match self {
+            Write::Segment { at: _at, bytes } => bytes.drop_with(alloc),
+            Write::Root { bytes } => bytes.drop_with(alloc),
+        }
+    }
+}
+
 /// What a commit asks of the store: the writes, in order. The root's write is the commit; a
 /// crash before it leaves the last root whole.
 pub struct Effects<'m> {
@@ -78,9 +88,7 @@ impl<'m> Effects<'m> {
     fn new(serial: Serial, lines: LinesKey, alloc: Alloc<'m>) -> Self {
         fn release(#[blaze::consumes] buffers: EffectBuffers<'_>) {
             let EffectBuffers { writes, segments, records, alloc } = buffers;
-            writes.drop_with_fn(alloc, |write| match write {
-                Write::Segment { bytes, .. } | Write::Root { bytes } => bytes.drop_with(alloc),
-            });
+            writes.drop_with_alloc_elems(alloc);
             (segments, records).drop_with(alloc);
         }
         let buffers = EffectBuffers { writes: Vec::new(), segments: Vec::new(), records: Vec::new(), alloc };
@@ -90,7 +98,8 @@ impl<'m> Effects<'m> {
 
     fn push_segment(&mut self, kind: SegmentKind, #[blaze::consumes] bytes: Vec<u8>) {
         let buffers = &mut *self.buffers;
-        with alloc = buffers.alloc {
+        let alloc = buffers.alloc;
+        with alloc = alloc {
             // Own the bytes locally until neither table can fail to grow.
             let segment = bytes;
             let at = SegmentRef::of(kind, &segment);
@@ -105,14 +114,13 @@ impl<'m> Effects<'m> {
         // Contiguous groups let the sink expand a shared record once regardless
         // of the order in which its tasks completed.
         buffers.records.sort_unstable_by_key(|&(name, record)| (name.kind, record, name.subject));
-        with (alloc = buffers.alloc) {
+        let alloc = buffers.alloc;
+        with alloc = alloc {
             buffers.writes.reserve(1);
             let bytes = encode_root(self.serial, tree, &self.lines, summary, &buffers.segments);
-            let root = Write::Root { bytes };
+            buffers.writes.push(Write::Root { bytes });
             if plant == Plant::RootFirst {
-                buffers.writes.insert_shift(0, root);
-            } else {
-                buffers.writes.push(root);
+                buffers.writes.as_mut_slice().rotate_right(1);
             }
         }
         self
@@ -251,7 +259,8 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
     /// The owed cells from this request on, whole, each with the request it moved in. Not given:
     /// the last answer's stand.
     pub fn owe_cells(&mut self, cells: &[(CellNo, Serial)]) -> Result<(), AnswerError> {
-        with alloc = self.buffers.alloc {
+        let alloc = self.buffers.alloc;
+        with alloc = alloc {
             let mut sorted = Vec::with_capacity(cells.len().min(4096));
             for (i, (cell, at)) in cells.iter().enumerate() {
                 if cell.0 >= self.cells() {
@@ -268,9 +277,7 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
                     return Err(AnswerError::OwedTwice { cell: CellNo(next.0) });
                 }
             }
-            if let Some(old) = replace_linear(&mut self.buffers.owed_cells, Some(sorted)) {
-                old.free();
-            }
+            replace_linear(&mut self.buffers.owed_cells, Some(sorted)).drop_with(alloc);
             Ok(())
         }
     }
@@ -389,7 +396,8 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
                 return Err(AnswerError::UnknownCell { cell: *cell });
             }
         }
-        with alloc = self.buffers.alloc {
+        let alloc = self.buffers.alloc;
+        with alloc = alloc {
             let mut sorted = Vec::from_slice(defines);
             sorted.sort_unstable_by_key(|(cell, _)| *cell);
             let mut previous = None;
@@ -485,7 +493,8 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
         if old.is_some_and(|row| row.reads().eq(new.iter().copied())) {
             return Ok(());
         }
-        with alloc = self.buffers.alloc {
+        let alloc = self.buffers.alloc;
+        with alloc = alloc {
             let was = Self::distinct(old.into_iter().flat_map(|row| {
                 // A zero-width list stores one base even for 2^24 - 1 reads.
                 // Only one copy participates in the reverse index.
@@ -502,7 +511,7 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
                 if added.next_if_eq(&cell).is_some() {
                     continue;
                 }
-                if self.plant == Plant::LastReaderRemovalDropped && self.last.readers(cell, self.buffers.alloc)?.as_slice() == [task] {
+                if self.plant == Plant::LastReaderRemovalDropped && self.last.readers(cell, alloc)?.as_slice() == [task] {
                     continue;
                 }
                 self.buffers.entries.push((cell.0, task.0, -1));

@@ -902,7 +902,8 @@ struct PageBuf<'p, 'm, 'a> {
 
 impl Drop for PageBuf<'_, '_, '_> {
     fn drop(&mut self) {
-        with alloc = self.alloc.local() {
+        let local = self.alloc.local();
+        with alloc = local {
             for section in &mut self.entries {
                 section.clear_and_free();
             }
@@ -922,9 +923,12 @@ impl<'p, 'm, 'a> PageBuf<'p, 'm, 'a> {
 
     /// Append a borrowed entry source into `section`.
     fn push_source(&mut self, section: usize, src: bep7::EntrySource<'p, 'm>) {
-        if let Some(sec) = self.entries.get_mut(section) {
-            with alloc = self.alloc.local() { sec.push(src) };
-        }
+        let local = self.alloc.local();
+        with alloc = local {
+            if let Some(sec) = self.entries.get_mut(section) {
+                sec.push(src);
+            }
+        };
     }
 
     /// Append a freshly merged reader list (sorted ascending by `CellId` across calls).
@@ -3880,9 +3884,16 @@ mod codex_regression_tests {
         let retry = encode_compact(&kept, &mut tasks, None, alloc).require("retry");
         assert_eq!(abandoned.root, retry.root);
         assert!(!retry.task_chunks.is_empty());
-        for key in retry.task_chunks.iter() {
-            assert!(retry.puts.iter().any(|(k, bytes)| k == key && content_key(bytes) == *key));
+        let mut missing = blaze_own::BTreeSet::new_in(alloc);
+        for &key in retry.task_chunks.iter() {
+            missing.insert(key);
         }
+        for (key, bytes) in retry.puts.iter() {
+            if missing.contains(key) && content_key(bytes) == *key {
+                missing.remove(key);
+            }
+        }
+        assert!(missing.is_empty());
     }
 
     #[test]

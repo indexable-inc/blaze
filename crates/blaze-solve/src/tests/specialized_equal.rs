@@ -57,7 +57,9 @@ fn left(a_to: u32, b_to: u32, spec: bool) -> Result<alloc::vec::Vec<Def>, Stop> 
         .iter()
         .map(|d| match d.cand.source {
             Source::Impl(i) => i,
-            other => panic!("only impl candidates were given, got {other:?}"),
+            Source::Builtin(_) | Source::ParamEnv { .. } | Source::AliasBound { .. } | Source::CoherenceUnknowable => {
+                panic!("only impl candidates were given, got {:?}", d.cand.source)
+            }
         })
         .collect())
 }

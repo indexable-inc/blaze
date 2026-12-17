@@ -231,7 +231,7 @@ impl<'a> EdgeRun<'a> {
 
     fn push(&mut self, edge: CompactEdge) -> Result<(), ReaderIndexOverflow> {
         let cap = self.alloc.local();
-        if let Some(page) = self.pages.last_mut().filter(|page| page.len() < EDGE_PAGE) {
+        if let Some(page) = self.pages.get_mut_at(self.len / EDGE_PAGE) {
             with alloc = cap { page.try_push(edge) }.map_err(|r| r.why)?;
         } else {
             let capacity = self.limit.saturating_sub(self.len).min(EDGE_PAGE);
@@ -304,8 +304,10 @@ impl<'a> EdgeRun<'a> {
             let Some(page) = self.pages.pop() else { break };
             page.drop_with(self.alloc.local());
         }
-        if let Some(last) = self.pages.last_mut() {
-            last.truncate(len.saturating_sub(1) % EDGE_PAGE + 1);
+        if let Some(end) = len.checked_sub(1) {
+            if let Some(last) = self.pages.get_mut_at(end / EDGE_PAGE) {
+                last.truncate(end % EDGE_PAGE + 1);
+            }
         }
         self.len = len;
     }
@@ -618,7 +620,7 @@ impl<'a> ReaderEdits<'a> {
                     match &mut self.edits.repr {
                         EditsRepr::Compact(CompactParts { edges, .. }) => {
                             let edge = edges.get(self.read).copied();
-                            let slot = edges.pages.get_mut(self.kept / EDGE_PAGE)
+                            let slot = edges.pages.get_mut_at(self.kept / EDGE_PAGE)
                                 .and_then(|page| page.get_mut(self.kept % EDGE_PAGE));
                             if let (Some(edge), Some(slot)) = (edge, slot) {
                                 *slot = edge;
@@ -1374,7 +1376,9 @@ impl<'a> Paired<'a> {
                 return Err(ReaderIndexOverflow::MissingRun);
             }
             run.validate_pages()?;
-            for page in run.pages.iter_mut() {
+            for start in (0..run.len()).step_by(EDGE_PAGE) {
+                let page = run.pages.get_mut_at(start / EDGE_PAGE)
+                    .ok_or(ReaderIndexOverflow::InvalidEdge(start))?;
                 for edge in page.iter_mut() {
                     let cr = rank_of(&cell_rank, edge_cell(*edge))?;
                     let nr = rank_of(&name_rank, edge_reader(*edge))?;

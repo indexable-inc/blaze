@@ -971,10 +971,10 @@ pub(crate) fn instantiate_bound<T: Tys>(tys: &mut T, s: &mut Scratch<'_>, root: 
 /// Term walks and canonical encoding share a single implementation across
 /// caller-owned typeck/cert vectors and the solver's capability-backed scratch.
 pub(crate) trait WorkBuffer<T: Copy>: core::ops::Deref<Target = [T]> {
-    fn try_reserve(&mut self, additional: usize) -> Result<(), AllocFailure> using alloc: Alloc<'_>;
-    fn push(&mut self, item: T) using alloc: Alloc<'_>;
-    fn pop(&mut self) -> Option<T>;
-    fn truncate(&mut self, len: usize);
+    fn try_reserve(#[blaze::consumes] &mut self, additional: usize) -> Result<(), AllocFailure> using alloc: Alloc<'_>;
+    fn push(#[blaze::consumes] &mut self, item: T) using alloc: Alloc<'_>;
+    fn pop(#[blaze::consumes] &mut self) -> Option<T>;
+    fn truncate(#[blaze::consumes] &mut self, len: usize);
 }
 
 impl<T: Copy> WorkBuffer<T> for cap::Vec<T> {
@@ -1047,18 +1047,18 @@ pub fn visit<T: Tys>(
     with alloc = *work.allocator() { visit_cap(tys, work, root, f) }
 }
 
-pub(crate) fn visit_cap<T: Tys>(
+pub(crate) fn visit_cap<T: Tys, #[blaze::linear] W: WorkBuffer<(Ty, u32)>>(
     tys: &T,
-    work: &mut impl WorkBuffer<(Ty, u32)>,
+    work: &mut W,
     root: Ty,
     mut f: impl FnMut(Ty, TyKind) -> bool,
 ) -> Result<(), SolveError> using alloc: Alloc<'_> {
     visit_with_fuel(tys, work, root, &mut WalkFuel(MAX_WALK), |t, k, _| Ok(f(t, k)))
 }
 
-pub(crate) fn visit_with_fuel<T: Tys>(
+pub(crate) fn visit_with_fuel<T: Tys, #[blaze::linear] W: WorkBuffer<(Ty, u32)>>(
     tys: &T,
-    work: &mut impl WorkBuffer<(Ty, u32)>,
+    work: &mut W,
     root: Ty,
     remaining: &mut WalkFuel,
     mut f: impl FnMut(Ty, TyKind, u32) -> Result<bool, SolveError>,

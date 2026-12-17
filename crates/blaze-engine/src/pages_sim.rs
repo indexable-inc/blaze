@@ -333,10 +333,6 @@ fn answer(rows: &BTreeMap<u64, u64>, seed: u64, serial: u64) -> Kept<'static> {
                 failed: false,
             },
         );
-        let list = kept.answer.by_file.entry(file).or_insert_with(|| Vec::new_in(a));
-        if let Err(at) = list.binary_search(&me) {
-            list.insert_shift(at, me);
-        }
         // Each file's place, by the file alone (a driver's place is the file's, not a row's).
         let at = i % 7;
         kept.places.insert(file, crate::pages::FilePlace {
@@ -350,6 +346,10 @@ fn answer(rows: &BTreeMap<u64, u64>, seed: u64, serial: u64) -> Kept<'static> {
             _ => Cause::ReadMoved { read: CellId { of: file, cell: Cell([1; 16]) }, was: id(seed, version, 4), now: id(seed, version, 5) },
         };
         kept.causes.insert(me, (Gen(serial), cause));
+    }
+    // The row map already visits each name once in canonical order.
+    for (&name, row) in kept.answer.rows.iter() {
+        kept.answer.by_file.entry(row.file).or_insert_with(|| Vec::new_in(a)).push(name);
     }
     kept.answer.readers = crate::engine::Readers::from_pairs(reader_pairs, a);
     kept
@@ -1003,12 +1003,13 @@ fn retiring_two_paged_producers_opens_their_shared_reader_once() {
         } else {
             crate::pages::encode(&kept, None, alloc()).require("encode whole answer")
         };
+        let puts: BTreeMap<_, _> = encoded.puts.iter().map(|(key, bytes)| (*key, bytes.as_slice())).collect();
         let mut pages = BTreeMap::new();
         for (index, &key) in (0u32..).zip(encoded.pages.iter()) {
             if key == Key::default() {
                 continue;
             }
-            let (_, bytes) = encoded.puts.iter().find(|(k, _)| *k == key).require("cold page");
+            let &bytes = puts.get(&key).require("cold page");
             let sealed = Sealed::hashed(key, bytes).require("page digest");
             let page = if compact {
                 crate::pages::VerifiedPage::open_whole_compact(sealed, index, encoded.bits, &tasks)
@@ -1119,7 +1120,7 @@ fn radix_65536_page_root_round_trips_and_four_page_edit_writes_under_45kb_metada
     // distinct leaf shards -> editing those 3 tasks touches EXACTLY 4 task pages (3 task pages + 1
     // file page) in 4 distinct leaf shards, and 1 file-directory shard (places & summary unchanged)!
     let chosen_file = all_files[0];
-    let mut picked_tasks: StdVec<Name> = StdVec::new();
+    let mut picked_tasks = BTreeSet::new();
     let mut used_shards: BTreeSet<usize> = BTreeSet::new();
     let file_page = crate::pages::content_page_of(chosen_file, 16);
     used_shards.insert(crate::pages::Root::shard_of(sat_usize(file_page)).0);
@@ -1127,7 +1128,7 @@ fn radix_65536_page_root_round_trips_and_four_page_edit_writes_under_45kb_metada
         let p = crate::pages::content_page_of(tn, 16);
         let (s, _) = crate::pages::Root::shard_of(sat_usize(p));
         if used_shards.insert(s) {
-            picked_tasks.push(tn);
+            picked_tasks.insert(tn);
             if picked_tasks.len() == 3 {
                 break;
             }
@@ -1714,10 +1715,11 @@ fn bench_compact_answer_scale() {
     let encoded = crate::pages::encode_compact(&kept, &mut tasks, None, a).require("encode_compact");
 
     let total_put_bytes: u64 = encoded.puts.iter().map(|(_, b)| sat_u64(b.len())).sum();
+    let chunks: BTreeSet<Key> = encoded.task_chunks.iter().copied().collect();
     let chunk_bytes: u64 = encoded
         .puts
         .iter()
-        .filter(|(k, _)| encoded.task_chunks.contains(k))
+        .filter(|(k, _)| chunks.contains(k))
         .map(|(_, b)| sat_u64(b.len()))
         .sum();
     let task_page_bytes: u64 = encoded.puts.iter().take(sat_usize(encoded.task_puts)).map(|(_, b)| sat_u64(b.len())).sum();

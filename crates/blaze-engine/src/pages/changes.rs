@@ -77,11 +77,10 @@ impl<'a, K: Ord> FileEdits<'a, K> {
         Self { entries: SMap::new_in(alloc) }
     }
 
-    fn slot(&mut self, key: K) -> &mut Option<CapVec<u8>> {
+    fn set(&mut self, key: K, record: impl FnOnce() -> Option<CapVec<u8>>) {
         let alloc = self.entries.allocator().local();
-        let slot = self.entries.entry(key).or_insert(None);
-        blaze_own::take_option(slot).drop_with(alloc);
-        slot
+        let slot = self.entries.entry(key).or_default();
+        blaze_own::brand::replace_linear(slot, record()).drop_with(alloc);
     }
 }
 
@@ -1479,9 +1478,9 @@ impl<'w, 'm, 'a> Changed<'w, 'm, 'a> {
         self.page_mut(idx).owed_tasks.insert(name, val);
     }
 
-    fn file_slot(&mut self, file: Name) -> &mut Option<CapVec<u8>> {
+    fn set_file(&mut self, file: Name, record: impl FnOnce() -> Option<CapVec<u8>>) {
         let idx = content_page_of(file, self.bits);
-        self.page_mut(idx).files.slot(file)
+        self.page_mut(idx).files.set(file, record);
     }
 
     fn set_cause(&mut self, name: Name, val: Option<(Gen, Cause)>) {
@@ -2012,7 +2011,7 @@ where
         let replacement = work.by_file.get(&file);
         if matches!(replacement, Some(None)) {
             if root.files.remove(&file).is_some() {
-                let _ = file_updates.slot(named(file));
+                file_updates.set(named(file), || None);
             }
             continue;
         }
@@ -2063,8 +2062,7 @@ where
             }
         }
         root.files.insert(file, all_stand.then(|| file_digest(&record)));
-        let slot = file_updates.slot(named(file));
-        *slot = Some(LinearGuard::dismiss(record));
+        file_updates.set(named(file), || Some(LinearGuard::dismiss(record)));
     }
     root.places.extend(kept.places.iter().map(|(&name, &place)| (name, place)));
     let planned = &root.files;
@@ -3145,7 +3143,7 @@ fn file_changes<'w, 'm, 'a>(
         let replacement = work.by_file.get(&file);
         if matches!(replacement, Some(None)) {
             if dir.remove_file(file) {
-                let _ = delta.file_slot(file);
+                delta.set_file(file, || None);
             }
             continue;
         }
@@ -3218,8 +3216,7 @@ fn file_changes<'w, 'm, 'a>(
             && last.files.contains_key(&file)
             && base.is_some_and(|p| p.file_members_match_flat(file, members, None));
         if !unchanged {
-            let slot = delta.file_slot(file);
-            *slot = Some(LinearGuard::dismiss(record));
+            delta.set_file(file, || Some(LinearGuard::dismiss(record)));
         }
     }
     Ok(())

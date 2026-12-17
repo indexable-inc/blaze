@@ -510,7 +510,8 @@ impl<'a> In<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{In, LIST, STRUCT};
+    use crate::ParquetError;
 
     #[test]
     fn compact_varints_reject_padding_and_tenth_byte_overflow() {
@@ -527,14 +528,15 @@ mod tests {
     }
 
     #[test]
-    fn malformed_compact_collections_and_duplicate_fields_fail() {
+    fn malformed_compact_collections_and_duplicate_fields_fail() -> Result<(), ParquetError> {
         assert!(In::new(&[0x0f]).skip(LIST).is_err());
         assert!(In::new(&[0xf5, 0x80, 0x80, 0x80, 0x80, 8]).skip(LIST).is_err());
         assert!(In::new(&[0x19; 34]).skip(LIST).is_err());
         assert!(In::new(&[0x15, 1, 0x05, 2, 0, 0]).strukt(|_, _, _| Ok(false)).is_err());
         assert!(In::new(&[0x15, 1, 0x05, 2, 0, 0]).skip(STRUCT).is_err());
         let mut input = In::new(&[1, 42]);
-        input.charge(1 << 30).unwrap();
+        input.charge(1 << 30)?;
         assert!(matches!(input.binary(), Err(ParquetError::TooLarge { .. })));
+        Ok(())
     }
 }

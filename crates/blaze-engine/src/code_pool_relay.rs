@@ -539,27 +539,48 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
         if projected > target {
             return Err(full);
         }
-        // Skipping a pinned entry must not move it behind newer entries once unpinned.
-        let mut i = 0;
-        while self.held > target {
-            let key = *self.kept_order.get(i).ok_or(RelayError::Pool(PoolError::Capacity("eviction queue")))?;
+        // Pop an idle prefix directly. Past a pinned entry, compact once in FIFO order,
+        // even if dropping an evicted payload unwinds. The map owns the live entries.
+        let mut compact = LinearGuard::new((&mut *self, 0usize), |(relay, scanned): (&mut Self, usize)| {
+            // Pack survivors against the untouched suffix. Walking backwards keeps
+            // write >= read, so no move overwrites a key we still need to inspect.
+            let mut write = scanned;
+            for read in (0..scanned).rev() {
+                if let Some(key) = relay.kept_order.get(read).copied().filter(|key| relay.entries.contains_key(key)) {
+                    write -= 1;
+                    if let Some(slot) = relay.kept_order.get_mut(write) {
+                        *slot = key;
+                    }
+                }
+            }
+            for _ in 0..write {
+                let _ = relay.kept_order.pop_front();
+            }
+        });
+        let (relay, scanned) = &mut *compact;
+        while relay.held > target {
+            let key = *relay.kept_order.get(*scanned).ok_or(RelayError::Pool(PoolError::Capacity("eviction queue")))?;
             let invalid = RelayError::InconsistentEntry(key);
-            let id = self.pool.find(key).ok_or(invalid)?;
-            if self.pinned(id) || !self.pool.can_evict(id) {
-                i += 1;
+            let id = relay.pool.find(key).ok_or(invalid)?;
+            if relay.pinned(id) || !relay.pool.can_evict(id) {
+                *scanned += 1;
                 continue;
             }
-            let blaze_own::btree::Entry::Occupied(entry) = self.entries.entry(key) else {
+            let blaze_own::btree::Entry::Occupied(entry) = relay.entries.entry(key) else {
                 return Err(invalid);
             };
-            let remaining = self.held.checked_sub(entry.get().charge).ok_or(invalid)?;
+            let remaining = relay.held.checked_sub(entry.get().charge).ok_or(invalid)?;
             // Commit only after every lookup, and debit before the payload can unwind.
-            if self.kept_order.remove_shift(i) != Some(key) {
-                return Err(invalid);
+            relay.pool.evict_ready(id).ok_or(invalid)?;
+            if *scanned == 0 {
+                if relay.kept_order.pop_front() != Some(key) {
+                    return Err(invalid);
+                }
+            } else {
+                *scanned += 1;
             }
-            self.pool.evict_ready(id).ok_or(invalid)?;
             let removed = entry.remove();
-            self.held = remaining;
+            relay.held = remaining;
             drop(removed);
         }
         Ok(())

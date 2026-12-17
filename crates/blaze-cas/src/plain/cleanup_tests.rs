@@ -286,6 +286,8 @@ fn next_step(w: &mut World<'_>, p: &mut Proc<'_, '_>) using alloc: Alloc<'_> {
 /// `jobs` run at once, each a process of its own, until each is done; or, at completion `cut`
 /// (counted over the whole history), every process dies there. Whether the cut came.
 fn wave(w: &mut World<'_>, jobs: &[Job], cut: Option<u64>) -> bool using alloc: Alloc<'_> {
+    // process() takes consecutive ids, and cfg() assigns each a TAGS-wide range.
+    let first_range = w.next + 1;
     let mut procs = cap::Vec::with_capacity(jobs.len());
     for job in jobs {
         let (store, effects, nonce) = w.process(w.plant);
@@ -301,6 +303,7 @@ fn wave(w: &mut World<'_>, jobs: &[Job], cut: Option<u64>) -> bool using alloc: 
         // is ready again, and the next round steps it. A stall is a round that stepped no one
         // with nothing in flight.
         let mut stepped = false;
+        let mut cleanup_locks = 0usize;
         for p in procs.iter_mut() {
             if p.store.ready() && p.effects.is_empty() && !matches!(p.step, Step::Done) {
                 next_step(w, p);
@@ -311,6 +314,7 @@ fn wave(w: &mut World<'_>, jobs: &[Job], cut: Option<u64>) -> bool using alloc: 
                 stepped = true;
             }
             w.sim.submit(&mut p.effects);
+            cleanup_locks += usize::from(p.store.cleanup_holds_lock());
         }
         if procs.iter().all(|p| matches!(p.step, Step::Done)) {
             drain(&mut w.sim);
@@ -329,11 +333,15 @@ fn wave(w: &mut World<'_>, jobs: &[Job], cut: Option<u64>) -> bool using alloc: 
                 return true;
             }
             w.seen += 1;
-            if matches!(completion.done, Done::Contended) && procs.iter().any(|q| q.store.cleanup_holds_lock()) {
+            if matches!(completion.done, Done::Contended) && cleanup_locks != 0 {
                 w.waits_on_cleanup += 1;
             }
-            let p = must_some(procs.iter_mut().find(|it| it.store.owns(completion.tag)), "a store asked for it");
+            let index = must_ok(usize::try_from(completion.tag.0 / TAGS - first_range), "wave index fits usize");
+            let p = must_some(procs.get_mut_at(index), "a store asked for it");
+            assert!(p.store.owns(completion.tag));
+            cleanup_locks -= usize::from(p.store.cleanup_holds_lock());
             p.store.complete(completion, wall, &mut p.effects);
+            cleanup_locks += usize::from(p.store.cleanup_holds_lock());
         }
     }
     panic!("a wave did not end in ten million polls");

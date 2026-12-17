@@ -195,6 +195,21 @@ pub struct Scope<'s> {
     pub bound: &'s [String],
 }
 
+/// Share the parameter index across all terms and nested binders in a scope.
+#[derive(Clone, Copy)]
+pub(super) struct ScopeLookup<'s> {
+    pub params: &'s HashMap<&'s str, usize>,
+    pub bound: Option<&'s HashMap<&'s str, usize>>,
+}
+
+pub(super) fn name_indices(names: &[String]) -> HashMap<&str, usize> {
+    let mut indices = HashMap::with_capacity(names.len());
+    for (i, name) in names.iter().enumerate() {
+        indices.entry(name.as_str()).or_insert(i);
+    }
+    indices
+}
+
 fn err(line: u32, what: impl Into<String>) -> CaseError {
     CaseError { line, what: what.into() }
 }
@@ -225,7 +240,7 @@ impl Names {
         Err(err(line, format!("no item `{name}` in `{trait_}` or its supertraits")))
     }
 
-    pub fn ty<'a, S: Sink>(&self, s: &mut S, sc: Scope<'_>, line: u32, t: &'a TyA) -> Parsed<Ty> {
+    pub(super) fn ty<'a, S: Sink>(&self, s: &mut S, sc: ScopeLookup<'_>, line: u32, t: &'a TyA) -> Parsed<Ty> {
         enum Work<'a> {
             Eval(&'a TyA),
             EvalConstVar(&'a str),
@@ -322,12 +337,12 @@ impl Names {
                     }
                     TyA::Path(name, args) => {
                         if args.is_empty() {
-                            if let Some(i) = sc.bound.iter().position(|b| b == name) {
+                            if let Some(&i) = sc.bound.and_then(|bound| bound.get(name.as_str())) {
                                 let idx = u32::try_from(i).map_err(|cause| err(line, format!("bound index overflow: {i}: {cause}")))?;
                                 push_v(&mut vals, &mut vp, s.node(TyKind::Bound(0, idx)).map_err(e)?)?;
                                 continue;
                             }
-                            if let Some(i) = sc.params.iter().position(|b| b == name) {
+                            if let Some(&i) = sc.params.get(name.as_str()) {
                                 let idx = u32::try_from(i).map_err(|cause| err(line, format!("param index overflow: {i}: {cause}")))?;
                                 push_v(&mut vals, &mut vp, s.node(TyKind::Param(idx)).map_err(e)?)?;
                                 continue;
@@ -358,28 +373,20 @@ impl Names {
                             push_w(&mut work, &mut wp, Work::Eval(a))?;
                         }
                     }
-                    TyA::Closure(n, kind, sig, ups) => match &**ups {
-                        TyA::Tuple(xs) => {
+                    TyA::Closure(n, kind, sig, ups) => {
+                        if let TyA::Tuple(xs) = &**ups {
                             push_w(&mut work, &mut wp, Work::Closure { n: *n, ups_tuple_len: Some(xs.len()) })?;
                             for x in xs.iter().rev() {
                                 push_w(&mut work, &mut wp, Work::Eval(x))?;
                             }
-                            push_w(&mut work, &mut wp, Work::Eval(sig))?;
-                            match &**kind {
-                                TyA::Var(v) => push_w(&mut work, &mut wp, Work::EvalConstVar(v))?,
-                                other => push_w(&mut work, &mut wp, Work::Eval(other))?,
-                            }
-                        }
-                        other => {
+                        } else {
                             push_w(&mut work, &mut wp, Work::Closure { n: *n, ups_tuple_len: None })?;
-                            push_w(&mut work, &mut wp, Work::Eval(other))?;
-                            push_w(&mut work, &mut wp, Work::Eval(sig))?;
-                            match &**kind {
-                                TyA::Var(v) => push_w(&mut work, &mut wp, Work::EvalConstVar(v))?,
-                                k => push_w(&mut work, &mut wp, Work::Eval(k))?,
-                            }
+                            push_w(&mut work, &mut wp, Work::Eval(ups))?;
                         }
-                    },
+                        push_w(&mut work, &mut wp, Work::Eval(sig))?;
+                        let kind = if let TyA::Var(v) = &**kind { Work::EvalConstVar(v) } else { Work::Eval(kind) };
+                        push_w(&mut work, &mut wp, kind)?;
+                    }
                     TyA::Dyn(bounds, lt) => {
                         push_w(&mut work, &mut wp, Work::Dyn { bounds, lt })?;
                         for b in bounds.iter().rev() {
@@ -577,7 +584,7 @@ impl Names {
         s.node(k).map_err(|x| solve_err(line, x))
     }
 
-    fn tys<S: Sink>(&self, s: &mut S, sc: Scope<'_>, line: u32, xs: &[TyA]) -> Parsed<List> {
+    fn tys<S: Sink>(&self, s: &mut S, sc: ScopeLookup<'_>, line: u32, xs: &[TyA]) -> Parsed<List> {
         let mut v = Vec::new();
         for x in xs {
             v.push(self.ty(s, sc, line, x)?);
@@ -586,7 +593,7 @@ impl Names {
     }
 
     /// `self_ty: b` as predicates: the trait predicate, then one projection per binding.
-    pub fn bound<S: Sink>(&self, s: &mut S, sc: Scope<'_>, line: u32, self_ty: Ty, b: &BoundA, out: &mut Vec<Pred>) -> Parsed<()> {
+    fn bound<S: Sink>(&self, s: &mut S, sc: ScopeLookup<'_>, line: u32, self_ty: Ty, b: &BoundA, out: &mut Vec<Pred>) -> Parsed<()> {
         let e = |x: SolveError| solve_err(line, x);
         let mut stack = [(self_ty, b); 64];
         let mut sp = 1usize;
@@ -643,10 +650,22 @@ impl Names {
 
     /// A predicate as clauses (a bound with bindings gives several), with its binder count.
     pub fn pred<S: Sink>(&self, s: &mut S, sc: Scope<'_>, line: u32, p: &PredA, out: &mut Vec<Clause>) -> Parsed<()> {
+        let bound = (!sc.bound.is_empty()).then(|| name_indices(sc.bound));
+        let param_indices = name_indices(sc.params);
+        let lookup = ScopeLookup { params: &param_indices, bound: bound.as_ref() };
+        self.pred_with_lookup(s, lookup, line, p, out)
+    }
+
+    pub(super) fn pred_with_lookup<S: Sink>(&self, s: &mut S, sc: ScopeLookup<'_>, line: u32, p: &PredA, out: &mut Vec<Clause>) -> Parsed<()> {
         let e = |x: SolveError| solve_err(line, x);
+        let bound_indices;
         let (sc, bound, p) = match p {
-            PredA::ForAll(names, inner) => (Scope { params: sc.params, bound: names }, names.len().truncate_to::<u32>(), &**inner),
-            other => (sc, 0, other),
+            PredA::ForAll(names, inner) => {
+                bound_indices = name_indices(names);
+                (ScopeLookup { params: sc.params, bound: Some(&bound_indices) }, names.len().truncate_to::<u32>(), &**inner)
+            }
+            PredA::Bound(..) | PredA::Eq(..) | PredA::Normalizes(..) | PredA::Wf(_) | PredA::Sub(..)
+            | PredA::Const(..) => (sc, 0, p),
         };
         let mut preds = Vec::new();
         match p {
@@ -689,7 +708,7 @@ impl Names {
     }
 
     /// The where-clauses of generic parameters: their bounds, and `P: Sized` unless `?Sized`.
-    pub fn param_clauses<S: Sink>(&self, s: &mut S, sc: Scope<'_>, line: u32, first: u32, params: &[ParamA], out: &mut Vec<Pred>) -> Parsed<()> {
+    fn param_clauses<S: Sink>(&self, s: &mut S, sc: ScopeLookup<'_>, line: u32, first: u32, params: &[ParamA], out: &mut Vec<Pred>) -> Parsed<()> {
         for (i, p) in params.iter().enumerate() {
             let t = s.node(TyKind::Param(first + i.truncate_to::<u32>())).map_err(|x| solve_err(line, x))?;
             self.sized(s, line, t, &p.bounds, out)?;
@@ -891,7 +910,8 @@ impl World {
                 let def = names.trait_(line, name)?.def;
                 let mut pn: Vec<String> = alloc::vec!["Self".to_string()];
                 pn.extend(params.iter().map(|p| p.name.clone()));
-                let sc = Scope { params: &pn, bound: &[] };
+                let param_indices = name_indices(&pn);
+                let sc = ScopeLookup { params: &param_indices, bound: None };
                 let self_ty = t.node(TyKind::Param(0)).map_err(e)?;
                 let mut sup = Vec::new();
                 for b in supers {
@@ -906,7 +926,7 @@ impl World {
                 // be a supertrait, written `trait T: ..`.
                 for p in written_wheres {
                     let mut cl = Vec::new();
-                    names.pred(t, sc, line, p, &mut cl)?;
+                    names.pred_with_lookup(t, sc, line, p, &mut cl)?;
                     for c in cl {
                         if c.bound != 0 {
                             return Err(err(line, "a trait where-clause under `for<..>`".to_string()));
@@ -921,7 +941,8 @@ impl World {
                     let (idef, kind) = names.assoc[&(def, it.name.clone())];
                     let mut ipn = pn.clone();
                     ipn.extend(it.params.iter().map(|p| p.name.clone()));
-                    let isc = Scope { params: &ipn, bound: &[] };
+                    let item_param_indices = name_indices(&ipn);
+                    let isc = ScopeLookup { params: &item_param_indices, bound: None };
                     let mut a = Vec::new();
                     for i in 0..ipn.len().truncate_to::<u32>() {
                         a.push(t.node(TyKind::Param(i)).map_err(e)?);
@@ -1004,7 +1025,8 @@ impl World {
             DeclA::Adt { attrs, name, params, is_enum, variants } => {
                 let def = names.adts[name];
                 let pn: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
-                let sc = Scope { params: &pn, bound: &[] };
+                let param_indices = name_indices(&pn);
+                let sc = ScopeLookup { params: &param_indices, bound: None };
                 let mut fields = Vec::new();
                 let mut vs = Vec::new();
                 for v in variants {
@@ -1077,7 +1099,8 @@ impl World {
                 let def = impl_defs[*impl_i];
                 *impl_i += 1;
                 let pn: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
-                let sc = Scope { params: &pn, bound: &[] };
+                let param_indices = name_indices(&pn);
+                let sc = ScopeLookup { params: &param_indices, bound: None };
                 let tdef = names.trait_(line, trait_)?.def;
                 let mut v = alloc::vec![names.ty(t, sc, line, self_ty)?];
                 for a in args {
@@ -1088,7 +1111,7 @@ impl World {
                 names.param_clauses(t, sc, line, 0, params, &mut wc)?;
                 for p in wheres {
                     let mut cl = Vec::new();
-                    names.pred(t, sc, line, p, &mut cl)?;
+                    names.pred_with_lookup(t, sc, line, p, &mut cl)?;
                     for c in cl {
                         if c.bound != 0 {
                             return Err(err(line, "an impl where-clause under `for<..>`".to_string()));
@@ -1102,7 +1125,8 @@ impl World {
                     let (item, _, _) = names.item(line, trait_, &it.name)?;
                     let mut ipn = pn.clone();
                     ipn.extend(it.params.iter().map(|p| p.name.clone()));
-                    let isc = Scope { params: &ipn, bound: &[] };
+                    let item_param_indices = name_indices(&ipn);
+                    let isc = ScopeLookup { params: &item_param_indices, bound: None };
                     let value = names.ty(t, isc, line, &it.value)?;
                     if it.is_default {
                         fl |= ImplFlags::DEFAULT;
@@ -1147,7 +1171,8 @@ impl World {
             DeclA::Fn { attrs, name, params, inputs, output } => {
                 let def = names.fns[name];
                 let pn: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
-                let sc = Scope { params: &pn, bound: &[] };
+                let param_indices = name_indices(&pn);
+                let sc = ScopeLookup { params: &param_indices, bound: None };
                 let mut v = Vec::new();
                 for x in inputs {
                     v.push(names.ty(t, sc, line, x)?);
@@ -1169,7 +1194,8 @@ impl World {
             DeclA::Opaque { name, params, bounds, hidden } => {
                 let def = names.opaques[name];
                 let pn: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
-                let sc = Scope { params: &pn, bound: &[] };
+                let param_indices = name_indices(&pn);
+                let sc = ScopeLookup { params: &param_indices, bound: None };
                 let mut a = Vec::new();
                 for i in 0..pn.len().truncate_to::<u32>() {
                     a.push(t.node(TyKind::Param(i)).map_err(e)?);

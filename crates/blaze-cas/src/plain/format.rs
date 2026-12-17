@@ -1782,9 +1782,12 @@ impl Manifest {
         if (MANIFEST_COMPRESS_MIN..=MANIFEST_COMPRESS_MAX).contains(&len) {
             let owner = Erased::new(Global);
             with (alloc = owner.handle()) {
-                let compressed = rans::encode(out.split_at(start + MANIFEST_PREFIX).1).map_err(|error| {
-                    StoreError::Manifest { generation: self.generation, what: rans_why(error), at: MANIFEST_PREFIX.widen_to::<u64>() }
-                })?;
+                let compressed = match rans::encode(out.split_at(start + MANIFEST_PREFIX).1) {
+                    Ok(bytes) => bytes,
+                    Err(error) => return Err(StoreError::Manifest {
+                        generation: self.generation, what: rans_why(error), at: MANIFEST_PREFIX.widen_to::<u64>(),
+                    }),
+                };
                 if MANIFEST_COMPRESSED_HEADER + compressed.len() < len {
                     out.truncate(start + MANIFEST_PREFIX);
                     out.split_at_mut(start).1.split_at_mut(4).0.copy_from_slice(&COMPRESSED_MANIFEST_MAGIC);

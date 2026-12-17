@@ -540,7 +540,8 @@ impl<A: Allocator> Snapshot<A> {
         let sidecar_mapped = plain.sidecar_shared_mapped();
         let owner = Erased::new(&alloc);
         let (listed, extents) = with (alloc = owner.handle()) {
-            let mut listed = Vec::try_with_capacity(segments).map_err(|why| SnapshotError::allocation(segments, why))?;
+            let mut listed = Vec::new();
+            listed.try_reserve_exact(segments).map_err(|why| SnapshotError::allocation(segments, why))?;
             for &space in reads {
                 for (manifest_row, at) in in_space(plain, space) {
                     let Some(at) = at else {
@@ -612,7 +613,8 @@ impl<A: Allocator> Snapshot<A> {
         let sidecar_mapped = plain.sidecar_shared_mapped();
         let owner = Erased::new(&alloc);
         let (listed, extents) = with (alloc = owner.handle()) {
-            let mut listed = Vec::try_with_capacity(segments).map_err(|why| SnapshotError::allocation(segments, why))?;
+            let mut listed = Vec::new();
+            listed.try_reserve_exact(segments).map_err(|why| SnapshotError::allocation(segments, why))?;
             for &space in reads {
                 for (manifest_row, at) in plain.staged_rows_in(space) {
                     listed.try_push(Listed::mapped(plain, manifest_row, at, branded)?)

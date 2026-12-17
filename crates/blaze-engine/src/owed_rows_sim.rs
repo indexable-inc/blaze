@@ -277,11 +277,10 @@ impl Model {
     }
 
     /// The request's effect: the tasks it entered, and those its scope held out off today's key.
-    fn after(&mut self, world: &World, scope: &Runs, entered: &[Entered]) {
-        let entered_names: BTreeSet<Name> = entered.iter().map(|one| one.name).collect();
-        for planned in world.plan().iter() {
+    fn after(&mut self, world: &World, scope: &Runs, plan: &[Planned], entered: &BTreeMap<Name, &Entered>) {
+        for planned in plan {
             let name = planned.name;
-            if entered_names.contains(&name) {
+            if entered.contains_key(&name) {
                 let owed = match name {
                     n if n == S0 => world.asks(0),
                     n if n == S1 => world.asks(1),
@@ -359,7 +358,12 @@ fn histories(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         let a = one(ours, world, scope, Pools::One, plant).map_err(|error| Broke::Oracle(format!("request {k} failed: {error}")))?;
         let b = one(other, world, scope, pool, plant).map_err(|error| Broke::Oracle(format!("request {k} on {pool:?} failed: {error}")))?;
         let was = Model { owed: model.owed.clone(), ran: model.ran.clone() };
-        model.after(&world, &scope, &a.causes);
+        let mut first_entry = BTreeMap::new();
+        for one in a.causes.iter() {
+            first_entry.entry(one.name).or_insert(one);
+        }
+        let plan = world.plan();
+        model.after(&world, &scope, &plan, &first_entry);
 
         // The owed tasks, and the owed rows among them (a, c, e).
         let owed: BTreeSet<Name> = a.answer.owed_tasks.keys().copied().collect();
@@ -378,13 +382,12 @@ fn histories(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         oracle(!(a.entered.is_empty() && model.owed.is_empty()) || a.report.certified, || format!("request {k}: nothing entered, nothing owed, and not certified: {:?}", a.report))?;
 
         // Re-entered (a, e, f).
-        let plan = world.plan();
-        for name in was.owed.iter() {
-            let Some(planned) = plan.iter().find(|planned| planned.name == *name) else { continue };
-            if !scope.runs(planned) {
+        for planned in plan.iter() {
+            let name = &planned.name;
+            if !was.owed.contains(name) || !scope.runs(planned) {
                 continue;
             }
-            let entered = a.causes.iter().find(|one| one.name == *name);
+            let entered = first_entry.get(name).copied();
             oracle(entered.is_some(), || format!("request {k}: {name:?} was owed, the scope runs it, and it was not entered: {:?}", a.causes))?;
             if was.owed_cause(*name, &world) {
                 oracle(entered.is_some_and(|one| one.cause == Cause::Owed), || format!("request {k}: {name:?} was owed with nothing moved and entered for {entered:?}"))?;
@@ -405,7 +408,7 @@ fn histories(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             // MacroModule class in blaze-cli: a failure on no read list that is not a hole).
             let by_key = !ran.fault && ran.refuses() && !was.owed.contains(&F);
             if by_key && scope.fetch {
-                let entered = a.causes.iter().find(|one| one.name == F);
+                let entered = first_entry.get(&F).copied();
                 match ran.fetch == world.fetch {
                     true => oracle(entered.is_none(), || format!("request {k}: the fetch was refused by its key, the key stood, and it was entered for {entered:?}"))?,
                     false => oracle(entered.is_some_and(|one| one.cause == Cause::KeyMoved), || format!("request {k}: the fetch was refused by its key, the key moved, and it was entered for {entered:?}"))?,

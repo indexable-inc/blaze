@@ -209,7 +209,7 @@ impl Stop {
             Stop::Error(SolveError::Malformed(Malformed::Param { index, args, head: None, at, goal })) => {
                 Stop::Error(SolveError::Malformed(Malformed::Param { index, args, head: Some(owner), at, goal }))
             }
-            other => other,
+            Stop::Need(_) | Stop::Error(_) => self,
         }
     }
 }

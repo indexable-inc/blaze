@@ -305,7 +305,8 @@ fn history(tape: &Tape, plant: SnapPlant) -> Result<(), Broke> {
     let mut lent = open(Sim::new(seed, Faults::default()), process, boot, &root)?;
     let mut committed: BTreeSet<u32> = BTreeSet::new();
     let mut pending: BTreeSet<u32> = BTreeSet::new();
-    let mut readers: Vec<Option<Reader<'_>>> = (0..READERS).map(|_| None).collect();
+    const { assert!(READERS <= 64); }
+    let mut readers: [Option<Reader<'_>>; READERS] = core::array::from_fn(|_| None);
     // No commit, put or compaction since the open: the store may not be whole yet.
     let mut fresh = false;
     let mut fills = 0u32;
@@ -401,7 +402,7 @@ fn history(tape: &Tape, plant: SnapPlant) -> Result<(), Broke> {
         }
     }
     // Every snapshot dropped; a later commit and a compaction; a NEW snapshot reads everything.
-    readers.clear();
+    readers.iter_mut().for_each(|reader| *reader = None);
     lent.commit().map_err(|why| refused("the last commit", None, why))?;
     committed.append(&mut pending);
     lent.compact(8).map_err(|why| refused("the last compaction", None, why))?;

@@ -83,7 +83,10 @@ fn scratch<T: Clone>(len: usize, value: T) -> Option<Vec<T>> using alloc: Alloc<
 impl<A: Allocator + Clone> PtrHash<A> {
     /// Keys must be distinct. Returns None if allocation or bounded pilot search fails.
     pub fn build(keys: &[[u8; 32]], alloc: A) -> Option<Self> {
-        Self::build_with_hashes(keys, alloc).map(|(table, _)| table)
+        match Self::build_with_hashes(keys, alloc) {
+            Some((table, _hashes)) => Some(table),
+            None => None,
+        }
     }
 
     /// Retain the build hashes in input order for callers emitting a slot-to-row table.
@@ -140,7 +143,7 @@ impl<A: Allocator + Clone> PtrHash<A> {
             Err(AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. }) => return None,
         };
         let salts: [u64; 256] = core::array::from_fn(|i| mix(i.widen_to::<u64>()));
-        for seed in 0..SEEDS {
+        'seeds: for seed in 0..SEEDS {
             let pilots = bytes.get_mut(HEADER..HEADER + buckets)?;
             pilots.fill(0);
             owner.fill(EMPTY);
@@ -155,12 +158,13 @@ impl<A: Allocator + Clone> PtrHash<A> {
             if members.windows(2).any(|pair| matches!(pair, [a, b] if a == b)) {
                 continue;
             }
-            for &(b, _) in members.iter() {
-                *offsets.get_mut(b + 1)? += 1;
-            }
             // Bound the work per pilot and per eviction, even for skewed inputs.
-            if offsets.iter().any(|&count| count > MAX_BUCKET_MEMBERS) {
-                continue;
+            for &(b, _) in members.iter() {
+                let count = offsets.get_mut(b + 1)?;
+                if *count == MAX_BUCKET_MEMBERS {
+                    continue 'seeds;
+                }
+                *count += 1;
             }
             for (b, item) in order.iter_mut().enumerate() {
                 *item = b;
@@ -205,7 +209,7 @@ impl<A: Allocator + Clone> PtrHash<A> {
                         }
                         let displaced = *owner.get(at)?;
                         if displaced != EMPTY {
-                            if recent.contains(&displaced) {
+                            if recent.iter().any(|&bucket| bucket == displaced) {
                                 cost = usize::MAX;
                                 break;
                             }

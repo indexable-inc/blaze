@@ -112,13 +112,9 @@ fn an_unresolved_projection_self_type() {
 fn two_where_clauses_may_hold() {
     let (steps, leaf) = chain("case c = why_maybe.rs\ntrait Foo<X>\nparams T\nenv T: Foo<u8>; T: Foo<u16>\ngoal T: Foo<?0> => maybe\n");
     assert_eq!(steps, [Reached::Root], "the root alone");
-    match leaf {
-        Leaf::Candidates { first, second, count } => {
-            assert_eq!(count, 2, "two where-clauses");
-            assert!(matches!(first.source, Source::ParamEnv { .. }) && matches!(second.source, Source::ParamEnv { .. }), "{first:?} {second:?}");
-        }
-        other => panic!("two candidates may hold: {other:?}"),
-    }
+    let Leaf::Candidates { first, second, count } = leaf else { panic!("two candidates may hold: {leaf:?}") };
+    assert_eq!(count, 2, "two where-clauses");
+    assert!(matches!(first.source, Source::ParamEnv { .. }) && matches!(second.source, Source::ParamEnv { .. }), "{first:?} {second:?}");
     assert_decided("case c = why_maybe.rs\ntrait Foo<X>\nparams T\nenv T: Foo<u8>; T: Foo<u16>\ngoal T: Foo<u16> => yes\n");
 }
 

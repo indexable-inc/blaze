@@ -98,6 +98,7 @@ use blaze_core::{
     threads::inline::Inline,
     wait::Deadline,
 };
+use blaze_hash::cap::Map;
 use blaze_ids::ContentId;
 use blaze_int::Int;
 use blaze_own::{Alloc, BTreeSet, DropWith, Erased, Share, cap, replace_linear};
@@ -440,8 +441,8 @@ struct BlockRows<A: Allocator> {
     alloc: A,
     /// The table, sorted by name.
     files: cap::Vec<Placed>,
-    /// The folders, sorted.
-    dirs: cap::Vec<FileName>,
+    /// Keep superblock order without shifting a suffix for each path component.
+    dirs: BTreeSet<FileName, A>,
     /// Runs taken by a write in flight that has not landed.
     reserved: cap::Vec<Run>,
     dropped: cap::Vec<Dropped>,
@@ -449,27 +450,43 @@ struct BlockRows<A: Allocator> {
     stale_free: cap::Vec<Run>,
     trusted_free: Option<cap::Vec<Run>>,
     ops: cap::Vec<Op>,
+    op_by_tag: Map<u64, usize>,
     flips: cap::Vec<Flip>,
 }
 
-impl<A: Allocator> BlockRows<A> {
+impl<A: Allocator + Copy> BlockRows<A> {
     fn new(alloc: A, #[blaze::consumes] trusted_free: Option<cap::Vec<Run>>) -> Self {
         Self {
             alloc,
             files: cap::Vec::new(),
-            dirs: cap::Vec::new(),
+            dirs: BTreeSet::new_in(alloc),
             reserved: cap::Vec::new(),
             dropped: cap::Vec::new(),
             stale_free: cap::Vec::new(),
             trusted_free,
             ops: cap::Vec::new(),
+            op_by_tag: Map::new(),
             flips: cap::Vec::new(),
         }
     }
 
     fn submit_op(&mut self, op: Op) {
         let owner = Erased::new(&self.alloc);
-        with (alloc = owner.handle()) { self.ops.push(op); }
+        with (alloc = owner.handle()) {
+            let _ = self.op_by_tag.insert(op.own, self.ops.len());
+            self.ops.push(op);
+        }
+    }
+
+    fn take_op(&mut self, tag: Tag) -> Option<Op> {
+        let at = self.op_by_tag.remove(&tag.0)?;
+        let op = self.ops.remove_swap(at);
+        if let Some(moved) = self.ops.get(at) {
+            if let Some(index) = self.op_by_tag.get_mut(&moved.own) {
+                *index = at;
+            }
+        }
+        Some(op)
     }
 }
 
@@ -478,12 +495,12 @@ impl<A: Allocator> Drop for BlockRows<A> {
         let owner = Erased::new(&self.alloc);
         let alloc = owner.handle();
         replace_linear(&mut self.files, cap::Vec::new()).drop_with(alloc);
-        replace_linear(&mut self.dirs, cap::Vec::new()).drop_with(alloc);
         replace_linear(&mut self.reserved, cap::Vec::new()).drop_with(alloc);
         replace_linear(&mut self.dropped, cap::Vec::new()).drop_with(alloc);
         replace_linear(&mut self.stale_free, cap::Vec::new()).drop_with(alloc);
         replace_linear(&mut self.trusted_free, None).drop_with(alloc);
         replace_linear(&mut self.ops, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.op_by_tag, Map::new()).drop_with(alloc);
         replace_linear(&mut self.flips, cap::Vec::new()).drop_with_alloc_elems(alloc);
     }
 }
@@ -665,6 +682,8 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
         self.out.push(make(self.device.share(), tag));
         self.inner.submit(&mut self.out);
         let mut since = self.inner.now();
+        // Poll appends completions. Inspect each slot once and retain unrelated tags.
+        let mut next = 0;
         loop {
             let stall = Deadline::after(since, STALL);
             if self.inner.poll(&mut self.done, stall) > 0 {
@@ -673,8 +692,11 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
                 // clone: a name, a refcount.
                 return Err(BottomError::Stalled { device: self.device.share(), what });
             }
-            if let Some(at) = self.done.iter().position(|c| c.tag == tag) {
-                return Ok(self.done.swap_remove(at).done);
+            while let Some(completion) = self.done.get(next) {
+                if completion.tag == tag {
+                    return Ok(self.done.swap_remove(next).done);
+                }
+                next += 1;
             }
         }
     }
@@ -705,10 +727,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
         let spelled = name.as_str();
         for (at, _) in spelled.match_indices('/') {
             let Some(dir) = spelled.get(..at).and_then(FileName::new) else { continue };
-            if let Err(slot) = self.rows.dirs.binary_search_by(|it| it.as_str().cmp(dir.as_str())) {
-                let owner = Erased::new(self.rows.alloc);
-                with (alloc = owner.handle()) { self.rows.dirs.insert_shift(slot, dir); }
-            }
+            self.rows.dirs.insert(dir);
         }
     }
 
@@ -886,7 +905,8 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
     fn decode(&self, slot: &[u8]) -> Option<Head<A>> using alloc: Alloc<'_> {
         let trusted = self.plant.has(BottomPlant::FreeMapTrusted);
         if slot.iter().all(|b| *b == 0) {
-            let rows = BlockRows::new(self.rows.alloc, trusted.then(cap::Vec::new));
+            let trusted_free = if trusted { Some(cap::Vec::new()) } else { None };
+            let rows = BlockRows::new(self.rows.alloc, trusted_free);
             return Some(Head { generation: Generation::EMPTY, rows });
         }
         let body = slot.len().checked_sub(DIGEST)?;
@@ -912,7 +932,6 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
         let trusted_free = if trusted { Some(cap::Vec::with_capacity(free.widen_to::<usize>())) } else { None };
         let mut rows = BlockRows::new(self.rows.alloc, trusted_free);
         rows.files.reserve_exact(files.widen_to::<usize>());
-        rows.dirs.reserve_exact(dirs.widen_to::<usize>());
         for _ in 0..files {
             let name = r.name()?;
             let (at, cap, len, modified_ns) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
@@ -936,7 +955,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
             if rows.dirs.last().is_some_and(|prev| prev.as_str() >= name.as_str()) {
                 return None;
             }
-            rows.dirs.push(name);
+            rows.dirs.insert(name);
         }
         for _ in 0..free {
             let (at, cap) = (r.u64()?, r.u64()?);
@@ -1071,7 +1090,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
                         let prefix = file.as_str();
                         let under = self.rows.files.iter().any(|it| it.name.as_str().strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/')));
                         if !under {
-                            self.rows.dirs.retain_mut(|it| it != &file);
+                            self.rows.dirs.remove(&file);
                         }
                     }
                 }
@@ -1260,8 +1279,8 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
             None => true,
             Some(prefix) => name.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/')),
         };
-        if let Some(prefix) = prefix {
-            if !self.rows.dirs.iter().any(|it| it.as_str() == prefix) {
+        if let Some(prefix) = dir.name() {
+            if !self.rows.dirs.contains(prefix) {
                 // alloc: an error's message.
                 return self.answer(tag, Done::Failed(IoError(format!("{prefix}: no such folder to list (OverBlock, D182)"))));
             }
@@ -1292,9 +1311,11 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
     fn flip(&mut self, tag: Tag, done: Done) {
         let owner = Erased::new(self.rows.alloc);
         with (alloc = owner.handle()) {
-            if let Some(last) = self.rows.flips.last_mut().filter(|last| matches!(last.stage, Stage::Queued)) {
-                last.waiters.push((tag, done));
-                return;
+            if let Some(tail) = self.rows.flips.len().checked_sub(1) {
+                if let Some(Flip { stage: Stage::Queued, waiters, .. }) = self.rows.flips.get_mut_at(tail) {
+                    waiters.push((tag, done));
+                    return;
+                }
             }
             self.rows.flips.reserve(1);
             let mut waiters = cap::Vec::new();
@@ -1330,7 +1351,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
                 return;
             }
         };
-        let Some(flip) = self.rows.flips.first_mut() else { return };
+        let Some(flip) = self.rows.flips.get_mut_at(0) else { return };
         flip.generation = generation;
         flip.slot_index = slot_index;
         flip.stage = Stage::SyncData { slot };
@@ -1343,7 +1364,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
     }
 
     fn flip_step(&mut self, done: Done) {
-        let Some(flip) = self.rows.flips.first_mut() else { return };
+        let Some(flip) = self.rows.flips.get_mut_at(0) else { return };
         let (generation, slot_index) = (flip.generation, flip.slot_index);
         let ok = match &flip.stage {
             Stage::SyncData { .. } | Stage::SyncSlot => matches!(done, Done::Synced),
@@ -1393,7 +1414,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
     }
 
     fn set_stage(&mut self, stage: Stage) {
-        if let Some(flip) = self.rows.flips.first_mut() {
+        if let Some(flip) = self.rows.flips.get_mut_at(0) {
             flip.stage = stage;
         }
     }
@@ -1432,11 +1453,10 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
             self.ready.push(completion);
             return;
         }
-        let Some(at) = self.rows.ops.iter().position(|it| it.own == completion.tag.0) else {
+        let Some(op) = self.rows.take_op(completion.tag) else {
             // The open's own (none in flight after it) or a stray: nothing waits on it.
             return;
         };
-        let op = self.rows.ops.remove_swap(at);
         let done = completion.done;
         if let Some(file) = &op.file {
             self.busy.remove(file);

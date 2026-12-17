@@ -125,14 +125,14 @@ impl<A: Allocator + Clone> RibbonFilter<A> {
     pub fn build(keys: &[[u8; 32]], width: Width, alloc: A) -> Option<Self> {
         let starts = band_starts(keys.len())?;
         let erased = Erased::new(&alloc);
-        let bytes = with (alloc = erased.handle()) {
+        let bytes = with alloc = erased.handle() {
             Self::build_in(keys, width, |len| {
                 match Vec::try_with_capacity(len) {
                     Ok(bytes) => Some(bytes),
                     Err(AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. }) => None,
                 }
-            })
-        }?;
+            })?
+        };
         Some(Self { bytes, alloc, starts, width: usize::from(width.bits()) })
     }
 
